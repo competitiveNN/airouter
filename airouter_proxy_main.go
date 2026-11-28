@@ -599,6 +599,7 @@ func main() {
 	mux.HandleFunc("/metrics", gateway.HandleMetrics)
 	mux.HandleFunc("/admin/dashboard", gateway.HandleAdminDashboard)
 	mux.HandleFunc("/admin/dashboard/data", gateway.HandleAdminDashboardData)
+	mux.HandleFunc("/admin/chains", gateway.HandleAdminChains)
 	mux.HandleFunc("/admin/", gateway.HandleAdminDashboard)
 
 	server := &http.Server{

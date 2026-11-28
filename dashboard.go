@@ -83,6 +83,21 @@ details.tree[open]>summary{margin-bottom:.3rem}
 @media(max-width:900px){.grid{grid-template-columns:1fr}}
 .rate{font-variant-numeric:tabular-nums;font-weight:600}
 .badge{display:inline-block;padding:.2rem .5rem;font-size:.75rem;border-radius:4px;background:#e2e8f0;color:#334155;margin-right:.4rem}
+
+.priority-list{display:flex;flex-direction:column;gap:.5rem;margin-top:.75rem}
+.priority-item{display:flex;align-items:center;gap:.75rem;padding:.75rem 1rem;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;cursor:grab;transition:background .15s, border-color .15s}
+.priority-item:active{cursor:grabbing}
+.priority-item.dragging{opacity:.4;background:#e2e8f0}
+.priority-item.drag-over{border-color:#2563eb;background:#eff6ff}
+.priority-handle{color:#94a3b8;font-size:1.2rem;cursor:grab;user-select:none;padding:0 .25rem}
+.priority-num-input{width:4rem;padding:.4rem .5rem;font-family:ui-monospace,monospace;font-size:.9rem;border:1px solid #cbd5e1;border-radius:6px;text-align:center}
+.priority-meta{flex:1;min-width:0}
+.priority-prov{font-weight:600;color:#1e293b;font-size:.9rem}
+.priority-model{color:#64748b;font-size:.85rem;font-family:ui-monospace,monospace}
+.priority-badges{display:flex;gap:.5rem;align-items:center}
+.priority-badge{font-size:.7rem;padding:.15rem .5rem;border-radius:999px;background:#e2e8f0;color:#334155}
+.priority-error-banner{background:#fee2e2;color:#991b1b;padding:.75rem 1rem;border-radius:8px;margin-bottom:1rem;display:none;align-items:center;justify-content:space-between}
+
 </style>
 </head>
 <body>
@@ -98,6 +113,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
   <button id="tab-btn-1" class="active" onclick="switchTab(1)">Chains &amp; Inflight</button>
   <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
   <button id="tab-btn-3" onclick="switchTab(3)">Errors, Cooldowns &amp; SQLite Stats</button>
+  <button id="tab-btn-4" onclick="switchTab(4)">Routing Priorities</button>
 </nav>
 <main>
 
@@ -113,7 +129,29 @@ details.tree[open]>summary{margin-bottom:.3rem}
     <p>Models currently serving sessions, how many sessions each is generating tokens for right now, and cumulative lifetime.</p>
     <div id="inflight"></div>
   </div>
+
 </div>
+
+<!-- PAGE 4: Routing Priorities -->
+<div id="page-4" class="page">
+  <div class="card">
+    <h2>Model Routing Priorities &amp; Chains</h2>
+    <p>Seamlessly manage and reorder model fallback hierarchies through manual drag-and-drop or direct numerical priority inputs. Changes synchronize instantly with the backend configuration.</p>
+    <div id="priorityErrorBanner" class="priority-error-banner">
+      <span id="priorityErrorText"></span>
+      <button onclick="dismissPriorityError()" style="background:transparent;border:none;color:#991b1b;cursor:pointer;font-weight:600">Dismiss</button>
+    </div>
+    <div style="display:flex;gap:1rem;align-items:center;margin-bottom:1rem;flex-wrap:wrap">
+      <label for="modelProfileSelect" style="font-weight:600;font-size:.9rem">Logical Model:</label>
+      <select id="modelProfileSelect" onchange="switchModelProfile(this.value)" style="padding:.5rem .75rem;border:1px solid #cbd5e1;border-radius:8px;font:inherit;background:#fff;min-width:12rem"></select>
+      <button class="action" onclick="saveChainsChanges()" id="saveChainsBtn" disabled style="background:#166534">Save Changes</button>
+      <button class="action secondary" onclick="resetChainsChanges()" id="resetChainsBtn" disabled style="background:#64748b">Discard</button>
+      <span id="chainsStatus" style="font-size:.85rem;color:#64748b"></span>
+    </div>
+    <div id="priorityListContainer"></div>
+  </div>
+</div>
+
 
 <!-- PAGE 2: Leaderboards -->
 <div id="page-2" class="page">
@@ -691,6 +729,242 @@ if(clearBtn) clearBtn.onclick=clearSelectedCooldowns;
 setupSearch();
 refresh();
 setInterval(refresh, 30000);
+
+let remoteChains = {};
+let workingChains = {};
+let currentProfile = 'smart';
+let isChainsDirty = false;
+let draggedIndex = null;
+
+async function loadChainsEditorData() {
+  try {
+    const res = await fetch('/admin/chains', {
+      headers: apiKey ? {'Authorization': 'Bearer '+apiKey} : {}
+    });
+    if(!res.ok) throw new Error(await res.text());
+    remoteChains = await res.json();
+    // Deep clone to working
+    workingChains = JSON.parse(JSON.stringify(remoteChains));
+    renderModelProfileSelect();
+    renderPriorityList();
+  } catch(e) {
+    showPriorityError('Failed to load routing chains: ' + e.message);
+  }
+}
+
+function renderModelProfileSelect() {
+  const sel = document.getElementById('modelProfileSelect');
+  if(!sel) return;
+  const models = Object.keys(workingChains).sort();
+  if(models.length > 0 && !models.includes(currentProfile)) {
+    currentProfile = models[0];
+  }
+  sel.innerHTML = '';
+  for(const m of models) {
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = m + ' (' + (workingChains[m]?.length || 0) + ' endpoints)';
+    if(m === currentProfile) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+function switchModelProfile(p) {
+  currentProfile = p;
+  renderPriorityList();
+}
+
+function renderPriorityList() {
+  const container = document.getElementById('priorityListContainer');
+  if(!container) return;
+  container.innerHTML = '';
+
+  const chain = workingChains[currentProfile] || [];
+  if(chain.length === 0) {
+    container.innerHTML = '<p style="color:#64748b;font-style:italic">No endpoints configured for this model profile.</p>';
+    return;
+  }
+
+  const listEl = document.createElement('div');
+  listEl.className = 'priority-list';
+
+  chain.forEach((ep, idx) => {
+    const item = document.createElement('div');
+    item.className = 'priority-item';
+    item.draggable = true;
+    item.dataset.index = idx;
+
+    // Drag events
+    item.addEventListener('dragstart', (e) => {
+      draggedIndex = idx;
+      item.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+    });
+    item.addEventListener('dragend', () => {
+      item.classList.remove('dragging');
+      document.querySelectorAll('.priority-item').forEach(el => el.classList.remove('drag-over'));
+      draggedIndex = null;
+    });
+    item.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      item.classList.add('drag-over');
+    });
+    item.addEventListener('dragleave', () => {
+      item.classList.remove('drag-over');
+    });
+    item.addEventListener('drop', (e) => {
+      e.preventDefault();
+      item.classList.remove('drag-over');
+      if(draggedIndex !== null && draggedIndex !== idx) {
+        moveChainItem(draggedIndex, idx);
+      }
+    });
+
+    // Handle
+    const handle = document.createElement('span');
+    handle.className = 'priority-handle';
+    handle.textContent = '⋮⋮';
+    handle.title = 'Drag to reorder';
+
+    // Numerical Priority Input
+    const numInput = document.createElement('input');
+    numInput.type = 'number';
+    numInput.className = 'priority-num-input';
+    numInput.min = 1;
+    numInput.max = chain.length;
+    numInput.value = idx + 1;
+    numInput.title = 'Direct priority (1 to ' + chain.length + ')';
+    numInput.addEventListener('change', () => {
+      const newPos = parseInt(numInput.value, 10);
+      if(isNaN(newPos) || newPos < 1 || newPos > chain.length) {
+        showPriorityError('Priority must be between 1 and ' + chain.length);
+        numInput.value = idx + 1;
+        return;
+      }
+      dismissPriorityError();
+      moveChainItem(idx, newPos - 1);
+    });
+
+    // Meta (Provider & Model)
+    const meta = document.createElement('div');
+    meta.className = 'priority-meta';
+    const provEl = document.createElement('div');
+    provEl.className = 'priority-prov';
+    provEl.textContent = ep.provider;
+    const modelEl = document.createElement('div');
+    modelEl.className = 'priority-model';
+    modelEl.textContent = ep.model;
+    meta.appendChild(provEl);
+    meta.appendChild(modelEl);
+
+    // Badges (Protocol, Vision, Proxy)
+    const badges = document.createElement('div');
+    badges.className = 'priority-badges';
+    if(ep.protocol) {
+      const b = document.createElement('span');
+      b.className = 'priority-badge';
+      b.textContent = ep.protocol;
+      badges.appendChild(b);
+    }
+    if(ep.vision === false) {
+      const b = document.createElement('span');
+      b.className = 'priority-badge';
+      b.style.background = '#fee2e2';
+      b.style.color = '#991b1b';
+      b.textContent = 'no-vision';
+      badges.appendChild(b);
+    }
+    if(ep.proxy > 0) {
+      const b = document.createElement('span');
+      b.className = 'priority-badge';
+      b.style.background = '#fef9c3';
+      b.style.color = '#854d0e';
+      b.textContent = 'proxy: ' + ep.proxy;
+      badges.appendChild(b);
+    }
+
+    item.appendChild(handle);
+    item.appendChild(numInput);
+    item.appendChild(meta);
+    item.appendChild(badges);
+    listEl.appendChild(item);
+  });
+
+  container.appendChild(listEl);
+  updateChainsButtonsState();
+}
+
+function moveChainItem(fromIdx, toIdx) {
+  const chain = workingChains[currentProfile];
+  if(!chain) return;
+  const item = chain.splice(fromIdx, 1)[0];
+  chain.splice(toIdx, 0, item);
+  isChainsDirty = true;
+  renderPriorityList();
+}
+
+function updateChainsButtonsState() {
+  const saveBtn = document.getElementById('saveChainsBtn');
+  const resetBtn = document.getElementById('resetChainsBtn');
+  const statusEl = document.getElementById('chainsStatus');
+  if(saveBtn) saveBtn.disabled = !isChainsDirty;
+  if(resetBtn) resetBtn.disabled = !isChainsDirty;
+  if(statusEl) statusEl.textContent = isChainsDirty ? 'Unsaved changes' : 'Synchronized';
+}
+
+function resetChainsChanges() {
+  workingChains = JSON.parse(JSON.stringify(remoteChains));
+  isChainsDirty = false;
+  dismissPriorityError();
+  renderPriorityList();
+  document.getElementById('chainsStatus').textContent = 'Changes discarded';
+}
+
+async function saveChainsChanges() {
+  dismissPriorityError();
+  const saveBtn = document.getElementById('saveChainsBtn');
+  if(saveBtn) saveBtn.disabled = true;
+  document.getElementById('chainsStatus').textContent = 'Saving & syncing backend...';
+
+  try {
+    const res = await fetch('/admin/chains', {
+      method: 'PUT',
+      headers: Object.assign({'Content-Type': 'application/json'}, apiKey ? {'Authorization': 'Bearer '+apiKey} : {}),
+      body: JSON.stringify(workingChains)
+    });
+    if(!res.ok) {
+      const errText = await res.text();
+      throw new Error(errText);
+    }
+    const data = await res.json();
+    remoteChains = JSON.parse(JSON.stringify(workingChains));
+    isChainsDirty = false;
+    updateChainsButtonsState();
+    document.getElementById('chainsStatus').textContent = 'Successfully saved & synchronized!';
+  } catch(e) {
+    // Conflict resolution / error rollback
+    showPriorityError('Failed to save chains: ' + e.message + '. Rolling back optimistic update.');
+    workingChains = JSON.parse(JSON.stringify(remoteChains));
+    isChainsDirty = false;
+    renderPriorityList();
+  }
+}
+
+function showPriorityError(msg) {
+  const banner = document.getElementById('priorityErrorBanner');
+  const text = document.getElementById('priorityErrorText');
+  if(banner && text) {
+    text.textContent = msg;
+    banner.style.display = 'flex';
+  }
+}
+
+function dismissPriorityError() {
+  const banner = document.getElementById('priorityErrorBanner');
+  if(banner) banner.style.display = 'none';
+}
+
 </script>
 </body>
 </html>
