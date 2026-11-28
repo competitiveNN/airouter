@@ -3406,3 +3406,67 @@ func (g *GatewayContext) HandleAdminDashboardData(w http.ResponseWriter, r *http
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
 }
+
+func (g *GatewayContext) HandleAdminChains(w http.ResponseWriter, r *http.Request) {
+	if !g.checkAuth(r) {
+		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
+		return
+	}
+	cfg := g.config.Load()
+	if cfg == nil {
+		writeAPIError(w, http.StatusInternalServerError, "Config not loaded", "server_error", "no_config") // admin
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		chains := make(map[string][]ModelEndpoint)
+		for k, m := range cfg.Models {
+			chains[k] = m.Chain
+		}
+		json.NewEncoder(w).Encode(chains)
+
+	case http.MethodPut, http.MethodPost:
+		var reqChains map[string][]ModelEndpoint
+		if err := json.NewDecoder(r.Body).Decode(&reqChains); err != nil {
+			writeAPIError(w, 400, "Invalid JSON body", "invalid_request_error", "bad_json")
+			return
+		}
+
+		newCfg := *cfg
+		newModels := make(map[string]ModelConfig, len(cfg.Models))
+		for k, m := range cfg.Models {
+			newModels[k] = m
+		}
+
+		for modelKey, newChain := range reqChains {
+			if len(newChain) == 0 {
+				writeAPIError(w, 400, fmt.Sprintf("Chain for model %q cannot be empty", modelKey), "invalid_request_error", "empty_chain")
+				return
+			}
+			mCfg := newModels[modelKey]
+			mCfg.Chain = newChain
+			newModels[modelKey] = mCfg
+		}
+		newCfg.Models = newModels
+
+		if err := SaveConfig(g.configPath, &newCfg); err != nil {
+			writeAPIError(w, 400, err.Error(), "invalid_request_error", "validation_error")
+			return
+		}
+
+		loaded, err := LoadConfig(g.configPath)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "Failed to reload config", "server_error", "reload_failed") // admin
+			return
+		}
+		g.ReloadConfig(loaded)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"status": "ok", "chains": reqChains})
+
+	default:
+		writeAPIError(w, 405, "Method not allowed", "invalid_request_error", "method_not_allowed")
+	}
+}
