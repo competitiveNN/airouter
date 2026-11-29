@@ -11,7 +11,7 @@ import (
 func TestHandleAdminChainsGetAndPut(t *testing.T) {
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{
-			"openai": {URL: "https://api.openai.com/v1"},
+			"openai": {URL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
 		},
 		Models: map[string]ModelConfig{
 			"smart": {
@@ -83,7 +83,7 @@ func TestHandleAdminChainsRequiresAuth(t *testing.T) {
 func TestHandleAdminChainsRejectsEmptyChain(t *testing.T) {
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{
-			"openai": {URL: "https://api.openai.com/v1"},
+			"openai": {URL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
 		},
 		Models: map[string]ModelConfig{
 			"smart": {
