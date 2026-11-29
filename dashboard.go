@@ -106,6 +106,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
   <div style="display:flex;align-items:center;gap:1rem">
     <span id="configUpdated" style="font-size:.85rem;color:#cbd5e1"></span>
     <span id="status" style="font-size:.85rem;color:#94a3b8"></span>
+    <button class="action" onclick="switchTab(4); history.pushState(null, '', '#priorities');" style="background:#0284c7">Routing Priorities</button>
     <button class="action" onclick="openConfigEditor()" style="background:#334155">Config Editor</button>
   </div>
 </header>
@@ -707,6 +708,8 @@ async function refresh(){
     renderBoard('sessions', sessRows, [[r=>r.sessions,v=>v]]);
     if(d.cooldowns||d.circuits) renderCooldowns(d);
     setupSearch();
+if(location.hash === '#priorities' || location.hash === '#tab4') { switchTab(4); }
+
     if(d.sqlite_stats) renderSqliteStats(d.sqlite_stats);
     if(d.proxy_sources) renderProxySources(d.proxy_sources);
     if(d.tor) renderTorStatus(d.tor);
@@ -727,6 +730,8 @@ function openConfigEditor(){
 const clearBtn=document.getElementById('clearSelected');
 if(clearBtn) clearBtn.onclick=clearSelectedCooldowns;
 setupSearch();
+if(location.hash === '#priorities' || location.hash === '#tab4') { switchTab(4); }
+
 refresh();
 setInterval(refresh, 30000);
 
