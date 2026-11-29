@@ -236,11 +236,14 @@ async function req(path, opts={}) {
 
 let activeWindow='1d';
 function switchTab(n){
-  for(let i=1;i<=3;i++){
+  for(let i=1;i<=4;i++){
     const p=document.getElementById('page-'+i);
     const b=document.getElementById('tab-btn-'+i);
     if(p) p.classList.toggle('active', i===n);
     if(b) b.classList.toggle('active', i===n);
+  }
+  if(n === 4 && typeof loadChainsEditorData === 'function') {
+    loadChainsEditorData();
   }
 }
 function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!==undefined)e.textContent=text; return e; }
