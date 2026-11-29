@@ -9,7 +9,8 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 
 MODELS_JSON="${MODELS_JSON:-/tmp/free-models.json}"
-BACKUP="$PROJECT_DIR/config.yaml.bak"
+BACKUP1="$PROJECT_DIR/config.yaml.bak"
+BACKUP2="$PROJECT_DIR/config.yaml.bak2"
 
 # Provider API keys for the fetch script (NVIDIA, AA enrichment, ...)
 if [ -f "$PROJECT_DIR/.envrc" ]; then
@@ -57,7 +58,26 @@ echo "[sync] fetching free model list..."
 ENABLE_OPENCODE_PROBE=1 "$PYTHON" "$PROJECT_DIR/fetch-free-models.py" --json --probe-auto \
     --save "$MODELS_JSON"
 
-cp "$PROJECT_DIR/config.yaml" "$BACKUP"
+# Multi-backup rotation: maintain config.yaml.bak and config.yaml.bak2
+# Only create backups if config.yaml content differs from existing backups
+# to avoid clobbering with identical/empty configs during spammy sync runs.
+if [ -f "$PROJECT_DIR/config.yaml" ]; then
+    # Rotate: config.yaml.bak2 <- config.yaml.bak <- config.yaml (if content differs)
+    if [ -f "$BACKUP2" ] && cmp -s "$BACKUP1" "$BACKUP2" 2>/dev/null; then
+        # BACKUP1 and BACKUP2 are identical, no need to rotate
+        :
+    elif [ -f "$BACKUP1" ] && cmp -s "$PROJECT_DIR/config.yaml" "$BACKUP1" 2>/dev/null; then
+        # Current config identical to BACKUP1, no backup needed
+        :
+    else
+        # Content differs - rotate backups
+        [ -f "$BACKUP1" ] && cp "$BACKUP1" "$BACKUP2"
+        cp "$PROJECT_DIR/config.yaml" "$BACKUP1"
+        echo "[sync] backed up config.yaml (rotation)"
+    fi
+else
+    echo "[sync] WARNING: config.yaml not found, skipping backup" >&2
+fi
 
 echo "[sync] regenerating config.yaml..."
 # regenerate_config.py, NOT a coding agent. This step used to shell out to
@@ -92,14 +112,14 @@ echo "[sync] regenerating config.yaml..."
 # backoff, and the sync does not second-guess it.
 if ! "$PYTHON" "$PROJECT_DIR/regenerate_config.py" --write; then
     echo "[sync] ERROR: regeneration failed, restoring previous config" >&2
-    cp "$BACKUP" "$PROJECT_DIR/config.yaml"
+    cp "$BACKUP1" "$PROJECT_DIR/config.yaml"
     exit 1
 fi
 
 echo "[sync] validating config..."
 if ! "$PYTHON" "$PROJECT_DIR/scripts/validate-config.py"; then
     echo "[sync] ERROR: invalid config, restoring previous one" >&2
-    cp "$BACKUP" "$PROJECT_DIR/config.yaml"
+    cp "$BACKUP1" "$PROJECT_DIR/config.yaml"
     exit 1
 fi
 
@@ -113,11 +133,10 @@ echo "[sync] checking distribution rules against $MODELS_JSON..."
 if ! "$PYTHON" "$PROJECT_DIR/scripts/check-rules.py" \
         --config "$PROJECT_DIR/config.yaml" --models "$MODELS_JSON"; then
     echo "[sync] ERROR: config violates the distribution rules, restoring previous one" >&2
-    cp "$BACKUP" "$PROJECT_DIR/config.yaml"
+    cp "$BACKUP1" "$PROJECT_DIR/config.yaml"
     exit 1
 fi
 
-rm -f "$BACKUP"
 echo "[sync] config.yaml updated successfully"
 
 # Commit and push any tracked files the sync changed. The nightly sync
