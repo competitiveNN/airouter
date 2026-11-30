@@ -83,6 +83,43 @@ ARENA_CODE_TREE_URL = (
 )
 ARENA_CACHE_FILE = Path(__file__).resolve().parent / "arena-code-cache.json"
 ARENA_CACHE_TTL_HOURS = 24
+
+# ── External capability-registry endpoints ────────────────────────────────────────
+# These four sources provide authoritative capability metadata (vision, tool
+# calling, reasoning, modalities). Each has a local TTL cache and is refreshed
+# when the census grows (new model ids appear via _first_seen_grew).
+MODELS_DEV_ENDPOINT = "https://models.dev/api.json"
+MODELS_DEV_CACHE_FILE = Path(__file__).resolve().parent / "models-dev-cache.json"
+MODELS_DEV_CACHE_TTL_HOURS = 24
+
+LITELLM_ENDPOINT = (
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/"
+    "model_prices_and_context_window.json"
+)
+LITELLM_CACHE_FILE = Path(__file__).resolve().parent / "litellm-cache.json"
+LITELLM_CACHE_TTL_HOURS = 24
+
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/models"
+OPENROUTER_CACHE_FILE = Path(__file__).resolve().parent / "openrouter-cache.json"
+OPENROUTER_CACHE_TTL_HOURS = 24
+
+GENAI_PRICES_ENDPOINT = (
+    "https://raw.githubusercontent.com/pydantic/genai-prices/main/"
+    "prices/new_data/v2/data.json"
+)
+GENAI_PRICES_CACHE_FILE = Path(__file__).resolve().parent / "genai-prices-cache.json"
+GENAI_PRICES_CACHE_TTL_HOURS = 24
+
+# Provider aliases for models.dev (which indexes models per provider)
+MODELS_DEV_PROVIDER_ALIASES = {
+    "kilocode": ("kilo",),
+    "opencode": ("opencode", "opencode-go"),
+    "ollama-cloud": ("ollama-cloud",),
+    "google-ai-studio": ("google", "google-vertex"),
+    "nvidia-nim": ("nvidia",),
+    "commandcode": ("commandcode",),
+}
+
 # Arena leaderboard files stopped being published for recent upstream snapshots
 # (last known-good date: 2026-10-07). When the latest snapshot lacks code.json,
 # fall back to the newest snapshot that actually published one.
@@ -2647,6 +2684,417 @@ def fetch_nvidia_nim() -> list[dict[str, Any]]:
     return free_models
 
 
+# ── Generic TTL cache helpers ─────────────────────────────────────────────────────
+def _load_json_cache(cache_file: Path, ttl_hours: int) -> dict[str, Any] | None:
+    """Load a JSON cache file if it exists and is still fresh."""
+    if not cache_file.exists():
+        return None
+    try:
+        data = json.loads(cache_file.read_text())
+        if not isinstance(data, dict):
+            return None
+        fetched_at = datetime.fromisoformat(str(data.get("fetched_at", "")).replace("Z", "+00:00"))
+        age = datetime.now(UTC) - fetched_at
+        if age.total_seconds() > ttl_hours * 3600:
+            return None
+        cached = data.get("data", {})
+        return cached if isinstance(cached, dict) else None
+    except (json.JSONDecodeError, ValueError, TypeError, OSError):
+        return None
+
+
+def _save_json_cache(cache_file: Path, data: dict[str, Any]) -> None:
+    """Save data to a JSON cache file with current timestamp."""
+    cache = {
+        "fetched_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "data": data,
+    }
+    cache_file.write_text(json.dumps(cache, indent=2))
+
+
+# ── External capability-registry fetchers ─────────────────────────────────────────
+def fetch_models_dev_capabilities(force: bool = False) -> dict[str, dict[str, Any]]:
+    """Fetch vision/reasoning/tool capabilities from models.dev API.
+
+    Returns a dict mapping normalized model keys to capability records.
+    Keys: canonical_model_id (lowercased), provider/model_id (lowercased).
+    Fields extracted: attachment, modalities.input, reasoning, tool_call.
+    """
+    cached = None if force else _load_json_cache(MODELS_DEV_CACHE_FILE, MODELS_DEV_CACHE_TTL_HOURS)
+    if cached is not None:
+        print(f"models.dev: using cached capability data ({len(cached)} models)", file=sys.stderr)
+        return cached
+
+    print("Fetching capabilities from models.dev...", file=sys.stderr)
+    try:
+        req = urllib.request.Request(MODELS_DEV_ENDPOINT, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"models.dev: fetch failed: {e}", file=sys.stderr)
+        return {}
+
+    if not isinstance(data, dict):
+        print("models.dev: unexpected response shape", file=sys.stderr)
+        return {}
+
+    result: dict[str, dict[str, Any]] = {}
+    for provider_id, provider in data.items():
+        models = provider.get("models") or {}
+        for model_id, model in models.items():
+            canonical = model.get("canonical_model_id")
+            modalities_in = (model.get("modalities") or {}).get("input") or []
+            caps = {
+                "vision": "image" in modalities_in or bool(model.get("attachment")),
+                "modalities": modalities_in,
+                "reasoning": bool(model.get("reasoning")),
+                "tool_calling": bool(model.get("tool_call")),
+            }
+            # Index by canonical model ID (primary key for cross-registry mapping)
+            if canonical:
+                result[canonical.lower()] = caps
+                result[canonical] = caps  # also store original-case
+            # Also index by provider/model_id for direct provider-scoped lookup
+            result[f"{provider_id}/{model_id}".lower()] = caps
+
+    print(f"models.dev: indexed capabilities for {len(result)} model entries", file=sys.stderr)
+    _save_json_cache(MODELS_DEV_CACHE_FILE, result)
+    return result
+
+
+def fetch_litellm_capabilities(force: bool = False) -> dict[str, dict[str, Any]]:
+    """Fetch vision/function calling capabilities from LiteLLM model prices JSON.
+
+    Returns a dict mapping lowercased model keys to capability records.
+    LiteLLM uses provider-prefixed keys (e.g., "openai/gpt-4o").
+    Fields extracted: supports_vision, supports_function_calling, mode.
+    """
+    cached = None if force else _load_json_cache(LITELLM_CACHE_FILE, LITELLM_CACHE_TTL_HOURS)
+    if cached is not None:
+        print(f"LiteLLM: using cached capability data ({len(cached)} models)", file=sys.stderr)
+        return cached
+
+    print("Fetching capabilities from LiteLLM...", file=sys.stderr)
+    try:
+        req = urllib.request.Request(LITELLM_ENDPOINT, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"LiteLLM: fetch failed: {e}", file=sys.stderr)
+        return {}
+
+    if not isinstance(data, dict):
+        print("LiteLLM: unexpected response shape", file=sys.stderr)
+        return {}
+
+    result: dict[str, dict[str, Any]] = {}
+    for key, model in data.items():
+        if not isinstance(model, dict):
+            continue
+        caps = {
+            "vision": bool(model.get("supports_vision")),
+            "modalities": ["image"] if model.get("supports_vision") else ["text"],
+            "reasoning": bool(model.get("supports_reasoning")),
+            "tool_calling": bool(model.get("supports_function_calling")),
+        }
+        result[key.lower()] = caps
+        # Also store bare model name for fallback matching
+        if "/" in key:
+            bare = key.split("/", 1)[1]
+            result[bare.lower()] = caps
+
+    print(f"LiteLLM: indexed capabilities for {len(result)} model entries", file=sys.stderr)
+    _save_json_cache(LITELLM_CACHE_FILE, result)
+    return result
+
+
+def fetch_openrouter_capabilities(force: bool = False) -> dict[str, dict[str, Any]]:
+    """Fetch vision/tool capabilities from OpenRouter models API.
+
+    Returns a dict mapping lowercased model keys to capability records.
+    Indexed by id and canonical_slug.
+    Fields extracted: architecture.input_modalities, supported_parameters.
+    """
+    cached = None if force else _load_json_cache(OPENROUTER_CACHE_FILE, OPENROUTER_CACHE_TTL_HOURS)
+    if cached is not None:
+        print(f"OpenRouter: using cached capability data ({len(cached)} models)", file=sys.stderr)
+        return cached
+
+    print("Fetching capabilities from OpenRouter...", file=sys.stderr)
+    try:
+        req = urllib.request.Request(OPENROUTER_ENDPOINT, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"OpenRouter: fetch failed: {e}", file=sys.stderr)
+        return {}
+
+    if not isinstance(data, dict) or "data" not in data:
+        print("OpenRouter: unexpected response shape", file=sys.stderr)
+        return {}
+
+    result: dict[str, dict[str, Any]] = {}
+    for model in data.get("data", []):
+        if not isinstance(model, dict):
+            continue
+        arch = model.get("architecture") or {}
+        input_modalities = arch.get("input_modalities") or []
+        supported = model.get("supported_parameters") or []
+        caps = {
+            "vision": "image" in input_modalities,
+            "modalities": input_modalities,
+            "reasoning": "reasoning" in supported,
+            "tool_calling": "tools" in supported or "tool_choice" in supported,
+        }
+        # Index by both id and canonical_slug
+        for key in (model.get("id"), model.get("canonical_slug")):
+            if key:
+                result[key.lower()] = caps
+
+    print(f"OpenRouter: indexed capabilities for {len(result)} model entries", file=sys.stderr)
+    _save_json_cache(OPENROUTER_CACHE_FILE, result)
+    return result
+
+
+def fetch_genai_prices_data(force: bool = False) -> list[dict[str, Any]]:
+    """Fetch provider match rules and pricing tiers from genai-prices.
+
+    Returns a list of provider objects, each with:
+      - provider_match: rules to identify the provider
+      - models: list of model objects with match rules, context_window, prices
+    This is used for context-tier verification and provider identification,
+    not direct capability flags (genai-prices does not expose vision/modalities).
+    """
+    cached = None if force else _load_json_cache(GENAI_PRICES_CACHE_FILE, GENAI_PRICES_CACHE_TTL_HOURS)
+    if cached is not None:
+        print(f"genai-prices: using cached provider data ({len(cached)} providers)", file=sys.stderr)
+        return cached
+
+    print("Fetching provider data from genai-prices...", file=sys.stderr)
+    try:
+        req = urllib.request.Request(GENAI_PRICES_ENDPOINT, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"genai-prices: fetch failed: {e}", file=sys.stderr)
+        return []
+
+    if not isinstance(data, list):
+        print("genai-prices: unexpected response shape", file=sys.stderr)
+        return []
+
+    _save_json_cache(GENAI_PRICES_CACHE_FILE, data)
+    print(f"genai-prices: loaded {len(data)} provider entries", file=sys.stderr)
+    return data
+
+
+def _match_genai_prices_model(model_id: str, genai_data: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Match a model ID against genai-prices provider/model match rules.
+
+    Returns the matched model entry (with context_window, prices, etc.) or None.
+    Matching follows genai-prices semantics: provider_match + model_match rules.
+    """
+    model_lower = model_id.lower()
+    for provider in genai_data:
+        # Check provider_match first
+        prov_match = provider.get("provider_match") or {}
+        if prov_match:
+            # provider_match rules: contains, starts_with, equals, regex, or
+            matched = False
+            if "contains" in prov_match and prov_match["contains"].lower() in model_lower:
+                matched = True
+            elif "starts_with" in prov_match and model_lower.startswith(prov_match["starts_with"].lower()):
+                matched = True
+            elif "equals" in prov_match and model_lower == prov_match["equals"].lower():
+                matched = True
+            elif "regex" in prov_match:
+                try:
+                    if re.search(prov_match["regex"], model_lower):
+                        matched = True
+                except re.error:
+                    pass
+            elif "or" in prov_match:
+                for sub in prov_match["or"]:
+                    if "contains" in sub and sub["contains"].lower() in model_lower:
+                        matched = True
+                        break
+                    if "starts_with" in sub and model_lower.startswith(sub["starts_with"].lower()):
+                        matched = True
+                        break
+                    if "equals" in sub and model_lower == sub["equals"].lower():
+                        matched = True
+                        break
+            if not matched:
+                continue
+
+        # Provider matched; now check model_match rules for each model
+        for model_entry in provider.get("models", []):
+            m_match = model_entry.get("match") or {}
+            matched = False
+            if "contains" in m_match and m_match["contains"].lower() in model_lower:
+                matched = True
+            elif "starts_with" in m_match and model_lower.startswith(m_match["starts_with"].lower()):
+                matched = True
+            elif "equals" in m_match and model_lower == m_match["equals"].lower():
+                matched = True
+            elif "regex" in m_match:
+                try:
+                    if re.search(m_match["regex"], model_lower):
+                        matched = True
+                except re.error:
+                    pass
+            elif "or" in m_match:
+                for sub in m_match["or"]:
+                    if "contains" in sub and sub["contains"].lower() in model_lower:
+                        matched = True
+                        break
+                    if "starts_with" in sub and model_lower.startswith(sub["starts_with"].lower()):
+                        matched = True
+                        break
+                    if "equals" in sub and model_lower == sub["equals"].lower():
+                        matched = True
+                        break
+            if matched:
+                return model_entry
+    return None
+
+
+def enrich_capabilities(
+    models: list[dict[str, Any]],
+    census: set[str],
+    first_seen: dict[str, str],
+) -> None:
+    """Enrich all models with cross-referenced capability data from four registries.
+
+    Fetches (or loads cached) capability data from models.dev, LiteLLM, OpenRouter,
+    and genai-prices. For each model, looks up capabilities across all sources,
+    normalizes vision/reasoning/tool_calling, and updates the model's
+    capabilities dict with the verified values.
+
+    Uses the existing _first_seen_grew logic to force refresh when new models appear.
+    """
+    # Determine if we should force-refresh capability caches
+    force_refresh = _first_seen_grew(census, first_seen)
+
+    # Fetch all four capability sources
+    mdev_caps = fetch_models_dev_capabilities(force=force_refresh)
+    litellm_caps = fetch_litellm_capabilities(force=force_refresh)
+    or_caps = fetch_openrouter_capabilities(force=force_refresh)
+    genai_data = fetch_genai_prices_data(force=force_refresh)
+
+    # Helper to look up a model across all four sources
+    def lookup_caps(model_id: str, provider: str) -> dict[str, Any]:
+        low = model_id.lower()
+        bare = low.split("/")[-1].replace(":free", "")
+        keys_to_try = [low, bare]
+        if "/" in low:
+            keys_to_try.append(low.replace("/", "-"))
+            keys_to_try.append(bare.replace("/", "-"))
+
+        # For models.dev: add provider-scoped keys using provider aliases
+        # e.g., opencode/mimo-v2.6-flash-free, kilo/stealth/glyph-cluster
+        prov_aliases = MODELS_DEV_PROVIDER_ALIASES.get(provider, ())
+        mdev_keys_to_try = list(keys_to_try)
+        for alias in prov_aliases:
+            mdev_keys_to_try.append(f"{alias}/{low}")
+            if bare != low:
+                mdev_keys_to_try.append(f"{alias}/{bare}")
+
+        # Aggregate from all sources (priority: models.dev > OpenRouter > LiteLLM > genai-prices)
+        agg_vision = None
+        agg_reasoning = None
+        agg_tool = None
+        agg_modalities = None
+        sources = []
+
+        # 1. models.dev (most authoritative for modalities via canonical_model_id)
+        for k in mdev_keys_to_try:
+            if k in mdev_caps:
+                caps = mdev_caps[k]
+                if agg_vision is None and caps.get("vision") is not None:
+                    agg_vision = caps["vision"]
+                if agg_reasoning is None and caps.get("reasoning") is not None:
+                    agg_reasoning = caps["reasoning"]
+                if agg_tool is None and caps.get("tool_calling") is not None:
+                    agg_tool = caps["tool_calling"]
+                if agg_modalities is None and caps.get("modalities"):
+                    agg_modalities = caps["modalities"]
+                sources.append("models.dev")
+                break
+
+        # 2. OpenRouter (canonical_slug mapping)
+        for k in keys_to_try:
+            if k in or_caps:
+                caps = or_caps[k]
+                if agg_vision is None and caps.get("vision") is not None:
+                    agg_vision = caps["vision"]
+                if agg_reasoning is None and caps.get("reasoning") is not None:
+                    agg_reasoning = caps["reasoning"]
+                if agg_tool is None and caps.get("tool_calling") is not None:
+                    agg_tool = caps["tool_calling"]
+                if agg_modalities is None and caps.get("modalities"):
+                    agg_modalities = caps["modalities"]
+                sources.append("openrouter")
+                break
+
+        # 3. LiteLLM (provider-prefixed keys)
+        for k in keys_to_try:
+            if k in litellm_caps:
+                caps = litellm_caps[k]
+                if agg_vision is None and caps.get("vision") is not None:
+                    agg_vision = caps["vision"]
+                if agg_reasoning is None and caps.get("reasoning") is not None:
+                    agg_reasoning = caps["reasoning"]
+                if agg_tool is None and caps.get("tool_calling") is not None:
+                    agg_tool = caps["tool_calling"]
+                if agg_modalities is None and caps.get("modalities"):
+                    agg_modalities = caps["modalities"]
+                sources.append("litellm")
+                break
+
+        # 4. genai-prices (context window, pricing tiers, provider rules - no vision flag)
+        genai_model = _match_genai_prices_model(model_id, genai_data)
+        if genai_model:
+            sources.append("genai-prices")
+
+        # Fallback: if no external source confirmed vision, keep original (which may be hardcoded)
+        # but mark capability_source so downstream knows the provenance
+        capability_source = "+".join(sources) if sources else "hardcoded"
+
+        return {
+            "vision": agg_vision,
+            "reasoning": agg_reasoning,
+            "tool_calling": agg_tool,
+            "modalities": agg_modalities,
+            "capability_source": capability_source,
+            "genai_context_window": genai_model.get("context_window") if genai_model else None,
+        }
+
+    # Apply to all models
+    for model in models:
+        model_id = model.get("id", "")
+        provider = model.get("provider", "")
+        if not model_id:
+            continue
+
+        caps = lookup_caps(model_id, provider)
+
+        # Update capabilities dict with cross-referenced values
+        # Only overwrite if external source provided a definitive answer
+        cur_caps = model.setdefault("capabilities", {})
+        if caps["vision"] is not None:
+            cur_caps["vision"] = caps["vision"]
+        if caps["reasoning"] is not None:
+            cur_caps["reasoning"] = caps["reasoning"]
+        if caps["tool_calling"] is not None:
+            cur_caps["tool_calling"] = caps["tool_calling"]
+        if caps["modalities"] is not None:
+            cur_caps["modalities"] = caps["modalities"]
+        cur_caps["capability_source"] = caps["capability_source"]
+        if caps["genai_context_window"] is not None and cur_caps.get("context_length") is None:
+            cur_caps["context_length"] = caps["genai_context_window"]
+
+
 def fetch_artificial_analysis_data(force: bool = False) -> dict[str, dict[str, Any]]:
     """Fetch intelligence scores and release dates from Artificial Analysis API.
 
@@ -2910,6 +3358,9 @@ def output_csv(data: list[dict], path: str | None) -> None:
             "pricing_cache_write": pricing.get("cache_write"),
             "reasoning": caps.get("reasoning"),
             "vision": caps.get("vision"),
+            "modalities": "|".join(caps.get("modalities", [])) if caps.get("modalities") else "",
+            "tool_calling": caps.get("tool_calling"),
+            "capability_source": caps.get("capability_source"),
             "open_weights": caps.get("open_weights"),
             "source": d.get("source"),
             "fetched_at": d.get("fetched_at"),
@@ -2947,6 +3398,8 @@ def output_table(data: list[dict]) -> None:
         ("ctx", 10),
         ("reason", 6),
         ("vision", 6),
+        ("modalities", 18),
+        ("cap_src", 20),
     ]
 
     header = " | ".join(f"{name:<{w}}" for name, w in cols)
@@ -2980,6 +3433,15 @@ def output_table(data: list[dict]) -> None:
         elo_val = d.get("elo")
         elo_disp = f"{elo_val:.0f}" if elo_val is not None else "-"
 
+        modalities = caps.get("modalities") or []
+        mod_disp = "|".join(modalities) if modalities else "-"
+        if len(mod_disp) > 18:
+            mod_disp = mod_disp[:15] + "..."
+
+        cap_src = caps.get("capability_source", "-")
+        if len(cap_src) > 20:
+            cap_src = cap_src[:17] + "..."
+
         row = [
             d.get("id", ""),
             d.get("provider", ""),
@@ -2989,6 +3451,8 @@ def output_table(data: list[dict]) -> None:
             ctx_disp,
             "Y" if caps.get("reasoning") else "N",
             "Y" if caps.get("vision") else "N",
+            mod_disp,
+            cap_src,
         ]
         print(" | ".join(f"{v:<{w}}" for (_, w), v in zip(cols, row, strict=True)))
 
@@ -3128,6 +3592,14 @@ def main() -> None:
     census = {m.get("id", "") for m in all_models}
     census.discard("")
     census -= META_ROUTER_MODELS
+
+    # Enrich with cross-referenced capability data from models.dev, LiteLLM,
+    # OpenRouter, and genai-prices. This verifies/updates vision, reasoning,
+    # tool_calling, and modalities using authoritative upstream registries.
+    # Uses the same first-seen-grew logic as AA to force refresh when new
+    # models appear in the census.
+    first_seen_for_caps = load_first_seen_state()[0]
+    enrich_capabilities(all_models, census, first_seen_for_caps)
 
     # Enrich with Artificial Analysis data (intelligence scores + release dates)
     # Keep the enrichment snapshot in step with first-seen: a brand-new
