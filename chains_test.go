@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 )
 
@@ -106,5 +107,52 @@ func TestHandleAdminChainsRejectsEmptyChain(t *testing.T) {
 
 	if putW.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", putW.Code)
+	}
+}
+
+// TestHandleAdminChainsPutNeverTouchesRepoConfig is the regression guard for
+// the live config.yaml being clobbered by `go test`: dashboardTestGateway used
+// to pass the relative path "config.yaml" as configPath, so a successful PUT
+// /admin/chains persisted the test's 2-model stub over the repo-root config.
+// The PUT must persist only to the gateway's own (temp) config path.
+func TestHandleAdminChainsPutNeverTouchesRepoConfig(t *testing.T) {
+	const repoConfig = "config.yaml"
+	before, beforeErr := os.ReadFile(repoConfig)
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"openai": {URL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY"},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "openai", Model: "gpt-4"}}},
+		},
+	}
+	g := dashboardTestGateway(t, cfg)
+
+	newChains := map[string][]ModelEndpoint{
+		"smart": {
+			{Provider: "openai", Model: "gpt-4-turbo"},
+			{Provider: "openai", Model: "gpt-4"},
+		},
+	}
+	bodyBytes, _ := json.Marshal(newChains)
+	putReq := httptest.NewRequest(http.MethodPut, "/admin/chains?api_key=secret", bytes.NewReader(bodyBytes))
+	putReq.Header.Set("Content-Type", "application/json")
+	putW := httptest.NewRecorder()
+	g.HandleAdminChains(putW, putReq)
+	if putW.Code != http.StatusOK {
+		t.Fatalf("PUT /admin/chains status = %d, want 200 (resp: %s)", putW.Code, putW.Body.String())
+	}
+
+	after, afterErr := os.ReadFile(repoConfig)
+	if beforeErr == nil {
+		if afterErr != nil {
+			t.Fatalf("repo-root %s existed before the PUT but is gone after", repoConfig)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatalf("repo-root %s changed by PUT /admin/chains: was %d bytes, now %d bytes", repoConfig, len(before), len(after))
+		}
+	} else if afterErr == nil {
+		t.Fatalf("PUT /admin/chains created repo-root %s that did not exist before", repoConfig)
 	}
 }

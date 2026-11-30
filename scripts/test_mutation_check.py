@@ -136,7 +136,8 @@ def test_preflight_reports_a_non_unique_anchor():
     """An anchor that appears twice makes the patch ambiguous."""
     dup = mc.Mutation(
         "ambiguous anchor", "regenerate_config.py",
-        "        return 'unknown'", "        return 'live'",
+        "        if suf in tokens or full.endswith(suf):",
+        "        if False:",
         "an anchor that is not unique",
     )
     mc.MUTATIONS.append(dup)
@@ -381,7 +382,8 @@ def _score_below_floor(text, profile, floor):
     The planted score is `floor - 0.1`, not a decrement of the current score:
     the old `current - floor - 0.1` arithmetic only landed below the floor when
     the entry happened to score under `2 * floor`, so on a regenerated chain
-    with a 31.7 head it wrote 16.6 into `work` (floor 15.0) and planted nothing.
+    with a 31.7 head it planted a value still above the floor and changed
+    nothing.
     The model line's trailing comment is kept in sync so the comment/value rule
     does not drown out the diagnostic under test.
     """
@@ -562,6 +564,54 @@ def _give_a_banned_model_id(text):
     return text[:m.start("id")] + new_id + text[m.end("id"):]
 
 
+def _terminator_entry(text):
+    """The chain terminator entry: the one carrying a '# last:' comment.
+
+    Derived from the live config. The old form pinned kilocode/kilo-auto/free,
+    which planted nothing once the terminator migrated to opencode/big-pickle.
+    """
+    m = re.search(
+        r"(?m)^(?P<entry>      - provider: (?P<prov>\S+)\n"
+        r"        model: (?P<auto>\S+)  # last: [^\n]*\n"
+        r"        vision: true)$",
+        text,
+    )
+    assert m, "no terminator entry with a '# last:' comment in any chain"
+    return m
+
+
+def _replace_terminator_with_a_model(text):
+    """Point the terminator at a concrete model from its own profile.
+
+    The replacement id is the profile's first scored entry, so rule8 (fetched-
+    list membership) does not fire first and mask the rule6 diagnostic under
+    test. Comment-agnostic: the '# last:' wording depends on the last probe
+    verdict, and pinning it made the old case a silent no-op whenever that
+    verdict changed.
+    """
+    m = _terminator_entry(text)
+    for pm in re.finditer(
+            r"(?ms)^  \w+:\n    chain:\n(?P<body>.*?)(?=^  \w+:|\Z)", text):
+        if m.group("entry") in pm.group("body"):
+            first = re.search(
+                r"(?m)^        model: (?P<id>\S+)  # (?P<score>[0-9.]+)",
+                pm.group("body"))
+            assert first, "no concrete scored entry in the terminator's profile"
+            new_entry = re.sub(
+                r"model: \S+  # last: ",
+                f"model: {first.group('id')}  # {first.group('score')}",
+                m.group("entry"), count=1)
+            return text[:m.start("entry")] + new_entry + text[m.end("entry"):]
+    raise AssertionError("terminator entry is not inside any profile block")
+
+
+def _give_the_terminator_a_score(text):
+    """Give the auto-router terminator an intelligence field it must not have."""
+    m = _terminator_entry(text)
+    return (text[:m.end("entry")] + "\n        intelligence: 25.0"
+            + text[m.end("entry"):])
+
+
 # (label, mutation applied to config.yaml, expected substring in the output)
 CHECK_RULE_CASES = [
     (
@@ -585,19 +635,12 @@ CHECK_RULE_CASES = [
     ),
     (
         "terminator replaced by a model",
-        lambda t: re.sub(
-            r"(?m)^      - provider: kilocode\n        model: kilo-auto/free  # last:.*$",
-            "      - provider: kilocode\n        model: qwen/qwen3.8-27b:free  # 33.7", t),
+        lambda t: _replace_terminator_with_a_model(t),
         "terminator is",
     ),
     (
         "terminator given a score",
-        # Comment-agnostic: the terminator comment wording depends on the last
-        # probe verdict, and pinning it here made the mutation a silent no-op
-        # whenever that verdict changed.
-        lambda t: re.sub(
-            r"(?m)^(      - provider: kilocode\n        model: kilo-auto/free  # last:.*\n        vision: true)$",
-            r"\1\n        intelligence: 25.0", t, count=1),
+        lambda t: _give_the_terminator_a_score(t),
         "the auto router is not a model",
     ),
     (
@@ -639,16 +682,17 @@ CHECK_RULE_CASES = [
     ),
     (
         "work entry below the intelligence floor",
-        # The floor is read from the `intelligence:` FIELD, so the field has to
-        # move; renaming the model alone changes nothing a rule can see, and the
-        # comment is kept in sync so the comment/field check does not fire first.
-        lambda t: _score_below_floor(t, "work", 15.0),
-        "below intelligence 15.0",
+        # The floor is read from the checker's PROFILE_RULES, not restated here,
+        # so the case cannot drift from the rule it is supposed to break.
+        lambda t: _score_below_floor(
+            t, "work", _checker().PROFILE_RULES["work"]["min_intelligence"]),
+        f"below intelligence {_checker().PROFILE_RULES['work']['min_intelligence']}",
     ),
     (
         "smart entry below the intelligence floor",
-        lambda t: _score_below_floor(t, "smart", 25.0),
-        "below intelligence 25.0",
+        lambda t: _score_below_floor(
+            t, "smart", _checker().PROFILE_RULES["smart"]["min_intelligence"]),
+        f"below intelligence {_checker().PROFILE_RULES['smart']['min_intelligence']}",
     ),
 ]
 
