@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -319,7 +320,11 @@ func dashboardTestGateway(t *testing.T, cfg *Config) *GatewayContext {
 	router := NewRouter(cfg, t.TempDir()+"/cooldowns.json")
 	proxy := NewProxy(cfg)
 	router.SetMetrics(nil)
-	g := NewGatewayContext(router, proxy, cfg, "config.yaml", "secret")
+	// configPath must point into the test's temp dir, never at the repo-root
+	// config.yaml: HandleAdminChains/HandleAdminConfig persist via SaveConfig,
+	// and a relative "config.yaml" here made `go test` overwrite the live
+	// config (TestHandleAdminChainsGetAndPut clobbered it with a 2-model stub).
+	g := NewGatewayContext(router, proxy, cfg, filepath.Join(t.TempDir(), "config.yaml"), "secret")
 	return g
 }
 

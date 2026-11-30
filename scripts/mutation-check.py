@@ -144,28 +144,30 @@ class Mutation:
 
 MUTATIONS: list[Mutation] = [
     Mutation(
-        "stale live verdict still trusted",
+        "stale verdict still trusted",
         "regenerate_config.py",
-        "        if age_days > AUTO_PROBE_MAX_AGE_DAYS:\n            return 'unknown'",
-        "        if False:\n            return 'unknown'",
-        "A probe verdict older than the window would pin the terminator "
-        "indefinitely if a fetcher stops running.",
+        "        if age_days <= AUTO_PROBE_MAX_AGE_DAYS:",
+        "        if True:",
+        "A probe verdict older than the window would stay actionable "
+        "indefinitely if a fetcher stops running, pinning (or refusing) the "
+        "terminator on evidence nobody refreshed.",
     ),
     Mutation(
         "untimestamped verdict trusted",
         "regenerate_config.py",
-        "        if checked is None:",
-        "        if False:",
+        "    if rec is not None and rec.verified is not None and rec.probe_checked_at is not None:",
+        "    if rec is not None and rec.verified is not None:",
         "A `verified` with no timestamp would count as evidence, so a "
-        "hand-edited record could justify the opencode rescue.",
+        "hand-edited record could justify the terminator comment.",
     ),
     Mutation(
-        "rescue gated on chain membership",
+        "dead verdict still trusted",
         "regenerate_config.py",
-        "    if 'opencode' in providers_present and 'kilocode' not in providers_present:",
-        "    if 'opencode' in providers_present and 'kilocode' not in providers_present and 'kilocode' in providers_present:",
-        "A degenerate chain with no providers would have no rescue and could "
-        "abort the whole regeneration.",
+        "    if state == 'dead':",
+        "    if False:",
+        "A probe verdict of `dead` would be ignored, so a router the provider "
+        "has refused would still be written as the chain terminator and every "
+        "exhausted chain would end in a failed request.",
     ),
     Mutation(
         "comment preservation dropped",
@@ -349,20 +351,20 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "smart floor lowered",
         "regenerate_config.py",
-        "            if m.score is not None and m.score >= 25 and m.is_chain_candidate]",
-        "            if m.score is not None and m.score >= 20 and m.is_chain_candidate]",
-        "`smart` is the strongest-generalists tier; a weaker model would take a "
-        "top slot in the chain the router treats as best-first.",
+        "            if m.score is not None and m.score >= 15 and m.is_chain_candidate]",
+        "            if m.score is not None and m.score >= 10 and m.is_chain_candidate]",
+        "`smart` is the strongest-generalists tier; a work-tier model would take "
+        "a top slot in the chain the router treats as best-first.",
     ),
     Mutation(
         "work floor lowered",
         "regenerate_config.py",
-        "            if m.score is not None and m.score >= 15\n"
+        "            if m.score is not None and m.score >= 10\n"
         "            and not m.is_excluded and m.is_chain_candidate]",
         "            if m.score is not None and m.score >= 5\n"
         "            and not m.is_excluded and m.is_chain_candidate]",
-        "The tiny-model drop exists so a 9.9 model cannot sit in the coding "
-        "workhorse tier ahead of the auto router.",
+        "The tiny-model drop exists so a fast-tier model (5-10) cannot sit in "
+        "the coding workhorse tier ahead of the auto router.",
     ),
     Mutation(
         "chain order reversed",

@@ -128,14 +128,19 @@ def test_generalist_models_are_not_blacklisted():
 
 
 def _record(**over):
+    """An opencode/big-pickle record as the ordinary opencode pass would emit it.
+
+    big-pickle is the chain terminator the auto probe targets (the listing
+    hides it behind a paywall, so normally no such record exists yet).
+    """
     base = {
-        "id": "kilo-auto/free",
-        "name": "Auto Free",
-        "provider": "kilocode",
-        "context_length": 256000,
+        "id": "big-pickle",
+        "name": "big-pickle",
+        "provider": "opencode",
+        "context_length": 200000,
         "intelligence": None,
         "capabilities": {"vision": False},
-        "source": "kilocode",
+        "source": "opencode",
     }
     base.update(over)
     return base
@@ -143,14 +148,11 @@ def _record(**over):
 
 def test_probe_stamps_verdict_on_a_record_that_already_exists(monkeypatch):
     models = [_record()]
-    monkeypatch.setitem(
-        __import__("os").environ, "KILOCODE_API_KEY", "k-test"
-    )
     monkeypatch.setattr(ff, "probe_endpoint", lambda *a, **k: {
         "verdict": "live", "status": 200, "detail": "1-token completion returned",
         "checked_at": "2026-09-30T00:00:00Z",
     })
-    out = ff.probe_auto_fallbacks(models, environ={"KILOCODE_API_KEY": "k-test"})
+    out = ff.probe_auto_fallbacks(models, environ={"OPENCODE_API_KEY": "o-test"})
     assert out[0]["verified"] is True
     assert out[0]["auto_probe"]["verdict"] == "live"
     assert len(out) == 1, "an existing record must not be duplicated"
@@ -184,12 +186,12 @@ def test_unknown_verdict_leaves_verified_unset(monkeypatch):
     A transport failure must leave it absent (None) rather than set it to
     False, because False means confirmed-dead and aborts a regeneration.
     """
-    models = [_record(verified=None)]
+    models = [_record(verified=True)]
     monkeypatch.setattr(ff, "probe_endpoint", lambda *a, **k: {
         "verdict": "unknown", "status": 429, "detail": "no verdict (HTTP 429)",
         "checked_at": "2026-09-30T00:00:00Z",
     })
-    out = ff.probe_auto_fallbacks(models, environ={"KILOCODE_API_KEY": "k-test"})
+    out = ff.probe_auto_fallbacks(models, environ={"OPENCODE_API_KEY": "o-test"})
     assert "verified" not in out[0]
     assert "429" in out[0]["unverified_reason"]
 
@@ -213,11 +215,10 @@ def test_probe_is_idempotent_across_runs(monkeypatch):
         "verdict": "dead", "status": 403, "detail": "provider refused the model (HTTP 403)",
         "checked_at": "2026-09-30T00:00:00Z",
     })
-    env = {"KILOCODE_API_KEY": "k", "OPENCODE_API_KEY": "o"}
-    models = [_record()]
-    first = ff.probe_auto_fallbacks(list(models), environ=env)
+    env = {"OPENCODE_API_KEY": "o"}
+    first = ff.probe_auto_fallbacks([], environ=env)
     count = len(first)
-    assert count == 2, "expected the kilocode record plus one probe-only record"
+    assert count == 1, "expected exactly one probe-only record for opencode/big-pickle"
 
     # Round-trip through JSON, exactly as the nightly sync does.
     reloaded = json.loads(json.dumps(first))
@@ -225,8 +226,8 @@ def test_probe_is_idempotent_across_runs(monkeypatch):
     assert len(second) == count, "a second probe run appended a duplicate"
     assert len({(m["provider"], m["id"]) for m in second}) == count
 
-    # And the re-stamp is visible on the same records, not new ones.
-    assert [m["verified"] for m in second if m["id"] == "kilo-auto/free"] == [False]
+    # And the re-stamp is visible on the same record, not a new one.
+    assert [m["verified"] for m in second if m["id"] == "big-pickle"] == [False]
 
 
 def test_skip_auto_probe_leaves_the_list_untouched(capsys, monkeypatch):
@@ -242,7 +243,7 @@ def test_skip_auto_probe_leaves_the_list_untouched(capsys, monkeypatch):
     monkeypatch.setattr(ff, "probe_endpoint", explode)
     before = [_record(verified=True, auto_probe={"verdict": "live", "checked_at": "x"})]
     after = ff.probe_auto_fallbacks(json.loads(json.dumps(before)),
-                                   environ={"SKIP_AUTO_PROBE": "1", "KILOCODE_API_KEY": "k"})
+                                   environ={"SKIP_AUTO_PROBE": "1", "OPENCODE_API_KEY": "o"})
     assert after == before
     assert "SKIP_AUTO_PROBE" in capsys.readouterr().err
 
@@ -418,11 +419,12 @@ def test_producer_and_consumer_agree_end_to_end_through_json(monkeypatch, tmp_pa
                         real_probe(endpoint, model_id, key, extra,
                                    opener=lambda *a, **k: FakeResponse(),
                                    opencode_gate=opencode_gate))
-    models = ff.probe_auto_fallbacks([_record()], environ={"KILOCODE_API_KEY": "k"})
+    models = ff.probe_auto_fallbacks([], environ={"OPENCODE_API_KEY": "k"})
     path = tmp_path / "models.json"
     ff.output_json(models, str(path))
-    rec = next(m for m in gen.load_models(str(path)) if m.id == "kilo-auto/free")
+    rec = next(m for m in gen.load_models(str(path)) if m.id == "big-pickle")
     assert rec.verified is True
+    assert rec.probe_only is True
     assert rec.probe_checked_at is not None
     assert (gen.datetime.now(gen.UTC) - rec.probe_checked_at).total_seconds() < 60
 

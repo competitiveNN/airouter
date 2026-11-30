@@ -600,6 +600,9 @@ func main() {
 	mux.HandleFunc("/admin/dashboard", gateway.HandleAdminDashboard)
 	mux.HandleFunc("/admin/dashboard/data", gateway.HandleAdminDashboardData)
 	mux.HandleFunc("/admin/chains", gateway.HandleAdminChains)
+	mux.HandleFunc("/admin/cooldowns", gateway.HandleAdminCooldowns)
+	mux.HandleFunc("/admin/config", gateway.HandleAdminConfig)
+	mux.HandleFunc("/v1/airouter/state", gateway.HandleAirouterState)
 	mux.HandleFunc("/admin/", gateway.HandleAdminDashboard)
 
 	server := &http.Server{

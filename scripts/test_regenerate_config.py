@@ -225,10 +225,9 @@ def test_write_refuses_invalid_config(tmp_path, monkeypatch):
 #
 # These pin two things the rules are written down as but nothing enforced:
 # the exact shape of the trailing comment, and the terminator choice. The
-# terminator regressed silently once already: a kilocode-vs-opencode COUNT
-# comparison emitted `# last: opencode dominates (1 vs 5)` style comments and
-# would have made `smart` end on opencode/big-pickle, which 403s on every
-# call. A rule that is only prose decays into a wrong config.
+# terminator is a constant — opencode/big-pickle, carried by the `fast`
+# profile only — and the comment records the probe verdict behind it. A rule
+# that is only prose decays into a wrong config.
 # --------------------------------------------------------------------------
 
 
@@ -267,36 +266,36 @@ def _auto(model_id, provider, *, verified=None, age_days=0.0):
     return _model(model_id, provider, None, verified=verified, probe_age_days=age_days)
 
 
-def test_terminator_prefers_kilocode_regardless_of_counts():
-    """Liveness, not popularity: kilocode wins even when opencode outweighs it.
+def _catalog(*, verified=None, age_days=0.0):
+    """The (opencode, big-pickle) catalog record as --probe-auto writes it."""
+    return {("opencode", "big-pickle"): _auto("big-pickle", "opencode",
+                                               verified=verified, age_days=age_days)}
+
+
+def test_terminator_is_opencode_regardless_of_chain_counts():
+    """The terminator is fixed: opencode/big-pickle, whatever the chain holds.
 
     Two kilocode endpoints and nine opencode endpoints is the shape that made
-    the count comparison pick opencode/big-pickle, which is not entitled to
-    the free tier and 403s on every call.
+    an old count comparison emit `# last: opencode dominates (1 vs 5)` style
+    comments; the choice is now a constant, not a popularity contest.
     """
-    catalog = {
-        ("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode"),
-        ("opencode", "big-pickle"): _auto("big-pickle", "opencode"),
-    }
+    catalog = _catalog()
     models = [_model(f"k/{i}", "kilocode", 30.0 - i) for i in range(2)]
     models += [_model(f"o/{i}", "opencode", 20.0 - i) for i in range(9)]
     chain = gen.build_chain(models, "fast", catalog)
-    assert chain[-1]["provider"] == "kilocode"
-    assert chain[-1]["model"] == "kilo-auto/free"
+    assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
     assert "dominates" not in chain[-1]["comment"], "count comparison is back"
 
 
-def test_terminator_opencode_only_when_kilocode_absent():
-    catalog = {
-        ("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode"),
-        ("opencode", "big-pickle"): _auto("big-pickle", "opencode"),
-    }
-    chain = gen.build_chain([_model("space-bunny-free", "opencode", 25.0)], "fast", catalog)
+def test_terminator_is_opencode_with_or_without_opencode_endpoints():
+    """opencode/big-pickle even when the chain has no opencode endpoint at all."""
+    catalog = _catalog()
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", catalog)
     assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
 
-    # Neither present: keep kilocode rather than emit a chain with no terminator.
+    # Neither opencode nor kilocode in the chain: same terminator.
     chain = gen.build_chain([_model("gemini-2b", "google-ai-studio", 7.8)], "fast", catalog)
-    assert (chain[-1]["provider"], chain[-1]["model"]) == ("kilocode", "kilo-auto/free")
+    assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
 
 
 def test_terminator_refuses_a_probed_and_failed_auto_model():
@@ -307,42 +306,41 @@ def test_terminator_refuses_a_probed_and_failed_auto_model():
     exhausted chain into a failed request, which is worse than not
     regenerating at all.
     """
-    catalog = {
-        ("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode", verified=False),
-    }
     with pytest.raises(SystemExit, match="terminator"):
-        gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", catalog)
+        gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast",
+                        _catalog(verified=False))
 
     # verified=None means "not probed" and must not block a regeneration.
-    catalog[("kilocode", "kilo-auto/free")] = _auto("kilo-auto/free", "kilocode")
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", catalog)
-    assert chain[-1]["model"] == "kilo-auto/free"
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", _catalog())
+    assert chain[-1]["model"] == "big-pickle"
 
 
-def test_unprobed_kilocode_router_keeps_the_pre_probe_choice():
-    """The case that ships today: a router with no verdict stays where it was.
+def test_unprobed_router_preserves_the_previous_comment():
+    """A router with no verdict keeps the comment the file already carries.
 
-    Before --probe-auto existed, every kilocode record carried
-    `verified: None`. That must produce exactly the pre-probe outcome —
-    kilocode, with the reason recorded — because a missing verdict is absence
-    of evidence, not evidence of absence. The comment says which state it is in
-    so the next reader can tell "probed live" from "never asked".
+    With `verified: None` (not probed, or a 429/5xx/timeout) the run cannot
+    verify anything, so a previous (opencode, big-pickle) terminator keeps its
+    recorded claim instead of replacing it with a different one — a missing
+    verdict is absence of evidence, not evidence of absence. Without a previous
+    terminator the comment says which state it is in, so the next reader can
+    tell "probed live" from "never asked".
     """
-    catalog = {
-        ("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode"),  # verified=None
-        ("opencode", "big-pickle"): _auto("big-pickle", "opencode", verified=False),
-    }
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", catalog)
-    assert (chain[-1]["provider"], chain[-1]["model"]) == ("kilocode", "kilo-auto/free")
+    models = [_model("qwen/x:free", "kilocode", 33.7)]
+    kept = "# last: opencode (auto router probed live)"
+    chain = gen.build_chain(models, "fast", _catalog(),
+                            previous=("opencode", "big-pickle", kept))
+    assert chain[-1]["comment"] == kept, "an unverifiable run rewrote the claim"
+
+    chain = gen.build_chain(models, "fast", _catalog())
+    assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
     assert "not probed" in chain[-1]["comment"] and "probed live" not in chain[-1]["comment"]
 
     # And a router that DID answer gets that recorded instead.
-    catalog[("kilocode", "kilo-auto/free")] = _auto("kilo-auto/free", "kilocode", verified=True)
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", catalog)
+    chain = gen.build_chain(models, "fast", _catalog(verified=True))
     assert "probed live" in chain[-1]["comment"]
 
 
-def test_transport_failure_does_not_move_or_block_the_terminator(capsys):
+def test_transport_failure_does_not_move_or_block_the_terminator():
     """A 429/5xx/timeout is `unknown`, so it must not be treated as a verdict.
 
     Collapsing transport trouble into "dead" would let one flaky network abort
@@ -350,96 +348,70 @@ def test_transport_failure_does_not_move_or_block_the_terminator(capsys):
     The fetcher side of this is classify_probe_status; the point of this test is
     that the generator cannot act on a probe that never reached a verdict.
     """
-    catalog = {
-        ("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode"),  # unknown
-    }
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", catalog)
-    assert chain[-1]["model"] == "kilo-auto/free"
-    assert "warning" not in capsys.readouterr().err.lower()
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", _catalog())
+    assert chain[-1]["model"] == "big-pickle"
+    assert "not probed" in chain[-1]["comment"]
 
 
-def test_dead_kilocode_router_rescues_to_opencode_only_when_it_probed_live():
-    """kilocode's auto router dies -> opencode, but only on positive evidence.
-
-    Falling back to an endpoint nobody has called would trade a known failure
-    for a possible one, so the rescue requires verified is True.
+def test_dead_router_blocks_the_write_only_while_the_verdict_is_fresh():
+    """A fresh `dead` verdict refuses the write — there is no second router to
+    rescue to: opencode/big-pickle is the only terminator, so a refusal is
+    final until the probe says otherwise.
     """
-    models = [_model("qwen/x:free", "kilocode", 33.7), _model("space-bunny-free", "opencode", 25.0)]
-    dead_kilo = {("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode", verified=False)}
-
-    # Rescue: the other router answered.
-    chain = gen.build_chain(models, "fast", {
-        **dead_kilo,
-        ("opencode", "big-pickle"): _auto("big-pickle", "opencode", verified=True),
-    })
-    assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
-    assert "kilocode auto router probed dead" in chain[-1]["comment"]
-
-    # No live alternative: abort rather than write a dead terminator.
-    for other in ({}, {("opencode", "big-pickle"): _auto("big-pickle", "opencode")}):
-        with pytest.raises(SystemExit, match="refusing to write"):
-            gen.build_chain(models, "fast", {**dead_kilo, **other})
-
-    # An unprobed opencode router is not positive evidence.
+    models = [_model("qwen/x:free", "kilocode", 33.7),
+              _model("space-bunny-free", "opencode", 25.0)]
     with pytest.raises(SystemExit, match="refusing to write"):
-        gen.build_chain(models, "fast", {**dead_kilo})
+        gen.build_chain(models, "fast", _catalog(verified=False))
+
+    # An unprobed router is not a verdict in either direction.
+    chain = gen.build_chain(models, "fast", _catalog())
+    assert chain[-1]["model"] == "big-pickle"
 
 
-def test_a_stale_verdict_decays_to_unknown_in_both_directions(capsys):
-    """A `live` verdict pins the terminator, so it must not pin it forever.
+def test_a_stale_verdict_decays_to_unknown_in_both_directions():
+    """A `live` verdict pins the comment, so it must not pin it forever.
 
     If the fetcher stops running — cron broken, key removed, machine offline
     for a month — the last verdict stays in the list and keeps saying the
     router works. Past AUTO_PROBE_MAX_AGE_DAYS it is treated as no verdict at
-    all, which is NOT the same as `dead`: it keeps kilocode in place and cannot
-    block a sync. A stale `dead` decays the same way, because a fixed key
-    should not keep a router disqualified forever either.
+    all, which is NOT the same as `dead`: it cannot block a sync. A stale
+    `dead` decays the same way, because a fixed key should not keep the
+    router disqualified forever either.
     """
     stale = gen.AUTO_PROBE_MAX_AGE_DAYS + 1
-    models = [_model("qwen/x:free", "kilocode", 33.7), _model("space-bunny-free", "opencode", 25.0)]
+    models = [_model("qwen/x:free", "kilocode", 33.7)]
 
-    # Stale live: the terminator stays put rather than chasing the rescue.
-    chain = gen.build_chain(models, "fast", {
-        ("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode", verified=True, age_days=stale),
-        ("opencode", "big-pickle"): _auto("big-pickle", "opencode", verified=True, age_days=0),
-    })
-    assert (chain[-1]["provider"], chain[-1]["model"]) == ("kilocode", "kilo-auto/free")
+    # Stale live: the comment decays to "not probed" rather than staying pinned.
+    chain = gen.build_chain(models, "fast", _catalog(verified=True, age_days=stale))
+    assert chain[-1]["model"] == "big-pickle"
     assert "probed live" not in chain[-1]["comment"]
     assert "not probed" in chain[-1]["comment"]
 
-    # Stale dead: a verdict that old is not grounds for refusing to write, so
-    # kilocode is used unchallenged rather than the whole sync dying.
-    chain = gen.build_chain(models, "fast", {
-        ("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode", verified=False, age_days=stale),
-        ("opencode", "big-pickle"): _auto("big-pickle", "opencode", verified=True, age_days=0),
-    })
-    assert (chain[-1]["provider"], chain[-1]["model"]) == ("kilocode", "kilo-auto/free")
+    # Stale dead: a verdict that old is not grounds for refusing to write.
+    chain = gen.build_chain(models, "fast", _catalog(verified=False, age_days=stale))
+    assert chain[-1]["model"] == "big-pickle"
 
-    # Just inside the window is still actionable in both directions.
+    # Just inside the window the verdict is still actionable in both directions.
     inside = gen.AUTO_PROBE_MAX_AGE_DAYS - 1
-    chain = gen.build_chain(models, "fast", {
-        ("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode", verified=True, age_days=inside),
-        ("opencode", "big-pickle"): _auto("big-pickle", "opencode", verified=True, age_days=0),
-    })
+    chain = gen.build_chain(models, "fast", _catalog(verified=True, age_days=inside))
     assert "probed live" in chain[-1]["comment"]
+    with pytest.raises(SystemExit, match="refusing to write"):
+        gen.build_chain(models, "fast", _catalog(verified=False, age_days=inside))
 
 
-def test_a_verdict_without_a_timestamp_is_not_trusted(capsys):
+def test_a_verdict_without_a_timestamp_is_not_trusted():
     """Freshness you cannot show is not freshness.
 
     A hand-edited or older-format record can carry `verified: true` with no
-    `auto_probe.checked_at`. It must read as unprobed, not as evidence for a
-    rescue — the direction that fails safe.
+    `auto_probe.checked_at`. It must read as unprobed, not as a live verdict —
+    the direction that fails safe.
     """
-    untrusted = _model("kilo-auto/free", "kilocode", None, verified=True)  # no timestamp
-    catalog = {("kilocode", "kilo-auto/free"): untrusted,
-               ("opencode", "big-pickle"): _auto("big-pickle", "opencode", verified=True)}
-    chain = gen.build_chain(
-        [_model("qwen/x:free", "kilocode", 33.7), _model("space-bunny-free", "opencode", 25.0)],
-        "fast", catalog,
-    )
-    assert (chain[-1]["provider"], chain[-1]["model"]) == ("kilocode", "kilo-auto/free")
-    assert "no probe timestamp" in capsys.readouterr().err
+    untrusted = _model("big-pickle", "opencode", None, verified=True)  # no timestamp
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast",
+                            {("opencode", "big-pickle"): untrusted})
+    assert chain[-1]["model"] == "big-pickle"
+    assert "not probed" in chain[-1]["comment"]
+    assert "probed live" not in chain[-1]["comment"]
 
 
 def test_the_fetcher_timestamp_format_survives_the_generator_parser():
@@ -457,9 +429,10 @@ def test_the_fetcher_timestamp_format_survives_the_generator_parser():
     with _tempfile.TemporaryDirectory() as d:
         models = _tempfile.NamedTemporaryFile("w", suffix=".json", dir=d, delete=False)
         models.write(_json.dumps([{
-            "id": "kilo-auto/free", "provider": "kilocode", "context_length": 256000,
+            "id": "big-pickle", "provider": "opencode", "context_length": 0,
             "intelligence": None, "elo": None, "released": None,
-            "capabilities": {"vision": False}, "source": "kilocode", "raw": {},
+            "capabilities": {"vision": False}, "source": "opencode", "raw": {},
+            "probe_only": True,
             "verified": True,
             "auto_probe": {"verdict": "live", "status": 200,
                            "checked_at": "2026-09-30T10:48:21.059842Z"},
@@ -491,7 +464,7 @@ def test_key_groups_are_emitted_whole_and_in_order():
     model two — so a 429 on one key falls through to the next instead of
     failing the request. Striding interleaves models by intelligence but key
     groups must stay whole and adjacent."""
-    catalog = {("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode")}
+    catalog = _catalog()
     models = [
         _model("z-ai/glm-5.3", "nvidia-nim", 44.8, ctx=131072),
         _model("poolside/laguna-s-2.1-free", "commandcode", 25.0, ctx=256000),
@@ -524,8 +497,7 @@ def test_comment_shape_is_score_then_elo_and_context_is_a_field():
 def test_every_concrete_endpoint_carries_a_score_and_the_router_does_not():
     """Rule 11: `intelligence` is what the router rotates over; the auto
     meta-router is not a model and must not carry one."""
-    catalog = {("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode")}
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", catalog)
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", _catalog())
     concrete, router = chain[:-1], chain[-1]
     assert all(e["intelligence"] == 33.7 for e in concrete)
     assert "intelligence" not in router
@@ -543,13 +515,14 @@ def test_real_config_matches_the_pinned_shapes():
     for name, body in cfg["models"].items():
         chain = body["chain"]
         assert chain, f"{name} chain is empty"
-        is_auto = chain[-1]["model"] in ("kilo-auto/free", "big-pickle")
-        concrete = chain[:-1] if is_auto else chain
+        # Only `fast` carries the auto-router terminator; the other profiles'
+        # last entries are ordinary concrete endpoints.
+        concrete = chain[:-1] if name == "fast" else chain
         for ep in concrete:
             assert isinstance(ep.get("vision"), bool), f"{name}: {ep} has no vision bool"
             assert isinstance(ep.get("intelligence"), (int, float)), f"{name}: {ep} has no score"
         if name == "fast":
-            assert chain[-1]["provider"] == "kilocode" and chain[-1]["model"] == "kilo-auto/free"
+            assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
             assert chain[-1].get("vision") is True
             assert "intelligence" not in chain[-1], f"{name} terminator must carry no score"
 
@@ -563,7 +536,7 @@ def test_real_config_matches_the_pinned_shapes():
 # wrote verified" and "the generator read it" untested, which is exactly where
 # the fractional-second timestamp bug lived. So these drive main() end to end
 # over a fixture, and also pin the property that a repeated run over the same
-# verdicts is byte-identical: a terminator that flips back and forth night to
+# verdict is byte-identical: a comment that flips back and forth night to
 # night must not otherwise churn the file.
 # --------------------------------------------------------------------------
 
@@ -579,20 +552,17 @@ def _now_iso():
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _fixture_models(verdicts, extra=()):
-    """A minimal model list with the given auto-router verdicts.
+def _fixture_models(verdict, extra=()):
+    """A minimal model list with the opencode/big-pickle probe verdict.
 
-    Verdicts: {provider: True|False|None}; None means the record exists but the
-    probe reached no verdict, and a provider absent from the dict means no
-    record at all (what SKIP_AUTO_PROBE=1 leaves behind).
+    `verdict` is True (live), False (dead/refused), None (the record exists but
+    the probe reached no verdict), or "absent" (no record at all — what
+    SKIP_AUTO_PROBE=1 leaves behind). A large-context model is included so
+    every profile's chain is non-empty and the regenerated config passes the
+    generator's own validator.
     """
     now = _now_iso()
     out = [
-        {
-            "id": "kilo-auto/free", "provider": "kilocode", "context_length": 256000,
-            "intelligence": None, "elo": None, "released": None,
-            "capabilities": {"vision": False}, "source": "kilocode", "raw": {},
-        },
         {
             "id": "qwen/qwen3.8-27b:free", "provider": "kilocode", "context_length": 262144,
             "intelligence": 33.7, "elo": 1671.0, "released": "2026-01-01",
@@ -603,20 +573,19 @@ def _fixture_models(verdicts, extra=()):
             "intelligence": 5.0, "elo": None, "released": None,
             "capabilities": {"vision": False}, "source": "kilocode", "raw": {},
         },
+        {
+            "id": "huge/ctx-free", "provider": "kilocode", "context_length": 1000000,
+            "intelligence": 30.0, "elo": None, "released": "2026-01-01",
+            "capabilities": {"vision": False}, "source": "kilocode", "raw": {},
+        },
     ]
-    for provider, model in (("kilocode", "kilo-auto/free"), ("opencode", "big-pickle")):
-        verdict = verdicts.get(provider, "absent")
-        if verdict == "absent":
-            continue
-        rec = next((r for r in out if r["provider"] == provider and r["id"] == model), None)
-        if rec is None:
-            rec = {
-                "id": model, "provider": provider, "context_length": 0,
-                "intelligence": None, "elo": None, "released": None,
-                "capabilities": {"vision": False}, "source": provider, "raw": {},
-                "probe_only": True,
-            }
-            out.append(rec)
+    if verdict != "absent":
+        rec = {
+            "id": "big-pickle", "provider": "opencode", "context_length": 0,
+            "intelligence": None, "elo": None, "released": None,
+            "capabilities": {"vision": False}, "source": "opencode", "raw": {},
+            "probe_only": True,
+        }
         if verdict is not None:
             rec["verified"] = verdict
             rec["auto_probe"] = {
@@ -624,10 +593,11 @@ def _fixture_models(verdicts, extra=()):
                 "status": 200 if verdict else 403,
                 "detail": "fixture", "checked_at": now,
             }
+        out.append(rec)
     return out + list(extra)
 
 
-def _run_cli(tmp_path, verdicts, extra=(), runs=1, base=None):
+def _run_cli(tmp_path, verdict, extra=(), runs=1, base=None):
     """Run the generator over a fixture; return the final config text.
 
     `base` is the config to start from; it defaults to the real one, which
@@ -636,7 +606,7 @@ def _run_cli(tmp_path, verdicts, extra=(), runs=1, base=None):
     
     tmp_path.mkdir(parents=True, exist_ok=True)
     models = tmp_path / "models.json"
-    models.write_text(json.dumps(_fixture_models(verdicts, extra)))
+    models.write_text(json.dumps(_fixture_models(verdict, extra)))
     cfg = tmp_path / "config.yaml"
     cfg.write_text(base if base is not None else CONFIG.read_text())
     last = None
@@ -652,77 +622,69 @@ def _terminator(text):
     return lines[-1].split("model: ", 1)[1].strip()
 
 
-@pytest.mark.parametrize("verdicts,expected", [
-    ({"kilocode": True, "opencode": False}, "kilo-auto/free"),   # shipped
-    ({"kilocode": None, "opencode": None}, "kilo-auto/free"),   # unknown
-    ({}, "kilo-auto/free"),                                      # no record
-    ({"kilocode": False, "opencode": True}, "big-pickle"),      # rescue
+@pytest.mark.parametrize("verdict,expected_comment", [
+    (True, "probed live"),
+    (None, None),      # unverifiable: the base config's claim is preserved
+    ("absent", None),  # no record at all: same preservation
 ])
-def test_cli_ladder_produces_the_expected_terminator(tmp_path, verdicts, expected):
-    text = _run_cli(tmp_path, verdicts)
-    assert _terminator(text).startswith(expected)
+def test_cli_ladder_produces_the_expected_terminator(tmp_path, verdict, expected_comment):
+    text = _run_cli(tmp_path, verdict)
+    term = _terminator(text)
+    assert term.startswith("big-pickle"), term
+    if expected_comment is not None:
+        assert expected_comment in term, term
+    else:
+        assert term == _terminator(CONFIG.read_text()), (
+            "an unverifiable run must preserve the base config's terminator claim"
+        )
 
 
-def test_cli_refuses_to_write_when_no_router_probed_live(tmp_path):
-    """Both refused: the config on disk must survive untouched."""
-    before = _run_cli(tmp_path, {"kilocode": True, "opencode": False})
+def test_cli_refuses_to_write_when_the_probe_says_dead(tmp_path):
+    """A refused terminator: the config on disk must survive untouched."""
+    before = _run_cli(tmp_path, True)
     models = tmp_path / "models.json"
-    models.write_text(json.dumps(_fixture_models({"kilocode": False, "opencode": False})))
+    models.write_text(json.dumps(_fixture_models(False)))
     cfg = tmp_path / "config.yaml"
     cfg.write_text(before)
     with pytest.raises(SystemExit, match="refusing to write"):
         gen.main(["--models", str(models), "--config", str(cfg), "--write"])
-    assert cfg.read_text() == before, "a refused ladder must not rewrite the file"
+    assert cfg.read_text() == before, "a refused terminator must not rewrite the file"
 
 
-def test_cli_uses_kilocode_when_the_chain_has_neither_provider(tmp_path):
-    """The `else` branch: no kilocode and no opencode endpoint in the chain.
-
-    kilocode is still the terminator, and the comment says which rule fired —
-    "no auto provider in chain" is a different situation from "the chain has
-    kilocode endpoints", and the file is where an operator would look.
+def test_cli_keeps_the_opencode_terminator_when_the_chain_has_no_opencode_endpoint(tmp_path):
+    """The chain may hold no opencode endpoint at all — the terminator is
+    still opencode/big-pickle, and the comment says which verdict fired.
     """
     ollama_only = [{
-        "id": "gemma4:31b", "provider": "ollama-cloud", "context_length": 262144,
+        "id": "gemma4:31b", "provider": "ollama-cloud", "context_length": 1000000,
         "intelligence": 30.0, "elo": None, "released": None,
         "capabilities": {"vision": True}, "source": "ollama-cloud", "raw": {},
         }]
     models = tmp_path / "models.json"
-    models.write_text(json.dumps([
-        {
-            "id": "kilo-auto/free", "provider": "kilocode", "context_length": 256000,
-            "intelligence": None, "elo": None, "released": None,
-            "capabilities": {"vision": False}, "source": "kilocode", "raw": {},
-            "verified": True,
-            "auto_probe": {"verdict": "live", "status": 200, "detail": "fixture",
-                           "checked_at": _now_iso()},
-        },
-    ] + ollama_only))
+    models.write_text(json.dumps(
+        [r for r in _fixture_models(True) if r["provider"] != "kilocode"]
+        + ollama_only))
     cfg = tmp_path / "config.yaml"
     cfg.write_text(CONFIG.read_text())
     gen.main(["--models", str(models), "--config", str(cfg), "--write"])
     text = cfg.read_text()
-    assert _terminator(text).startswith("kilo-auto/free")
-    assert "no auto provider in chain" in text
+    assert _terminator(text).startswith("big-pickle")
+    assert "probed live" in text
 
 
 def test_repeated_runs_with_identical_verdicts_are_byte_identical(tmp_path):
     """A verdict that flips back and forth must not otherwise churn the file.
 
-    Two runs over the same verdicts have to produce the same bytes, including
-    the flipped state where the terminator is opencode and the offline case
-    where the list carries no verdict at all (SKIP_AUTO_PROBE=1, a fixture, or
-    a fetcher that never probed). Otherwise every nightly sync shows a diff and
-    `git diff` stops saying anything.
+    Two runs over the same verdict have to produce the same bytes, including
+    the offline case where the list carries no verdict at all (SKIP_AUTO_PROBE=1,
+    a fixture, or a fetcher that never probed). Otherwise every nightly sync
+    shows a diff and `git diff` stops saying anything.
     """
-    for verdicts in ({"kilocode": True, "opencode": False},
-                     {"kilocode": False, "opencode": True},
-                     {"kilocode": None, "opencode": None},
-                     {}):
-        first = _run_cli(tmp_path / "a", verdicts, runs=2)
-        second = _run_cli(tmp_path / "b", verdicts, runs=3)
-        assert first == second, f"regeneration is not deterministic for {verdicts}"
-        assert _terminator(first).split()[0] in ("kilo-auto/free", "big-pickle")
+    for verdict in (True, None, "absent"):
+        first = _run_cli(tmp_path / "a", verdict, runs=2)
+        second = _run_cli(tmp_path / "b", verdict, runs=3)
+        assert first == second, f"regeneration is not deterministic for {verdict!r}"
+        assert _terminator(first).startswith("big-pickle")
 
 
 # --------------------------------------------------------------------------
@@ -746,7 +708,7 @@ cr = _load_checker()
 
 
 def _model_list_has_usable_verdict(path="/tmp/free-models.json"):
-    """True when the fetched list carries a live/dead probe verdict for an
+    """True when the fetched list carries a live/dead probe verdict for the
     auto router.
 
     The data-dependent rule6 tests below assume the probe actually reached the
@@ -762,10 +724,10 @@ def _model_list_has_usable_verdict(path="/tmp/free-models.json"):
     except (OSError, ValueError):
         return False
     for item in data:
-        if item.get("id") not in ("kilo-auto/free", "big-pickle"):
+        if item.get("id") != "big-pickle":
             continue
         verdict = str((item.get("auto_probe") or {}).get("verdict") or "").lower()
-        if item.get("verified") in ("live", "dead") or verdict in ("live", "dead"):
+        if item.get("verified") in (True, False) or verdict in ("live", "dead"):
             return True
     return False
 
@@ -870,22 +832,27 @@ def test_checker_passes_the_real_config_and_its_real_model_list():
 def test_preservation_never_inherits_a_comment_naming_another_endpoint(tmp_path):
     """Preservation is scoped to an unchanged endpoint.
 
-    Without the endpoint check, a run that decides on kilocode while the file
-    still terminates on opencode keeps `last: opencode (...)` on a kilocode
-    entry — a comment describing an endpoint the chain no longer uses, which is
-    worse than no comment. The starting config here is the rescue state, so the
-    previous terminator really is opencode.
+    Without the endpoint check, a run whose previous terminator is a DIFFERENT
+    endpoint would keep that endpoint's `last: ...` comment on the new
+    opencode/big-pickle entry — a comment describing an endpoint the chain no
+    longer uses, which is worse than no comment. The starting config here is
+    one whose fast chain still terminates on the old kilocode router.
     """
-    rescued = _run_cli(tmp_path / "rescued", {"kilocode": False, "opencode": True})
-    assert _terminator(rescued).startswith("big-pickle")
-    assert gen.parse_terminators(rescued)["fast"][:2] == ("opencode", "big-pickle")
+    old = re.sub(
+        r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$",
+        "      - provider: kilocode\n        model: kilo-auto/free  # last: kilocode "
+        "(auto router probed live)",
+        CONFIG.read_text(), count=1,
+    )
+    assert gen.parse_terminators(old)["fast"][:2] == ("kilocode", "kilo-auto/free")
 
-    # Regenerated with no verdicts at all: the decision is unverifiable, so
-    # kilocode wins on preference and must get its own comment.
-    unverifiable = _run_cli(tmp_path / "plain", {}, runs=2, base=rescued)
-    assert _terminator(unverifiable).startswith("kilo-auto/free")
-    claim = _terminator(unverifiable).split("#", 1)[1]
-    assert "last: opencode" not in claim, claim
+    # Regenerated with no verdict at all: the decision is unverifiable, so the
+    # opencode terminator must get its own fresh comment, not the kilocode one.
+    out = _run_cli(tmp_path, "absent", runs=2, base=old)
+    assert _terminator(out).startswith("big-pickle")
+    claim = _terminator(out).split("#", 1)[1]
+    assert "last: kilocode" not in claim, claim
+    assert "not probed" in claim, claim
 
 
 def test_checker_catches_a_terminator_comment_that_contradicts_the_probe():
@@ -897,22 +864,24 @@ def test_checker_catches_a_terminator_comment_that_contradicts_the_probe():
     if not _model_list_has_usable_verdict():
         pytest.skip("no fetched model list with a live/dead probe verdict on this machine")
     text = CONFIG.read_text().replace(
-        "auto router probed live; opencode auto",
-        "auto router not probed (unknown verdict); opencode auto", 1,
+        "# last: opencode (auto router not probed (unknown verdict))",
+        "# last: opencode (auto router probed dead)", 1,
     )
     problems = _checker_problems(text)
-    assert any("terminator comment" in p for p in problems), problems
+    assert any(p.startswith("rule6") for p in problems), problems
 
 
-def test_checker_catches_a_flipped_terminator():
-    if not _model_list_has_usable_verdict():
-        pytest.skip("no fetched model list with a live/dead probe verdict on this machine")
-    text = CONFIG.read_text().replace(
-        "      - provider: kilocode\n        model: kilo-auto/free  # last: kilocode",
-        "      - provider: opencode\n        model: big-pickle  # last: opencode", 1,
+def test_checker_catches_a_fast_chain_without_the_auto_router():
+    """`fast` must end in the auto router: without it an exhausted fast chain
+    has no last resort. This fires with no model list at all, because the
+    rule is about the chain's shape, not the probe."""
+    text = re.sub(
+        r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$",
+        "      - provider: kilocode\n        model: qwen/qwen3.8-27b:free  # 33.7",
+        CONFIG.read_text(), count=1,
     )
     problems = _checker_problems(text)
-    assert any("terminator is opencode/big-pickle" in p for p in problems), problems
+    assert any("expected an auto router" in p for p in problems), problems
 
 
 def test_checker_skips_the_comment_rule_without_a_model_list():
@@ -933,9 +902,10 @@ def test_checker_flags_a_stale_verdict_still_claimed_as_live(tmp_path):
     models = tmp_path / "stale.json"
     stale = [
         {
-            "id": "kilo-auto/free", "provider": "kilocode", "context_length": 256000,
+            "id": "big-pickle", "provider": "opencode", "context_length": 0,
             "intelligence": None, "elo": None, "released": None,
-            "capabilities": {"vision": False}, "source": "kilocode", "raw": {},
+            "capabilities": {"vision": False}, "source": "opencode", "raw": {},
+            "probe_only": True,
             "verified": True,
             "auto_probe": {"verdict": "live", "status": 200, "detail": "old",
                            "checked_at": "2020-01-01T00:00:00.000000Z"},
@@ -943,7 +913,10 @@ def test_checker_flags_a_stale_verdict_still_claimed_as_live(tmp_path):
     ]
     models.write_text(json.dumps(stale))
     index = cr.build_source_index(gen, models)
-    text = CONFIG.read_text()
+    text = CONFIG.read_text().replace(
+        "# last: opencode (auto router not probed (unknown verdict))",
+        "# last: opencode (auto router probed live)", 1,
+    )
     problems = cr.check(gen, yaml.safe_load(text), text, index)
     assert any("terminator comment" in p for p in problems), problems
 
@@ -952,46 +925,41 @@ def test_an_unverifiable_run_preserves_the_comment_it_cannot_check(tmp_path):
     """A run that cannot verify a claim must not replace it with another one.
 
     This is the offline wart: regenerating from a verdict-less list
-    (SKIP_AUTO_PROBE=1, a fixture, a fetcher that never probed) used to rewrite
-    a recorded "probed live" into "not probed", destroying the only provenance
-    the file has — and then doing it again on the next run, so the diff was
-    permanent noise. The claim is unverifiable, not false, and the checker
-    reports that distinction.
+    (SKIP_AUTO_PROBE=1, a fixture, a fetcher that never probed) must keep a
+    recorded "probed live" on the same (opencode, big-pickle) terminator —
+    the claim is unverifiable, not false, and the checker reports that
+    distinction.
     """
-    # A fast-qualifying endpoint keeps the `why` clause stable across runs:
-    # with an empty fast chain, the first run records "no auto provider in
-    # chain" and the second (whose previous config now holds the terminator)
-    # records "opencode auto not entitled" — a fixture artifact, not a
-    # preservation failure.
     fast_model = [{
         "id": "kilo/fast-free", "provider": "kilocode", "context_length": 262144,
         "intelligence": 5.0, "elo": None, "released": None,
         "capabilities": {"vision": False}, "source": "kilocode", "raw": {},
     }]
-    before = _run_cli(tmp_path / "src", {"kilocode": True, "opencode": False},
-                      extra=fast_model)
+    before = _run_cli(tmp_path / "src", True, extra=fast_model)
     assert "probed live" in _terminator(before)
 
     # Same config, a list that carries no verdict at all.
-    after = _run_cli(tmp_path / "offline", {}, runs=2, extra=fast_model)
+    after = _run_cli(tmp_path / "offline", "absent", runs=2, extra=fast_model,
+                     base=before)
     assert _terminator(after) == _terminator(before), "an unverifiable run rewrote the claim"
 
     # And a real verdict replaces it with a current one.
-    refreshed = _run_cli(tmp_path / "again", {"kilocode": True, "opencode": False},
-                         extra=fast_model)
+    refreshed = _run_cli(tmp_path / "again", True, extra=fast_model)
     assert "probed live" in _terminator(refreshed)
 
 
-def test_a_changed_terminator_always_gets_a_fresh_comment(tmp_path):
-    """Preservation must not survive a real change of endpoint.
+def test_a_fresh_verdict_always_gets_a_fresh_comment(tmp_path):
+    """Preservation must not survive a real verdict.
 
-    If the rescue fires, the old comment described a different endpoint, and
-    keeping it would be a lie about the file's own contents.
+    The endpoint never changes (it is always opencode/big-pickle), but a live
+    probe verdict replaces a recorded "not probed" claim with "probed live" —
+    keeping the old comment would be a lie about the file's own contents.
     """
-    rescued = _run_cli(tmp_path, {"kilocode": False, "opencode": True})
-    assert _terminator(rescued).startswith("big-pickle")
-    assert "kilocode auto router probed dead" in _terminator(rescued)
-    assert "probed live" not in _terminator(rescued)
+    before = _terminator(CONFIG.read_text())
+    assert "not probed" in before, "fixture drifted: the shipped comment changed"
+    out = _run_cli(tmp_path, True)
+    assert "probed live" in _terminator(out)
+    assert _terminator(out) != before
 
 
 def test_parse_terminators_round_trips_the_comment_including_its_hash():
@@ -1007,7 +975,7 @@ def test_parse_terminators_round_trips_the_comment_including_its_hash():
         assert comment.startswith("#"), f"{profile}: {comment!r} lost its hash"
     # Only the `fast` profile carries the auto-router terminator; the other
     # profiles' last entries are ordinary concrete endpoints.
-    assert parsed["fast"][:2] in (("kilocode", "kilo-auto/free"), ("opencode", "big-pickle"))
+    assert parsed["fast"][:2] == ("opencode", "big-pickle")
 
 
 def test_cli_rejects_a_typo_instead_of_exiting_zero(tmp_path, capsys):
@@ -1031,7 +999,7 @@ def test_cli_rejects_a_typo_instead_of_exiting_zero(tmp_path, capsys):
 def test_cli_is_a_dry_run_without_write(tmp_path):
     """`--write` is still required to touch a file."""
     models = tmp_path / "models.json"
-    models.write_text(json.dumps(_fixture_models({"kilocode": True, "opencode": False})))
+    models.write_text(json.dumps(_fixture_models(True)))
     cfg = tmp_path / "config.yaml"
     original = CONFIG.read_text()
     cfg.write_text(original)
@@ -1040,19 +1008,21 @@ def test_cli_is_a_dry_run_without_write(tmp_path):
     assert not (tmp_path / "config.yaml.bak").exists()
 
 
-def _probe_list(tmp_path, name, *, kilo=None, oc=None, age_days=None):
-    """A model list carrying only the two auto-router verdicts, for checker tests."""
+def _probe_list(tmp_path, name, *, verdict="absent", age_days=None):
+    """A model list carrying only the opencode/big-pickle verdict, for checker tests.
+
+    `verdict` is True (live), False (dead), None (record exists, no verdict),
+    or "absent" (an empty list)."""
     from datetime import UTC, datetime, timedelta
     now = datetime.now(UTC) - timedelta(days=age_days or 0)
-    out = []
-    for provider, model, verdict in (("kilocode", "kilo-auto/free", kilo),
-                                     ("opencode", "big-pickle", oc)):
-        if verdict == "absent":
-            continue
+    if verdict == "absent":
+        out = []
+    else:
         rec = {
-            "id": model, "provider": provider, "context_length": 0,
+            "id": "big-pickle", "provider": "opencode", "context_length": 0,
             "intelligence": None, "elo": None, "released": None,
-            "capabilities": {"vision": False}, "source": provider, "raw": {},
+            "capabilities": {"vision": False}, "source": "opencode", "raw": {},
+            "probe_only": True,
         }
         if verdict is not None:
             rec["verified"] = verdict
@@ -1062,7 +1032,7 @@ def _probe_list(tmp_path, name, *, kilo=None, oc=None, age_days=None):
                 "detail": "fixture",
                 "checked_at": now.isoformat().replace("+00:00", "Z"),
             }
-        out.append(rec)
+        out = [rec]
     path = tmp_path / name
     path.write_text(json.dumps(out))
     return path
@@ -1089,57 +1059,55 @@ def test_checker_reports_an_unverifiable_claim_distinctly_from_a_wrong_one(tmp_p
 
     With no verdict in the list, a "probed live" comment cannot be confirmed or
     denied — the generator preserves it on purpose — so the report says
-    "unverifiable, go probe". With a verdict, a comment that says anything else
+    "cannot be checked". With a verdict, a comment that says anything else
     is a contradiction and is reported as one. An honest "not probed" comment
     against a verdict-less list is already correct and must be silent.
     """
     text = CONFIG.read_text()
-    honest = text.replace(
-        "auto router probed live; opencode auto",
-        "auto router not probed (unknown verdict); opencode auto",
-    )
-    all_chains = text.count("auto router probed live")
+    unknown = "# last: opencode (auto router not probed (unknown verdict))"
+    live = "# last: opencode (auto router probed live)"
+    claimed = text.replace(unknown, live, 1)
+    all_chains = claimed.count("auto router probed live")
 
-    no_verdict = _probe_list(tmp_path, "none.json", kilo="absent", oc="absent")
-    problems = _rule6(_check_with(text, no_verdict))
+    no_verdict = _probe_list(tmp_path, "none.json", verdict="absent")
+    problems = _rule6(_check_with(claimed, no_verdict))
     unverifiable = [p for p in problems if "cannot be checked" in p]
     assert len(unverifiable) == all_chains, problems
     assert not [p for p in problems if "implies" in p]
 
-    assert _rule6(_check_with(honest, no_verdict)) == []
+    assert _rule6(_check_with(text, no_verdict)) == []
 
-    live = _probe_list(tmp_path, "live.json", kilo=True, oc=False)
-    problems = _rule6(_check_with(honest, live))
+    live_list = _probe_list(tmp_path, "live.json", verdict=True)
+    problems = _rule6(_check_with(text, live_list))
     assert [p for p in problems if "implies" in p], problems
     assert not [p for p in problems if "cannot be checked" in p]
 
 
-def test_checker_demands_the_rescue_when_the_list_says_kilocode_is_refused(tmp_path):
+def test_checker_demands_big_pickle_and_refuses_it_when_the_probe_says_dead(tmp_path):
     """The ladder check has to work from a fixture, not only from the live list.
 
-    Otherwise the opencode rescue — the one path that can put a 403 endpoint in
-    a chain — is exercised only when a real outage happens.
+    Otherwise the one path that can put a refused endpoint in a chain — and
+    the one that must refuse to write at all — is exercised only when a real
+    outage happens.
     """
-    dead_kilo = _probe_list(tmp_path, "dead.json", kilo=False, oc=True)
-    # The rescue applies to every chain, so a config that satisfies the list has
-    # to carry the opencode router in all four — not just the one that was
-    # flipped in a previous test. The expected comment comes from the generator
-    # itself, so this cannot pass by guessing the wording.
+    live = _probe_list(tmp_path, "live.json", verdict=True)
     want = gen.auto_fallback_terminator(
-        {"kilocode", "nvidia"}, cr.build_source_index(gen, dead_kilo)
+        {"kilocode", "opencode"}, cr.build_source_index(gen, live)
     )
     assert want[:2] == ("opencode", "big-pickle")
-    rescued = re.sub(
+    fixed = re.sub(
         # The WHOLE model line: matching only the comment's prefix would leave
         # the tail of the old comment attached to the new one.
-        r"(?m)^      - provider: kilocode\n        model: kilo-auto/free  # last: kilocode.*$",
-        f"      - provider: opencode\n        model: {want[1]}  {want[2]}",
+        r"(?m)^(        model: big-pickle)  # last:.*$",
+        lambda m: f"{m.group(1)}  {want[2]}",
         CONFIG.read_text(),
     )
-    assert rescued.count(f"model: {want[1]}  {want[2]}") == 1
-    assert _rule6(_check_with(rescued, dead_kilo)) == []
-    problems = _rule6(_check_with(CONFIG.read_text(), dead_kilo))
-    assert len([p for p in problems if "expected opencode/big-pickle" in p]) == 1, problems
+    assert fixed.count(f"model: big-pickle  {want[2]}") == 1
+    assert _rule6(_check_with(fixed, live)) == []
+
+    dead = _probe_list(tmp_path, "dead.json", verdict=False)
+    problems = _rule6(_check_with(CONFIG.read_text(), dead))
+    assert len([p for p in problems if "no usable auto router" in p]) == 1, problems
 
 
 # Comment shapes the generator must be able to read back and write out
@@ -1151,8 +1119,8 @@ def test_checker_demands_the_rescue_when_the_list_says_kilocode_is_refused(tmp_p
 # trailing space, non-ASCII) must survive parse_terminators -> emit -> validate
 # byte-for-byte, and the file must stay loadable.
 COMMENT_SHAPES = [
-    "# last: kilocode (auto router probed live; opencode auto not entitled to free tier)",
-    "# last: opencode (kilocode auto router probed dead)",
+    "# last: opencode (auto router probed live)",
+    "# last: opencode (auto router not probed (unknown verdict))",
     "# a colon: right here",
     "# a hash # in the middle",
     "# ünïcödé — em dash, ümlaut",
@@ -1168,16 +1136,16 @@ COMMENT_SHAPES = [
 def test_any_comment_survives_a_parse_emit_validate_round_trip(tmp_path, shape):
     """A preserved terminator comment is written back verbatim, whatever it says."""
     text = CONFIG.read_text()
-    # Substitute the shape into every chain's terminator line.
+    # Substitute the shape into the fast chain's terminator line.
     shaped = re.sub(
-        r"(?m)^(      - provider: kilocode\n        model: kilo-auto/free)  # last:.*$",
+        r"(?m)^(      - provider: opencode\n        model: big-pickle)  # last:.*$",
         lambda m: f"{m.group(1)}  {shape}",
         text,
     )
     # Count the substituted LINES, not the shape's text: a bare "#" also occurs
-    # 181 times in the header comment block.
+    #  in the header comment block.
     substituted = re.findall(
-        rf"(?m)^        model: kilo-auto/free  {re.escape(shape)}$", shaped
+        rf"(?m)^        model: big-pickle  {re.escape(shape)}$", shaped
     )
     assert len(substituted) == 1, "the substitution did not reach the fast chain"
 
@@ -1187,27 +1155,42 @@ def test_any_comment_survives_a_parse_emit_validate_round_trip(tmp_path, shape):
     # A verdict-less run must preserve it, and the result must still be a valid
     # config. Only `fast` carries the terminator; the other profiles' last
     # entries are concrete endpoints and keep their own comments.
-    out = _run_cli(tmp_path, {}, runs=2, base=shaped)
+    out = _run_cli(tmp_path, "absent", runs=2, base=shaped)
     assert gen.validate_config_text(out) == []
-    assert _terminator_in(out, "fast") == f"kilo-auto/free  {shape}", (
+    assert _terminator_in(out, "fast") == f"big-pickle  {shape}", (
         f"terminator comment did not survive: {_terminator_in(out, 'fast')!r}"
     )
 
 
-def test_a_terminator_with_no_comment_gets_one_rather_than_being_left_bare(tmp_path):
-    """The empty case is different in kind: there is no claim to preserve."""
+def test_a_terminator_with_no_comment_gets_one_only_from_a_real_verdict(tmp_path):
+    """The empty case is different in kind: there is no claim to preserve.
+
+    An unverifiable run keeps the bare terminator bare (the previous endpoint
+    matches), but a live verdict is a real claim and must write a comment.
+    """
     bare = re.sub(
-        r"(?m)^(        model: kilo-auto/free)  # last:.*$",
+        r"(?m)^(        model: big-pickle)  # last:.*$",
         r"\1",
         CONFIG.read_text(),
     )
     parsed = gen.parse_terminators(bare)
     assert parsed["fast"][2] == "", parsed
-    out = _run_cli(tmp_path, {}, runs=2, base=bare)
+
+    # One run: the bare comment is preserved as-is (previous endpoint matches).
+    out = _run_cli(tmp_path / "bare", "absent", runs=1, base=bare)
     assert gen.validate_config_text(out) == []
-    assert _terminator_in(out, "fast").split("#", 1)[1].strip(), (
-        "the terminator was left without a comment"
+    assert _terminator_in(out, "fast") == "big-pickle  ", (
+        f"the bare terminator was rewritten: {_terminator_in(out, 'fast')!r}"
     )
+
+    # A second run cannot re-parse the emitted bare line (trailing spaces, no
+    # '#'), so previous is None and the fresh "not probed" comment is written.
+    out = _run_cli(tmp_path / "bare2", "absent", runs=2, base=bare)
+    assert "not probed" in _terminator_in(out, "fast")
+
+    # A live verdict writes a fresh comment rather than leaving it bare.
+    out = _run_cli(tmp_path / "live", True, base=bare)
+    assert "probed live" in _terminator_in(out, "fast")
 
 
 def _terminator_in(text, profile):
@@ -1243,7 +1226,7 @@ def test_emit_writes_vision_and_intelligence_for_concrete_endpoints_only():
     vision-capable), and `intelligence` decides eligibility for initial-session
     rotation. The auto router is neither: it must carry no score at all.
     """
-    catalog = {("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode", verified=True)}
+    catalog = _catalog(verified=True)
     chain = gen.build_chain(
         [
             _model("qwen/vision:free", "kilocode", 33.7, vision=True),
@@ -1258,14 +1241,14 @@ def test_emit_writes_vision_and_intelligence_for_concrete_endpoints_only():
     # The terminator's own block: vision yes, score no. The emitter puts
     # vision last, so the final line IS the vision line.
     last_two = text.rstrip().splitlines()[-2:]
-    assert "kilo-auto/free" in last_two[0], last_two
+    assert "big-pickle" in last_two[0], last_two
     assert last_two[-1].strip() == "vision: true", last_two
     assert "intelligence" not in "\n".join(last_two), last_two
 
 
 def test_emit_output_passes_the_generators_own_validator():
     """End of the emit path: what format_chain_yaml writes must load."""
-    catalog = {("kilocode", "kilo-auto/free"): _auto("kilo-auto/free", "kilocode", verified=True)}
+    catalog = _catalog(verified=True)
     chain = gen.build_chain(
         [_model("m/a:free", "kilocode", 30.0, vision=True),
          _model("m/b:free", "kilocode", 22.0, vision=False)],
@@ -1302,18 +1285,21 @@ def test_profile_floors_are_inclusive_and_enforced(filtername, provider, boundar
 
 def test_fast_cap_and_large_floor_are_enforced():
     """The other two profiles' limits, for the same reason."""
-    # `fast` takes strictly intelligence < 5. No cap - all qualify.
+    # `fast` takes 5 <= intelligence < 10: the lower boundary belongs in, the
+    # upper one is where `work` takes over.
     many = [
-        _model("small/high:free", "kilocode", 5.0),    # excluded: >= 5
-        _model("small/mid:free", "kilocode", 4.9),     # included: < 5
-        _model("small/low:free", "kilocode", 2.0),     # included: < 5
+        _model("small/ten:free", "kilocode", 10.0),    # excluded: >= 10
+        _model("small/nine:free", "kilocode", 9.9),    # included: < 10
+        _model("small/five:free", "kilocode", 5.0),    # included: >= 5 boundary
+        _model("small/low:free", "kilocode", 4.9),     # excluded: < 5
     ]
     assert len(gen.filter_fast(many)) == 2
 
-    small = _model("large/small:free", "kilocode", 30.0, ctx=131072)
-    big = _model("large/big:free", "kilocode", 30.0, ctx=262144)
+    # `large` needs context_length >= 500000 AND intelligence >= 10.
+    small = _model("large/small:free", "kilocode", 30.0, ctx=499999)
+    big = _model("large/big:free", "kilocode", 30.0, ctx=500000)
     assert {m.id for m in gen.filter_large([small, big])} == {"large/big:free"}
-    below = _model("large/below:free", "kilocode", 4.9, ctx=262144)
+    below = _model("large/below:free", "kilocode", 9.9, ctx=1000000)
     assert {m.id for m in gen.filter_large([below, big])} == {"large/big:free"}
 
 
@@ -1339,12 +1325,13 @@ def _record_json(model_id, provider, score, *, vision=False, ctx=262144):
 def test_a_regenerated_chain_is_sorted_by_intelligence_desc(tmp_path):
     """Chains are best-first by intelligence descending: each model's key group
     is emitted consecutively, then the next-lower model. No striding."""
-    text = _run_cli(tmp_path, {"kilocode": True, "opencode": False},
+    text = _run_cli(tmp_path, True,
                     extra=[_record_json("order/a:free", "kilocode", 30.0, vision=True),
                            _record_json("order/b:free", "kilocode", 20.0, vision=False)])
     parsed = yaml.safe_load(text)["models"]
     for name, body in parsed.items():
-        chain = body["chain"][:-1]  # drop the auto terminator
+        # Only `fast` carries the auto terminator; drop it there alone.
+        chain = body["chain"][:-1] if name == "fast" else body["chain"]
         if not chain:
             continue
         scores = [e["intelligence"] for e in chain if "intelligence" in e]
@@ -1620,8 +1607,8 @@ def test_rule13_fires_when_the_config_drops_a_proved_protocol(tmp_path):
         vision: false
         intelligence: 40.0
         context_length: 1000
-      - provider: kilocode
-        model: kilo-auto/free
+      - provider: opencode
+        model: big-pickle  # last: opencode (auto router not probed (unknown verdict))
         vision: true
   work:
     chain:
@@ -1630,18 +1617,18 @@ def test_rule13_fires_when_the_config_drops_a_proved_protocol(tmp_path):
         vision: false
         intelligence: 40.0
         context_length: 1000
-      - provider: kilocode
-        model: kilo-auto/free
+      - provider: opencode
+        model: big-pickle  # last: opencode (auto router not probed (unknown verdict))
         vision: true
   fast:
     chain:
-      - provider: kilocode
-        model: kilo-auto/free
+      - provider: opencode
+        model: big-pickle  # last: opencode (auto router not probed (unknown verdict))
         vision: true
   large:
     chain:
-      - provider: kilocode
-        model: kilo-auto/free
+      - provider: opencode
+        model: big-pickle  # last: opencode (auto router not probed (unknown verdict))
         vision: true
 """
     problems = _checker_problems(config, models_path)
@@ -1739,9 +1726,8 @@ def _a_commandcode_config():
                 "        intelligence: 25.0\n"
                 "        context_length: 262144\n")
 
-    terminator = ("      - provider: kilocode\n"
-                  "        model: kilo-auto/free  # last: kilocode "
-                  "(auto router probed live)\n"
+    terminator = ("      - provider: opencode\n"
+                  "        model: big-pickle  # last: opencode (auto router probed live)\n"
                   "        vision: true\n")
     chain = "".join([entry("commandcode"), terminator])
     return (
@@ -1753,6 +1739,9 @@ def _a_commandcode_config():
         "      - COMMANDCODE_API_KEY_2\n"
         "  kilocode:\n"
         "    url: https://kilocode.ai/v1\n"
+        "  opencode:\n"
+        "    url: https://opencode.ai/v1\n"
+        "    api_key_env: OPENCODE_API_KEY\n"
         "models:\n"
         "  smart:\n"
         "    chain:\n" + chain +
@@ -1924,7 +1913,7 @@ def test_the_collapse_guard_does_not_fire_on_a_small_test_fixture(tmp_path):
         {
             "id": "qwen/qwen3.8-27b:free",
             "provider": "kilocode",
-            "context_length": 262144,
+            "context_length": 1000000,
             "intelligence": 33.7,
             "released": "2026-01-01",
             "capabilities": {"vision": False},
