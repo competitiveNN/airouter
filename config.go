@@ -740,12 +740,12 @@ func (p ProviderConfig) IsProxyMandatoryAt(index int) bool {
 }
 
 type ModelEndpoint struct {
-	Provider string `yaml:"provider"`
-	Model    string `yaml:"model"`
+	Provider string `yaml:"provider" json:"provider"`
+	Model    string `yaml:"model" json:"model"`
 	// APIKeyIndex is the index (0-based) of the API key to use for this provider.
 	// When a provider has multiple API keys configured, the router will iterate
 	// through them on failure. This field is set at runtime during endpoint selection.
-	APIKeyIndex int `yaml:"api_key_index,omitempty"`
+	APIKeyIndex int `yaml:"api_key_index,omitempty" json:"api_key_index,omitempty"`
 
 	// Vision marks whether this endpoint can accept image (multimodal)
 	// content. It is optional: when nil the gateway assumes vision is
@@ -753,7 +753,7 @@ type ModelEndpoint struct {
 	// requests are routed to a capable model in the chain. The gateway also
 	// learns this at runtime (see Router.MarkNoVision) when a provider rejects
 	// an image request.
-	Vision *bool `yaml:"vision,omitempty"`
+	Vision *bool `yaml:"vision,omitempty" json:"vision,omitempty"`
 
 	// Intelligence is the model's quality score (Artificial Analysis
 	// intelligence index, or the arena.ai ELO-derived equivalent), as
@@ -766,7 +766,7 @@ type ModelEndpoint struct {
 	// (see Router.selectInitialEndpoint), and to sort endpoints by
 	// intelligence descending within a chain so cross-chain failover always
 	// prioritizes smarter models by capability ranking.
-	Intelligence *float64 `yaml:"intelligence,omitempty"`
+	Intelligence *float64 `yaml:"intelligence,omitempty" json:"intelligence,omitempty"`
 
 	// ContextLength is the model's advertised context window in tokens, as
 	// recorded by regenerate_config.py from the upstream model list. It is
@@ -777,7 +777,7 @@ type ModelEndpoint struct {
 	// client can pick a profile with enough headroom for its prompt. The
 	// `large` profile exists specifically for large-context work, so
 	// advertising nothing for it is the worst case.
-	ContextLength int `yaml:"context_length,omitempty"`
+	ContextLength int `yaml:"context_length,omitempty" json:"context_length,omitempty"`
 
 	// Protocol selects the wire shape used to reach this endpoint:
 	// "responses" (POST <url>/responses) or, when absent or unrecognized,
@@ -792,7 +792,7 @@ type ModelEndpoint struct {
 	// An unrecognized value falls back to chat rather than failing validation:
 	// a typo must not take a working endpoint out of rotation, and
 	// chat/completions is the shape every provider understands.
-	Protocol string `yaml:"protocol,omitempty"`
+	Protocol string `yaml:"protocol,omitempty" json:"protocol,omitempty"`
 
 	// Proxy routes this endpoint's upstream traffic through a proxy from the
 	// proxy pool (see proxy service). It overrides the provider's own proxy
@@ -803,7 +803,7 @@ type ModelEndpoint struct {
 	// others as backup) and dials the upstream through it (HTTPS or SOCKS5).
 	// The value is the maximum number of different proxies to try on this
 	// endpoint before falling back to the next model in the chain.
-	Proxy int `yaml:"proxy,omitempty"`
+	Proxy int `yaml:"proxy,omitempty" json:"proxy,omitempty"`
 }
 
 // UpstreamProtocol resolves the configured Protocol, defaulting to chat.
