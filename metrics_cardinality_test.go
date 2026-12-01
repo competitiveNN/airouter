@@ -469,13 +469,13 @@ func TestMetricsCardinalityBoundedAcrossAllLabelMaps(t *testing.T) {
 	for i := 0; i < flood; i++ {
 		m.Request(fmt.Sprintf("attacker-model-%d", i), 200, time.Millisecond)
 		m.Fallback(fmt.Sprintf("churn:%d", i))
-		m.CircuitTransition(CircuitClosed, CircuitOpen, fmt.Sprintf("churn:%d", i))
+		m.MidStreamFailover(fmt.Sprintf("churn:%d", i))
 	}
 
 	for name, got := range map[string]int{
-		"requestsByModel":         len(m.requestsByModel),
-		"fallbacksByFromEndpoint": len(m.fallbacksByFromEndpoint),
-		"circuitTransitions":      len(m.circuitTransitions),
+		"requestsByModel":              len(m.requestsByModel),
+		"fallbacksByFromEndpoint":      len(m.fallbacksByFromEndpoint),
+		"midstreamFallbacksByEndpoint": len(m.midstreamFallbacksByEndpoint),
 	} {
 		if got > defaultMaxLabelValues {
 			t.Errorf("%s grew to %d, above the cap of %d", name, got, defaultMaxLabelValues)
@@ -604,20 +604,30 @@ func TestMetricsModelLabelIsTheBareModelName(t *testing.T) {
 	}
 }
 
-// TestMetricsCircuitTransitionLabelsAreReadable pins the from/to label values.
-// CircuitState is an int-backed enum, so formatting it directly emits the rune
-// for the state number rather than the state name. go vet catches that
-// conversion, but only if someone is running vet; this pins the output itself.
-func TestMetricsCircuitTransitionLabelsAreReadable(t *testing.T) {
+// TestMetricsExportsNoCircuitSeries pins the removal: priority routing has no
+// circuit breaker, so the state-transition counter is gone from the
+// exposition rather than pinned at zero. A series that never changes is still a
+// series an operator would build a panel and an alert on, and the RUNBOOK row
+// for it would still read as though it meant something.
+func TestMetricsExportsNoCircuitSeries(t *testing.T) {
 	m := NewMetrics()
-	m.CircuitTransition(CircuitClosed, CircuitOpen, "p/m1")
+	m.EndpointError()
+	m.Request("p/m1", 200, time.Millisecond)
 	body := renderMetricsBody(m).String()
-	if !strings.Contains(body, `airouter_circuit_state_transitions{from="closed",to="open",endpoint="p/m1"} 1`) {
-		t.Errorf("circuit transition labels are not the state names:\n%s", body)
+	for _, gone := range []string{"airouter_circuit_state_transitions", "circuit"} {
+		if strings.Contains(body, gone) {
+			t.Errorf("%q still appears in the exposition:\n%s", gone, body)
+		}
 	}
-	// A raw rune conversion would emit a NUL or SOH byte here.
-	if strings.ContainsAny(body, "\x00\x01\x02") {
-		t.Error("circuit transition labels contain raw state integers; CircuitState was converted instead of using String()")
+	// The replacement counter is the one that must exist and be counted.
+	if !strings.Contains(body, "airouter_endpoint_errors_total 1") {
+		t.Errorf("airouter_endpoint_errors_total is missing or uncounted:\n%s", body)
+	}
+	// And the from/to label pair the breaker used to carry is gone with it.
+	for _, s := range []string{`from="closed"`, `to="open"`} {
+		if strings.Contains(body, s) {
+			t.Errorf("circuit label %q leaked into the exposition:\n%s", s, body)
+		}
 	}
 }
 
@@ -633,7 +643,7 @@ func TestMetricsLabelValuesCannotForgeSeries(t *testing.T) {
 	m.Request(hostile, 200, time.Millisecond)
 	m.Attempt(hostile, time.Millisecond, true)
 	m.Fallback(hostile)
-	m.CircuitTransition(CircuitClosed, CircuitOpen, hostile)
+	m.MidStreamFailover(hostile)
 
 	body := renderMetricsBody(m).String()
 
@@ -1163,11 +1173,10 @@ func FuzzExpositionRoundTrip(f *testing.F) {
 // The maps bound labels in two different shapes, and the difference is exactly
 // where this went wrong once. attemptsByEndpoint keys on a bare value and
 // overflows to `__overflow__`, which is a legal label value in its own
-// position. circuitTransitions keys on a *pre-rendered label set*
-// (`from="..",to="..",endpoint=".."`) that the exporter splices in unquoted,
-// so its overflow key is a bare word sitting where a label set belongs — and
-// `{__overflow__} 4` is not a sample. The unit tests on that map all passed
-// while it was broken, because none of them parsed the output.
+// position. A map keyed on a *pre-rendered label set* instead splices the bare
+// overflow word in unquoted, where a label set belongs — and `{__overflow__} 4`
+// is not a sample. The unit tests on such a map all passed while it was broken,
+// because none of them parsed the output.
 //
 // This asserts on parsed samples, not substrings, for every bounded map, and
 // forces the overflow condition on each one so the bucket really is present.
@@ -1184,7 +1193,7 @@ func TestMetricsOverflowNeverEmitsMalformedSamples(t *testing.T) {
 		m.Attempt(name, time.Millisecond, i%2 == 0)
 		m.Request(name, 200+i%3, time.Millisecond)
 		m.Fallback(fmt.Sprintf("from-%d", i))
-		m.CircuitTransition(CircuitClosed, CircuitOpen, name)
+		m.MidStreamFailover(fmt.Sprintf("from-%d", i))
 	}
 
 	rec := httptest.NewRecorder()
@@ -1263,7 +1272,7 @@ func referenceEscape(v string) string {
 }
 
 // TestEveryBoundedMapHasAWellFormedKeyShape is the structural guard for the bug
-// class that produced `airouter_circuit_state_transitions{__overflow__}`.
+// class that produced `airouter_..._total{__overflow__} 4`.
 //
 // The failure was not a typo in one exporter. It was that two maps in the same
 // file used two different conventions for what a "label value" is — some keyed
@@ -1307,7 +1316,7 @@ func TestEveryBoundedMapHasAWellFormedKeyShape(t *testing.T) {
 		status := 400 + i
 		m.Request(name, status, time.Millisecond)
 		m.Fallback(name)
-		m.CircuitTransition(CircuitClosed, CircuitOpen, name)
+		m.MidStreamFailover(name)
 		m.ProxyRequestDecision(fmt.Sprintf("decision-%d", i))
 	}
 	m.ProxyRequestDecision(hostile)
@@ -1364,7 +1373,7 @@ func TestEveryBoundedMapHasAWellFormedKeyShape(t *testing.T) {
 		{"requestsByStatus", "requestsByStatus", m.requestsByStatus, "status"},
 		{"failuresByStatus", "failuresByStatus", m.failuresByStatus, "status"},
 		{"fallbacksByFromEndpoint", "fallbacksByFromEndpoint", m.fallbacksByFromEndpoint, "endpoint"},
-		{"circuitTransitions", "circuitTransitions", m.circuitTransitions, "endpoint"},
+		{"midstreamFallbacksByEndpoint", "midstreamFallbacksByEndpoint", m.midstreamFallbacksByEndpoint, "endpoint"},
 		{"attemptsByEndpoint", "attemptsByEndpoint", m.attemptsByEndpoint, "endpoint"},
 		{"proxyRequestsTotal", "proxyRequestsTotal", m.proxyRequestsTotal, "decision"},
 	} {
@@ -1396,7 +1405,7 @@ func TestEveryBoundedMapHasAWellFormedKeyShape(t *testing.T) {
 		{m.requestsByStatus, "requestsByStatus", "status"},
 		{m.failuresByStatus, "failuresByStatus", "status"},
 		{m.fallbacksByFromEndpoint, "fallbacksByFromEndpoint", "endpoint"},
-		{m.circuitTransitions, "circuitTransitions", "endpoint"},
+		{m.midstreamFallbacksByEndpoint, "midstreamFallbacksByEndpoint", "endpoint"},
 		{m.attemptsByEndpoint, "attemptsByEndpoint", "endpoint"},
 		{m.proxyRequestsTotal, "proxyRequestsTotal", "decision"},
 	} {
@@ -1438,7 +1447,7 @@ func TestFullExpositionParsesUnderOverflow(t *testing.T) {
 	m := NewMetrics()
 	m.SetLabelCap(16)
 	// Every counter the exporter emits, driven hard enough to overflow each
-	// bounded map: requests, failures, fallbacks, circuit transitions, and
+	// bounded map: requests, failures, fallbacks, mid-stream failovers, and
 	// attempts (with both success and failure so the histogram and the failure
 	// counter are populated too).
 	for i := 0; i <= 32; i++ {
@@ -1449,9 +1458,8 @@ func TestFullExpositionParsesUnderOverflow(t *testing.T) {
 		}
 		m.Request(name, status, time.Duration(i+1)*time.Millisecond)
 		m.Fallback(name)
-		m.CircuitTransition(CircuitClosed, CircuitOpen, name)
-		m.CircuitTransition(CircuitOpen, CircuitHalfOpen, name)
-		m.Cooldown()
+		m.MidStreamFailover(name)
+		m.EndpointError()
 		m.SSECommentRoutedOut(1)
 		for j := 0; j < 3; j++ {
 			m.Attempt(name, time.Duration(i+j+1)*time.Millisecond, j%2 == 0)
@@ -1600,8 +1608,8 @@ func TestConcurrentDistinctLabelsNeverExceedTheCap(t *testing.T) {
 			if n := len(m.requestsByModel); n > worst {
 				worst, worstWhere = n, "requestsByModel"
 			}
-			if n := len(m.circuitTransitions); n > worst {
-				worst, worstWhere = n, "circuitTransitions"
+			if n := len(m.midstreamFallbacksByEndpoint); n > worst {
+				worst, worstWhere = n, "midstreamFallbacksByEndpoint"
 			}
 			mu.Unlock()
 			m.mu.RUnlock()
@@ -1621,7 +1629,7 @@ func TestConcurrentDistinctLabelsNeverExceedTheCap(t *testing.T) {
 				m.Attempt(name, time.Duration(i%50+1)*time.Millisecond, i%3 != 0)
 				m.Request(name, 200+i%500, time.Millisecond)
 				m.Fallback(name)
-				m.CircuitTransition(CircuitClosed, CircuitOpen, name)
+				m.MidStreamFailover(name)
 			}
 		}(w)
 	}
@@ -1680,6 +1688,9 @@ func TestConcurrentDistinctLabelsNeverExceedTheCap(t *testing.T) {
 //   - every one of its keys is a well-formed label set;
 //   - a key carrying the overflow value is a legal sample.
 //
+// Nothing is skipped: a declared map that nothing writes to fails the walk
+// with "map is empty", which is the dead-metric check.
+//
 // Add a new bounded map and it is covered the moment it is declared, with no
 // edit here. Declare a map that is not bounded and this fails, which is the
 // check that would have caught counterStatus and counterFailure.
@@ -1694,14 +1705,14 @@ func TestEveryLabelKeyMapIsBoundedAndRenders(t *testing.T) {
 	}
 
 	// Drive every bounded map past the cap. Attempt, Request, Fallback and
-	// CircuitTransition are the only entry points, and each has to be exercised
-	// for the structural walk below to have anything to look at.
+	// MidStreamFailover are the only entry points, and each has to be
+	// exercised for the structural walk below to have anything to look at.
 	for i := 0; i <= small; i++ {
 		name := fmt.Sprintf("ep-%d", i)
 		m.Attempt(name, time.Duration(i+1)*time.Millisecond, i%2 == 0)
 		m.Request(name, 400+i, time.Millisecond)
 		m.Fallback(name)
-		m.CircuitTransition(CircuitClosed, CircuitOpen, name)
+		m.MidStreamFailover(name)
 		m.ProxyRequestDecision(fmt.Sprintf("decision-%d", i))
 	}
 	m.Attempt(hostile, time.Millisecond, true)
@@ -1712,7 +1723,6 @@ func TestEveryLabelKeyMapIsBoundedAndRenders(t *testing.T) {
 		m.Request(name, 400+i, time.Millisecond)
 		m.Fallback(name)
 		m.MidStreamFailover(name)
-		m.CircuitTransition(CircuitClosed, CircuitOpen, name)
 	}
 	// The reason map is driven separately: it is keyed by reason, not by
 	// endpoint, so driving Fallback with the same endpoint names as above
@@ -3290,7 +3300,7 @@ func FuzzMetricsCardinalityEviction(f *testing.F) {
 			m.Attempt(name, time.Millisecond, i%2 == 0)
 			m.Request(name, 200+i%2, time.Millisecond)
 			m.Fallback(name)
-			m.CircuitTransition(CircuitClosed, CircuitOpen, name)
+			m.MidStreamFailover(name)
 		}
 
 		overflowBefore := m.labelsOverflowed.Load()
@@ -3316,7 +3326,7 @@ func FuzzMetricsCardinalityEviction(f *testing.F) {
 					}
 					m.Request(label, 200, time.Millisecond)
 					m.Fallback(label)
-					m.CircuitTransition(CircuitClosed, CircuitOpen, label)
+					m.MidStreamFailover(label)
 				}
 			}(w)
 		}
@@ -3325,14 +3335,14 @@ func FuzzMetricsCardinalityEviction(f *testing.F) {
 		// Bound every bounded map. cap+1 is the promised ceiling; the live maps
 		// should be at or below cap because the overflow slot is reserved.
 		bounded := map[string]int{
-			"attemptsByEndpoint":      len(m.attemptsByEndpoint),
-			"attemptFailuresByEnd":    len(m.attemptFailuresByEnd),
-			"attemptLatencyNSByEnd":   len(m.attemptLatencyNSByEnd),
-			"attemptHistByEnd":        len(m.attemptHistByEnd),
-			"requestsByModel":         len(m.requestsByModel),
-			"requestsByStatus":        len(m.requestsByStatus),
-			"fallbacksByFromEndpoint": len(m.fallbacksByFromEndpoint),
-			"circuitTransitions":      len(m.circuitTransitions),
+			"attemptsByEndpoint":           len(m.attemptsByEndpoint),
+			"attemptFailuresByEnd":         len(m.attemptFailuresByEnd),
+			"attemptLatencyNSByEnd":        len(m.attemptLatencyNSByEnd),
+			"attemptHistByEnd":             len(m.attemptHistByEnd),
+			"requestsByModel":              len(m.requestsByModel),
+			"requestsByStatus":             len(m.requestsByStatus),
+			"fallbacksByFromEndpoint":      len(m.fallbacksByFromEndpoint),
+			"midstreamFallbacksByEndpoint": len(m.midstreamFallbacksByEndpoint),
 		}
 		for name, n := range bounded {
 			if n > cap+1 {

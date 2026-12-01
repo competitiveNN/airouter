@@ -67,14 +67,13 @@ type ProviderConfig struct {
 	Proxies ProxyConfig `yaml:"proxies,omitempty"`
 
 	// MaxInterruption is the maximum time this provider's endpoint may
-	// leave a client without new output during a fallback walk, including
-	// the cycle-back wait when every endpoint in the chain is on cooldown.
+	// leave a client without new output during a fallback walk.
 	//
 	// It is per-provider rather than one global setting because different
 	// backends have different latencies: a local ollama endpoint answers in
-	// milliseconds, so holding a client open for 30s on its cooldown is
-	// absurd, while a rate-limited hosted model may legitimately need most
-	// of that window to recover.
+	// milliseconds, so holding a client open for 30s waiting on one attempt
+	// is absurd, while a rate-limited hosted model may legitimately need
+	// most of that window to answer.
 	//
 	// The value is clamped to maxSessionInterruption at load time, so no
 	// provider can widen the gateway's interruption contract: 30s is the
@@ -862,31 +861,6 @@ type ModelConfig struct {
 type Preferences struct {
 	NewestFirstOnTie bool `yaml:"newest_first_on_tie"`
 
-	// InitialRotationWindow is how many endpoints at the head of a chain are
-	// rotated between for the first pick of each new session.
-	//
-	// Without rotation every new session starts at depth 0, so one model
-	// serves all traffic and the rest of the chain is idle capacity that only
-	// ever gets used after a failure. With a window of N, consecutive new
-	// sessions start at depths 0, 1, ... N-1, 0, 1, ... spreading load evenly
-	// across the top of the chain.
-	//
-	// This affects ONLY the first endpoint chosen for a brand new session.
-	// Once a session is pinned, later requests in it are sticky; and once a
-	// request is retrying, the chain is walked strictly in configured order.
-	// So rotation can never delay escalation to a better model.
-	//
-	// 0 disables rotation (every new session starts at depth 0); omitting the
-	// key entirely uses DefaultInitialRotationWindow. It is a pointer so those
-	// two states are distinguishable.
-	InitialRotationWindow *int `yaml:"initial_rotation_window,omitempty"`
-
-	// CooldownJitter is the random fraction (0..0.25) added to transient
-	// cooldowns (429/5xx) so concurrent clients hitting the same rate-limited
-	// model don't all wake up at the same instant and stampede the provider.
-	// 0 (the default) disables jitter. Values are clamped to [0, 0.25].
-	CooldownJitter float64 `yaml:"cooldown_jitter,omitempty"`
-
 	// CommandCodeProxyMaxConcurrent is the maximum number of concurrent
 	// Command Code proxy requests. usefulness of pointer: absent means
 	// default/CLI decides; an explicit 0 disables the cap (unlimited).
@@ -901,19 +875,6 @@ type Preferences struct {
 	CCMaxInflight            *int `yaml:"cc_max_inflight,omitempty"`
 	MaxInflight              *int `yaml:"max_inflight,omitempty"`
 	Concurrent               *int `yaml:"concurrent,omitempty"`
-
-	// CircuitBreakerThreshold is the number of consecutive failures that
-	// trip the circuit from Closed to Open. A pointer is used so an explicit
-	// 0 can be distinguished from an absent key: nil (absent) falls back to
-	// DefaultCircuitBreakerThreshold, while an explicit 0 disables the
-	// circuit breaker entirely (ad-hoc cooldown escalation handles failures
-	// instead). Negative values are clamped to 0 (disabled).
-	CircuitBreakerThreshold *int `yaml:"circuit_breaker_threshold,omitempty"`
-
-	// CircuitHalfOpenProbes is the max probes allowed in half-open state
-	// before another request is blocked. DefaultCircuitHalfOpenProbes is
-	// used when the key is absent.
-	CircuitHalfOpenProbes int `yaml:"circuit_half_open_probes,omitempty"`
 
 	// DefaultMaxTokens is the output-token ceiling the gateway applies to
 	// requests that omit max_tokens. It is a pointer so three states are
@@ -962,6 +923,15 @@ type Preferences struct {
 	MaxUpstreamConcurrency *int `yaml:"max_upstream_concurrency,omitempty"`
 	// Alias key accepted from config headers.
 	MaxConcurrentUpstreams *int `yaml:"max_concurrent_upstreams,omitempty"`
+
+	// TopKJitter is how many top-ranked endpoints a brand-new session's
+	// first pick is spread across (see priority.go: the chain is ranked by
+	// live score and the elite tier is randomized inside a small K). It
+	// keeps concurrent clients from stampeding the single best model. A
+	// pointer so an explicit 1 (strictly best-first) is distinguishable from
+	// an absent key (default 3). Out-of-range values fall back to the
+	// default.
+	TopKJitter *int `yaml:"top_k_jitter,omitempty"`
 
 	// TorInstances is how many Tor daemons (outbound IPs) to spawn for the
 	// proxy pool. 0 disables Tor and falls back to the HTTP proxy sources.
@@ -1015,19 +985,23 @@ func (p *Preferences) MaxUpstreamConcurrencyValue() int {
 	return n
 }
 
-// RotationWindow returns the effective window size, defaulting to
-// DefaultInitialRotationWindow when the key is absent. An explicit 0 (or a
-// negative value) disables rotation.
-func (p *Preferences) RotationWindow() int {
-	if p == nil || p.InitialRotationWindow == nil {
-		return DefaultInitialRotationWindow
+// TopKJitterValue returns the effective elite-tier width for new-session
+// jitter. nil (absent) falls back to defaultTopK; out-of-range values clamp
+// into [minTopK, maxTopK] so a typo cannot disable spread entirely or turn it
+// into a full-chain shuffle.
+func (p *Preferences) TopKJitterValue() int {
+	if p == nil || p.TopKJitter == nil {
+		return defaultTopK
 	}
-	return *p.InitialRotationWindow
+	k := *p.TopKJitter
+	if k < minTopK {
+		return minTopK
+	}
+	if k > maxTopK {
+		return maxTopK
+	}
+	return k
 }
-
-// CooldownJitterFraction returns the jitter fraction to apply to transient
-// cooldowns, clamped to [0, 0.25]. Nil preferences or an unset value yields 0.
-// TorInstancesValue returns the configured number of Tor outbound IPs (0 = disabled).
 func (p *Preferences) TorInstancesValue() int {
 	if p == nil {
 		return 0
@@ -1036,25 +1010,6 @@ func (p *Preferences) TorInstancesValue() int {
 		return 0
 	}
 	return p.TorInstances
-}
-
-func (p *Preferences) CooldownJitterFraction() float64 {
-	if p == nil {
-		// Absent preferences block: built-in default spread so a freshly
-		// loaded / minimal control plane does not land all wakers on the
-		// same wake boundary.
-		return DefaultCooldownJitter
-	}
-	f := p.CooldownJitter
-	// Zero (and negative) disable jitter, per the documented semantics
-	// for cooldown_jitter (mirroring initial_rotation_window).
-	if f <= 0 {
-		return 0
-	}
-	if f > 0.25 {
-		f = 0.25
-	}
-	return f
 }
 
 // CommandCodeProxyMaxConcurrentValue returns the effective concurrency cap
@@ -1072,50 +1027,12 @@ func (p *Preferences) CommandCodeProxyMaxConcurrentValue() int {
 	return *p.CommandCodeProxyMaxConcurrent
 }
 
-// DefaultInitialRotationWindow is the window used when preferences omit one.
-const DefaultInitialRotationWindow = 8
-
-// DefaultCooldownJitter is the fraction used when the operator does not set
-// cooldown_jitter: spread wakers but never zero by default, so a freshly
-// loaded control plane does not land every client on the same wake boundary.
-const DefaultCooldownJitter = 0.1
-
-// DefaultCircuitBreakerThreshold is the number of consecutive failures
-// that trip the circuit from Closed to Open when the config omits the key.
-const DefaultCircuitBreakerThreshold = 5
-
-// DefaultCircuitHalfOpenProbes is the max probes allowed in half-open state
-// when the config omits the key.
-const DefaultCircuitHalfOpenProbes = 1
-
 // DefaultCommandCodeProxyMaxConcurrent is the built-in default cap for
 // concurrent Command Code proxy requests when neither the config nor the
 // CLI flag set one. 16 matches the rate-limit profile of the upstream
 // (16 concurrent, 30 req/min) so the gateway never outpaces what the
 // provider tolerates.
 const DefaultCommandCodeProxyMaxConcurrent = 16
-
-// CircuitBreakerThresholdValue returns the effective threshold. nil (absent)
-// falls back to DefaultCircuitBreakerThreshold; an explicit 0 disables the
-// circuit breaker entirely; negative values are clamped to 0 (disabled).
-func (p *Preferences) CircuitBreakerThresholdValue() int {
-	if p == nil || p.CircuitBreakerThreshold == nil {
-		return DefaultCircuitBreakerThreshold
-	}
-	if *p.CircuitBreakerThreshold < 0 {
-		return 0
-	}
-	return *p.CircuitBreakerThreshold
-}
-
-// CircuitHalfOpenProbesValue returns the effective half-open probe count,
-// defaulting to DefaultCircuitHalfOpenProbes when the key is absent.
-func (p *Preferences) CircuitHalfOpenProbesValue() int {
-	if p == nil || p.CircuitHalfOpenProbes <= 0 {
-		return DefaultCircuitHalfOpenProbes
-	}
-	return p.CircuitHalfOpenProbes
-}
 
 // DefaultMaxTokensValue returns the effective default output-token ceiling
 // for requests that omit max_tokens. nil (absent) means "auto" — half of
@@ -1128,9 +1045,6 @@ func (p *Preferences) DefaultMaxTokensValue() int {
 	}
 	return *p.DefaultMaxTokens
 }
-
-// RotationEnabled reports whether new-session rotation is active.
-func (p *Preferences) RotationEnabled() bool { return p.RotationWindow() > 0 }
 
 type Config struct {
 	Providers   map[string]ProviderConfig `yaml:"providers"`

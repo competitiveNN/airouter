@@ -16,10 +16,10 @@ import (
 // Responses surface.
 //
 // The request is translated to the Chat Completions shape the upstream
-// providers understand, then routed through the same fallback chain,
-// cooldown and session machinery as /v1/chat/completions. A client on either
-// surface therefore shares one session per conversation, and a cooldown
-// triggered by one is observed by the other.
+// providers understand, then routed through the same fallback chain, error
+// state and session machinery as /v1/chat/completions. A client on either
+// surface therefore shares one session per conversation, and an error
+// recorded by one is observed by the other.
 //
 // The response (or SSE stream) is then re-shaped into the Responses envelope
 // the client expects.
@@ -112,7 +112,7 @@ func (g *GatewayContext) HandleResponses(w http.ResponseWriter, r *http.Request)
 
 // handleResponsesCompletion drives the non-streaming /v1/responses fallback
 // loop. It mirrors handleCompletion: select an endpoint, forward, and on
-// failure mark it tried, apply a cooldown, and move to the next in the chain.
+// failure mark it tried, record an error, and move to the next in the chain.
 func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string) {
 	start := time.Now()
 	ctx := r.Context()
@@ -186,53 +186,11 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		}
 		walk.next()
 
-		ep, wait := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
 		if ep == nil {
-			// Every endpoint in the chain is on cooldown (or otherwise
-			// ineligible). Wait out the SHORTEST remaining cooldown and
-			// cycle back: SelectEndpoint restarts its walk at the head of
-			// the chain, so the last model in the chain leads back to the
-			// first, and a model that recovers mid-request gives this
-			// request another chance instead of a guaranteed 503. The
-			// wait is capped at the provider's own interruption ceiling,
-			// and the loop stays bounded by the wall-clock budget and the
-			// attempts counter above, so this cannot spin forever. A zero
-			// wait means no cooldown is pending anywhere in the chain;
-			// there is nothing to wait for, so fail fast.
-			if wait > 0 {
-				sleep, ok := cycleBackSleep(wait, walk, g.router.MaxInterruptionFor(req.Model))
-				if !ok {
-					// The shortest cooldown in the chain outlasts the budget
-					// this request has left, so waiting would only delay the
-					// degraded response that the budget is about to force anyway.
-					log.Printf("[debug] session=%s model=%s -> responses cycle-back wait %v outlasts the remaining fallback budget %v; returning 200 degraded", sessionID, req.Model, wait.Round(time.Millisecond), walk.remaining().Round(time.Millisecond))
-					g.writeDegradedCompletion(w, sessionID)
-					g.recordRequest(req.Model, 200, time.Since(start))
-					return
-				}
-				timer := time.NewTimer(sleep)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(200)
-					json.NewEncoder(w).Encode(map[string]any{
-						"choices": []any{
-							map[string]any{
-								"message": map[string]any{
-									"role":    "assistant",
-									"content": "Request was cancelled. Please try again.",
-								},
-								"finish_reason": "stop",
-							},
-						},
-					})
-					g.recordRequest(req.Model, 200, time.Since(start))
-					return
-				case <-timer.C:
-				}
-				continue
-			}
+			// No endpoint to route to (an empty chain). Nothing is time-parked,
+			// so there is nothing to wait out; the attempt and wall-clock
+			// guards above already bounded this walk.
 			g.writeDegradedCompletion(w, sessionID)
 			g.recordRequest(req.Model, 200, time.Since(start))
 			return
@@ -252,7 +210,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		// this endpoint may put in front of the client. It is the smaller
 		// of the ceiling and what the fallback walk has left, so a provider
 		// configured for a short window (a local endpoint that answers in
-		// milliseconds) does not hold a client open for 30s on its cooldown.
+		// milliseconds) does not hold a client open for a full 30s attempt.
 		// Command Code prefill is slower than the size-derived estimate;
 		// floor the per-attempt budget at max_interruption (see api.go).
 		perAttemptBase := timeout
@@ -332,16 +290,12 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			tried[ep.Key()] = true
 			g.recordFallback(ep, lastErr, 0, lastErr.Error(), usedProxy)
 			if !errors.As(lastErr, &pErr) {
-				// Only cool down the endpoint for non-proxy errors; a proxy
+				// Only demote the endpoint for non-proxy errors; a proxy
 				// fault already landed on the proxy via MarkProxyDown above.
-				if g.testCooldown > 0 {
-					g.router.ApplyCooldownWithDuration(ep, 0, lastErr.Error(), sessionID, g.testCooldown)
-				} else {
-					g.router.ApplyCooldownFromErrorForSession(ep, lastErr, sessionID)
-				}
+				g.router.RecordErrorFromError(ep, lastErr)
 			}
 			g.skipSameHostOnTransportFailure(ep, lastErr, tried)
-			g.recordCooldown()
+			g.recordEndpointError()
 			continue
 		}
 
@@ -353,12 +307,8 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			g.recordAttempt(ep, time.Since(attemptStart), false)
 			tried[ep.Key()] = true
 			g.recordFallback(ep, readErr, 502, readErr.Error(), usedProxy)
-			if g.testCooldown > 0 {
-				g.router.ApplyCooldownWithDuration(ep, 502, readErr.Error(), sessionID, g.testCooldown)
-			} else {
-				g.router.ApplyCooldownFromErrorForSession(ep, readErr, sessionID)
-			}
-			g.recordCooldown()
+			g.router.RecordErrorFromError(ep, readErr)
+			g.recordEndpointError()
 			g.recordRequest(req.Model, 502, time.Since(start))
 			continue
 		}
@@ -367,23 +317,18 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			g.recordAttempt(ep, time.Since(attemptStart), false)
 			tried[ep.Key()] = true
 			g.recordFallback(ep, readErr, 502, readErr.Error(), usedProxy)
-			if g.testCooldown > 0 {
-				g.router.ApplyCooldownWithDuration(ep, 502, readErr.Error(), sessionID, g.testCooldown)
-			} else {
-				g.router.ApplyCooldownFromErrorForSession(ep, readErr, sessionID)
-			}
-			g.recordCooldown()
+			g.router.RecordErrorFromError(ep, readErr)
+			g.recordEndpointError()
 			g.recordRequest(req.Model, 502, time.Since(start))
 			continue
 		}
 
 		if resp.StatusCode != 200 {
 			// Command Code error statuses are remapped to the
-			// OpenAI-equivalent the client and the cooldown
-			// classifier expect: 402 payment-required is a rate
-			// limit, 5xx is a retryable upstream error, and an
-			// unlisted status becomes a 502 rather than a generic
-			// failure.
+			// OpenAI-equivalent statuses the client and the ranking
+			// expect: 402 payment-required counts as a rate limit,
+			// 5xx as a retryable upstream error, and an unlisted
+			// status becomes a 502 rather than a generic failure.
 			if ep.UpstreamProtocol() == protocolCommandCode {
 				if mapped := ccMapError(resp.StatusCode, respBody); mapped != nil {
 					resp.StatusCode = mapped.StatusCode
@@ -394,22 +339,11 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			g.recordAttempt(ep, time.Since(attemptStart), false)
 			tried[ep.Key()] = true
 			g.recordFallback(ep, nil, resp.StatusCode, string(respBody), usedProxy)
-			// ApplyCooldownForSession already advances the circuit breaker
-			// state machine via recordCircuitFailureLocked, so do NOT also
-			// call RecordFailure here — that would double-count the failure
-			// against a separate counter and trip the circuit at half the
-			// configured threshold.
-			if g.testCooldown > 0 {
-				// In test mode the caller-specified duration wins and the
-				// real escalation ladder is skipped (see
-				// ApplyCooldownWithDuration): ApplyCooldownForSession would
-				// compute a 30s×2^n cooldown and overwrite the test duration,
-				// parking the endpoint for the rest of the run.
-				g.router.ApplyCooldownWithDuration(ep, resp.StatusCode, string(respBody), sessionID, g.testCooldown)
-			} else {
-				g.router.ApplyCooldownForSession(ep, resp.StatusCode, string(respBody), sessionID, 0)
-			}
-			g.recordCooldown()
+			// RecordError is the single accounting point: it increments the
+			// endpoint's error count, which demotes it in the ranking. Nothing
+			// else is charged for this failure.
+			g.router.RecordError(ep, resp.StatusCode, string(respBody))
+			g.recordEndpointError()
 			g.recordRequest(req.Model, resp.StatusCode, time.Since(start))
 			continue
 		}
@@ -429,8 +363,8 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			g.recordAttempt(ep, time.Since(attemptStart), false)
 			tried[ep.Key()] = true
 			g.recordFallback(ep, err, 0, err.Error(), usedProxy)
-			g.router.ApplyCooldownForSession(ep, 502, err.Error(), sessionID, 0)
-			g.recordCooldown()
+			g.router.RecordError(ep, 502, err.Error())
+			g.recordEndpointError()
 			g.recordRequest(req.Model, 502, time.Since(start))
 			continue
 		}
@@ -495,8 +429,8 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	}
 
 	// Same pre-output protection as the chat stream: a client's per-read
-	// timeout must not fire while the fallback walk is choosing an endpoint or
-	// waiting out a cooldown. The first comment is at 10s, so fast failures
+	// timeout must not fire while the fallback walk is choosing an endpoint.
+	// The first comment is at 10s, so fast failures
 	// still return a real HTTP status.
 	keepalive, stopKeepalive := startSSEIdleKeepalive(w, flusher, prefillKeepalive)
 	defer stopKeepalive()
@@ -507,8 +441,6 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	// the chat loops: this path was the one that shipped unbounded for a
 	// while, so it must use the same bound rather than its own copy.
 	walk := newBudgetState(start, timeout)
-	// Streaming response: the SSE idle keepalive keeps the client connected.
-	walk.cooldownGrace = maxCooldownGrace
 
 	chainLen := g.router.ChainLength(req.Model)
 	maxAttempts := chainLen*3 + 1
@@ -567,28 +499,11 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		}
 		walk.next()
 
-		ep, wait := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(retryBody), tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(retryBody), tried, tokens)
 		if ep == nil {
-			if wait > 0 {
-				sleep, ok := cycleBackSleep(wait, walk, g.router.MaxInterruptionFor(req.Model))
-				if !ok {
-					log.Printf("[debug] session=%s model=%s -> responses stream cycle-back wait %v outlasts the remaining fallback budget %v; returning a degraded 200 completion", sessionID, req.Model, wait.Round(time.Millisecond), walk.remaining().Round(time.Millisecond))
-					writeDegradedResponsesSSE(w, flusher, req.Model)
-					g.recordRequest(req.Model, 200, time.Since(start))
-					return
-				}
-				fmt.Fprintf(w, ": reconnecting in %v\n\n", sleep.Round(time.Second))
-				flusher.Flush()
-				timer := time.NewTimer(sleep)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					g.recordRequest(req.Model, 499, time.Since(start))
-					return
-				case <-timer.C:
-				}
-				continue
-			}
+			// No endpoint to route to (an empty chain). Nothing is time-parked,
+			// so there is nothing to wait out; the attempt and wall-clock
+			// guards above already bounded this walk.
 			writeDegradedResponsesSSE(w, flusher, req.Model)
 			g.recordRequest(req.Model, 200, time.Since(start))
 			return
@@ -627,7 +542,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		// this endpoint may put in front of the client. It is the smaller
 		// of the ceiling and what the fallback walk has left, so a provider
 		// configured for a short window (a local endpoint that answers in
-		// milliseconds) does not hold a client open for 30s on its cooldown.
+		// milliseconds) does not hold a client open for a full 30s attempt.
 		// Command Code prefill is slower than the size-derived estimate;
 		// floor the per-attempt budget at max_interruption (see api.go).
 		perAttemptBase := timeout
@@ -681,24 +596,16 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 			g.recordFallback(ep, err, 0, err.Error(), usedProxy)
 			var pErr *ProxyError
 			isSaturated := errors.Is(err, ErrUpstreamSaturated)
-			// ApplyCooldownFromErrorForSession already advances the circuit
-			// breaker state machine; the redundant RecordFailure call would
-			// double-count this failure and trip the circuit at half the
-			// configured threshold.
 			if !errors.As(err, &pErr) && !isSaturated {
 				// Only the endpoint is at fault when no proxy was in the path.
 				// Upstream saturation is a gateway-wide concurrency limit, not
-				// an endpoint fault, so it must not cool or skip the endpoint.
-				if g.testCooldown > 0 {
-					g.router.ApplyCooldownWithDuration(ep, 0, err.Error(), sessionID, g.testCooldown)
-				} else {
-					g.router.ApplyCooldownFromErrorForSession(ep, err, sessionID)
-				}
+				// an endpoint fault, so it must not demote or skip the endpoint.
+				g.router.RecordErrorFromError(ep, err)
 			}
 			if !isSaturated {
 				g.skipSameHostOnTransportFailure(ep, err, tried)
 			}
-			g.recordCooldown()
+			g.recordEndpointError()
 
 			// If we have partial assistant output (text or reasoning), append it
 			hasPartial := (attempt != nil && attempt.sawText) || attemptReasoning.Len() > 0
@@ -798,7 +705,7 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 	if err != nil {
 		// proxyAttribution, not proxyFault: a bare CONNECT status-text rejection
 		// has no wrapper for proxyFault to match, so it used to land on the
-		// endpoint's cooldown instead of on the proxy.
+		// endpoint's error count instead of on the proxy.
 		if proxyAttribution(err, usedProxy != nil) {
 			return "", nil, &ProxyError{Proxy: usedProxy, Err: err}
 		}
@@ -813,7 +720,7 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBytes))
 		// Command Code error statuses are remapped to the
-		// OpenAI-equivalent the client and the cooldown
+		// OpenAI-equivalent the client and the ranking
 		// classifier expect.
 		if ep.UpstreamProtocol() == protocolCommandCode {
 			if mapped := ccMapError(resp.StatusCode, b); mapped != nil {

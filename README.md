@@ -5,18 +5,20 @@ An OpenAI-compatible gateway that exposes four logical models — `smart`,
 speaks both the Chat Completions and the Responses API.
 
 Each logical model is a **fallback chain**: a list of provider/model
-endpoints tried in order. The gateway is built to be invisible to the
-client, so:
+endpoints ranked by live priority score, so the walk always reaches for the
+best-scoring one that is still available. The gateway is built to be
+invisible to the client, so:
 
 - **Sessions are sticky.** The same session is always routed to the same
   model.
 - **Errors are absorbed, not returned.** A 429, 5xx, or mid-stream
   failure moves the session to the next endpoint in the chain and
   continues. The client sees a slight delay, never an error.
-- **Cooldowns are error-graded.** A model that errors gets a cooldown
-  whose length depends on the error: a 429 is short, a 404 is long, a
-  400 is not a cooldown at all — the three mean very different things
-  about the upstream.
+- **Errors demote, they do not park.** Every endpoint carries a live
+  priority score (`intelligence * tps / (1 + errors)`, host-penalized);
+  a failure divides the score, the next-best endpoint is picked instead,
+  and a single success restores full rank. No endpoint is ever taken out
+  of rotation for minutes or days, so there is nothing to wait out.
 - **Failures are caught mid-stream too.** If the upstream dies after the
   first chunk, the gateway rewinds and resumes on the next endpoint, so
   the client receives one coherent stream.
@@ -24,18 +26,14 @@ client, so:
   (`chainLen*3 + 1`) *and* a wall-clock budget (12s for small requests,
   20s mid-size, more for large) bounds elapsed time, because a hanging
   attempt costs far more than a fast 429.
-- **When every endpoint is on cooldown, the gateway cycles back.**
-  The request waits out the *shortest* remaining cooldown (capped
-  at 30s) and the walk restarts at the head of the chain — the
-  last model leads back to the first — so a model that recovers
-  mid-request still serves the request. When no endpoint can serve
-  the request within budget, the gateway **never returns a 5xx to the
-  client**: it emits a normal 200 response (or a completed SSE stream,
-  or a WebSocket `completed` event) with an empty content body
-  (degraded). A client that only surfaces errors never sees one; the
-  empty response signals degradation. The wait is bounded by the
-  same wall-clock budget and attempt cap as every other step, so it
-  can never spin forever.
+- **The fallback walk is bounded twice** — see below. When no endpoint
+  can serve the request within that budget, the gateway **never returns a
+  5xx to the client**: it emits a normal 200 response (or a completed SSE
+  stream, or a WebSocket `completed` event) with an empty content body
+  (degraded). A client that only surfaces errors never sees one; the empty
+  response signals degradation. Between retryable attempts the walk may
+  pause for a short jittered backoff (250 ms, doubled on a 429) that is
+  clamped to the budget actually left, so nothing can spin forever.
 
 ## API surface
 
@@ -46,11 +44,11 @@ client, so:
 | `POST /v1/responses/ws` | Responses API over WebSocket (one turn per socket) |
 | `GET /v1/models` | The four logical models; `max_context_tokens` advertises the **smallest** context window in the chain, so a client never plans for more input than every backend the profile might fall back to can accept |
 | `GET /health`, `GET /metrics` | Liveness; Prometheus metrics (authenticated) |
-| `GET /v1/airouter/state` | Unauthenticated snapshot of every endpoint's circuit state and remaining cooldown |
+| `GET /v1/airouter/state` | Snapshot of every endpoint's recorded error count and last error (`{"endpoints": [...], "count": n}`) |
 | `GET /chat` | Web chat UI (open-webui substitute), authenticated like `/admin` |
 | `POST /chat/completions`, `POST /chat/responses` | The chat UI's proxy: forwards to any remote OpenAI-compatible endpoint named in the request's `endpoint` object, and reports context tokens, TTFT, prefill t/s and decode t/s (as `X-Chat-*` headers, or an `airouter.stats` SSE event when streaming) |
 | `POST /chat/models` | The chat UI's roster fetch: proxies `GET <endpoint.url>/models` so the model dropdown is populated from what the endpoint actually serves |
-| `/admin/*` | Authenticated: config (GET/POST), sessions, cooldowns, providers, and an HTML dashboard at `/admin/` |
+| `/admin/*` | Authenticated: config (GET/POST), sessions, endpoint error state (`/admin/cooldowns`, also DELETE), providers, and an HTML dashboard at `/admin/` |
 
 ### Protocol-aware routing
 
@@ -105,7 +103,7 @@ the standalone Command Code shim; `make airouter-proxy` compiles with the
 
 | Flag | Default | What it does |
 |---|---|---|
-| `-config` | `config.yaml` | Config path; `cooldowns.db` is read/written next to it |
+| `-config` | `config.yaml` | Config path; `cooldowns.db` (SQLite: endpoint error counts, observed t/s, sticky sessions) is read/written next to it |
 | `-port` | `8080` | Listen port |
 | `-api-key` | — | Bearer token clients present. Also read from `GATEWAY_API_KEY`. Required unless `-allow-no-auth` |
 | `-allow-no-auth` | `false` | Run unauthenticated (insecure: every endpoint, admin included) |
@@ -118,8 +116,8 @@ The Command Code endpoint exists because `api.commandcode.ai` is not an
 OpenAI-compatible surface. It is the built-in replacement for the separate
 `commandcode-proxy` process: clients POST normal Chat Completions bodies and
 name any Command Code model id, and the shim translates to `/alpha/generate`
-and back. It uses the same gateway key and shares the cooldown store, so a
-rate-limited key is skipped by both surfaces. Stop the external proxy before
+and back. It uses the same gateway key and shares the state database, so an
+attempt that failed against one key is ranked the same way on both surfaces. Stop the external proxy before
 starting the gateway on the default port.
 
 Provider credentials come from the environment, named by `api_key_env`
@@ -133,8 +131,8 @@ python3 scripts/validate-config.py config.yaml
 
 The config hot-reloads: a file watcher picks up every change within 3s
 (`POST /admin/config` does the same), atomically, so an in-flight
-request never observes a mix of old and new config. Sessions and
-cooldowns survive a reload.
+request never observes a mix of old and new config. Sticky sessions,
+observed tokens-per-second and persisted error counts survive a reload.
 
 ## systemd services
 
@@ -208,22 +206,24 @@ models:
       - provider: openrouter
         model: anthropic/claude-sonnet-4.5
         vision: true            # capability-aware routing
-        intelligence: 52.3      # read for initial-session rotation
+        intelligence: 52.3      # first factor of the live priority score
         context_length: 200000  # surfaced via /v1/models
         protocol: responses     # optional; absent means chat/completions
       - provider: openai
         model: gpt-5
 ```
 
-The chain is tried in order. `smart` should hold the most intelligent
+The chain is a fallback list. `smart` should hold the most intelligent
 model available, `work` the coding workhorse, `fast` something small
 for quick or verbose-but-simple work, and `large` something with a very
 large context window for big inputs and context compression.
 
-Endpoints are tried in chain order unless session rotation is enabled
-(below). The router places models in the chain by intelligence score
-where it can, so the declared order is a fallback rather than the whole
-routing policy.
+Chains are not walked top-down: before every selection the chain is
+ranked by live priority score (`intelligence * tps / (1 + errors)`,
+host-penalized), and the best-scoring untouched endpoint is taken. The
+stable sort keeps configured order for equal scores, so a chain written
+best-first behaves best-first. A brand-new session's first pick is
+jittered across the top `top_k_jitter` entries (below).
 
 The shipped `config.yaml` is generated, not hand-maintained — see
 [Model sync](#model-sync).
@@ -233,17 +233,20 @@ The shipped `config.yaml` is generated, not hand-maintained — see
 | Key | Default | What it does |
 |---|---|---|
 | `newest_first_on_tie` | `true` | Breaks intelligence-score ties in favour of the newer model. `false` keeps the provider's enumeration order. |
-| `initial_rotation_window` | `8` | Rotate across the first N endpoints of a chain for the *first* pick of each new session, so load spreads over healthy upstreams. `0` disables. Retries still walk the chain in order, so rotation never delays escalation. |
-| `cooldown_jitter` | `0` | Random fraction `[0, 0.25]` added to transient cooldowns so concurrent clients don't wake at the same instant and stampede a recovering provider. `0` disables. |
-| `circuit_breaker_threshold` | `5` | Consecutive failures that trip a circuit from `closed` to `open`. An explicit `0` disables the breaker and leaves failure handling to ad-hoc cooldown escalation. |
-| `circuit_half_open_probes` | `1` | Probes allowed in `half-open` before a circuit is treated as still failing. |
+| `top_k_jitter` | `3` | Width of the elite tier a brand-new session's FIRST pick is drawn from. Range `[1, 16]`, clamped. `1` is strictly best-first and deterministic. |
 | `default_max_tokens` | unset | Overrides the request `max_tokens` when the client does not send one. |
 | `max_label_cardinality` | `512` | How many distinct label values each `/metrics` map may hold. Range `[16, 65536]`; out-of-range values are **rejected**, not clamped. See below. |
+| `max_upstream_concurrency` | `128` | How many upstream attempts may run at once (alias: `max_concurrent_upstreams`). Explicit `0` disables the cap. |
 
-Every default in the table is the value used when the key is absent. For
-some keys a written `0` is deliberately distinguishable from an omitted
-key: `circuit_breaker_threshold: 0` disables the circuit breaker, where
-omitting it would use the default of 5.
+Every default in the table is the value used when the key is absent. Some
+keys are pointers so a written value stays distinguishable from an omitted
+one: `top_k_jitter: 1` means "best-first", where omitting the key uses the
+default of 3.
+
+Routing itself is not tunable beyond `top_k_jitter`: the score is
+`intelligence * tps / (1 + errors)`, and failures only ever demote an
+endpoint. There is no cooldown duration, no per-status escalation ladder,
+no jitter fraction and no circuit threshold to set.
 
 ### `max_label_cardinality`
 
@@ -338,59 +341,73 @@ The daemon hot-reloads the result within 3s, so a sync needs no restart.
 `SKIP_AUTO_PROBE=1` makes the fetcher touch no network (offline /
 fixture runs).
 
-## Cooldowns
+## Error-driven priority ranking
 
-Cooldowns persist to the `cooldowns.db` SQLite database next to the
-config, so they survive restarts. The file is opened in WAL mode with
-`synchronous=NORMAL`, one connection, and row-scoped upserts, so a burst
-of failures updates only the affected rows instead of rewriting a JSON
-file. A legacy `cooldowns.json`/`cooldowns.priority.json` is imported
-once and renamed to `*.migrated`. `ErrorCount` is the number of
-*consecutive* failures — reset by any success, capped at 100.
+There are no cooldowns and no circuit breakers. Every endpoint carries a live
+priority score, recomputed before each selection:
 
-| Status | Base cooldown | Escalation | Ceiling |
-|--------|---------------|------------|---------|
-| 429 | 30 s | ×2 per consecutive failure | 30 min |
-| 500/502/503 | 30 s | ×2 per consecutive failure | 30 min |
-| 504 | 60 s | ×2 per consecutive failure | 30 min |
-| 0 (timeout, transport, upstream SSE error) | 30 s | ×2 per consecutive failure | 30 min |
-| 401/403 | 30 min | 24 h at 3 failures, 7 days at 10 | 7 days |
-| 402 | 30 s | 24 h at 3 failures, 7 days at 10 | 7 days |
-| 404 | 7 days | — (never shortens) | 7 days |
-| 400/413/422 | none (client error) | — | none |
-| 400 `ModelProtocolUnsupported` | 24 h | — | 24 h |
+```text
+score = intelligence * tps / (1 + errors) * hostPenalty
+```
 
-Three properties of that table are deliberate, and each one was a bug
-once:
+`tps` is the endpoint's observed tokens-per-second (default 20 when it has never
+been measured, so a fresh endpoint does not score zero); `hostPenalty` is a
+factor below 1 while the endpoint's whole upstream host is penalized — a host
+that answered with no HTTP response at all, e.g. a dial/TLS failure, when every
+sibling key would otherwise burn its own attempt timeout.
 
-- **A cooldown never shortens as failures accumulate.** A 404's base is
-  already longer than the 24 h soft ban, so the soft ban is only applied
-  when it is *longer* than the base.
-- **The transient ceiling is reachable.** The old `base × errorCount` with
-  the factor capped at 10 could not exceed five minutes from a 30 s base,
-  so a model that never answered sat on a 5-minute bench indefinitely.
-- **"No HTTP status" is transient, not fatal.** Status 0 is a transport
-  error, a parse failure or an upstream SSE event; treating it as
-  "probably permanent" handed three consecutive timeouts a 24-hour ban.
+The chain is sorted by score with a stable sort, so equal scores keep configured
+order. A failure (`RecordError` / `RecordErrorFromError`) adds 1 to the endpoint's
+consecutive error count — capped at 100 — which divides the score; the next
+attempt therefore reaches for the best-scoring untouched endpoint. A success
+(`RecordSuccess`) deletes the count and clears the host penalty, restoring full
+rank immediately. `PenalizeHost` demotes every endpoint on a host that produced
+no HTTP response.
 
-A timeout backs off harder than a rate limit (it is rerouted onto the
-escalation curve two steps up), because a model that never answers costs
-the full per-attempt timeout on every retry while a 429 costs a fast
-round trip. Transient errors get up to 25% random jitter
-(`cooldown_jitter`) to break thundering herds, and a 429's upstream
-`Retry-After` is honored as a floor — but not on a client error, where
-the provider is not asking us to back off. A client error (400/413/422)
-takes no cooldown at all: a retry is byte-identical and will be rejected
-identically.
+The state that lives in `cooldowns.db` is that error count, the observed t/s, and
+the sticky sessions. The file is opened in WAL mode with `synchronous=NORMAL`, one
+connection, and row-scoped upserts inside a single transaction, so a burst of
+failures updates only the affected rows instead of rewriting a JSON file. A legacy
+`cooldowns.json`/`cooldowns.priority.json` is imported once and renamed to
+`*.migrated`. A row is kept while its `ErrorCount` is non-zero, regardless of the
+legacy `expiry` column, which is no longer written; the legacy `circuits` table is
+decoded only so an older database still loads.
+
+What still reads the HTTP status code is not a backoff schedule:
+
+- a `ModelProtocolUnsupported` refusal flips the gateway to the other wire shape
+  and retries the *same* endpoint, because the refusal is about the protocol, not
+  the model's health;
+- it feeds the failover reason breakdown
+  (`airouter_failovers_total_by_reason{reason}`, including `quota`);
+- 400/401/403/404 (except the protocol and quota refusals) advance the chain at
+  most once, after which the gateway answers HTTP 200 with a short assistant
+  message instead of forwarding the client's error.
+
+Inspect and reset the ranking state:
+
+```sh
+# every endpoint's recorded error count and last error
+curl -H "Authorization: Bearer $KEY" http://127.0.0.1:9090/admin/cooldowns | jq
+# clear one endpoint (404 when it has no recorded error)
+curl -X DELETE -H "Authorization: Bearer $KEY" \
+  'http://127.0.0.1:9090/admin/cooldowns?model=opencode:muse-spark-1.2-contributor-free'
+# clear everything (every endpoint back to full rank at once)
+curl -X DELETE -H "Authorization: Bearer $KEY" http://127.0.0.1:9090/admin/cooldowns
+```
+
+Use the admin endpoint, not a hand edit, while the daemon is running: the router
+holds the authoritative copy in memory and rewrites changed rows from it on the
+next flush, so an edit made while it runs is reverted within seconds.
 
 ## Observability
 
-`GET /metrics` (Prometheus text format) and `GET /health`. The metrics
-endpoint requires the same bearer token as the API — an unauthenticated
-scrape would leak which providers are configured and how they are
-behaving. Use `/health` for liveness and `/v1/airouter/state` for an
-unauthenticated operational snapshot (circuit states and remaining
-cooldowns); it carries no secrets.
+`GET /metrics` (Prometheus text format) and `GET /health`. Both metrics and
+the operational snapshot require the same bearer token as the API — an
+unauthenticated scrape would leak which providers are configured and how
+they are behaving. Use `/health` for liveness; `GET /v1/airouter/state`
+requires the token and answers "which endpoints are erroring right now": one
+JSON entry per endpoint with its error count, status code and last error.
 
 ## Repository layout
 
@@ -399,7 +416,8 @@ cooldowns); it carries no secrets.
 | `main.go` | Bootstrap, flag parsing, route table, config watcher |
 | `api.go` | Chat Completions surface, admin, health, metrics |
 | `responses*.go` | The Responses API surface (`/v1/responses`, streaming, WebSocket) and the translation layer from the Chat Completions request shape |
-| `router.go` | Chain construction, session stickiness, cooldowns, circuit breaker |
+| `router.go` | Chain construction, session stickiness, endpoint error state, cross-chain failover |
+| `priority.go` | The priority score, chain ranking and top-K jitter |
 | `proxy.go` | Upstream request/stream handling, SSE framing, mid-stream failover, OpenCode attribution |
 | `metrics.go` | Metric registry, cardinality bounding, exposition |
 | `config.go` | Config schema, defaults, validation |
@@ -408,7 +426,7 @@ cooldowns); it carries no secrets.
 | `model_utils.py`, `model-tester.py` | Shared model utilities, ad-hoc model testing |
 | `systemd/` | User units: the daemon and the model-sync service + timer |
 | `scripts/` | Config validation, rules checker, mutation harness, sync, gates |
-| `docs/RUNBOOK.md` | Operational runbook: metrics, cooldowns, failure modes |
+| `docs/RUNBOOK.md` | Operational runbook: metrics, endpoint error state, failure modes |
 
 ## Handing off unpushed commits
 
@@ -450,7 +468,7 @@ nothing.
 `scripts/smoke_dashboard.sh` boots the gateway against a fake upstream and
 asserts the dashboard reflects real traffic. It is the only check of the
 wiring: the route registration in main.go, token recording reaching all four
-response paths, the attempt ring ticking, and a 429 becoming both a cooldown
+response paths, the attempt ring ticking, and a 429 becoming both an error-count
 entry and a failure-leaderboard row. Its `work` chain leads with a
 deliberately broken endpoint so the fallback path is exercised — a chain of
 healthy endpoints alone would let the failure leaderboard and the

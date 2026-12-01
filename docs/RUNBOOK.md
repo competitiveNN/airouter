@@ -1,7 +1,8 @@
 # airouter — Operator Runbook
 
 This document describes how to operate the airouter gateway: configuration,
-cooldowns, metrics, admin endpoints, and common failure modes.
+error-driven priority ranking, metrics, admin endpoints, and common failure
+modes.
 
 ## Configuration
 
@@ -21,8 +22,9 @@ providers:
       X-Custom: value
 preferences:
   newest_first_on_tie: true     # tie-break newer models first
-  initial_rotation_window: 8    # 0 disables rotation
-  cooldown_jitter: 0.25         # 0 disables; clamped to [0, 0.25]
+  top_k_jitter: 3               # elite tier a NEW session's first pick is
+                                # drawn from; range 1..16, 1 = best-first
+  max_label_cardinality: 512    # per-map label cap (see Metrics)
 models:
   smart:                       # logical model name
     chain:
@@ -83,8 +85,8 @@ make commandcode-proxy
 - The providers in `-commandcode-providers` are the failover order: each is a
   different API key on the same upstream, so a rate-limited first key falls
   through to the next. A session sticks to the key it started on.
-- Cooldowns are shared with the main gateway: a key that 429'd here is skipped
-  there too, and vice versa.
+- Ranking state is shared with the main gateway: an attempt that failed here
+  raises that endpoint key's error count there too, and vice versa.
 - `/v1/responses` is not served; it answers 404 naming the supported path.
 
 ## Routing
@@ -92,11 +94,15 @@ make commandcode-proxy
 1. A request arrives for a logical model.
 2. `bodySessionID` derives a stable session ID from the model + messages
    (content-addressed, 16-byte hex). This is the sticky-session key.
-3. `SelectEndpoint` returns the pinned endpoint for that session, or the
-   first eligible endpoint of a new session (with optional rotation across
-   the head of the chain).
-4. On failure, the endpoint is marked `tried` (per-request set), a cooldown
-   is applied, and the loop walks the chain.
+3. `SelectEndpoint` / `SelectEndpointForTokens` rank the chain by live priority
+   score (`intelligence * tps / (1 + errors)`, host-penalized) and return the
+   pinned endpoint for a known session, or — for a brand-new session — one
+   endpoint drawn from the top `top_k_jitter` of the ranking.
+4. On failure the endpoint is marked `tried` (per-request set) and `RecordError`
+   demotes it by +1 on its error count; the loop re-ranks and walks on. A success
+   (`RecordSuccess`) deletes the count and restores full rank.
+5. Nothing is ever time-parked: `SelectEndpoint*` always returns a zero wait, so
+   the walk is bounded only by `maxAttempts` and the wall-clock budget.
 
 The walk is bounded twice, by `budgetState`:
 
@@ -114,45 +120,100 @@ stream, Responses WebSocket turn) share this policy, and
 loop ships without a `budgetState`. That test exists because a loop was found
 shipping unbounded, bound only by a loose 10-minute timeout.
 
-### Cooldowns
+### Endpoint error state (priority ranking)
 
-Cooldowns are persisted to `cooldowns.db` (SQLite, WAL mode) next to the
-config file. The router keeps the authoritative maps in memory and flushes
-only changed rows in a debounced transaction. `ErrorCount` is the number of CONSECUTIVE failures: it is reset by
-`RecordSuccess` (any successful response deletes the entry) and capped at 100.
-With a 30 s base the transient ladder is 30 s, 1 m, 2 m, 4 m, 8 m, 16 m, and
-then the 30-minute ceiling for every failure after the sixth.
+There are no cooldowns and no circuit breakers. The router keeps one live map of
+endpoint error counts in memory and a matching one for hosts, ranks each chain by
+`intelligence * tps / (1 + errors) * hostPenalty` before every selection, and
+flushes state to `cooldowns.db` (SQLite, WAL mode) next to the config file.
 
-| Status | Base cooldown | Escalation | Ceiling |
-|--------|---------------|------------|---------|
-| 429    | 30 s          | ×2 per consecutive failure | 30 min |
-| 500/502/503 | 30 s      | ×2 per consecutive failure | 30 min |
-| 504    | 60 s          | ×2 per consecutive failure | 30 min |
-| 0 (timeout, transport, upstream SSE) | 30 s | ×2 per consecutive failure | 30 min |
-| 401/403 | 30 min       | 24 h at 3 failures, 7 days at 10 | 7 days |
-| 402    | 30 s          | 24 h at 3 failures, 7 days at 10 | 7 days |
-| 404    | 7 days        | — (never shortens) | 7 days |
-| 400/413/422 | none (client error) | — | none |
-| 400 `ModelProtocolUnsupported` | 24 h | — | 24 h |
+`ErrorCount` is the number of CONSECUTIVE failures: `RecordSuccess` deletes the
+entry outright (and clears any host penalty), and the counter is capped at 100 so
+a permanently failing endpoint can be demoted but never deleted from the ranking.
 
-Three properties of that table are deliberate, and each one was a bug once:
+What each failure kind does:
 
-- **A cooldown never shortens as failures accumulate.** A 404's base is already
-  longer than the 24 h soft ban, so the soft ban is only applied when it is
-  longer than the base. Returning it unconditionally made a model not found sit
-  out seven days on the first two failures and one day on the third.
-- **The transient ceiling is reachable.** It used to be `base × errorCount` with
-  the factor capped at 10, which with a 30 s base cannot exceed five minutes —
-  a twelfth of the pre-2026-08-30 behaviour and unreachable in practice, so a
-  model that never answered sat on a 5-minute bench indefinitely.
-- **"No HTTP status" is transient, not fatal.** Status 0 is a transport error, a
-  parse failure or an upstream SSE event; treating it as "probably permanent"
-  handed three consecutive timeouts a 24-hour ban.
+| Failure | Effect |
+|---------|--------|
+| Any non-200 (`RecordError`) | +1 on the endpoint's error count → the score is divided → it ranks below every healthier sibling |
+| Transport failure, no HTTP response (`RecordErrorFromError`) | +1, status code recorded as 0 |
+| Host answered with no HTTP response at all (`PenalizeHost`) | +1 on every endpoint sharing that upstream host URL (nvidia/nvidia2/nvidia3 share one host) |
+| Any 200 | Error count deleted, host penalty cleared, full rank restored, saved immediately |
+| Client disconnect | Nothing. Classified as a client disconnect, never counted against the endpoint |
+| Gateway-wide upstream saturation | Nothing. A concurrency limit, not an endpoint fault |
 
-Transient errors (429/5xx) receive up to 25% random jitter (`cooldown_jitter` in
-preferences) to break thundering herds. A 429's upstream `Retry-After` header is
-honored as a floor on the computed cooldown — but not on a client error, where
-the provider is not asking us to back off.
+Read the state:
+
+```sh
+curl -H "Authorization: Bearer $KEY" http://127.0.0.1:9090/admin/cooldowns | jq
+# {"errors":[{"model_key":"opencode:muse-spark-1.2-contributor-free",
+#             "error_count":4,"status_code":429,"last_error":"..."}],"count":1}
+curl -H "Authorization: Bearer $KEY" http://127.0.0.1:9090/v1/airouter/state | jq
+```
+
+Clear it (immediate persist, `404` when the named key has no recorded error):
+
+```sh
+# one endpoint
+curl -X DELETE -H "Authorization: Bearer $KEY" \
+  'http://127.0.0.1:9090/admin/cooldowns?model=opencode:muse-spark-1.2-contributor-free'
+# everything — every endpoint returns to full rank at once
+curl -X DELETE -H "Authorization: Bearer $KEY" \
+  'http://127.0.0.1:9090/admin/cooldowns'
+```
+
+Two properties are deliberate:
+
+- **A demoted endpoint is still selectable.** Nothing is parked for minutes or
+  days, so a 404 or a permanent auth error divides the score instead of removing
+  the model for a week. The fix for "every request pays a full round trip to an
+  endpoint that can never succeed" is the error count combined with the sync-time
+  blacklist, not an expiry.
+- **A single success restores full rank.** A model that recovers is back at the
+  head of its chain on the next successful response, with no residual penalty.
+
+What still reads the HTTP status code is not a backoff schedule: a
+`ModelProtocolUnsupported` refusal flips the wire shape and retries the SAME
+endpoint (see `protocol` above); a 400/401/403/404 that is neither a protocol nor
+a quota refusal advances the chain at most once and then gets a 200 with a short
+assistant message rather than the client's error; and the status feeds the
+failover-reason breakdown (`airouter_failovers_total_by_reason{reason}`) and the
+`status` label of `airouter_failures_total`. `Retry-After` is still parsed
+(`ParseRetryAfter`) and carried on `ProviderError`, but it sets no wait — the
+gateway does not sleep on a provider's schedule.
+
+Persistence details: the router debounces writes (`cooldownSaveInterval = 5s`) and
+commits one transaction per flush, upserting only rows that actually changed; a
+row stays on disk while its `ErrorCount` is non-zero, regardless of the legacy
+`expiry` column, which is no longer written. A pending flush is written on
+`Close()`. Rows for endpoints that left the config are deleted by the session
+sweeper (`cleanupStaleEntries`), which also re-caps counters.
+
+### The admin dashboard
+
+`GET /admin/dashboard` (and the JSON it fetches, `GET /admin/dashboard/data`)
+require the same bearer token as the rest of the admin surface. The page shows,
+for a selectable window:
+
+- **Chain status** — per logical model, the configured endpoints, all of them
+  counted as eligible: priority routing parks nothing, so the panel is an inventory
+  of the chain rather than a health view. Its payload carries no cooldown countdown
+  and no circuit state. Read health from the two items below.
+- **Leaderboards** — fastest, busiest, highest failure ratio, most tokens, slowest,
+  derived from the same per-endpoint attempt aggregates as the
+  `airouter_endpoint_attempt_*` series. A high failure ratio is the dashboard's
+  equivalent of the old "this model is on cooldown" pill.
+- **Errors** — the endpoint error-count map behind `/admin/cooldowns`
+  (`model_key` → `error_count`, `status_code`, `last_error`), with checkboxes to
+  clear it; that card is the same DELETE `/admin/cooldowns` as above.
+- **Inflight** — models with live sessions and how many sessions each is serving.
+- **State database** — a read-only snapshot of the persisted tables (TPS, sticky
+  sessions, meta) plus the database path and on-disk size.
+
+```sh
+bash scripts/smoke_dashboard.sh   # boots the gateway against a fake upstream and
+                                  # asserts the dashboard reflects real traffic
+```
 
 ## Metrics
 
@@ -168,8 +229,7 @@ unauthenticated scrape is an information leak, not a health check — use
 | `airouter_failures_total{status}` | counter | Client-visible failure codes |
 | `airouter_request_duration_seconds` | histogram | End-to-end latency |
 | `airouter_fallbacks_total`, `airouter_fallbacks_total_by_endpoint{endpoint}` | counter | Which endpoint is failing over |
-| `airouter_cooldowns_applied_total` | counter | Cooldown pressure |
-| `airouter_circuit_state_transitions{from,to,endpoint}` | counter | Circuit flapping |
+| `airouter_endpoint_errors_total` | counter | Failed attempts recorded against an endpoint — the ranking-demotion signal |
 | `airouter_endpoint_attempts_total{endpoint}` | counter | How often each upstream is reached |
 | `airouter_endpoint_attempt_failures_total{endpoint}` | counter | Failure ratio per upstream |
 | `airouter_endpoint_attempt_duration_seconds{endpoint}` | histogram | Per-attempt cost per upstream |
@@ -244,8 +304,9 @@ gateway is OOM-killed — the metrics endpoint becomes a way to kill the process
 So every label map is capped in `metrics.go`. The endpoint map (which backs
 `airouter_endpoint_attempt_*`, the series you actually diagnose with)
 **recycles**; the smaller maps (`requests_by_model`, `requests_by_status`,
-`failures_by_status`, `fallbacks_by_from_endpoint`, `circuit_transitions`)
-**collapse**. Both end in a single `__overflow__` bucket.
+`failures_by_status`, `fallbacks_by_from_endpoint`, `proxy_requests`)
+**collapse**. Both end in a single `__overflow__` bucket. There is no circuit-state
+map to bound: priority routing has no breaker state to label.
 
 **Recycling** (`attemptsByEndpoint`): once the map is full, a new endpoint label
 evicts the least-recently-admitted tracked endpoint and rolls its attempt count,
@@ -393,9 +454,16 @@ Add these three required contexts (names must match the job ids exactly):
 
 | Required status check | Job |
 |----------------------|-----|
-| `go` | build, vet, gofmt, tests, SSE negative check, secret scan, audit anchors |
-| `config` | config validation and generator regression tests |
+| `go` | build, vet, gofmt, `go test -race ./...`, the test-suite-size check + selftest, fuzz gate + selftest, SSE negative check, secret scan, dist/recovery/shell-lint selftests, nomenclature |
+| `config` | config validation, config rules, generator regression tests, mutation preflight + mutation-check, `py_compile` |
 | `sse-contract` | end-to-end SSE termination contract, metrics assertions |
+
+A status check that calls a script the tree no longer contains is not a check. The
+audit layer (`docs/audit.md` and the `audit-*` scripts) was removed in commit
+`1992d78`; a workflow step or gate stage still naming it must be deleted rather
+than left to fail or skip. Where this table and `.github/workflows/ci.yml`
+disagree, the workflow file is the truth — read it, then fix the one that is
+wrong.
 
 Note the check name is the **job id**, not a step name. If `sse-contract` is
 left out of this list, the whole point of the job — asserting a bug that
@@ -405,29 +473,31 @@ still ships a broken stream. Mark it required when adding the rule.
 ## Health
 
 `GET /health` is unauthenticated and returns `{"status":"ok"}`. It exposes no
-config, sessions, cooldowns, provider URLs, or keys — safe for load balancers.
+config, sessions, endpoint error state, provider URLs, or keys — safe for load
+balancers.
 
 ## Common failure modes
 
 - **All models are currently unavailable (degraded content, not a 503):**
-  every endpoint in the chain is in cooldown and none could serve the
-  request within budget. The gateway does **not** return a 503 — the
-  client gets a normal `200` (or a completed SSE stream, or a WebSocket
-  `completed` event) whose content body is empty (degraded). The empty
-  response is the signal to investigate the chain, not a generic success.
-  Wait for the shortest cooldown to expire (the handler sleeps, bounded by
-  `maxAttempts`), or reset cooldowns via `/admin/cooldowns`.
+  every endpoint in the chain was tried and failed within the request's budget
+  (`maxAttempts = chainLen*3 + 1`, plus the wall-clock budget). The gateway does
+  **not** return a 503 — the client gets a normal `200` (or a completed SSE
+  stream, or a WebSocket `completed` event) whose content body is empty
+  (degraded). The empty response is the signal to investigate the chain, not a
+  generic success. Nothing is waited out: there is no expiry to wait for, so the
+  next request starts from the current ranking immediately.
 
   ```sh
-  # one endpoint
+  # one endpoint — drop its error count, back to full rank
   curl -X DELETE -H "Authorization: Bearer $KEY" \
     'http://127.0.0.1:9090/admin/cooldowns?model=opencode:muse-spark-1.2-contributor-free'
-  # everything (drops all backoff protection at once)
+  # everything (every endpoint back to full rank at once)
   curl -X DELETE -H "Authorization: Bearer $KEY" \
     'http://127.0.0.1:9090/admin/cooldowns'
   ```
 
-  Returns `{"cleared":N,"model":...}`, 404 if the named model has no cooldown.
+  Returns `{"cleared":N,"models":[...]}`, 404 if the named key has no recorded
+  error.
 
   **Use the admin endpoint, not a hand edit, while the daemon is running.** The
   router holds the authoritative state in memory and rewrites changed rows from
@@ -436,13 +506,16 @@ config, sessions, cooldowns, provider URLs, or keys — safe for load balancers.
   and back up `cooldowns.db` (plus `-wal`/`-shm` if present).
 - **Sticky session pinned to a dead model:** the session ID is derived from the
   request body, so changing the messages or model moves to a new session.
-- **Cooldowns not expiring:** verify the config directory and `cooldowns.db`
-  are writable and that no process holds the database lock. The router
-  debounces writes (5 s bursts), commits each flush as one SQLite transaction,
-  and uses WAL, so a crash cannot leave a half-written state file. Expired rows
-  are deleted at startup and on every flush.
-- **Provider 429 with Retry-After ignored:** the header is parsed in
-  `ParseRetryAfter` (delta-seconds and HTTP-date) and honored as a floor.
+- **Error counts not persisting:** verify the config directory and
+  `cooldowns.db` are writable and that no process holds the database lock. The
+  router debounces writes (5 s bursts), commits each flush as one SQLite
+  transaction, and uses WAL, so a crash cannot leave a half-written state file.
+  A row survives a restart while its `ErrorCount` is non-zero; rows for endpoints
+  that left the config are deleted by the session sweeper.
+- **A 429's `Retry-After` seems to be ignored:** it is. `ParseRetryAfter` still
+  parses the header (delta-seconds and HTTP-date) and the value rides along on
+  `ProviderError.RetryAfter` for logs, but priority routing has no wait to honor
+  it — the endpoint is demoted instead of being parked.
 
 ## Alerting
 
@@ -452,39 +525,44 @@ report degraded output.
 
 ### Fallback amplification (chain exhaustion)
 
-**Metric:** `airouter_degraded_fallbacks_total` (counter, per `model`, `reason`)
+**Metric:** `airouter_degraded_fallbacks_total` (counter, unlabelled) and
+`airouter_degraded_fallbacks_total_by_type{type}` (stale vs unavailable)
 
-**Alert:** sustained rate > 0.1/s over 5m on any model
+**Alert:** sustained rate > 0.1/s over 5m
 
 ```promql
-sum by (model) (rate(airouter_degraded_fallbacks_total[5m])) > 0.1
+rate(airouter_degraded_fallbacks_total[5m]) > 0.1
 ```
 
-A degraded fallback means *every* endpoint in the chain failed or was in
-cooldown within the request's budget, and the gateway emitted an empty
-degraded response as a clean 200. This is the primary signal that a logical
-model's capacity is saturated. A burst is expected during upstream incidents;
-a sustained rate means the chain is undersized or cooldowns are too aggressive.
+A degraded fallback means *every* endpoint in the chain failed within the
+request's attempt budget and wall-clock budget, and the gateway emitted an
+empty degraded response as a clean 200. This is the primary signal that a
+logical model's capacity is saturated. A burst is expected during upstream
+incidents; a sustained rate means the chain is undersized or that every
+endpoint in it is genuinely failing.
 
 **Runbook:**
-1. `GET /v1/airouter/state` — check which endpoints are in cooldown and for
-   how long.
-2. If cooldowns dominate, verify the upstream is actually healthy
-   (the provider's status page, or a manual `curl` to the endpoint).
-3. If the upstream is healthy but the gateway still cooldowns it, the error
-   classification may be too aggressive: check `airouter_upstream_errors_total`
-   by `code` to see what error codes are driving cooldowns.
+1. `GET /v1/airouter/state` — the error count and last error per endpoint.
+   A count climbing steadily means that endpoint is failing repeatedly.
+2. Verify the upstream is actually healthy (the provider's status page, or a
+   manual `curl` to the endpoint) before touching gateway state.
+3. If the upstream is healthy but still erroring, look at
+   `airouter_endpoint_errors_total` and `airouter_failures_total{status}` for
+   the status codes driving it, and at
+   `airouter_failovers_total_by_reason{reason}` for *why* the chain advanced.
 4. If the upstream is genuinely down, either wait for recovery or add
    alternative endpoints to the chain in `config.yaml` (then `POST /admin/config`).
+5. Clearing error counts (`DELETE /admin/cooldowns`) only re-ranks the chain; it
+   does not fix an upstream that is down.
 
 ### Upstream saturation (gateway-wide backpressure)
 
-**Metric:** `airouter_upstream_saturated_total` (counter, per `provider`)
+**Metric:** `airouter_upstream_saturated_total` (counter, unlabelled)
 
-**Alert:** rate > 0.5/s over 2m on any provider
+**Alert:** rate > 0.5/s over 2m
 
 ```promql
-sum by (provider) (rate(airouter_upstream_saturated_total[2m])) > 0.5
+rate(airouter_upstream_saturated_total[2m]) > 0.5
 ```
 
 The gateway limits concurrent upstream requests per provider. When the
@@ -493,8 +571,9 @@ request degrades. This alert fires when the gateway itself is the bottleneck
 because a provider's capacity is fully consumed.
 
 **Runbook:**
-1. Check `GET /v1/airouter/state` for that provider — if concurrency is at
-   the ceiling, the provider is the limiting factor.
+1. Check `GET /v1/airouter/state` for that provider — saturation is a
+   gateway-wide concurrency limit (`preferences.max_upstream_concurrency`), not a
+   per-endpoint fault, and it never demotes an endpoint.
 2. Increase the provider's concurrency ceiling in `config.yaml` (field
    `max_concurrency` under the provider) or add another key/endpoint.
 3. If the provider is a free tier with a hard quota, consider lowering
@@ -502,16 +581,16 @@ because a provider's capacity is fully consumed.
 
 ### Session retry budget exhausted
 
-**Metric:** `airouter_session_retry_budget_exhausted_total` (counter, per `model`)
+**Metric:** `airouter_session_retry_budget_exhausted_total` (counter, unlabelled)
 
 **Alert:** any increase (rate > 0 over 1m)
 
 ```promql
-sum by (model) (rate(airouter_session_retry_budget_exhausted_total[1m])) > 0
+rate(airouter_session_retry_budget_exhausted_total[1m]) > 0
 ```
 
 A session's fallback walk hit the attempt cap (`chainLen*3+1`) or the
-wall-clock budget (12s–30s+ depending on context size). The session was
+wall-clock budget (12s–60s+ depending on context size). The session was
 forced to degrade even though some endpoints might have been willing to
 serve. This means the budget is too tight for the chain depth or the
 upstream latency variance.
@@ -521,13 +600,14 @@ upstream latency variance.
    budget formula: the budget should allow at least `chainLen` full
    attempts. If `chainLen > 5`, consider increasing the budget multiplier
    in `requestAttemptTimeout` (api.go) or reducing the chain.
-2. Check `airouter_upstream_latency_seconds` quantiles for the model —
-   high p99 latency relative to the per-attempt timeout causes budget
-   exhaustion.
+2. Check the `airouter_endpoint_attempt_duration_seconds{endpoint}` quantiles
+   for the chain's endpoints — high p99 latency relative to the per-attempt
+   timeout causes budget exhaustion.
 
 ### Fallback chain length (capacity planning)
 
-**Metric:** `airouter_fallback_chain_length` (gauge, per `model`)
+**Metric:** `airouter_fallback_chain_length` (counter, per `model` — the number
+of attempts made per request, i.e. the amplification factor)
 
 **Alert:** any model with chain length = 1
 
@@ -542,11 +622,15 @@ failure, but it should be visible in dashboards.
 ### Recovery procedure for a degraded model
 
 1. **Identify the model:** the alert labels include `model`.
-2. **Check chain state:** `curl -H "Authorization: Bearer $KEY" http://gateway/v1/airouter/state | jq '.models["<model>"]'`
-   - Look for endpoints with `cooldown_remaining > 0` or `circuit_state = "open"`.
+2. **Check chain state:** `curl -H "Authorization: Bearer $KEY" http://gateway/v1/airouter/state | jq`
+   - Each entry is one endpoint: `model_key`, `error_count`, `status_code`,
+     `last_error`. There is no expiry and no circuit state to read — a high
+     `error_count` with a rising trend is the whole signal.
 3. **Test the upstream directly:** `curl -H "Authorization: Bearer $UPSTREAM_KEY" <endpoint_url>/chat/completions -d '{"model":"...","messages":[{"role":"user","content":"ping"}]}'`
-   - If the upstream responds 200, the cooldown is stale or the error was
-     transient. Clear it: `curl -X DELETE -H "Authorization: Bearer $KEY" 'http://gateway/admin/cooldowns?model=<provider>:<model>'`
+   - If the upstream responds 200, the error count is stale (the failure was
+     transient and no success has reached that endpoint since). Clear it once:
+     `curl -X DELETE -H "Authorization: Bearer $KEY" 'http://gateway/admin/cooldowns?model=<provider>:<model>'`
+     — the next successful response would have cleared it anyway.
    - If the upstream is down, wait for the provider to recover or add
      alternate endpoints.
 4. **Verify:** send a test request to the gateway's `/v1/chat/completions` or

@@ -537,14 +537,11 @@ func TestE2EStreamStallPastTimeoutFailsOverNeverReturns500(t *testing.T) {
 // small `work` request gets a 6s attempt budget and a 20s fallback budget, and
 // the silent upstream held the client for the full 20s before failing over to
 // nothing. Observed in the live daemon log on 2026-11-02.
-// strictChainOrder disables initial-session rotation so a test that needs the
-// chain walked from position 0 is deterministic. With the default window (8)
-// a 2-4 entry chain is entirely inside the rotation window and the head is
-// chosen by hashing the session ID, so which endpoint is tried first is not
-// under the test's control.
+// strictChainOrder pins a new session's first pick to the head of the chain, so
+// a test that needs the chain walked from position 0 is deterministic: top-K
+// jitter width 1 is strictly best-first.
 func strictChainOrder() *Preferences {
-	zero := 0
-	return &Preferences{InitialRotationWindow: &zero}
+	return &Preferences{TopKJitter: intPtr(1)}
 }
 
 func TestE2EProviderTimeoutCannotOutlastTheFallbackBudget(t *testing.T) {
@@ -1118,11 +1115,10 @@ func TestE2EDeterministicFaultSequence(t *testing.T) {
 
 	cfg := &Config{
 		Preferences: &Preferences{
-			// Pin every new session to the head of the chain. The
-			// default rotation window spreads the first 8 new sessions
-			// across the chain head, which would send some of the
-			// passes straight to healthy and skip the injected fault.
-			InitialRotationWindow: &noRotation,
+			// Pin every new session to the head of the chain: a jittered
+			// first pick could send a pass straight to healthy and skip
+			// the injected fault entirely.
+			TopKJitter: intPtr(1),
 		},
 		Providers: map[string]ProviderConfig{
 			"chaos":   {URL: chaos.URL},
@@ -1130,17 +1126,12 @@ func TestE2EDeterministicFaultSequence(t *testing.T) {
 		},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
-				{Provider: "chaos", Model: "m-chaos"},
-				{Provider: "healthy", Model: "m-healthy"},
+				{Provider: "chaos", Model: "m-chaos", Intelligence: floatPtr(100)},
+				{Provider: "healthy", Model: "m-healthy", Intelligence: floatPtr(100)},
 			}},
 		},
 	}
 	gw := faultGateway(t, cfg)
-	// A short test cooldown keeps the chaos endpoint in rotation between
-	// passes: the real escalation ladder (30s → 1m → 2m → 4m → 8m → 16m →
-	// 30m) would park it after the first fault and the later passes would
-	// never exercise their fault type.
-	gw.SetTestCooldown(10 * time.Millisecond)
 
 	// Drive the fixed sequence four times — each pass exercises a different
 	// fault type, in order. Each pass uses a distinct session so the
@@ -1148,15 +1139,10 @@ func TestE2EDeterministicFaultSequence(t *testing.T) {
 	// failover the session is pinned to healthy, so a repeat of the same
 	// session would only ever exercise the first fault type.
 	//
-	// Reset the cooldown table between passes. The test cooldown is short
-	// (10ms) but the passes run back-to-back in the same goroutine, so the
-	// chaos endpoint can still be cooling when the next pass's new session
-	// is routed: selectInitialEndpoint skips a cooled endpoint, the rotation
-	// window collapses to nothing, and the pass lands straight on healthy
-	// without ever exercising its fault type. A clean slate guarantees every
-	// pass hits the chaos head first.
+	// Reset the error counts between passes so each pass starts from a clean
+	// ranking and hits the chaos head first.
 	for i := 0; i < 4; i++ {
-		gw.ResetTestCooldowns()
+		gw.ResetTestErrors()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 			strings.NewReader(fmt.Sprintf(`{"model":"smart","messages":[{"role":"user","content":"hi %d"}]}`, i)))
 		rec := httptest.NewRecorder()
@@ -1188,6 +1174,25 @@ func TestE2EDeterministicFaultSequence(t *testing.T) {
 	}
 	if !strings.Contains(bodyStr, `airouter_failovers_total_by_reason{reason="http_4xx"}`) {
 		t.Errorf("metrics missing http_4xx reason (got: %s)", bodyStr)
+	}
+
+	// The last fault only demoted the head: it carries an error count and now
+	// scores below the healthy sibling that answered, and one success restores
+	// it to the same clean score.
+	chaosEp := &ModelEndpoint{Provider: "chaos", Model: "m-chaos", Intelligence: floatPtr(100)}
+	healthyEp := &ModelEndpoint{Provider: "healthy", Model: "m-healthy", Intelligence: floatPtr(100)}
+	if n := gw.router.ErrorCount(chaosEp); n < 1 {
+		t.Errorf("chaos endpoint error count = %d, want >= 1", n)
+	}
+	if s, h := gw.router.PriorityScore(chaosEp), gw.router.PriorityScore(healthyEp); s >= h {
+		t.Errorf("chaos score %v is not below the healthy sibling's %v; the fault did not demote it", s, h)
+	}
+	gw.router.RecordSuccess(chaosEp)
+	if _, ok := gw.router.GetAllCooldowns()[chaosEp.Key()]; ok {
+		t.Error("a success must clear the recorded errors")
+	}
+	if got, want := gw.router.PriorityScore(chaosEp), gw.router.PriorityScore(healthyEp); got != want {
+		t.Errorf("score after the recovery success = %v, want %v", got, want)
 	}
 }
 
@@ -1249,20 +1254,20 @@ func TestE2EConcurrentDeterministicFaultSequence(t *testing.T) {
 	t.Cleanup(healthy.Close)
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"chaos":   {URL: chaos.URL},
 			"healthy": {URL: healthy.URL},
 		},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
-				{Provider: "chaos", Model: "m-chaos"},
-				{Provider: "healthy", Model: "m-healthy"},
+				// Equal intelligence while clean, so configured order (chaos first) holds; a recorded error then demotes the head below healthy.
+				{Provider: "chaos", Model: "m-chaos", Intelligence: floatPtr(100)},
+				{Provider: "healthy", Model: "m-healthy", Intelligence: floatPtr(100)},
 			}},
 		},
 	}
 	gw := faultGateway(t, cfg)
-	gw.SetTestCooldown(10 * time.Millisecond)
 
 	const workers = 8
 	const perWorker = 4
@@ -1274,7 +1279,9 @@ func TestE2EConcurrentDeterministicFaultSequence(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < perWorker; i++ {
-				gw.ResetTestCooldowns()
+				// No ResetTestErrors per iteration: the assertions below require
+				// the storm's demotion to survive, and a concurrent clear can
+				// land after the last chaos failure and zero its error count.
 				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 					strings.NewReader(fmt.Sprintf(`{"model":"smart","messages":[{"role":"user","content":"hi %d"}]}`, i)))
 				rec := httptest.NewRecorder()
@@ -1295,6 +1302,25 @@ func TestE2EConcurrentDeterministicFaultSequence(t *testing.T) {
 	}
 	if okCount == 0 {
 		t.Errorf("no request succeeded under concurrent deterministic load; the gateway is not failing over")
+	}
+
+	// The faults only demoted the head: the chaos endpoint carries an error
+	// count and now scores below the healthy sibling that answered, and one
+	// success restores it to the same clean score.
+	chaosEp := &ModelEndpoint{Provider: "chaos", Model: "m-chaos", Intelligence: floatPtr(100)}
+	healthyEp := &ModelEndpoint{Provider: "healthy", Model: "m-healthy", Intelligence: floatPtr(100)}
+	if n := gw.router.ErrorCount(chaosEp); n < 1 {
+		t.Errorf("chaos endpoint error count = %d, want >= 1 after the storm", n)
+	}
+	if s, h := gw.router.PriorityScore(chaosEp), gw.router.PriorityScore(healthyEp); s >= h {
+		t.Errorf("chaos score %v is not below the healthy sibling's %v; the fault did not demote it", s, h)
+	}
+	gw.router.RecordSuccess(chaosEp)
+	if _, ok := gw.router.GetAllCooldowns()[chaosEp.Key()]; ok {
+		t.Error("a success must clear the recorded errors")
+	}
+	if got, want := gw.router.PriorityScore(chaosEp), gw.router.PriorityScore(healthyEp); got != want {
+		t.Errorf("score after the recovery success = %v, want %v", got, want)
 	}
 
 	metricsRec := httptest.NewRecorder()
@@ -1503,7 +1529,7 @@ func TestE2EFuzzingConcurrentSaturationAndDrops(t *testing.T) {
 			"ok":      {URL: srvOk.URL, APIKeyEnv: "K"},
 		},
 		Preferences: &Preferences{
-			InitialRotationWindow: intPtr(0),
+			TopKJitter: intPtr(1),
 		},
 	}
 	t.Setenv("K", "key")
@@ -1591,7 +1617,7 @@ func TestE2EStreamingChunkResetAndTimeout(t *testing.T) {
 			"healthy":  {URL: srvHealthy.URL, APIKeyEnv: "K"},
 		},
 		Preferences: &Preferences{
-			InitialRotationWindow: intPtr(0),
+			TopKJitter: intPtr(1),
 		},
 	}
 	t.Setenv("K", "key")
@@ -1638,7 +1664,7 @@ func TestE2EHTTP2GoAwayAndCascadeFailure(t *testing.T) {
 			"p2": {URL: srvTimeout.URL, APIKeyEnv: "K"},
 		},
 		Preferences: &Preferences{
-			InitialRotationWindow: intPtr(0),
+			TopKJitter: intPtr(1),
 		},
 	}
 	t.Setenv("K", "key")

@@ -146,7 +146,7 @@ func (k keepaliveResponseWriter) Write(p []byte) (int, error) { return k.keepali
 // idleKeepaliveWriter serializes every client write and emits an SSE comment
 // whenever the stream has been silent for a full interval. Unlike the one-shot
 // pre-output keepalive, it keeps covering the stream for its whole lifetime,
-// which also covers a long prefill, a cooldown wait, and a mid-stream stall.
+// which also covers a long prefill and a mid-stream stall.
 //
 // The interval must stay well below the client's per-read timeout (maki:
 // 30s). Without this, silence is indistinguishable from a dead connection and
@@ -1204,12 +1204,12 @@ func proxyFault(err error) bool {
 //
 // Those are free proxies refusing the tunnel, not the providers. status_code 0
 // is the tell: a real provider 403/502 arrives as a RESPONSE with a status and
-// a body (see the ApplyCooldownForSession path in api.go), so it could never be
+// a body (see the RecordError path in api.go), so it could never be
 // recorded as a statusless Post error string. Because proxyFault read them as
-// ordinary endpoint failures, Forward returned a ProviderError, api.go cooled
-// down the endpoint, error_count climbed to 13-23 and the circuit breaker
-// opened -- while the broken proxy stayed in rotation and the other two tries
-// of the proxy:3 budget were never spent.
+// ordinary endpoint failures, Forward returned a ProviderError, api.go recorded
+// the errors against the endpoint, error_count climbed to 13-23 and the
+// endpoint was scored out of contention -- while the broken proxy stayed in
+// rotation and the other two tries of the proxy:3 budget were never spent.
 //
 // The bias is deliberate and documented on proxyFault: with a proxy in the path
 // the tunnel, the certificate and the connection all belong to it, so a
@@ -1221,7 +1221,7 @@ func proxyAttribution(err error, usedProxy bool) bool {
 		return false
 	}
 	// The client hung up: the request is already gone, and blaming a proxy for
-	// it would put a working proxy into cooldown.
+	// it would demote a working proxy.
 	if errors.Is(err, context.Canceled) {
 		return false
 	}

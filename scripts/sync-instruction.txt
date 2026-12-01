@@ -177,12 +177,13 @@ Rules:
 
   11. Every concrete endpoint must also carry an `intelligence:` field with its
       numeric score, on its own line after `vision:`. The gateway reads this at
-      runtime to rotate the first endpoint chosen for a new session across the
-      top `preferences.initial_rotation_window` entries of the chain, so a
-      missing score silently removes an endpoint from rotation. The auto-fallback
-      meta-router carries no score (it is a router, not a model) and must be left
-      without the field. Keep the trailing comment score and the `intelligence:`
-      field in sync.
+      runtime as the first factor of its priority score
+      (`intelligence * tps / (1 + errors)`), so a missing score ranks an endpoint
+      last instead of placing it in the elite tier a brand-new session's first
+      pick is drawn from (`preferences.top_k_jitter`, default 3, range 1-16).
+      The auto-fallback meta-router carries no score (it is a router, not a
+      model) and must be left without the field. Keep the trailing comment score
+      and the `intelligence:` field in sync.
 
   12. Emit `protocol: responses` on an endpoint whose record says it answered on
       /responses. OpenCode's catalog is mixed within one provider, measured live

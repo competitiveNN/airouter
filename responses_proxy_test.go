@@ -46,7 +46,7 @@ func deadProxyInfo(t *testing.T) *ProxyInfo {
 // the proxy budget so the router routes through the pool first, and the second
 // is a healthy direct endpoint the request must resume on.
 //
-// The two endpoints are what makes the endpoint-cooldown assertion meaningful.
+// The two endpoints are what makes the endpoint-penalty assertion meaningful.
 // With one endpoint, SelectEndpoint would return nil after it is tried and
 // the pool is then empty (the only proxy is in cooldown), the attempt goes
 // direct, and the endpoint legitimately fails on its own merits -- so asserting
@@ -62,14 +62,13 @@ func responsesProxyFixture(t *testing.T, first http.HandlerFunc, second http.Han
 	backend2 := httptest.NewServer(second)
 	t.Cleanup(backend2.Close)
 
-	noRotation := 0
 	cfg := &Config{
-		// Rotation is disabled so the chain is walked in strict order and the
-		// first pick is deterministically the proxied endpoint. The default
-		// window is 8, which randomizes the pick across both entries and makes
-		// this fixture flaky: many runs would start on the direct endpoint and
-		// never touch the proxy the fixture exists to exercise.
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		// k=1 is strictly best-first, so the first pick is deterministically the
+		// head of the chain. The default tier is 3, which randomizes the pick
+		// across both entries and makes this fixture flaky: many runs would
+		// start on the direct endpoint and never touch the proxy the fixture
+		// exists to exercise.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"proxied": {URL: backend1.URL, APIKeyEnv: "TEST_KEY", Proxies: ProxyConfig{Retries: 1}},
 			"direct":  {URL: backend2.URL, APIKeyEnv: "TEST_KEY"},
@@ -175,7 +174,7 @@ func TestResponsesCompletionProxyFaultCoolsProxyNotEndpoint(t *testing.T) {
 	if got := atomic.LoadInt32(&firstHits); got != 0 {
 		t.Errorf("the proxied endpoint was hit %d times, want 0 -- the request left the proxy path", got)
 	}
-	assertProxyFaultEndpointsNotCooled(t, router)
+	assertProxyFaultEndpointsUndemoted(t, router)
 }
 
 // TestResponsesStreamProxyFaultCoolsProxyNotEndpoint pins the streaming Responses
@@ -229,19 +228,19 @@ func TestResponsesStreamProxyFaultCoolsProxyNotEndpoint(t *testing.T) {
 	if got := atomic.LoadInt32(&firstHits); got != 0 {
 		t.Errorf("the proxied endpoint was hit %d times, want 0 -- the request left the proxy path", got)
 	}
-	assertProxyFaultEndpointsNotCooled(t, router)
+	assertProxyFaultEndpointsUndemoted(t, router)
 }
 
-// assertProxyFaultEndpointsNotCooled checks that neither chain member took a
-// cooldown. The endpoint behind the dead proxy never failed, and the endpoint
-// that answered succeeded, so any cooldown on either means the penalty landed on
-// the wrong party. Cooldowns are keyed by endpoint key, so naming either model
-// means the fault was charged to a healthy model.
-func assertProxyFaultEndpointsNotCooled(t *testing.T, router *Router) {
+// assertProxyFaultEndpointsUndemoted checks that neither chain member recorded
+// an error. The endpoint behind the dead proxy never failed, and the endpoint
+// that answered succeeded, so any error count on either means the penalty
+// landed on the wrong party. Error entries are keyed by endpoint key, so naming
+// either model means the fault was charged to a healthy model.
+func assertProxyFaultEndpointsUndemoted(t *testing.T, router *Router) {
 	t.Helper()
-	for key, cd := range router.GetAllCooldowns() {
+	for key, entry := range router.GetAllCooldowns() {
 		if strings.Contains(key, "proxied") || strings.Contains(key, "m1") {
-			t.Errorf("endpoint %s was cooled down for a proxy failure: %+v", key, cd)
+			t.Errorf("endpoint %s recorded an error for a proxy failure: %+v", key, entry)
 		}
 	}
 }
@@ -271,9 +270,8 @@ func TestResponsesStream_MandatoryProxyRefusalFallsOverInsteadOfPanicking(t *tes
 	}))
 	t.Cleanup(backend2.Close)
 
-	noRotation := 0
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"proxied": {URL: backend1.URL, APIKeyEnvs: []string{"TEST_KEY"}, Proxies: ProxyConfig{MandatoryIndex: 1, Retries: 2}},
 			"direct":  {URL: backend2.URL, APIKeyEnvs: []string{"TEST_KEY"}},
@@ -338,5 +336,5 @@ func TestResponsesStream_MandatoryProxyRefusalFallsOverInsteadOfPanicking(t *tes
 	if !svc.isDown(dead.URL) {
 		t.Errorf("dead proxy %s was not cooled down after its CONNECT was refused", dead.URL)
 	}
-	assertProxyFaultEndpointsNotCooled(t, router)
+	assertProxyFaultEndpointsUndemoted(t, router)
 }

@@ -21,6 +21,8 @@ func FuzzConfigValidation(f *testing.F) {
 		"models:\n  smart:\n    chain: []\n",
 		"providers:\n  p:\n    url: not-a-url\nmodels:\n  smart:\n    chain:\n      - provider: p\n        model: m\n",
 		"providers:\n  p:\n    url: https://x\nmodels:\n  smart:\n    chain:\n      - provider: unknown\n        model: m\n",
+		"preferences:\n  top_k_jitter: 1\n  default_max_tokens: 0\n  max_upstream_concurrency: 0\nmodels:\n  smart:\n    chain:\n      - provider: p\n        model: m\n",
+		"preferences:\n  top_k_jitter: 999\nproviders:\n  p:\n    url: https://x\nmodels:\n  smart:\n    chain:\n      - provider: p\n        model: m\n",
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -35,18 +37,14 @@ func FuzzConfigValidation(f *testing.F) {
 		// Validation must not panic on any decoded structure.
 		err := cfg.validate()
 
-		// Exercise the preference accessors and chain lookups, which are
-		// documented as nil-safe; a panic here would be a defect.
+		// Exercise the surviving nil-safe preference accessors; a panic here
+		// would be a defect.
 		prefs := cfg.Preferences
 		_ = prefs.MaxLabelCardinalityValue()
 		_ = prefs.MaxUpstreamConcurrencyValue()
-		_ = prefs.RotationWindow()
-		_ = prefs.CooldownJitterFraction()
+		_ = prefs.TopKJitterValue()
 		_ = prefs.CommandCodeProxyMaxConcurrentValue()
-		_ = prefs.CircuitBreakerThresholdValue()
-		_ = prefs.CircuitHalfOpenProbesValue()
 		_ = prefs.DefaultMaxTokensValue()
-		_ = prefs.RotationEnabled()
 		for _, name := range LogicalModels {
 			chain, ok := cfg.GetChain(name)
 			_ = ok

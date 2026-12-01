@@ -149,18 +149,16 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 // DashboardChainStatus reports, for each logical model in cfg, how many of its
 // configured endpoints are currently eligible. Eligibility is computed by the
 // caller (which owns the router) rather than here, because the ring knows
-// nothing about cooldowns or circuits.
+// nothing about routing state.
 //
-// The callback returns four values, not one, because "eligible" is a summary
-// that hides the two different reasons an endpoint can be down — an active
-// cooldown and an open circuit — and hiding them is how an operator ends up
-// staring at a pill that says "down" with no way to know which. All four are
-// surfaced in dashboardEndpointInfo and rendered by the page, including the
-// cooldown's expiry so the pill can say "down — cooldown until 14:22" instead
-// of just "down".
+// The callback returns four values because "eligible" alone hides why an
+// endpoint is ranked where it is. Priority routing never gates a chain member:
+// a recorded error only demotes its live score, so the third value carries the
+// last error text for the page to show, while the cooldown pair stays false and
+// nil.
 func DashboardChainStatus(
 	cfg *Config,
-	eligible func(ep ModelEndpoint) (ok, cooldown bool, circuit string, cooldownUntil time.Time),
+	eligible func(ep ModelEndpoint) (ok, cooldown bool, lastError string, cooldownUntil time.Time),
 ) []dashboardChainStatus {
 	if cfg == nil {
 		return nil
@@ -173,18 +171,18 @@ func DashboardChainStatus(
 			Endpoints: make([]dashboardEndpointInfo, 0, len(mc.Chain)),
 		}
 		for _, ep := range mc.Chain {
-			ok, cd, circ, until := false, false, "", time.Time{}
+			ok, cd, lastErr, until := false, false, "", time.Time{}
 			if eligible != nil {
-				ok, cd, circ, until = eligible(ep)
+				ok, cd, lastErr, until = eligible(ep)
 			}
 			if ok {
 				cs.Operational++
 			}
 			info := dashboardEndpointInfo{
-				Endpoint: ep.Key(),
-				Eligible: ok,
-				Cooldown: cd,
-				Circuit:  circ,
+				Endpoint:  ep.Key(),
+				Eligible:  ok,
+				Cooldown:  cd,
+				LastError: lastErr,
 			}
 			// Carry the expiry only when there is an active cooldown. A
 			// zero time would serialize as 0001-01-01 and read as a real

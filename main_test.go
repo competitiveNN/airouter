@@ -22,10 +22,11 @@ import (
 func loadTestConfig(t *testing.T) *Config {
 	t.Helper()
 	cfg := &Config{
-		// Rotation off: these tests assert specific endpoint selection and
-		// stickiness, which is strict chain order. Initial-model rotation is
-		// covered separately in router_initial_test.go.
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		// Deterministic first pick: top-K jitter width 1 is strictly
+		// best-first, so tests that assert specific endpoint selection and
+		// stickiness keep exercising strict chain order. Jitter itself is
+		// covered in priority/initial-rotation tests.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"openai": {
 				URL:       "https://api.openai.com/v1",
@@ -73,8 +74,8 @@ func loadTestConfig(t *testing.T) *Config {
 }
 
 // intPtr returns a pointer to v, used for pointer-valued Preferences fields
-// (e.g. CircuitBreakerThreshold) where an explicit 0 must be distinguishable
-// from an absent key.
+// (e.g. TopKJitter) where an explicit 1 must be distinguishable from an absent
+// key.
 func intPtr(v int) *int { return &v }
 
 func TestWireTorProxyServiceHonorsConfiguredInstances(t *testing.T) {
@@ -433,11 +434,9 @@ func TestExtractSSEError_TruncatedJSON(t *testing.T) {
 	}
 }
 
-// noRotation pins the initial-rotation window to 1 (rotation off) so tests
-// that are about fallback, cooldowns or session stickiness keep exercising
-// strict chain order. Rotation itself is covered in router_initial_test.go.
-// (Declared here; the earlier duplicate declaration near loadTestConfig was
-// removed to avoid a "redeclared" compile error.)
+// noRotation survives the priority migration: other test files still reference
+// it as "pick the chain head deterministically". Top-K jitter width 1 is the
+// same guarantee (see loadTestConfig).
 var noRotation = 1
 
 func TestRouterSessionAssignment(t *testing.T) {
@@ -467,179 +466,157 @@ func TestRouterSessionAssignment(t *testing.T) {
 	}
 }
 
-func TestRouterCooldown(t *testing.T) {
+// TestRouterErrorDemotesEndpoint pins the replacement for "cooldown makes a
+// model unavailable": with priority routing nothing is ever blocked, a failure
+// only demotes the endpoint's score.
+func TestRouterErrorDemotesEndpoint(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
 
-	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
+	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4", Intelligence: floatPtr(100)}
 
-	// Initially available
+	// Always eligible: priority routing ranks, it never gates.
 	if !router.IsAvailable(ep) {
 		t.Error("expected model to be available initially")
 	}
+	before := router.PriorityScore(ep)
 
-	// Apply cooldown
-	router.ApplyCooldown(ep, 429, "rate limited")
+	router.RecordError(ep, 429, "rate limited")
 
-	// Should be unavailable
-	if router.IsAvailable(ep) {
-		t.Error("expected model to be unavailable after cooldown")
+	if !router.IsAvailable(ep) {
+		t.Error("expected model to stay selectable after a failure")
+	}
+	if router.ErrorCount(ep) != 1 {
+		t.Errorf("expected error count 1, got %d", router.ErrorCount(ep))
+	}
+	if after := router.PriorityScore(ep); after >= before {
+		t.Errorf("expected the score to drop: before=%v after=%v", before, after)
 	}
 }
 
-func TestRouterCooldownExpiry(t *testing.T) {
+// TestRouterErrorCountAndZeroWait replaces the old cooldown-expiry test: there
+// is no duration left to assert, only "the wait is always zero" and "a success
+// restores full rank".
+func TestRouterErrorCountAndZeroWait(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
-
-	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
-
-	// First consecutive 429 -> 30s cooldown (status-based base).
-	router.ApplyCooldown(ep, 429, "rate limited")
-	if router.IsAvailable(ep) {
-		t.Error("expected model to be unavailable")
+	chain := cfg.Models["smart"].Chain
+	for i := range chain {
+		chain[i].Intelligence = floatPtr(100)
 	}
 
-	// The stored cooldown should reflect the status-based base duration (~30s).
+	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
+	router.RecordError(ep, 429, "rate limited")
+
 	cds := router.GetAllCooldowns()
 	cd, ok := cds[ep.Key()]
 	if !ok {
-		t.Fatal("expected cooldown entry")
+		t.Fatal("expected an error entry")
 	}
 	if cd.ErrorCount != 1 {
 		t.Errorf("expected error count 1, got %d", cd.ErrorCount)
 	}
-	if d := time.Until(cd.Expiry); d < 28*time.Second || d > 32*time.Second {
-		t.Errorf("expected ~30s cooldown, got %v", d)
+
+	// No backoff window exists, so the selector never reports a wait.
+	tried := map[string]bool{ep.Key(): true}
+	_, wait := router.SelectEndpoint("smart", "s", false, tried)
+	if wait != 0 {
+		t.Errorf("expected zero wait, got %v", wait)
 	}
 
-	// While cooling down the model must stay unavailable.
-	time.Sleep(2 * time.Second)
-	if router.IsAvailable(ep) {
-		t.Error("expected model to remain unavailable during cooldown")
+	// A success drops the entry entirely, restoring the endpoint to the head.
+	router.RecordSuccess(ep)
+	if router.ErrorCount(ep) != 0 {
+		t.Errorf("expected error count 0 after success, got %d", router.ErrorCount(ep))
+	}
+	pick, _ := router.SelectEndpoint("smart", "s2", false, nil)
+	if pick == nil || !pick.Equal(chain[0]) {
+		t.Errorf("expected the head of the chain after recovery, got %+v", pick)
 	}
 }
 
-// TestProbeAvailabilityIsReadOnly pins the property the dashboard's chain-status
-// card depends on: asking whether an endpoint is up must not advance its
-// circuit breaker.
-//
-// IsAvailable exists to be called from admin queries, and it does mutate — an
-// Open circuit transitions to half-open and burns a probe slot. The dashboard
-// scrapes every 30s, so calling IsAvailable there would race the request path
-// over breakers that are mid-recovery: every scrape could flip a circuit out
-// from under an in-flight request, and every scrape could consume a probe so
-// the real recovery probe had nowhere to go. ProbeAvailability is the answer
-// to "is it up right now" that refuses to touch state.
+// TestProbeAvailabilityIsReadOnly pins the property the dashboard's
+// chain-status card depends on: asking about an endpoint must not change its
+// ranking state. The probe reports the last error but never a cooldown or a
+// circuit, and it does not advance anything.
 func TestProbeAvailabilityIsReadOnly(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 
-	// Initially available, no circuit, no cooldown. The circuit string is empty
-	// rather than "closed" because there is no breaker record for this
-	// endpoint yet — the dashboard renders "" as "up", which is the same
-	// conclusion the string would carry.
-	if ok, cd, circ, _ := router.ProbeAvailability(ep); !ok || cd || circ != "" {
-		t.Fatalf("initial probe = (%v,%v,%q), want (true,false,\"\")", ok, cd, circ)
+	// Clean: eligible, not cooling down, no reason string.
+	if ok, cooling, why, _ := router.ProbeAvailability(ep); !ok || cooling || why != "" {
+		t.Fatalf("initial probe = (%v,%v,%q), want (true,false,\"\")", ok, cooling, why)
 	}
 
-	// An active cooldown makes it down, and the reason is the cooldown.
-	router.ApplyCooldown(ep, 429, "rate limited")
-	if ok, cd, circ, until := router.ProbeAvailability(ep); ok || !cd || until.IsZero() {
-		t.Fatalf("probed during cooldown = (%v,%v,%q,%v), want (false,true,\"closed\",non-zero)", ok, cd, circ, until)
+	// A recorded error demotes the endpoint but never makes it unavailable,
+	// so the probe keeps saying "up" and surfaces the last error.
+	router.RecordError(ep, 429, "rate limited")
+	ok, cooling, why, until := router.ProbeAvailability(ep)
+	if !ok || cooling {
+		t.Fatalf("probe after a failure = (%v,%v,%q,%v), want eligible, not cooling down", ok, cooling, why, until)
+	}
+	if why == "" {
+		t.Error("expected the probe to report the last error")
+	}
+	if !until.IsZero() {
+		t.Errorf("expected a zero expiry (nothing is time-parked), got %v", until)
 	}
 
-	// Drive the circuit open with repeated failures so we can probe the
-	// breaker state without a cooldown in the way.
-	router.ClearCooldowns("")
-	for i := 0; i < 50; i++ {
-		router.RecordFailure(ep, 500)
+	// Probing twice must not move the error count either.
+	router.RecordError(ep, 429, "rate limited")
+	if got := router.ErrorCount(ep); got != 2 {
+		t.Fatalf("expected error count 2 before probing, got %d", got)
 	}
-	if cb := router.GetAllCircuitsState(); len(cb) == 0 || cb[0].CircuitState != "open" {
-		t.Fatalf("expected circuit open after repeated 500s, got %+v", cb)
-	}
-
-	// The circuit is open, so the probe says down — and crucially, unlike
-	// IsAvailable, it must NOT have transitioned it to half-open.
-	if ok, _, circ, _ := router.ProbeAvailability(ep); ok || circ != "open" {
-		t.Fatalf("probed an open circuit = (%v,%q), want (false,\"open\") — the probe must not advance the breaker", ok, circ)
-	}
-	if cb := router.GetAllCircuitsState(); cb[0].CircuitState != "open" {
-		t.Fatalf("circuit is now %q — the read-only probe advanced it, want \"open\"", cb[0].CircuitState)
-	}
-
-	// Sanity: the mutating call still works, and it DOES advance the state.
-	if !router.IsAvailable(ep) {
-		t.Error("IsAvailable on an open circuit transitions to half-open and returns true")
-	}
-	if cb := router.GetAllCircuitsState(); cb[0].CircuitState != "half-open" {
-		t.Fatalf("IsAvailable advanced the circuit to %q, want \"half-open\"", cb[0].CircuitState)
+	_, _, _, _ = router.ProbeAvailability(ep)
+	if got := router.ErrorCount(ep); got != 2 {
+		t.Errorf("the read-only probe changed the error count to %d, want 2", got)
 	}
 }
 
-func TestRouterCooldownEscalation(t *testing.T) {
+// TestRepeatedErrorsDemoteScore monotonically replaces the old escalation
+// ladder: every extra failure divides the score again, so demotion is monotonic
+// and bounded instead of a duration that grows without limit.
+func TestRepeatedErrorsDemoteScore(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
-
-	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
-
-	// A 500 error has a 30s base; repeated consecutive failures DOUBLE the
-	// backoff, and never beyond the 30m ceiling (maxCooldown). The error count
-	// is reset on a successful request (RecordSuccess), so this reflects only
-	// recent consecutive failures.
-	//
-	// The ladder used to be linear (base * errorCount, factor capped at 10), and
-	// this test pinned it: 30s, 1m, 1m30s, 2m, 2m30s, 3m, then a flat 5m for
-	// every failure after the tenth. That is the "too low" regression -- a model
-	// that never answers sat on a 5-minute bench forever, a twelfth of the 1h
-	// ceiling the function had before commit c041d50, and the documented 30m
-	// ceiling was arithmetic no code path could reach. The ceiling is now
-	// reachable, and reaching it is what this test asserts.
-	base := 30 * time.Second
-	want := []time.Duration{
-		base,        // 1st
-		2 * base,    // 2nd
-		4 * base,    // 3rd
-		8 * base,    // 4th
-		16 * base,   // 5th
-		32 * base,   // 6th: 16m, still under the ceiling
-		maxCooldown, // 7th: 32m would exceed the ceiling
+	chain := cfg.Models["smart"].Chain
+	for i := range chain {
+		chain[i].Intelligence = floatPtr(100)
 	}
-	var cd CooldownEntry
-	for i, w := range want {
-		router.ApplyCooldown(ep, 500, "server error")
-		var ok bool
-		cd, ok = router.GetAllCooldowns()[ep.Key()]
-		if !ok {
-			t.Fatalf("iteration %d: expected cooldown entry", i)
-		}
-		if cd.ErrorCount != i+1 {
-			t.Errorf("iteration %d: expected error count %d, got %d", i, i+1, cd.ErrorCount)
-		}
-		got := time.Until(cd.Expiry)
-		if got < w-5*time.Second || got > w+5*time.Second {
-			t.Errorf("iteration %d: expected ~%v cooldown, got %v", i, w, got)
-		}
-	}
+	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4", Intelligence: floatPtr(100)}
 
-	// Keep applying errors: the ceiling holds, it does not keep growing.
-	capDur := maxCooldown
-	for i := 6; i < 20; i++ {
-		router.ApplyCooldown(ep, 500, "server error")
-		cd = router.GetAllCooldowns()[ep.Key()]
-		if got := time.Until(cd.Expiry); got < capDur-5*time.Second || got > capDur+5*time.Second {
-			t.Errorf("after %d errors: expected cooldown capped at %v, got %v", i+1, capDur, got)
+	clean := router.PriorityScore(ep)
+	prev := clean
+	for i := 1; i <= 6; i++ {
+		router.RecordError(ep, 500, "server error")
+		got := router.PriorityScore(ep)
+		if got >= prev {
+			t.Errorf("failure %d: score %v did not drop below %v", i, got, prev)
 		}
+		if want := clean / float64(i+1); got > want*1.001 || got < want*0.999 {
+			t.Errorf("failure %d: score %v, want %v (intelligence*tps/(1+errors))", i, got, want)
+		}
+		prev = got
+	}
+	if router.HealthScore(ep) != prev {
+		t.Errorf("HealthScore must equal PriorityScore, got %v vs %v", router.HealthScore(ep), prev)
 	}
 }
 
+// TestRouterModelFallback verifies a demoted endpoint sorts below an equally
+// intelligent sibling, so the walk reaches for the better-scoring model.
 func TestRouterModelFallback(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
 	sessionID := "test-session-2"
+	chain := cfg.Models["smart"].Chain
+	for i := range chain {
+		chain[i].Intelligence = floatPtr(100)
+	}
 
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
-	router.ApplyCooldown(ep, 500, "server error")
+	router.RecordError(ep, 500, "server error")
 
 	// Should select next model in chain
 	ep2, wait := router.SelectEndpoint("smart", sessionID, false, nil)
@@ -663,79 +640,68 @@ func TestRouterModelFallback(t *testing.T) {
 	}
 }
 
-// TestRouterSelectEndpointSkipsCooldown asserts that SelectEndpoint walks past
-// endpoints in cooldown and pins the choice to the session.
-//
-// Named after SelectEndpoint, which is what it actually calls. It used to be
-// called TestRouterSelectNext, after a Router.SelectNext helper that no longer
-// exists; the old name sent readers looking for a symbol that is gone, and
-// implied a "reselect from the top" behaviour that SelectEndpoint does not
-// have. It walks the chain and honours the per-request tried set, so a model
-// that already failed this request is never returned again.
-func TestRouterSelectEndpointSkipsCooldown(t *testing.T) {
+// TestRouterSelectEndpointSkipsFailedEndpoint asserts that SelectEndpoint walks
+// past endpoints that failed in this request's fallback loop (the per-request
+// tried set) and ranks the rest by live score, pinning the choice to the
+// session.
+func TestRouterSelectEndpointSkipsFailedEndpoint(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
 	sessionID := "test-session-3"
-
 	chain := cfg.Models["smart"].Chain
-
-	// Put first model in cooldown
-	router.ApplyCooldown(&chain[0], 500, "server error")
-
-	// Select initial endpoint — should skip to second
-	ep, _ := router.SelectEndpoint("smart", sessionID, false, nil)
-	if ep == nil {
-		t.Fatal("expected endpoint")
+	for i := range chain {
+		chain[i].Intelligence = floatPtr(100)
 	}
-	if !ep.Equal(chain[1]) {
-		t.Errorf("expected %v, got %v", chain[1], *ep)
+	tried := map[string]bool{}
+
+	// First pick is the head of the ranked chain.
+	ep, _ := router.SelectEndpoint("smart", sessionID, false, tried)
+	if ep == nil || !ep.Equal(chain[0]) {
+		t.Fatalf("expected %v, got %+v", chain[0], ep)
 	}
 
-	// Now fail this model; the session moves on to the next available endpoint
-	router.ApplyCooldown(ep, 500, "server error")
-	ep2, _ := router.SelectEndpoint("smart", sessionID, false, nil)
-	if ep2 == nil {
-		t.Fatal("expected endpoint")
+	// The head fails: it is demoted AND marked tried, so the walk moves on.
+	router.RecordError(ep, 500, "server error")
+	tried[ep.Key()] = true
+	ep2, _ := router.SelectEndpoint("smart", sessionID, false, tried)
+	if ep2 == nil || !ep2.Equal(chain[1]) {
+		t.Fatalf("expected %v after the head failed, got %+v", chain[1], ep2)
 	}
-	if !ep2.Equal(chain[2]) {
-		t.Errorf("expected %v, got %v", chain[2], *ep2)
+
+	// So does the second endpoint.
+	router.RecordError(ep2, 500, "server error")
+	tried[ep2.Key()] = true
+	ep3, _ := router.SelectEndpoint("smart", sessionID, false, tried)
+	if ep3 == nil || !ep3.Equal(chain[2]) {
+		t.Fatalf("expected %v after two failures, got %+v", chain[2], ep3)
 	}
 }
 
-// TestRouterSelectEndpointAllInCooldown asserts the exhausted-gateway result:
-// no endpoint plus a positive wait, which the handler turns into a 503 after
-// sleeping up to that wait. Renamed from TestRouterSelectNextAllInCooldown;
-// see TestRouterSelectEndpointSkipsCooldown.
-//
-// The scope is EVERY chain, not just the requested one. A session whose own
-// chain has run dry now fails over to another chain (see substituteChains), so
-// a request for `smart` with the whole `smart` chain cooled down is served by
-// `work` instead of failing -- that is the high-availability behaviour these
-// tests were adjusted for. "Nothing anywhere" is therefore the only condition
-// that yields no endpoint.
-func TestRouterSelectEndpointAllInCooldown(t *testing.T) {
+// TestRouterSelectEndpointWhenEveryChainFailed asserts the exhausted-chain
+// result: no endpoint and — unlike the old cooldown gate — a zero wait, because
+// nothing is ever time-parked. The scope is EVERY chain: a session whose own
+// chain has run dry fails over to another one (see substituteChains), so
+// "nothing anywhere, after trying everything" is the only condition that
+// yields no endpoint.
+func TestRouterSelectEndpointWhenEveryChainFailed(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
 	sessionID := "test-session-4"
 
-	// Put every endpoint of every chain in cooldown, so there is genuinely
-	// nothing left anywhere to route the session to.
+	// Fail every endpoint of every chain in this request's tried set.
+	tried := map[string]bool{}
 	for _, model := range cfg.Models {
 		for _, ep := range model.Chain {
-			router.ApplyCooldown(&ep, 500, "server error")
+			tried[ep.Key()] = true
 		}
 	}
 
-	// All cooled, none tried: report the shortest cooldown so the caller can
-	// wait within its budget rather than turning a transient 429 into a 503.
-	// The wait does NOT resurrect an endpoint this request already tried -- the
-	// one-attempt-per-model rule is unchanged.
-	ep, wait := router.SelectEndpoint("smart", sessionID, false, nil)
+	ep, wait := router.SelectEndpoint("smart", sessionID, false, tried)
 	if ep != nil {
-		t.Error("expected nil endpoint when all chains are in cooldown")
+		t.Error("expected nil endpoint when every chain has been tried")
 	}
-	if wait <= 0 {
-		t.Errorf("expected the shortest cooldown as a positive wait, got %v", wait)
+	if wait != 0 {
+		t.Errorf("expected zero wait (nothing is time-parked), got %v", wait)
 	}
 }
 
@@ -789,7 +755,10 @@ func TestVisionChainStatusVisionAvailable(t *testing.T) {
 	}
 }
 
-func TestVisionChainStatusVisionCooldown(t *testing.T) {
+// TestVisionChainStatusVisionNoVision covers the only way a vision-capable
+// endpoint now leaves the vision tier: the runtime noVision marking. Errors
+// demote the score but never gate the chain.
+func TestVisionChainStatusVisionNoVision(t *testing.T) {
 	falseVal := false
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{
@@ -805,14 +774,14 @@ func TestVisionChainStatusVisionCooldown(t *testing.T) {
 		},
 	}
 	router := NewRouter(cfg, "")
-	// Cool down the only vision-capable endpoint.
-	router.ApplyCooldown(&ModelEndpoint{Provider: "p", Model: "b"}, 429, "rate limited")
+	// Mark the only vision-capable endpoint as refusing images.
+	router.MarkNoVision(&ModelEndpoint{Provider: "p", Model: "b"})
 	state, wait := router.VisionChainStatus("smart", "s1")
 	if state != VisionUnavailable {
 		t.Errorf("expected VisionUnavailable, got %v", state)
 	}
-	if wait <= 0 {
-		t.Error("expected positive wait for vision cooldown")
+	if wait != 0 {
+		t.Errorf("expected zero wait (no time-parking), got %v", wait)
 	}
 }
 
@@ -843,79 +812,80 @@ func TestVisionChainStatusStickyNonVision(t *testing.T) {
 	_ = wait
 }
 
-func TestRouterResetCooldown(t *testing.T) {
+// TestRecordSuccessRestoresRank verifies that a success drops the error entry
+// entirely, so a demoted endpoint returns to full rank.
+func TestRecordSuccessRestoresRank(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
-
-	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
-	router.ApplyCooldown(ep, 429, "rate limited")
-	if router.IsAvailable(ep) {
-		t.Error("expected model to be unavailable")
+	chain := cfg.Models["smart"].Chain
+	for i := range chain {
+		chain[i].Intelligence = floatPtr(100)
 	}
 
-	router.ResetCooldown(ep)
+	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
+	router.RecordError(ep, 429, "rate limited")
+	if router.ErrorCount(ep) == 0 {
+		t.Fatal("expected a recorded error")
+	}
+
+	router.RecordSuccess(ep)
+	if router.ErrorCount(ep) != 0 {
+		t.Errorf("expected the error entry to be cleared, got %d", router.ErrorCount(ep))
+	}
 	if !router.IsAvailable(ep) {
-		t.Error("expected model to be available after reset")
+		t.Error("expected model to be selectable after a success")
+	}
+	pick, _ := router.SelectEndpoint("smart", "reset-test", false, nil)
+	if pick == nil || !pick.Equal(chain[0]) {
+		t.Errorf("expected the head of the chain after recovery, got %+v", pick)
 	}
 }
 
-func TestCooldownDurations(t *testing.T) {
-	tests := []struct {
-		statusCode int
-		expected   time.Duration
-	}{
-		{429, 30 * time.Second},   // low cooldown
-		{500, 30 * time.Second},   // medium
-		{502, 30 * time.Second},   // medium
-		{503, 30 * time.Second},   // medium
-		{504, 60 * time.Second},   // medium-long
-		{404, 7 * 24 * time.Hour}, // effectively permanent: 7 days
-		{401, 30 * time.Minute},   // auth failure
-		{403, 30 * time.Minute},   // auth failure
-		{0, 30 * time.Second},     // default (connection error)
-		{999, 30 * time.Second},   // unknown
-	}
-
-	for _, tt := range tests {
-		got := baseCooldownForError(tt.statusCode)
-		if got != tt.expected {
-			t.Errorf("baseCooldownForError(%d) = %v, want %v", tt.statusCode, got, tt.expected)
-		}
-	}
-}
-
-// TestCooldownHardBan verifies that after many consecutive 4xx failures, the
-// model is hard-banned for 7 days rather than cycling at shorter intervals.
-func TestCooldownHardBan(t *testing.T) {
+// TestPermanentErrorsDemoteButNeverBlock replaces the old 7-day hard ban: even
+// a model that answers 404 every time stays ranked (and selectable), just
+// heavily demoted, so the chain can still fall through to it.
+func TestPermanentErrorsDemoteButNeverBlock(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
+	chain := cfg.Models["smart"].Chain
+	for i := range chain {
+		chain[i].Intelligence = floatPtr(100)
+	}
 
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
+	clean := router.PriorityScore(ep)
 
-	// After 10 consecutive 404s, cooldown should be 7 days (not 24h like the old 3-failure rule).
 	for i := 0; i < 10; i++ {
-		router.ApplyCooldown(ep, 404, "not found")
+		router.RecordError(ep, 404, "not found")
 	}
-	cd := router.GetAllCooldowns()[ep.Key()]
-	if cd.ErrorCount != 10 {
-		t.Errorf("expected error count 10, got %d", cd.ErrorCount)
+	if got := router.ErrorCount(ep); got != 10 {
+		t.Errorf("expected error count 10, got %d", got)
 	}
-	wait := time.Until(cd.Expiry)
-	if wait < 6*24*time.Hour || wait > 8*24*time.Hour {
-		t.Errorf("expected ~7d cooldown after 10 failures, got %v", wait)
+	if want := clean / 11; router.PriorityScore(ep) > want {
+		t.Errorf("expected the score demoted to ~%v after 10 errors, got %v", want, router.PriorityScore(ep))
+	}
+	// Still routed to: only a sibling can outrank it, and the chain head is
+	// the only other member left in the smart chain that is tried here.
+	tried := map[string]bool{chain[1].Key(): true, chain[2].Key(): true}
+	pick, wait := router.SelectEndpoint("smart", "hardban", false, tried)
+	if wait != 0 {
+		t.Errorf("expected zero wait, got %v", wait)
+	}
+	if pick == nil || !pick.Equal(*ep) {
+		t.Errorf("expected the failed endpoint to stay reachable, got %+v", pick)
 	}
 }
 
-// TestMinCooldownWaitSkipsNoVision verifies that minCooldownWait ignores
-// endpoints that cannot serve a vision request (either configured with
-// vision:false or marked noVision at runtime).
-func TestMinCooldownWaitSkipsNoVision(t *testing.T) {
+// TestSelectEndpointNeverReturnsAWait pins the replacement for
+// minCooldownWait: nothing is time-parked, so the selector's wait return is
+// always zero regardless of vision requirements or error state.
+func TestSelectEndpointNeverReturnsAWait(t *testing.T) {
 	falseVal := false
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{
 			"p": {URL: "https://example.com/v1"},
 		},
-		Preferences: &Preferences{CooldownJitter: 0},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
 				{Provider: "p", Model: "a", Vision: &falseVal}, // text-only
@@ -924,27 +894,16 @@ func TestMinCooldownWaitSkipsNoVision(t *testing.T) {
 		},
 	}
 	router := NewRouter(cfg, "")
-
-	// Cool down the vision-capable endpoint for 30s.
-	epB := &ModelEndpoint{Provider: "p", Model: "b"}
-	router.ApplyCooldown(epB, 429, "rate limited")
-
-	// For a vision request, the text-only endpoint "a" is irrelevant, so
-	// minCooldownWait should return the remaining cooldown of "b".
 	chain := cfg.Models["smart"].Chain
-	wait := router.minCooldownWait(chain, true)
-	if wait <= 0 || wait > 32*time.Second {
-		t.Errorf("expected wait ~30s for vision request, got %v", wait)
+
+	// Every endpoint has failed; nothing is parked either way.
+	for i := range chain {
+		router.RecordError(&chain[i], 429, "rate limited")
 	}
-
-	// Reset cooldown so we can test the non-vision case cleanly.
-	router.ResetCooldown(epB)
-
-	// For a non-vision request, both endpoints are relevant. Since neither is
-	// cooled down, minCooldownWait should return 0.
-	wait = router.minCooldownWait(chain, false)
-	if wait != 0 {
-		t.Errorf("expected wait=0 for non-vision request, got %v", wait)
+	for _, requireVision := range []bool{true, false} {
+		if _, wait := router.SelectEndpoint("smart", "wait", requireVision, nil); wait != 0 {
+			t.Errorf("vision=%v: expected zero wait, got %v", requireVision, wait)
+		}
 	}
 }
 
@@ -1010,18 +969,18 @@ func TestRouterGetAllCooldowns(t *testing.T) {
 	ep1 := ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 	ep2 := ModelEndpoint{Provider: "ollama", Model: "llama3"}
 
-	router.ApplyCooldown(&ep1, 429, "rate limited")
-	router.ApplyCooldown(&ep2, 500, "server error")
+	router.RecordError(&ep1, 429, "rate limited")
+	router.RecordError(&ep2, 500, "server error")
 
-	cooldowns := router.GetAllCooldowns()
-	if len(cooldowns) != 2 {
-		t.Errorf("expected 2 cooldowns, got %d", len(cooldowns))
+	errors := router.GetAllCooldowns()
+	if len(errors) != 2 {
+		t.Errorf("expected 2 error entries, got %d", len(errors))
 	}
-	if cd, ok := cooldowns[ep1.Key()]; !ok || cd.StatusCode != 429 {
-		t.Error("expected 429 cooldown for openai:gpt-4")
+	if cd, ok := errors[ep1.Key()]; !ok || cd.StatusCode != 429 || cd.ErrorCount != 1 {
+		t.Error("expected a 429 error entry for openai:gpt-4")
 	}
-	if cd, ok := cooldowns[ep2.Key()]; !ok || cd.StatusCode != 500 {
-		t.Error("expected 500 cooldown for ollama:llama3")
+	if cd, ok := errors[ep2.Key()]; !ok || cd.StatusCode != 500 || cd.ErrorCount != 1 {
+		t.Error("expected a 500 error entry for ollama:llama3")
 	}
 }
 
@@ -1384,14 +1343,17 @@ func TestProviderProxyStreamingErrorRecovery(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"backend1": {URL: backend1.URL},
 			"backend2": {URL: backend2.URL},
 		},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
-				{Provider: "backend1", Model: "gpt-4"},
-				{Provider: "backend2", Model: "gpt-4-turbo"},
+				// A ranking spread so the failure reorders the walk instead of
+				// relying on chain order.
+				{Provider: "backend1", Model: "gpt-4", Intelligence: floatPtr(100)},
+				{Provider: "backend2", Model: "gpt-4-turbo", Intelligence: floatPtr(90)},
 			}},
 		},
 	}
@@ -1404,16 +1366,25 @@ func TestProviderProxyStreamingErrorRecovery(t *testing.T) {
 	var output bytes.Buffer
 	flusher := &testFlusher{Buffer: &output}
 
+	// The request-local tried set is what advances the walk: the session is
+	// sticky, so a demoted endpoint stays pinned until this request marks it
+	// tried — exactly the contract handleStream's retry loop relies on.
+	tried := map[string]bool{}
+
 	// First attempt: backend1 returns 429
-	ep, _ := router.SelectEndpoint("smart", sessionID, false, nil)
+	ep, _ := router.SelectEndpoint("smart", sessionID, false, tried)
+	if ep == nil {
+		t.Fatal("expected first endpoint")
+	}
 	_, _, _, err := proxy.StreamToClient(context.Background(), &output, flusher, []byte(body), *ep, 30*time.Second, "")
 	if err == nil {
 		t.Fatal("expected error from backend1")
 	}
 
-	// Apply cooldown and try next
-	router.ApplyCooldownFromError(ep, err)
-	ep2, _ := router.SelectEndpoint("smart", sessionID, false, nil)
+	// Demote the failed endpoint and try next
+	router.RecordErrorFromError(ep, err)
+	tried[ep.Key()] = true
+	ep2, _ := router.SelectEndpoint("smart", sessionID, false, tried)
 	if ep2 == nil {
 		t.Fatal("expected second endpoint")
 	}
@@ -1470,14 +1441,18 @@ func TestProviderProxyStreamingMidStreamResume(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
+		// Deterministic first pick: k=1 is strictly best-first.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"backend1": {URL: backend1.URL},
 			"backend2": {URL: backend2.URL},
 		},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
-				{Provider: "backend1", Model: "gpt-4"},
-				{Provider: "backend2", Model: "gpt-4-turbo"},
+				// A ranking spread so the failure reorders the walk instead of
+				// relying on chain order.
+				{Provider: "backend1", Model: "gpt-4", Intelligence: floatPtr(100)},
+				{Provider: "backend2", Model: "gpt-4-turbo", Intelligence: floatPtr(90)},
 			}},
 		},
 	}
@@ -1490,9 +1465,11 @@ func TestProviderProxyStreamingMidStreamResume(t *testing.T) {
 	var output bytes.Buffer
 	flusher := &testFlusher{Buffer: &output}
 
-	// Exercise the same fallback loop handleStream uses.
+	// Exercise the same fallback loop handleStream uses. The tried set is what
+	// moves the walk off the session's sticky endpoint after a failure.
+	tried := map[string]bool{}
 	for i := 0; i < 2; i++ {
-		ep, _ := router.SelectEndpoint("smart", sessionID, false, nil)
+		ep, _ := router.SelectEndpoint("smart", sessionID, false, tried)
 		if ep == nil {
 			t.Fatal("no endpoint selected")
 		}
@@ -1500,7 +1477,8 @@ func TestProviderProxyStreamingMidStreamResume(t *testing.T) {
 		if err == nil {
 			break
 		}
-		router.ApplyCooldownFromError(ep, err)
+		router.RecordErrorFromError(ep, err)
+		tried[ep.Key()] = true
 		if strings.TrimSpace(partial) != "" {
 			body = string(appendAssistantMessage([]byte(body), partial, nil, ""))
 		}
@@ -1922,11 +1900,15 @@ func TestHandleChatCompletionsVisionSwitchesToVisionModel(t *testing.T) {
 	}
 }
 
-func TestHandleChatCompletionsVisionSwitchesWhenCooledDown(t *testing.T) {
-	requestCount := 0
+func TestHandleChatCompletionsVisionSwitchesWhenNoVision(t *testing.T) {
+	var requestedModel string
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
+		var reqBody struct {
+			Model string `json:"model"`
+		}
+		json.NewDecoder(r.Body).Decode(&reqBody)
+		requestedModel = reqBody.Model
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
 		json.NewEncoder(w).Encode(ChatCompletionResponse{
@@ -1962,9 +1944,9 @@ func TestHandleChatCompletionsVisionSwitchesWhenCooledDown(t *testing.T) {
 		},
 	}
 	router := NewRouter(cfg, "")
-	// Cool down the vision-capable endpoint in smart chain.
-	ep := &ModelEndpoint{Provider: "test", Model: "vision-b"}
-	router.ApplyCooldown(ep, 429, "rate limited")
+	// The vision-capable endpoint in the smart chain refuses images, so the
+	// vision request has to fail over to the work chain's vision model.
+	router.MarkNoVision(&ModelEndpoint{Provider: "test", Model: "vision-b"})
 
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
@@ -1982,6 +1964,9 @@ func TestHandleChatCompletionsVisionSwitchesWhenCooledDown(t *testing.T) {
 	json.NewDecoder(rec.Body).Decode(&result)
 	if result.Choices[0].Message.Content != "I see the image from fallback" {
 		t.Errorf("expected fallback response, got %q", result.Choices[0].Message.Content)
+	}
+	if requestedModel != "vision-c" {
+		t.Errorf("expected the request to reach the work chain's vision-c, got %q", requestedModel)
 	}
 }
 
@@ -2270,15 +2255,13 @@ func TestHandleMetricsServesAttemptTelemetryWithAuth(t *testing.T) {
 	}
 }
 
-// TestAdminCooldownsIncludesCircuitState verifies that the admin cooldowns
-// endpoint returns both the cooldown backoff windows and the circuit breaker
-// state machine for each endpoint in a single response, so operators can
-// diagnose fail-over behavior from one call.
-func TestAdminCooldownsIncludesCircuitState(t *testing.T) {
+// TestAdminCooldownsIncludesErrorCount verifies that the admin cooldowns
+// endpoint returns the error counts which drive the priority scoring
+// (Score = Intelligence * TPS / (1 + ErrorCount)).
+func TestAdminCooldownsIncludesErrorCount(t *testing.T) {
 	cfg := loadTestConfig(t)
 	cfg.Preferences = &Preferences{
-		InitialRotationWindow:   &noRotation,
-		CircuitBreakerThreshold: intPtr(2),
+		TopKJitter: intPtr(1),
 	}
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
@@ -2286,9 +2269,9 @@ func TestAdminCooldownsIncludesCircuitState(t *testing.T) {
 
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 
-	// Trip the circuit breaker so it's in a non-closed state.
-	router.ApplyCooldown(ep, 500, "server error")
-	router.ApplyCooldown(ep, 500, "server error")
+	// Record failures to increase the error count.
+	router.RecordError(ep, 500, "server error")
+	router.RecordError(ep, 500, "server error")
 
 	req := httptest.NewRequest(http.MethodGet, "/admin/cooldowns", nil)
 	req.Header.Set("Authorization", "Bearer secret-key")
@@ -2300,36 +2283,37 @@ func TestAdminCooldownsIncludesCircuitState(t *testing.T) {
 	}
 
 	var resp struct {
-		Cooldowns []struct {
-			ModelKey   string `json:"model_key"`
-			ErrorCount int    `json:"error_count"`
-		} `json:"cooldowns"`
-		Circuits []struct {
-			ModelKey   string `json:"model_key"`
-			State      string `json:"state"`
-			ProbesSent int    `json:"probes_sent"`
-		} `json:"circuits"`
+		Errors []struct {
+			ModelKey   string  `json:"model_key"`
+			ErrorCount int     `json:"error_count"`
+			StatusCode int     `json:"status_code"`
+			LastError  string  `json:"last_error"`
+			Score      float64 `json:"score"`
+		} `json:"errors"`
 		Count int `json:"count"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("failed to decode response: %v\nbody: %s", err, rec.Body.String())
 	}
 
-	if len(resp.Cooldowns) != 1 {
-		t.Fatalf("expected 1 cooldown, got %d", len(resp.Cooldowns))
+	if len(resp.Errors) != 1 {
+		t.Fatalf("expected 1 error entry, got %d", len(resp.Errors))
 	}
-	if resp.Cooldowns[0].ErrorCount != 2 {
-		t.Errorf("expected ErrorCount 2, got %d", resp.Cooldowns[0].ErrorCount)
+	if resp.Count != 1 {
+		t.Errorf("expected count 1, got %d", resp.Count)
 	}
-
-	if len(resp.Circuits) != 1 {
-		t.Fatalf("expected 1 circuit entry, got %d", len(resp.Circuits))
+	entry := resp.Errors[0]
+	if entry.ModelKey != "openai:gpt-4" {
+		t.Errorf("expected model_key openai:gpt-4, got %q", entry.ModelKey)
 	}
-	if resp.Circuits[0].State != "open" {
-		t.Errorf("expected circuit state 'open', got %q", resp.Circuits[0].State)
+	if entry.ErrorCount != 2 {
+		t.Errorf("expected ErrorCount 2, got %d", entry.ErrorCount)
 	}
-	if resp.Circuits[0].ProbesSent != 2 {
-		t.Errorf("expected ProbesSent 2, got %d", resp.Circuits[0].ProbesSent)
+	if entry.StatusCode != 500 {
+		t.Errorf("expected status_code 500, got %d", entry.StatusCode)
+	}
+	if entry.LastError != "server error" {
+		t.Errorf("expected last_error %q, got %q", "server error", entry.LastError)
 	}
 }
 
@@ -3241,21 +3225,21 @@ func TestStreamSSE_FinalEventNoTrailingBlankLine(t *testing.T) {
 	}
 }
 
-// TestApplyCooldown_TruncatesLastError verifies that a long provider error body
-// is truncated when stored as LastError in the cooldown entry, so cooldowns.json
-// doesn't grow without bound when a verbose provider keeps failing.
-func TestApplyCooldown_TruncatesLastError(t *testing.T) {
+// TestRecordError_TruncatesLastError verifies that a long provider error body
+// is truncated when stored as LastError in the error entry, so the persisted
+// state can't grow without bound when a verbose provider keeps failing.
+func TestRecordError_TruncatesLastError(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
 
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 	longMsg := strings.Repeat("x", 1000)
-	router.ApplyCooldown(ep, 500, longMsg)
+	router.RecordError(ep, 500, longMsg)
 
 	cds := router.GetAllCooldowns()
 	cd, ok := cds[ep.Key()]
 	if !ok {
-		t.Fatal("expected cooldown entry")
+		t.Fatal("expected an error entry")
 	}
 	if len(cd.LastError) > 203 {
 		t.Errorf("LastError not truncated: got %d chars, want <= 203 (200 runes + ellipsis)", len(cd.LastError))
@@ -3483,6 +3467,9 @@ func TestRateLimitFallthrough(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
+		// k=1 so the session starts on the configured head and the 429 path
+		// is what is exercised.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"backend1": {URL: backend1.URL},
 			"backend2": {URL: backend2.URL},
@@ -3513,7 +3500,9 @@ func TestRateLimitFallthrough(t *testing.T) {
 		t.Errorf("expected fallback to gpt-4-turbo, got %s", resp1.Model)
 	}
 
-	// Second request: backend1 should be in cooldown; session stays on backend2
+	// Second request: the session is sticky on the model it started on, so
+	// the demoted head is re-attempted once and falls through again. There is
+	// no cooldown to skip it any more — demotion only reorders the walk.
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	rec2 := httptest.NewRecorder()
 	gateway.HandleChatCompletions(rec2, req2)
@@ -3523,15 +3512,20 @@ func TestRateLimitFallthrough(t *testing.T) {
 	var resp2 ChatCompletionResponse
 	json.NewDecoder(rec2.Body).Decode(&resp2)
 	if resp2.Model != "gpt-4-turbo" {
-		t.Errorf("expected session to stay on gpt-4-turbo, got %s", resp2.Model)
+		t.Errorf("expected fallback to gpt-4-turbo again, got %s", resp2.Model)
 	}
 
-	// backend1 should have been hit exactly once (the initial 429)
+	// The head is attempted once per request, never in a storm: demotion must
+	// not produce a retry loop against the same endpoint.
 	mu.Lock()
 	c1 := requestCount["backend1"]
+	c2 := requestCount["backend2"]
 	mu.Unlock()
-	if c1 != 1 {
-		t.Errorf("expected backend1 to be hit once (rate limited), got %d", c1)
+	if c1 != 2 {
+		t.Errorf("expected backend1 to be hit once per request (2), got %d", c1)
+	}
+	if c2 != 2 {
+		t.Errorf("expected backend2 to serve both requests, got %d", c2)
 	}
 }
 
@@ -3608,87 +3602,72 @@ func TestMidStreamErrorRecovery(t *testing.T) {
 	}
 }
 
-// TestModelCooldownDuration verifies that cooldown periods are proportional
-// to the error type: transient errors (429) get a short cooldown so the
-// model is retried quickly; permanent-looking errors (404/401/403) get a
-// long cooldown so we stop hammering a broken endpoint.
-func TestModelCooldownDuration(t *testing.T) {
+// TestErrorEntryRetainsStatusCode replaces the old cooldown-duration test:
+// there is no per-status wait any more, but the status code is still recorded
+// for the admin views, and no status (not even 404) ever parks the endpoint's
+// place in the ranking.
+func TestErrorEntryRetainsStatusCode(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
+	chain := cfg.Models["smart"].Chain
+	for i := range chain {
+		chain[i].Intelligence = floatPtr(100)
+	}
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 
-	// A 429 should yield a short cooldown (~30s)
-	router.ApplyCooldown(ep, 429, "rate limited")
-	cd := router.GetAllCooldowns()[ep.Key()]
-	wait429 := time.Until(cd.Expiry)
-	if wait429 < 28*time.Second || wait429 > 32*time.Second {
-		t.Errorf("429 cooldown expected ~30s, got %v", wait429)
-	}
-
-	// A 404 should yield a long cooldown (7 days)
-	router.ResetCooldown(ep)
-	router.ApplyCooldown(ep, 404, "not found")
-	cd = router.GetAllCooldowns()[ep.Key()]
-	wait404 := time.Until(cd.Expiry)
-	if wait404 < 6*24*time.Hour || wait404 > 8*24*time.Hour {
-		t.Errorf("404 cooldown expected ~7d, got %v", wait404)
-	}
-
-	// 404 cooldown must be MUCH longer than 429 cooldown
-	if wait404 < wait429*50 {
-		t.Errorf("404 cooldown (%v) should be much longer than 429 cooldown (%v)", wait404, wait429)
-	}
-}
-
-// TestCooldownEscalation429 verifies that repeated 429s escalate the cooldown
-// to a longer duration (not stuck at a short one), preventing the infinite
-// retry loop that caused error counts to climb into the thousands.
-//
-// This asserts the ladder EXACTLY, from both sides. It used to assert only an
-// upper bound -- "after 10 consecutive 429s the cooldown is ~5 minutes" -- and
-// that is precisely how a cooldown that had become far too short stayed green:
-// every assertion in the file could be satisfied by a ladder that collapsed
-// towards its base, so the only thing pinned was that escalation did not run
-// away. The floor matters as much as the ceiling, and a test that cannot fail
-// on a too-short cooldown is not evidence of anything.
-func TestCooldownEscalation429(t *testing.T) {
-	cfg := loadTestConfig(t)
-	router := NewRouter(cfg, "")
-	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
-
-	// 30s doubling, clamped at the ceiling: 30s, 1m, 2m, 4m, 8m, 16m, 30m.
-	want := []time.Duration{
-		30 * time.Second, 1 * time.Minute, 2 * time.Minute, 4 * time.Minute,
-		8 * time.Minute, 16 * time.Minute, maxCooldown, maxCooldown,
-	}
-	for i, w := range want {
-		router.ApplyCooldown(ep, 429, "rate limited")
+	for _, tc := range []struct {
+		status  int
+		message string
+	}{
+		{429, "rate limited"},
+		{404, "not found"},
+		{500, "server error"},
+	} {
+		router.RecordError(ep, tc.status, tc.message)
 		cd := router.GetAllCooldowns()[ep.Key()]
-		got := time.Until(cd.Expiry)
-		if got < w-5*time.Second || got > w+5*time.Second {
-			t.Errorf("after %d consecutive 429s: want ~%v, got %v", i+1, w, got)
+		if cd.StatusCode != tc.status {
+			t.Errorf("after %d: recorded status %d, want %d", tc.status, cd.StatusCode, tc.status)
+		}
+		if cd.LastError != tc.message {
+			t.Errorf("after %d: last error %q, want %q", tc.status, cd.LastError, tc.message)
+		}
+		if cd.ErrorCount == 0 {
+			t.Errorf("after %d: expected the error count to advance", tc.status)
+		}
+		// Whatever the status, the endpoint is never parked and never
+		// removed from the ranking: it just scores lower.
+		if !router.IsAvailable(ep) {
+			t.Errorf("after %d: endpoint must stay selectable", tc.status)
+		}
+		if _, wait := router.SelectEndpoint("smart", "status", false, nil); wait != 0 {
+			t.Errorf("after %d: expected a zero wait, got %v", tc.status, wait)
 		}
 	}
 }
 
-// TestCooldownErrorCountCapped verifies that ErrorCount doesn't grow without
-// bound in the cooldowns map (capped at 100 to prevent memory bloat).
-func TestCooldownErrorCountCapped(t *testing.T) {
+// TestErrorCountCapped verifies that ErrorCount doesn't grow without bound in
+// the cooldowns map (capped at 100 to prevent memory bloat and a score of
+// exactly zero that would make the ranking meaningless).
+func TestErrorCountCapped(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 
 	// Simulate many failures
 	for i := 0; i < 150; i++ {
-		router.ApplyCooldown(ep, 500, "server error")
+		router.RecordError(ep, 500, "server error")
 	}
 	cd := router.GetAllCooldowns()[ep.Key()]
-	if cd.ErrorCount > 100 {
+	if cd.ErrorCount != 100 {
 		t.Errorf("ErrorCount should be capped at 100, got %d", cd.ErrorCount)
+	}
+	// The endpoint stays ranked — never removed at the cap.
+	if !router.IsAvailable(ep) {
+		t.Error("an endpoint at the error cap must stay selectable")
 	}
 }
 
-// TestStaleEntryCleanup verifies that cooldown/noVision/tps entries for
+// TestStaleEntryCleanup verifies that error/noVision/tps entries for
 // endpoints removed from the config are cleaned up by the sweeper.
 func TestStaleEntryCleanup(t *testing.T) {
 	cfg := &Config{
@@ -3706,15 +3685,15 @@ func TestStaleEntryCleanup(t *testing.T) {
 	ep1 := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 	ep2 := &ModelEndpoint{Provider: "openai", Model: "gpt-3.5-turbo"}
 
-	// Add cooldown entries for both endpoints
-	router.ApplyCooldown(ep1, 429, "rate limited")
-	router.ApplyCooldown(ep2, 500, "server error")
+	// Add error entries for both endpoints
+	router.RecordError(ep1, 429, "rate limited")
+	router.RecordError(ep2, 500, "server error")
 	router.MarkNoVision(ep2)
 	router.RecordTPS(*ep2, 10.5)
 
 	// Verify both are present
 	if len(router.GetAllCooldowns()) != 2 {
-		t.Fatalf("expected 2 cooldowns, got %d", len(router.GetAllCooldowns()))
+		t.Fatalf("expected 2 error entries, got %d", len(router.GetAllCooldowns()))
 	}
 
 	// Now remove ep2 from the config
@@ -3735,11 +3714,11 @@ func TestStaleEntryCleanup(t *testing.T) {
 
 	// ep2's entries should be gone
 	if _, ok := router.GetAllCooldowns()[ep2.Key()]; ok {
-		t.Errorf("stale cooldown entry for %s was not cleaned up", ep2.Key())
+		t.Errorf("stale error entry for %s was not cleaned up", ep2.Key())
 	}
 	// ep1's entry should remain
 	if _, ok := router.GetAllCooldowns()[ep1.Key()]; !ok {
-		t.Errorf("active cooldown entry for %s was incorrectly removed", ep1.Key())
+		t.Errorf("active error entry for %s was incorrectly removed", ep1.Key())
 	}
 }
 
@@ -3768,7 +3747,7 @@ func TestGetSessionDoesNotBlock(t *testing.T) {
 }
 
 // TestCloseFlushesCooldownSave verifies that Close() flushes any pending
-// debounced cooldown save so state isn't lost on shutdown.
+// debounced error save so state isn't lost on shutdown.
 func TestCloseFlushesCooldownSave(t *testing.T) {
 	cfg := loadTestConfig(t)
 	// Use a temp file so we can verify the write happened
@@ -3777,17 +3756,17 @@ func TestCloseFlushesCooldownSave(t *testing.T) {
 	router := NewRouter(cfg, cooldownPath)
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 
-	// Apply a cooldown (triggers debounced save)
-	router.ApplyCooldown(ep, 429, "rate limited")
+	// Record an error (triggers debounced save)
+	router.RecordError(ep, 429, "rate limited")
 
 	// Close should flush
 	router.Close()
 
-	// Reopen the database: Close must have committed the pending cooldown.
+	// Reopen the database: Close must have committed the pending error.
 	reopened := NewRouter(cfg, cooldownPath)
 	defer reopened.Close()
 	if _, ok := reopened.GetAllCooldowns()[ep.Key()]; !ok {
-		t.Fatalf("cooldown for %s was not persisted by Close", ep.Key())
+		t.Fatalf("error state for %s was not persisted by Close", ep.Key())
 	}
 }
 
@@ -3806,7 +3785,7 @@ func readFile(path string) ([]byte, error) {
 // concurrent requests with the same session ID don't interfere.
 func TestSessionSkipsTriedEndpoints(t *testing.T) {
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"p1": {URL: "https://p1.example.com/v1", APIKeyEnv: "P1_KEY"},
 			"p2": {URL: "https://p2.example.com/v1", APIKeyEnv: "P2_KEY"},
@@ -3830,7 +3809,7 @@ func TestSessionSkipsTriedEndpoints(t *testing.T) {
 
 	// p1 fails
 	tried[ep.Key()] = true
-	router.ApplyCooldownForSession(ep, 429, "rate limited", sessionID, 0)
+	router.RecordError(ep, 429, "rate limited")
 
 	// Second call: should skip p1 (tried) and get p2
 	ep, _ = router.SelectEndpoint("smart", sessionID, false, tried)
@@ -3840,10 +3819,10 @@ func TestSessionSkipsTriedEndpoints(t *testing.T) {
 
 	// p2 also fails
 	tried[ep.Key()] = true
-	router.ApplyCooldownForSession(ep, 429, "rate limited", sessionID, 0)
+	router.RecordError(ep, 429, "rate limited")
 
-	// Third call: both have been tried and cooled. With one-attempt-per-model,
-	// SelectEndpoint returns nil + zero wait (fail fast; no cycle-back).
+	// Third call: both have been tried and demoted. SelectEndpoint returns
+	// nil + zero wait (nothing is time-parked, so there is no cycle-back).
 	_, wait := router.SelectEndpoint("smart", sessionID, false, tried)
 	if wait != 0 {
 		t.Fatalf("expected zero wait (no cycle-back wait), got %v", wait)
@@ -3856,6 +3835,8 @@ func TestSessionSkipsTriedEndpoints(t *testing.T) {
 // request completes; RecordSuccess only clears cooldown state.)
 func TestRecordSuccessClearsCooldown(t *testing.T) {
 	cfg := &Config{
+		// k=1 keeps the first pick on the configured head.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"p1": {URL: "https://p1.example.com/v1", APIKeyEnv: "P1_KEY"},
 			"p2": {URL: "https://p2.example.com/v1", APIKeyEnv: "P2_KEY"},
@@ -3868,12 +3849,12 @@ func TestRecordSuccessClearsCooldown(t *testing.T) {
 		},
 	}
 	router := NewRouter(cfg, "")
-	sessionID := "test-clear-cooldown"
+	sessionID := "test-clear-error"
 	tried := map[string]bool{}
 
 	// p1 fails
 	ep1, _ := router.SelectEndpoint("smart", sessionID, false, tried)
-	router.ApplyCooldownForSession(ep1, 429, "rate limited", sessionID, 0)
+	router.RecordError(ep1, 429, "rate limited")
 	tried[ep1.Key()] = true
 
 	// Should now get p2
@@ -3882,16 +3863,22 @@ func TestRecordSuccessClearsCooldown(t *testing.T) {
 		t.Fatalf("expected p2, got %s", ep2.Provider)
 	}
 
-	// p2 succeeds — this should clear p2's cooldown
+	// p2 succeeds — this should clear p2's error entry
 	router.RecordSuccess(ep2)
 
-	// Now p1 should also be eligible again (its cooldown was cleared by success)
-	// Actually, RecordSuccess clears the cooldown for ep2, not ep1. So p1 is
-	// still in cooldown. We verify p2 is still the first available.
+	// RecordSuccess clears the entry for the endpoint that succeeded (p2),
+	// not p1, so p1 stays demoted. Every endpoint stays selectable either
+	// way: with a fresh tried set the walk re-ranks the chain.
 	tried2 := map[string]bool{}
 	ep, _ := router.SelectEndpoint("smart", sessionID, false, tried2)
 	if ep == nil {
 		t.Fatal("expected an endpoint after success")
+	}
+	if router.ErrorCount(ep2) != 0 {
+		t.Errorf("expected p2's error count cleared by success, got %d", router.ErrorCount(ep2))
+	}
+	if router.ErrorCount(ep1) == 0 {
+		t.Error("expected p1 to stay demoted (success only clears the endpoint that succeeded)")
 	}
 }
 
@@ -3927,7 +3914,6 @@ func TestNoInfiniteLoopWhenAllCooledAndTried(t *testing.T) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(200 * time.Millisecond)
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -3981,10 +3967,9 @@ func TestHandleChatCompletions_FailsFastAfterAllEndpointsTried(t *testing.T) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	// A cooldown far longer than any request budget, so the clamp is the only
-	// thing that can keep this fast. This is not decoration: it is the exact
-	// shape of a real 30s transport cooldown against a 12s small-request budget.
-	gateway.SetTestCooldown(30 * time.Second)
+	// Every endpoint 429s and nothing is time-parked, so the only bound is
+	// the attempt budget: this is the exact shape of a real rate-limited
+	// chain against a small-request budget.
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -3998,12 +3983,11 @@ func TestHandleChatCompletions_FailsFastAfterAllEndpointsTried(t *testing.T) {
 		t.Fatalf("expected 200 degraded once every endpoint is tried once, got %d (body: %s)",
 			rec.Code, rec.Body.String())
 	}
-	// With one-attempt-per-model, the handler fails fast without waiting
-	// for the 30s cooldown: no cycle-back wait.
+	// With one-attempt-per-model, the handler fails fast: there is no
+	// cycle-back wait, only the attempts and the wall-clock budget.
 	if elapsed > 5*time.Second {
-		t.Errorf("the request took %v, expected fast fail since cycle-back is disabled "+
-			"(the %v cooldown is never waited out)",
-			elapsed.Round(time.Millisecond), 30*time.Second)
+		t.Errorf("the request took %v, expected a fast fail once every endpoint is tried",
+			elapsed.Round(time.Millisecond))
 	}
 }
 
@@ -4035,10 +4019,8 @@ func failFastTestCase(t *testing.T, url, body string, wantInBody string) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	// A cooldown far longer than any request budget, so the clamp is the only
-	// thing that can keep this fast. This is not decoration: it is the exact
-	// shape of a real 30s transport cooldown against a 12s small-request budget.
-	gateway.SetTestCooldown(30 * time.Second)
+	// Every endpoint 429s and nothing is time-parked, so the only bound is
+	// the attempt budget itself.
 
 	req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(body))
 	rec := httptest.NewRecorder()
@@ -4070,12 +4052,11 @@ func failFastTestCase(t *testing.T, url, body string, wantInBody string) {
 			t.Fatalf("expected empty content in degraded response body:\n%s", out)
 		}
 	}
-	// With one-attempt-per-model, the handler fails fast without waiting
-	// for the 30s cooldown: no cycle-back wait.
+	// With one-attempt-per-model, the handler fails fast: there is no
+	// cycle-back wait, only the attempts and the wall-clock budget.
 	if elapsed > 5*time.Second {
-		t.Errorf("the request took %v, expected fast fail since cycle-back is disabled "+
-			"(the %v cooldown is never waited out)",
-			elapsed.Round(time.Millisecond), 30*time.Second)
+		t.Errorf("the request took %v, expected a fast fail once every endpoint is tried",
+			elapsed.Round(time.Millisecond))
 	}
 }
 
@@ -4144,6 +4125,9 @@ func TestConcurrentStreamingSameSession(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
+		// k=1 so every one of the N requests starts on the configured head
+		// and the fallback path is what reaches backend2.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"backend1": {URL: backend1.URL},
 			"backend2": {URL: backend2.URL},
@@ -4208,8 +4192,8 @@ func TestConcurrentStreamingSameSession(t *testing.T) {
 	}
 }
 
-// TestConcurrentCooldownSave verifies that rapid concurrent cooldown
-// applications (from many simultaneous failures) don't cause timer races
+// TestConcurrentCooldownSave verifies that rapid concurrent error
+// recordings (from many simultaneous failures) don't cause timer races
 // or panics in the debounced save mechanism.
 func TestConcurrentCooldownSave(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -4232,19 +4216,19 @@ func TestConcurrentCooldownSave(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			router.ApplyCooldown(ep, 429, "rate limited")
+			router.RecordError(ep, 429, "rate limited")
 		}()
 	}
 	wg.Wait()
 
-	// Verify the cooldown was saved to disk. Close() flushes any pending
+	// Verify the error state was saved to disk. Close() flushes any pending
 	// debounced save via saveCooldowns().
 	router.Close()
 
 	reopened := NewRouter(cfg, cooldownPath)
 	defer reopened.Close()
 	if _, ok := reopened.GetAllCooldowns()[ep.Key()]; !ok {
-		t.Fatalf("expected cooldown for %s to be durable after Close", ep.Key())
+		t.Fatalf("expected error state for %s to be durable after Close", ep.Key())
 	}
 }
 
@@ -4311,8 +4295,8 @@ func TestCooldownSaveTimerRace(t *testing.T) {
 // would be self-defeating because the first failure migrates the session and
 // later requests would skip backend1 entirely.
 //
-// NOTE: concurrent requests share the router's cooldown map, so a request
-// that starts after backend1 has already been cooled (by a prior failure)
+// NOTE: concurrent requests share the router's error state, so a request
+// that starts after backend1 has already been demoted (by a prior failure)
 // skips directly to backend2 with no partial content to replay. The test
 // therefore only asserts the replay invariant for sessions that actually
 // exercised the fail-over path.
@@ -4377,7 +4361,7 @@ func TestConcurrentMidStreamErrorRecovery(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"backend1": {URL: backend1.URL},
 			"backend2": {URL: backend2.URL},
@@ -4392,7 +4376,6 @@ func TestConcurrentMidStreamErrorRecovery(t *testing.T) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(200 * time.Millisecond)
 
 	const n = 15
 	var wg sync.WaitGroup
@@ -4440,8 +4423,8 @@ func TestConcurrentMidStreamErrorRecovery(t *testing.T) {
 	failures := replayFailures
 	mu.Unlock()
 	// backend1 must be hit at least once (the first request in each session
-	// starts at the head of the chain). Some requests may skip it if it
-	// was already cooled by a prior concurrent failure — that's expected.
+	// starts at the head of the chain). Some requests may skip it if a prior
+	// concurrent failure already demoted it — that's expected.
 	if hits < 1 {
 		t.Errorf("expected at least 1 hit on backend1, got %d", hits)
 	}
@@ -4456,7 +4439,7 @@ func TestConcurrentMidStreamErrorRecovery(t *testing.T) {
 // the same session ID do not overwrite each other's fallback routing.
 func TestConcurrentStickySessionGuard(t *testing.T) {
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers:   map[string]ProviderConfig{"p1": {URL: "https://p1"}, "p2": {URL: "https://p2"}},
 		Models:      map[string]ModelConfig{"smart": {Chain: []ModelEndpoint{{Provider: "p1", Model: "m1"}, {Provider: "p2", Model: "m2"}}}},
 	}
@@ -4469,7 +4452,7 @@ func TestConcurrentStickySessionGuard(t *testing.T) {
 	}
 	// Fallback should not update session when tried is non-empty
 	tried[ep.Key()] = true
-	router.ApplyCooldown(ep, 429, "rate limited")
+	router.RecordError(ep, 429, "rate limited")
 	ep2, _ := router.SelectEndpoint("smart", sessionID, false, tried)
 	if ep2 == nil || ep2.Provider != "p2" {
 		t.Fatalf("expected p2 fallback, got %v", ep2)
@@ -4488,7 +4471,7 @@ func TestConcurrentStickySessionGuard(t *testing.T) {
 // forwarding through old provider URLs (misrouting / 404s).
 func TestReloadConfigIsAtomic(t *testing.T) {
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"p1": {URL: "https://p1.example/v1"},
 			"p2": {URL: "https://p2.example/v1"},
@@ -4551,14 +4534,13 @@ func TestReloadConfigIsAtomic(t *testing.T) {
 // config.yaml in place; a session pinned to an endpoint the sync
 // removed from the chain must move to a current endpoint. Without the
 // chain-membership check, isAvailableLocked (which only consults the
-// cooldown/circuit maps) keeps returning the removed endpoint — and the
-// session sweeper deletes cooldown entries for endpoints no longer in
+// error/session state) keeps returning the removed endpoint — and the
+// session sweeper deletes error entries for endpoints no longer in
 // the config, so a removed endpoint looks permanently available and the
 // stale pin survives until the session TTL expires.
 func TestReloadConfigRepinsStickySession(t *testing.T) {
-	noRot := 0
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRot},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"p1": {URL: "https://p1.example/v1"},
 			"p2": {URL: "https://p2.example/v1"},
@@ -4575,11 +4557,10 @@ func TestReloadConfigRepinsStickySession(t *testing.T) {
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
 
 	// Pin the session to the head of the old chain. The endpoint is
-	// fully available — no cooldown, no circuit — which is exactly
-	// the state a removed endpoint is in after a sync: the session
-	// sweeper deletes cooldown entries for endpoints no longer in
-	// the config, so the stale pin cannot rely on a cooldown entry
-	// to mask it.
+	// fully available — no errors — which is exactly the state a
+	// removed endpoint is in after a sync: the session sweeper
+	// deletes error entries for endpoints no longer in the config, so
+	// the stale pin cannot rely on an error entry to mask it.
 	ep, _ := router.SelectEndpoint("smart", "sticky", false, nil)
 	if ep == nil || ep.Key() != "p1:m1" {
 		t.Fatalf("initial pick: expected p1:m1, got %+v", ep)
@@ -4587,7 +4568,7 @@ func TestReloadConfigRepinsStickySession(t *testing.T) {
 
 	// The sync rewrote the chain: p1:m1 removed, p3:m3 added, p2:m2 kept.
 	cfg2 := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRot},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"p2": {URL: "https://p2.example/v1"},
 			"p3": {URL: "https://p3.example/v1"},
@@ -4795,87 +4776,12 @@ func TestParseRetryAfter(t *testing.T) {
 	}
 }
 
-// TestApplyCooldownHonorsRetryAfterFloor verifies that when an upstream sends
-// a Retry-After header larger than the default 429 base cooldown (30s), the
-// cooldown duration honored is at least the Retry-After value, never less.
-func TestApplyCooldownHonorsRetryAfterFloor(t *testing.T) {
+// TestRecordErrorFromErrorKeepsRetryAfterMessage verifies that a transport
+// failure carrying a Retry-After hint is still recorded as a demotion and the
+// hint is not silently dropped from the operator-facing message.
+func TestRecordErrorFromErrorKeepsRetryAfterMessage(t *testing.T) {
 	cfg := &Config{
-		Providers: map[string]ProviderConfig{
-			"p1": {URL: "https://p1.example.com/v1", APIKeyEnv: "P1_KEY"},
-		},
-		Models: map[string]ModelConfig{
-			"smart": {Chain: []ModelEndpoint{{Provider: "p1", Model: "m1"}}},
-		},
-	}
-	router := NewRouter(cfg, "")
-	ep := &ModelEndpoint{Provider: "p1", Model: "m1"}
-
-	// Retry-After of 300s should floor the cooldown above the 30s base.
-	retryAfter := 300 * time.Second
-	got := router.ApplyCooldownForSession(ep, 429, "rate limited", "sess-ra", retryAfter)
-
-	// The cooldown must be at least retryAfter (300s). It may include jitter
-	// on top, but never less than the floor.
-	if got < retryAfter {
-		t.Errorf("cooldown %v < retry-after floor %v", got, retryAfter)
-	}
-	// And it shouldn't be absurdly larger (base is 30s, floor 300s, max jitter +25%).
-	upper := retryAfter + retryAfter/4
-	if got > upper {
-		t.Errorf("cooldown %v > expected upper bound %v", got, upper)
-	}
-}
-
-// TestCooldownJitterAppliedOn429 verifies that the jitter field configured via
-// SetCooldownJitter actually increases the cooldown duration above the base
-// value for transient errors (429), and that zero disables it.
-func TestCooldownJitterAppliedOn429(t *testing.T) {
-	cfg := &Config{
-		Preferences: &Preferences{CooldownJitter: 0},
-		Providers: map[string]ProviderConfig{
-			"p1": {URL: "https://p1.example.com/v1", APIKeyEnv: "P1_KEY"},
-		},
-		Models: map[string]ModelConfig{
-			"smart": {Chain: []ModelEndpoint{{Provider: "p1", Model: "m1"}}},
-		},
-	}
-	ep := &ModelEndpoint{Provider: "p1", Model: "m1"}
-
-	// Zero jitter (default): cooldown should be exactly the base 30s.
-	r0 := NewRouter(cfg, "")
-	if d := r0.ApplyCooldownForSession(ep, 429, "rl", "s0", 0); d != 30*time.Second {
-		t.Errorf("zero-jitter: expected exactly 30s, got %v", d)
-	}
-
-	// Non-zero jitter: should be >= base and < base + 25% (allowing for rounding).
-	r1 := NewRouter(cfg, "")
-	r1.SetCooldownJitter(0.25)
-	d := r1.ApplyCooldownForSession(ep, 429, "rl", "s1", 0)
-	if d < 30*time.Second {
-		t.Errorf("jitter: cooldown %v < base 30s", d)
-	}
-	if d >= 30*time.Second+8*time.Second {
-		t.Errorf("jitter: cooldown %v too large (base 30s + 25pct = 37.5s max)", d)
-	}
-
-	// Clamping: setting > 0.25 should be clamped to 0.25.
-	r2 := NewRouter(cfg, "")
-	r2.SetCooldownJitter(5.0)
-	if r2.CooldownJitter() != 0.25 {
-		t.Errorf("jitter clamp: expected 0.25, got %v", r2.CooldownJitter())
-	}
-	// Negative should clamp to 0.
-	r3 := NewRouter(cfg, "")
-	r3.SetCooldownJitter(-1)
-	if r3.CooldownJitter() != 0 {
-		t.Errorf("jitter negative clamp: expected 0, got %v", r3.CooldownJitter())
-	}
-}
-
-// TestApplyCooldownFromErrorCarriesRetryAfter verifies that ApplyCooldownFromErrorForSession
-// extracts RetryAfter from a ProviderError and passes it through as a floor.
-func TestApplyCooldownFromErrorCarriesRetryAfter(t *testing.T) {
-	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"p1": {URL: "https://p1.example.com/v1", APIKeyEnv: "P1_KEY"},
 		},
@@ -4887,74 +4793,36 @@ func TestApplyCooldownFromErrorCarriesRetryAfter(t *testing.T) {
 	ep := &ModelEndpoint{Provider: "p1", Model: "m1"}
 
 	retryAfter := 600 * time.Second
-	perr := &ProviderError{StatusCode: 429, Body: []byte("slow down"), RetryAfter: retryAfter}
-	// ApplyCooldownFromErrorForSession should honor RetryAfter as a floor.
-	router.ApplyCooldownFromErrorForSession(ep, perr, "sess-err")
+	perr := &ProviderError{Err: errors.New("slow down"), RetryAfter: retryAfter}
+	router.RecordErrorFromError(ep, perr)
 
-	// Verify the stored cooldown expiry reflects the floor.
-	cooldowns := router.GetAllCooldowns()
-	cd, ok := cooldowns[ep.Key()]
+	entry, ok := router.GetAllCooldowns()[ep.Key()]
 	if !ok {
-		t.Fatal("expected cooldown entry to exist")
+		t.Fatal("expected an error entry to exist")
 	}
-	// Expiry should be at least now + retryAfter (minus a small epsilon for test timing).
-	minExpiry := time.Now().Add(retryAfter - 2*time.Second)
-	if cd.Expiry.Before(minExpiry) {
-		t.Errorf("cooldown expiry %v < retry-after floor %v", cd.Expiry, minExpiry)
+	if entry.ErrorCount != 1 {
+		t.Errorf("expected error count 1, got %d", entry.ErrorCount)
 	}
-}
-
-// TestPreferencesCooldownJitterFraction verifies the config-level accessor
-// clamps and returns the right value.
-func TestPreferencesCooldownJitterFraction(t *testing.T) {
-	var nilPrefs *Preferences
-	if nilPrefs.CooldownJitterFraction() != 0.1 {
-		t.Errorf("nil prefs should yield default 0.1, got %v", nilPrefs.CooldownJitterFraction())
+	// There was no HTTP response, so the status is 0 by construction: only the
+	// HTTP path (RecordError) can carry one.
+	if entry.StatusCode != 0 {
+		t.Errorf("expected no status on a transport failure, got %d", entry.StatusCode)
 	}
-	p := &Preferences{CooldownJitter: -1}
-	if p.CooldownJitterFraction() != 0 {
-		t.Error("negative should clamp to 0")
+	// The hint is no longer a backoff duration, so the only place it can live
+	// is the message the operator reads.
+	if !strings.Contains(entry.LastError, "retry-after") {
+		t.Errorf("expected the Retry-After hint in %q", entry.LastError)
 	}
-	p.CooldownJitter = 5.0
-	if p.CooldownJitterFraction() != 0.25 {
-		t.Error("> 0.25 should clamp to 0.25")
-	}
-	p.CooldownJitter = 0.1
-	if v := p.CooldownJitterFraction(); v != 0.1 {
-		t.Errorf("expected 0.1, got %v", v)
-	}
-}
-
-// TestConfigWiresCooldownJitterToRouter verifies that NewRouter reads the
-// jitter value from Preferences and that ReloadConfig propagates changes.
-func TestConfigWiresCooldownJitterToRouter(t *testing.T) {
-	noRot := 0
-	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRot, CooldownJitter: 0.2},
-		Providers:   map[string]ProviderConfig{"p1": {URL: "https://x.example.com/v1", APIKeyEnv: "P1"}},
-		Models:      map[string]ModelConfig{"smart": {Chain: []ModelEndpoint{{Provider: "p1", Model: "m1"}}}},
-	}
-	router := NewRouter(cfg, "")
-	if router.CooldownJitter() != 0.2 {
-		t.Fatalf("NewRouter: expected jitter 0.2, got %v", router.CooldownJitter())
-	}
-	// ReloadConfig should propagate the new value.
-	cfg2 := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRot, CooldownJitter: 0.15},
-		Providers:   cfg.Providers,
-		Models:      cfg.Models,
-	}
-	router2 := NewRouter(cfg2, "")
-	if router2.CooldownJitter() != 0.15 {
-		t.Fatalf("ReloadConfig: expected jitter 0.15, got %v", router2.CooldownJitter())
+	// The endpoint is demoted, never parked: the wait return is zero.
+	if _, wait := router.SelectEndpoint("smart", "sess-err", false, nil); wait != 0 {
+		t.Errorf("expected zero wait, got %v", wait)
 	}
 }
 
 // Integration test: ChatCompletions fallback on 429 with Retry-After header.
 // Verifies the gateway routes past a rate-limited model when the upstream
-// sends a Retry-After header, and that the cooldown floor honors it.
+// sends a Retry-After header, and that the failure demotes the endpoint.
 func TestHandleChatCompletionsFallbackWithRetryAfter(t *testing.T) {
-	noRotation := 0
 	var calls1, calls2 int
 	var mu sync.Mutex
 	getCallCount := func() int {
@@ -4987,7 +4855,7 @@ func TestHandleChatCompletionsFallbackWithRetryAfter(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"a": {URL: backend1.URL},
 			"b": {URL: backend2.URL},
@@ -5014,22 +4882,22 @@ func TestHandleChatCompletionsFallbackWithRetryAfter(t *testing.T) {
 	if getCallCount() < 2 {
 		t.Errorf("expected >=2 backend calls (a fail + b success), got %d; body=%s", getCallCount(), rec.Body.String())
 	}
-	// Verify cooldown floor: a's cooldown must be >= 1s (the Retry-After).
-	cd := router.GetAllCooldowns()
-	key := "a:m1"
-	entry, ok := cd[key]
+	// The rate-limited endpoint is demoted (never parked): its error entry
+	// records the 429, and the selector keeps returning a zero wait.
+	entry, ok := router.GetAllCooldowns()["a:m1"]
 	if !ok {
-		t.Fatalf("expected cooldown entry for %s", key)
+		t.Fatalf("expected an error entry for a:m1")
 	}
-	remaining := time.Until(entry.Expiry)
-	if remaining < time.Second {
-		t.Errorf("cooldown remaining %v < Retry-After floor of 1s", remaining)
+	if entry.StatusCode != 429 {
+		t.Errorf("expected status 429 for a:m1, got %d", entry.StatusCode)
+	}
+	if _, wait := router.SelectEndpoint("smart", "sess-ra", false, nil); wait != 0 {
+		t.Errorf("expected zero wait, got %v", wait)
 	}
 }
 
 // Integration test: streaming fallback on 429 with Retry-After header.
 func TestHandleStreamFallbackWithRetryAfter(t *testing.T) {
-	noRotation := 0
 	var calls1, calls2 int
 	var mu sync.Mutex
 	getCallCount := func() int {
@@ -5064,7 +4932,7 @@ func TestHandleStreamFallbackWithRetryAfter(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"a": {URL: backend1.URL},
 			"b": {URL: backend2.URL},
@@ -5094,44 +4962,8 @@ func TestHandleStreamFallbackWithRetryAfter(t *testing.T) {
 	if getCallCount() < 2 {
 		t.Errorf("expected >=2 backend calls, got %d", getCallCount())
 	}
-	cd := router.GetAllCooldowns()
-	remaining := time.Until(cd["a:m1"].Expiry)
-	if remaining < 2*time.Second {
-		t.Errorf("cooldown remaining %v < Retry-After floor of 2s", remaining)
-	}
-}
-
-// TestCooldownJitterEndToEnd verifies jitter is applied in the real gateway
-// path by configuring a non-zero jitter and confirming the cooldown expiry
-// is above the base cooldown (not just equal to it).
-func TestCooldownJitterEndToEnd(t *testing.T) {
-	cfg := &Config{
-		Providers: map[string]ProviderConfig{
-			"p1": {URL: "https://p1.example.com/v1", APIKeyEnv: "P1_KEY"},
-			"p2": {URL: "https://p2.example.com/v1", APIKeyEnv: "P2_KEY"},
-		},
-		Preferences: &Preferences{CooldownJitter: 0.25},
-		Models: map[string]ModelConfig{
-			"smart": {Chain: []ModelEndpoint{
-				{Provider: "p1", Model: "m1"},
-				{Provider: "p2", Model: "m2"},
-			}},
-		},
-	}
-	router := NewRouter(cfg, "")
-	if router.CooldownJitter() != 0.25 {
-		t.Fatalf("expected jitter 0.25, got %v", router.CooldownJitter())
-	}
-	ep := &ModelEndpoint{Provider: "p1", Model: "m1"}
-	base := router.ApplyCooldownForSession(ep, 429, "rl", "sess", 0)
-	// With jitter, the cooldown must be >= 30s and > base 30s (with high probability).
-	if base < 30*time.Second {
-		t.Errorf("cooldown %v < base 30s", base)
-	}
-	// There is a 25% chance jitter adds 0 (when random rolls 0), but we just
-	// verify the value is within the expected range [30s, 37.5s].
-	if base > 37500*time.Millisecond {
-		t.Errorf("cooldown %v exceeds 30s + 25%% jitter", base)
+	if _, ok := router.GetAllCooldowns()["a:m1"]; !ok {
+		t.Errorf("expected an error entry for a:m1 after the 429")
 	}
 }
 
@@ -5167,7 +4999,6 @@ func TestParseRetryAfterEdgeCases(t *testing.T) {
 // This is the latency budget the client actually experiences on a degraded
 // upstream; it bounds how long the fallback loop + retry wait can take.
 func BenchmarkFallbackLatency(b *testing.B) {
-	noRotation := 0
 	backend1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(429)
 		fmt.Fprint(w, `{"error":{"message":"rate limited"}}`)
@@ -5183,7 +5014,7 @@ func BenchmarkFallbackLatency(b *testing.B) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"a": {URL: backend1.URL},
 			"b": {URL: backend2.URL},
@@ -5210,10 +5041,10 @@ func BenchmarkFallbackLatency(b *testing.B) {
 		rec := httptest.NewRecorder()
 		gateway.HandleChatCompletions(rec, req)
 		if rec.Code != 200 {
-			// After the first iteration a/m1 is in cooldown (30 s), so the
-			// second request can't fall back. Reset before the next attempt
-			// so every iteration measures the fallback path, not a 503.
-			router.ResetCooldown(&ModelEndpoint{Provider: "a", Model: "m1"})
+			// Demotion never parks an endpoint, so every iteration walks the
+			// head again. Clear the demotion before the next attempt so the
+			// benchmark measures the fallback path, not an exhausted walk.
+			router.RecordSuccess(&ModelEndpoint{Provider: "a", Model: "m1"})
 			rec2 := httptest.NewRecorder()
 			req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 			gateway.HandleChatCompletions(rec2, req2)
@@ -5333,13 +5164,11 @@ func TestMetricsPerEndpointFallback(t *testing.T) {
 	}
 }
 
-// TestCooldownJitterConcurrentBackoff verifies that cooldown jitter is
-// applied on concurrent 429s so that simultaneous rate-limited requests
-// don't all stampede the same fallback model at the same instant. Each
-// concurrent goroutine hits a 429 backend then falls back to a healthy
-// backend; we check that the head endpoint receives hits from all
-// concurrent requests (each starts at the head of its own chain).
-func TestCooldownJitterConcurrentBackoff(t *testing.T) {
+// TestConcurrentBackoffKeepsHeadEndpointReachable verifies that concurrent
+// 429s do not park the head endpoint: a request that starts after a prior
+// failure demoted it still walks it, and every request succeeds through the
+// fallback to the healthy backend.
+func TestConcurrentBackoffKeepsHeadEndpointReachable(t *testing.T) {
 	var mu sync.Mutex
 	var backend1Hits int
 
@@ -5347,7 +5176,7 @@ func TestCooldownJitterConcurrentBackoff(t *testing.T) {
 		mu.Lock()
 		backend1Hits++
 		mu.Unlock()
-		w.Header().Set("Retry-After", "0.05") // 50ms
+		w.Header().Set("Retry-After", "50")
 		w.WriteHeader(429)
 		fmt.Fprint(w, `{"error":{"message":"rate limited"}}`)
 	}))
@@ -5363,10 +5192,7 @@ func TestCooldownJitterConcurrentBackoff(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{
-			InitialRotationWindow: &noRotation,
-			CooldownJitter:        0.15,
-		},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"b1": {URL: backend1.URL},
 			"b2": {URL: backend2.URL},
@@ -5381,7 +5207,6 @@ func TestCooldownJitterConcurrentBackoff(t *testing.T) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(200 * time.Millisecond)
 
 	const n = 10
 	var wg sync.WaitGroup
@@ -5411,11 +5236,9 @@ func TestCooldownJitterConcurrentBackoff(t *testing.T) {
 	mu.Lock()
 	h := backend1Hits
 	mu.Unlock()
-	// Concurrent requests share the router's cooldown map, so a request
-	// that starts after backend1 has already been cooled (by a prior
-	// concurrent failure) skips it entirely and goes straight to backend2.
-	// The test only verifies that every request succeeds and that the
-	// jitter path is exercised (at least one hit on the head endpoint).
+	// Concurrent requests share the router's error state, so a request
+	// that starts after backend1 was demoted by a prior concurrent failure
+	// still walks it — demotion never removes an endpoint from the chain.
 	if h < 1 {
 		t.Errorf("expected at least 1 hit on backend1, got %d", h)
 	}
@@ -5426,21 +5249,22 @@ func float64Ptr(v float64) *float64 {
 	return &v
 }
 
-// TestCooldownPersistenceAudit verifies that cooldown state survives a
-// router restart: a failure recorded in router A is persisted to disk, and
-// a freshly constructed router B (pointing at the same file) loads the
-// cooldown and refuses to route to the failed endpoint.
+// TestCooldownPersistenceAudit verifies that error state survives a router
+// restart: a failure recorded in router A is persisted to disk, and a freshly
+// constructed router B (pointing at the same file) loads the demotion and
+// ranks the failed endpoint below its sibling.
 func TestCooldownPersistenceAudit(t *testing.T) {
 	dir := t.TempDir()
 	cooldownPath := filepath.Join(dir, "cooldowns.json")
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers:   map[string]ProviderConfig{"p": {URL: "https://p"}},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
-				{Provider: "p", Model: "m1"},
-				{Provider: "p", Model: "m2"},
+				// A ranking spread so the demotion is visible in the walk.
+				{Provider: "p", Model: "m1", Intelligence: floatPtr(100)},
+				{Provider: "p", Model: "m2", Intelligence: floatPtr(90)},
 			}},
 		},
 	}
@@ -5448,11 +5272,11 @@ func TestCooldownPersistenceAudit(t *testing.T) {
 	// Router A: record a failure and persist it.
 	routerA := NewRouter(cfg, cooldownPath)
 	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
-	routerA.ApplyCooldownForSession(ep, 429, "rate limited", "sess", 0)
+	routerA.RecordError(ep, 429, "rate limited")
 	// Force an immediate flush (the 5s batch timer would otherwise delay it).
 	routerA.saveCooldowns()
 
-	// The persisted database must contain the cooldown. Read it through a
+	// The persisted database must contain the error entry. Read it through a
 	// fresh store so the assertion is about the committed row, not the
 	// in-memory map of a new router.
 	store, err := openCooldownStore(cooldownPath)
@@ -5467,39 +5291,48 @@ func TestCooldownPersistenceAudit(t *testing.T) {
 		t.Fatalf("load cooldowns: %v", loadErr)
 	}
 	if _, ok := persisted[ep.Key()]; !ok {
-		t.Fatalf("cooldown for %s not persisted to SQLite", ep.Key())
+		t.Fatalf("error state for %s not persisted to SQLite", ep.Key())
 	}
 
-	// Router B: freshly constructed from the same file must load the cooldown.
+	// Router B: freshly constructed from the same file must load the error
+	// count. The endpoint stays selectable — demotion is not a gate.
 	routerB := NewRouter(cfg, cooldownPath)
-	if routerB.IsAvailable(ep) {
-		t.Errorf("expected %s to be unavailable after restart (cooldown persisted)", ep.Key())
+	if got := routerB.ErrorCount(ep); got != 1 {
+		t.Errorf("expected error count 1 for %s after restart, got %d", ep.Key(), got)
+	}
+	if !routerB.IsAvailable(ep) {
+		t.Errorf("expected %s to stay selectable after restart (demotion only)", ep.Key())
 	}
 
-	// The fallback endpoint must still be available.
+	// The sibling is untouched and now ranks first.
 	ep2 := &ModelEndpoint{Provider: "p", Model: "m2"}
 	if !routerB.IsAvailable(ep2) {
 		t.Errorf("expected %s to be available after restart", ep2.Key())
 	}
+	pick, _ := routerB.SelectEndpoint("smart", "sess", false, nil)
+	if pick == nil || !pick.Equal(*ep2) {
+		t.Errorf("expected the sibling to lead after the persisted demotion, got %+v", pick)
+	}
 
-	// Expired cooldowns must NOT survive restart.
-	routerA.ResetCooldown(ep)
+	// A success clears the persisted state, so a subsequent restart sees a
+	// clean chain.
+	routerA.RecordSuccess(ep)
 	routerA.saveCooldowns()
 	routerC := NewRouter(cfg, cooldownPath)
-	if !routerC.IsAvailable(ep) {
-		t.Errorf("expected %s to be available after reset + restart", ep.Key())
+	if got := routerC.ErrorCount(ep); got != 0 {
+		t.Errorf("expected %s to be clean after success + restart, got %d", ep.Key(), got)
 	}
 }
 
 // TestCooldownPersistenceAtomicWrite verifies that a crash mid-write cannot
-// leave a truncated cooldowns.json: the file is written to a temp file and
+// leave a truncated state database: the file is written to a temp file and
 // renamed, so a partial write is never observed by a subsequent load.
 func TestCooldownPersistenceAtomicWrite(t *testing.T) {
 	dir := t.TempDir()
 	cooldownPath := filepath.Join(dir, "cooldowns.json")
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers:   map[string]ProviderConfig{"p": {URL: "https://p"}},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
@@ -5511,7 +5344,7 @@ func TestCooldownPersistenceAtomicWrite(t *testing.T) {
 
 	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
 	router := NewRouter(cfg, cooldownPath)
-	router.ApplyCooldownForSession(ep, 429, "rl", "sess", 0)
+	router.RecordError(ep, 429, "rl")
 	router.saveCooldowns()
 
 	// A committed save must leave a real SQLite database behind, not a
@@ -5528,7 +5361,7 @@ func TestCooldownPersistenceAtomicWrite(t *testing.T) {
 	reopened := NewRouter(cfg, cooldownPath)
 	defer reopened.Close()
 	if _, ok := reopened.GetAllCooldowns()[ep.Key()]; !ok {
-		t.Fatalf("expected at least one persisted cooldown")
+		t.Fatalf("expected at least one persisted error entry")
 	}
 
 	// No leftover temp files from the retired JSON writer should exist.
@@ -5592,7 +5425,7 @@ func TestChaosBackendKilledMidStream(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"backend1": {URL: backend1.URL},
 			"backend2": {URL: backend2.URL},
@@ -5607,7 +5440,6 @@ func TestChaosBackendKilledMidStream(t *testing.T) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(200 * time.Millisecond)
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -5639,10 +5471,11 @@ func TestChaosBackendKilledMidStream(t *testing.T) {
 	}
 }
 
-// TestCircuitBreakerOpensAfterThreshold verifies that after threshold
-// consecutive failures on transient errors (429/5xx), the circuit opens
-// and transitions to half-open once the cooldown expires.
-func TestCircuitBreakerOpensAfterThreshold(t *testing.T) {
+// TestSingleMemberChainStaysReachable pins the replacement for "the circuit
+// opens and the model goes dark": an endpoint that fails over and over stays
+// ranked and selectable, just increasingly demoted, so a one-endpoint chain
+// can still be served instead of degrading.
+func TestSingleMemberChainStaysReachable(t *testing.T) {
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{
 			"p": {URL: "https://p.example.com/v1"},
@@ -5650,267 +5483,52 @@ func TestCircuitBreakerOpensAfterThreshold(t *testing.T) {
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
 		},
-		Preferences: &Preferences{
-			CircuitBreakerThreshold: intPtr(5),
-		},
 	}
 	router := NewRouter(cfg, "")
+	chain := cfg.Models["smart"].Chain
+	chain[0].Intelligence = floatPtr(100)
 
-	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
+	ep := &ModelEndpoint{Provider: "p", Model: "m1", Intelligence: floatPtr(100)}
+	clean := router.PriorityScore(ep)
 
-	// Apply 5 consecutive 500s (transient errors, circuit breaker enabled).
-	for i := 0; i < 5; i++ {
-		router.ApplyCooldown(ep, 500, "server error")
-	}
-
-	// Circuit should be open.
-	cb := router.GetCircuitState(ep)
-	if cb != CircuitOpen {
-		t.Errorf("expected circuit to be Open, got %v", cb)
-	}
-
-	// Model should be unavailable.
-	if router.IsAvailable(ep) {
-		t.Error("expected model to be unavailable with open circuit")
-	}
-
-	// Apply more failures (7 total).
-	for i := 5; i < 7; i++ {
-		router.ApplyCooldown(ep, 500, "server error")
-	}
-
-	// Circuit should still be open.
-	cb = router.GetCircuitState(ep)
-	if cb != CircuitOpen {
-		t.Errorf("expected circuit to still be Open, got %v", cb)
-	}
-}
-
-// TestCircuitBreakerIgnoresPermanentErrors verifies that 404/401/403 do not
-// trip the circuit breaker (they're handled purely by cooldowns).
-func TestCircuitBreakerIgnoresPermanentErrors(t *testing.T) {
-	cfg := &Config{
-		Providers: map[string]ProviderConfig{
-			"p": {URL: "https://p.example.com/v1"},
-		},
-		Models: map[string]ModelConfig{
-			"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
-		},
-		Preferences: &Preferences{
-			CircuitBreakerThreshold: intPtr(3),
-		},
-	}
-	router := NewRouter(cfg, "")
-
-	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
-
-	// Apply 3 404s.
-	for i := 0; i < 3; i++ {
-		router.ApplyCooldown(ep, 404, "not found")
-	}
-
-	// Circuit should still be closed (404 is permanent, doesn't trip circuit).
-	cb := router.GetCircuitState(ep)
-	if cb != CircuitClosed {
-		t.Errorf("expected circuit to remain Closed for 404, got %v", cb)
-	}
-}
-
-// TestCircuitBreakerHalfOpenProbeSuccess verifies that when a half-open
-// probe succeeds, the circuit closes and the model becomes available.
-func TestCircuitBreakerHalfOpenProbeSuccess(t *testing.T) {
-	cfg := &Config{
-		Providers: map[string]ProviderConfig{
-			"p": {URL: "https://p.example.com/v1"},
-		},
-		Models: map[string]ModelConfig{
-			"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
-		},
-		Preferences: &Preferences{
-			CircuitBreakerThreshold: intPtr(2),
-		},
-	}
-	router := NewRouter(cfg, "")
-
-	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
-
-	// Trip the circuit with 2 failures.
-	router.ApplyCooldown(ep, 500, "server error")
-	router.ApplyCooldown(ep, 500, "server error")
-
-	// Simulate a 200ms cooldown and wait for it to expire.
-	router.ApplyCooldownWithDuration(ep, 0, "force open", "", 200*time.Millisecond)
-
-	// Wait for cooldown to expire, triggering half-open.
-	time.Sleep(250 * time.Millisecond)
-
-	// Record a success (simulate a probe success).
-	router.RecordSuccess(ep)
-
-	// Circuit should be closed.
-	cb := router.GetCircuitState(ep)
-	if cb != CircuitClosed {
-		t.Errorf("expected circuit to be Closed after probe success, got %v", cb)
-	}
-
-	// Model should be available.
-	if !router.IsAvailable(ep) {
-		t.Error("expected model to be available after probe success")
-	}
-}
-
-// TestHalfOpenProbeFailureReopensCircuit pins the half-open
-// livelock fix. In half-open the only admitted requests are probes,
-// so a failure recorded in that state IS a probe outcome -- even one
-// carrying a "permanent" status like a 400. Before the fix,
-// recordCircuitFailureLocked returned early on non-transient
-// statuses, leaving the circuit half-open with its probe budget
-// spent: a state nothing else can exit, because isAvailableLocked
-// admits no further probes and only a probe's own outcome can
-// change the state. The endpoint went dark until an operator cleared
-// it, and a restart did not help because the state is persisted
-// (measured live 2026-10-12: commandcode2:stealth/glyph-cluster:free,
-// half-open with probes_sent=1 since 2026-10-08).
-func TestHalfOpenProbeFailureReopensCircuit(t *testing.T) {
-	cfg := &Config{
-		Preferences: &Preferences{CircuitBreakerThreshold: intPtr(2)},
-	}
-	router := NewRouter(cfg, "")
-	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
-
-	// Trip the circuit, then let the cooldown expire so the next
-	// request is admitted as a half-open probe.
-	router.ApplyCooldown(ep, 500, "server error")
-	router.ApplyCooldown(ep, 500, "server error")
-	router.ApplyCooldownWithDuration(ep, 0, "force expiry", "", 50*time.Millisecond)
-	time.Sleep(80 * time.Millisecond)
-
-	// The probe is admitted and the circuit is half-open.
-	if !router.IsAvailable(ep) {
-		t.Fatal("expected the half-open probe to be admitted")
-	}
-	if cb := router.GetCircuitState(ep); cb != CircuitHalfOpen {
-		t.Fatalf("expected circuit HalfOpen after probe admission, got %v", cb)
-	}
-
-	// The probe fails with a NON-transient status. The circuit must
-	// reopen -- not stay half-open with a spent budget.
-	router.ApplyCooldown(ep, 400, "not found")
-	if cb := router.GetCircuitState(ep); cb != CircuitOpen {
-		t.Fatalf("a failed probe with a permanent status left the circuit %v, want Open", cb)
-	}
-}
-
-// TestStuckHalfOpenCircuitIsReProbed covers the recovery for a
-// circuit that is ALREADY stuck: half-open, probe budget spent, and
-// no cooldown pending -- the probe's outcome was lost (the daemon
-// restarted mid-probe, or the failure pre-dates the
-// reopen-on-any-probe-failure fix). Such a circuit must re-arm its
-// probe budget once it has sat half-open longer than the longest
-// transient cooldown, instead of darkening the endpoint until an
-// operator clears it by hand.
-func TestStuckHalfOpenCircuitIsReProbed(t *testing.T) {
-	cfg := &Config{
-		Preferences: &Preferences{CircuitBreakerThreshold: intPtr(2)},
-	}
-	router := NewRouter(cfg, "")
-	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
-
-	// A half-open circuit whose probe was sent long enough ago that
-	// its outcome can never arrive.
-	router.mu.Lock()
-	router.circuits[ep.Key()] = &CircuitBreaker{
-		State:      CircuitHalfOpen,
-		OpenedAt:   time.Now().Add(-(maxCooldown + time.Hour)),
-		ProbesSent: 1,
-	}
-	router.mu.Unlock()
-
-	// The spent budget is re-armed and a fresh probe is admitted.
-	if !router.IsAvailable(ep) {
-		t.Fatal("a half-open circuit with a lost probe outcome must re-admit a probe")
-	}
-	// And a probe still in its window is NOT re-armed: only one probe
-	// runs at a time.
-	router.mu.Lock()
-	router.circuits[ep.Key()] = &CircuitBreaker{
-		State:      CircuitHalfOpen,
-		OpenedAt:   time.Now(),
-		ProbesSent: 1,
-	}
-	router.mu.Unlock()
-	if router.IsAvailable(ep) {
-		t.Error("a fresh half-open probe must not be re-armed while its outcome is pending")
-	}
-}
-
-// TestCircuitBreakerDisableViaZeroThreshold verifies that setting the
-// threshold to 0 disables the circuit breaker entirely (ad-hoc cooldown
-// escalation handles failures instead).
-func TestCircuitBreakerDisableViaZeroThreshold(t *testing.T) {
-	cfg := &Config{
-		Providers: map[string]ProviderConfig{
-			"p": {URL: "https://p.example.com/v1"},
-		},
-		Models: map[string]ModelConfig{
-			"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
-		},
-		Preferences: &Preferences{
-			CircuitBreakerThreshold: intPtr(0), // disabled
-		},
-	}
-	router := NewRouter(cfg, "")
-
-	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
-
-	// Apply many failures.
 	for i := 0; i < 10; i++ {
-		router.ApplyCooldown(ep, 500, "server error")
+		router.RecordError(ep, 500, "server error")
+		// Still routed to: never parked, never nil, zero wait.
+		pick, wait := router.SelectEndpoint("smart", "single", false, nil)
+		if wait != 0 {
+			t.Fatalf("failure %d: expected zero wait, got %v", i, wait)
+		}
+		if pick == nil || !pick.Equal(*ep) {
+			t.Fatalf("failure %d: expected the endpoint to stay reachable, got %+v", i, pick)
+		}
 	}
 
-	// Circuit should remain closed (disabled).
-	cb := router.GetCircuitState(ep)
-	if cb != CircuitClosed {
-		t.Errorf("expected circuit to be Closed when disabled, got %v", cb)
+	// 10 failures: score is 1/(1+10) of the clean score, still positive.
+	if got := router.PriorityScore(ep); got > clean/11*1.001 || got < clean/11*0.999 {
+		t.Errorf("expected the score demoted to ~%v after 10 errors, got %v", clean/11, got)
 	}
-}
-
-// TestCircuitBreakerResetManually verifies that ResetCircuit manually
-// closes an open circuit.
-func TestCircuitBreakerResetManually(t *testing.T) {
-	cfg := &Config{
-		Providers: map[string]ProviderConfig{
-			"p": {URL: "https://p.example.com/v1"},
-		},
-		Models: map[string]ModelConfig{
-			"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
-		},
-		Preferences: &Preferences{
-			CircuitBreakerThreshold: intPtr(2),
-		},
-	}
-	router := NewRouter(cfg, "")
-	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
-
-	// Trip the circuit.
-	router.ApplyCooldown(ep, 500, "server error")
-	router.ApplyCooldown(ep, 500, "server error")
-
-	// Open and half-open probes sent should be reset.
-	router.ResetCircuit(ep)
-	cb := router.GetAllCircuits()[ep.Key()]
-	if cb.State != CircuitClosed {
-		t.Errorf("expected circuit to be Closed after reset, got %v", cb.State)
-	}
-	if cb.ProbesSent != 0 {
-		t.Errorf("expected probes_sent to be 0, got %d", cb.ProbesSent)
+	if got := router.PriorityScore(ep); got <= 0 {
+		t.Errorf("a failing endpoint must keep a positive score, got %v", got)
 	}
 }
 
-// TestCircuitBreakerPersistenceReconstruction verifies that after restart,
-// a circuit that was Open (cooldown active with sufficient failures) is
-// reconstructed correctly.
-func TestCircuitBreakerPersistenceReconstruction(t *testing.T) {
+// TestEndpointErrorMetricExposed verifies the replacement for the
+// circuit-transition counter: a demotion is reported through
+// airouter_endpoint_errors_total.
+func TestEndpointErrorMetricExposed(t *testing.T) {
+	m := NewMetrics()
+	m.EndpointError()
+	m.EndpointError()
+
+	body := renderMetricsBody(m).String()
+	if !strings.Contains(body, "airouter_endpoint_errors_total 2") {
+		t.Error("expected airouter_endpoint_errors_total 2 in /metrics output")
+	}
+}
+
+// TestPriorityPersistenceReconstruction verifies that after restart,
+// error counts that lower priority scores are reconstructed correctly.
+func TestPriorityPersistenceReconstruction(t *testing.T) {
 	dir := t.TempDir()
 	cooldownPath := filepath.Join(dir, "cooldowns.json")
 
@@ -5921,17 +5539,14 @@ func TestCircuitBreakerPersistenceReconstruction(t *testing.T) {
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
 		},
-		Preferences: &Preferences{
-			CircuitBreakerThreshold: intPtr(3),
-		},
 	}
 
-	// Router A: apply failures and persist.
+	// Router A: record failures and persist.
 	routerA := NewRouter(cfg, cooldownPath)
 	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
 
 	for i := 0; i < 3; i++ {
-		routerA.ApplyCooldown(ep, 500, "server error")
+		routerA.RecordError(ep, 500, "server error")
 	}
 
 	// Force immediate persist.
@@ -5940,43 +5555,18 @@ func TestCircuitBreakerPersistenceReconstruction(t *testing.T) {
 	// Router B: load from disk.
 	routerB := NewRouter(cfg, cooldownPath)
 
-	// Circuit should be reconstructed as Open.
-	cb := routerB.GetCircuitState(ep)
-	if cb != CircuitOpen {
-		t.Errorf("expected circuit to be Open after restart, got %v", cb)
+	// Error count should be reconstructed.
+	cd := routerB.GetAllCooldowns()[ep.Key()]
+	if cd.ErrorCount != 3 {
+		t.Errorf("expected error count 3 after restart, got %d", cd.ErrorCount)
 	}
 }
 
-// TestCircuitBreakerMetricTransition verifies that circuit state changes
-// are emitted as metrics via the admin handler.
-func TestCircuitBreakerMetricTransition(t *testing.T) {
-	m := NewMetrics()
-	// Record a state transition.
-	m.CircuitTransition(CircuitClosed, CircuitOpen, "p/m1")
-	m.CircuitTransition(CircuitOpen, CircuitHalfOpen, "p/m1")
-	m.CircuitTransition(CircuitHalfOpen, CircuitClosed, "p/m1")
-
-	body := renderMetricsBody(m)
-	bodyStr := body.String()
-
-	// Should contain transition counters.
-	if !strings.Contains(bodyStr, "circuit_state_transitions") {
-		t.Error("expected circuit state transitions metric")
-	}
-	if !strings.Contains(bodyStr, `from="closed"`) {
-		t.Error("expected from=\"closed\" label")
-	}
-	if !strings.Contains(bodyStr, `to="open"`) {
-		t.Error("expected to=\"open\" label")
-	}
-}
-
-// TestCircuitBreakerPersistenceLegacyFormat verifies that a legacy
-// cooldowns.json written as a bare map[string]CooldownEntry (the shape used
-// by older releases before circuits were persisted) is imported into the
-// SQLite database on first open, and that a subsequent save keeps both the
-// cooldown and the circuit without losing backoff state.
-func TestCircuitBreakerPersistenceLegacyFormat(t *testing.T) {
+// TestErrorCountPersistenceLegacyFormat verifies that a legacy
+// cooldowns.json written as a bare map[string]CooldownEntry is imported
+// into the SQLite database on first open, and that a subsequent save keeps
+// the error count without losing state.
+func TestErrorCountPersistenceLegacyFormat(t *testing.T) {
 	dir := t.TempDir()
 	cooldownPath := filepath.Join(dir, "cooldowns.json")
 
@@ -5987,9 +5577,7 @@ func TestCircuitBreakerPersistenceLegacyFormat(t *testing.T) {
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
 		},
-		Preferences: &Preferences{
-			CircuitBreakerThreshold: intPtr(3),
-		},
+		Preferences: &Preferences{},
 	}
 
 	// Write a legacy bare-map cooldowns.json by hand.
@@ -6010,48 +5598,26 @@ func TestCircuitBreakerPersistenceLegacyFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Router B: load from disk — must accept the legacy shape. The cooldown
-	// is still active (1h), so the endpoint is NOT available, but the load
-	// itself must not fail or drop the backoff state.
+	// Router B: load from disk — must accept the legacy shape.
 	routerB := NewRouter(cfg, cooldownPath)
-	if routerB.IsAvailable(ep) {
-		t.Errorf("expected %s to be unavailable (legacy cooldown still active)", ep.Key())
-	}
-	if routerB.GetCircuitState(ep) != CircuitClosed {
-		t.Errorf("expected circuit Closed after legacy load (no circuit persisted), got %v", routerB.GetCircuitState(ep))
+
+	// Error count should be loaded
+	cd := routerB.GetAllCooldowns()[ep.Key()]
+	if cd.ErrorCount != 3 {
+		t.Errorf("expected error count 3 after legacy load, got %d", cd.ErrorCount)
 	}
 
-	// Trigger a failure to open the circuit, then save — reloading the
-	// database must reconstruct the Open state.
-	routerB.ApplyCooldown(ep, 500, "server error")
-	routerB.ApplyCooldown(ep, 500, "server error")
-	routerB.ApplyCooldown(ep, 500, "server error")
+	// Record more failures to increase error count, then save — reloading the
+	// database must reconstruct the higher error count.
+	routerB.RecordError(ep, 500, "server error")
+	routerB.RecordError(ep, 500, "server error")
+	routerB.RecordError(ep, 500, "server error")
 	routerB.saveCooldowns()
 
 	routerC := NewRouter(cfg, cooldownPath)
-	if routerC.GetCircuitState(ep) != CircuitOpen {
-		t.Errorf("expected circuit Open after save+reload, got %v", routerC.GetCircuitState(ep))
-	}
-
-	// The committed SQLite rows must hold both the cooldown and the open
-	// circuit. Read them through a fresh store, not through routerC's
-	// in-memory maps.
-	store, err := openCooldownStore(cooldownPath)
-	if err != nil {
-		t.Fatalf("reopen cooldown database: %v", err)
-	}
-	persisted, persistedCircuits, loadErr := store.loadCooldowns(time.Now())
-	if closeErr := store.close(); closeErr != nil {
-		t.Fatalf("close cooldown database: %v", closeErr)
-	}
-	if loadErr != nil {
-		t.Fatalf("load cooldowns: %v", loadErr)
-	}
-	if len(persisted) == 0 {
-		t.Error("expected cooldowns in the SQLite database")
-	}
-	if _, ok := persistedCircuits[ep.Key()]; !ok {
-		t.Error("expected circuit in the SQLite database")
+	cd = routerC.GetAllCooldowns()[ep.Key()]
+	if cd.ErrorCount != 6 {
+		t.Errorf("expected error count 6 after save+reload, got %d", cd.ErrorCount)
 	}
 }
 

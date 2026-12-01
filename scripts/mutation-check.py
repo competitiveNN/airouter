@@ -351,8 +351,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "smart floor lowered",
         "regenerate_config.py",
-        "            if m.score is not None and m.score >= 15 and m.is_chain_candidate]",
-        "            if m.score is not None and m.score >= 10 and m.is_chain_candidate]",
+        "            if m.score is not None and m.score >= 15 and m.is_chain_candidate\n"
+        "            and not m.is_large_profile_only]",
+        "            if m.score is not None and m.score >= 10 and m.is_chain_candidate\n"
+        "            and not m.is_large_profile_only]",
         "`smart` is the strongest-generalists tier; a work-tier model would take "
         "a top slot in the chain the router treats as best-first.",
     ),
@@ -360,11 +362,13 @@ MUTATIONS: list[Mutation] = [
         "work floor lowered",
         "regenerate_config.py",
         "            if m.score is not None and m.score >= 10\n"
-        "            and not m.is_excluded and m.is_chain_candidate]",
+        "            and not m.is_excluded and m.is_chain_candidate\n"
+        "            and not m.is_large_profile_only]",
         "            if m.score is not None and m.score >= 5\n"
-        "            and not m.is_excluded and m.is_chain_candidate]",
-        "The tiny-model drop exists so a fast-tier model (5-10) cannot sit in "
-        "the coding workhorse tier ahead of the auto router.",
+        "            and not m.is_excluded and m.is_chain_candidate\n"
+        "            and not m.is_large_profile_only]",
+        "Dropping the work floor to 5 would admit fast-tier models (intelligence < 10) "
+        "into the coding workhorse tier.",
     ),
     Mutation(
         "chain order reversed",
@@ -429,13 +433,14 @@ MUTATIONS: list[Mutation] = [
         "the client until the wall-clock budget expired.",
     ),
     Mutation(
-        "responses_ws.go cooldown escalation bypass removed",
+        "responses_ws.go failed turn stops recording endpoint errors",
         "responses_ws.go",
-        "\t\t\t\tif g.testCooldown > 0 {\n\t\t\t\t\tg.router.ApplyCooldownWithDuration(ep, 0, err.Error(), sessionID, g.testCooldown)\n\t\t\t\t} else {\n\t\t\t\t\tg.router.ApplyCooldownFromErrorForSession(ep, err, sessionID)\n\t\t\t\t}",
-        "\t\t\t\tif g.testCooldown > 0 {\n\t\t\t\t\tg.router.ApplyCooldownWithDuration(ep, 0, err.Error(), sessionID, g.testCooldown)\n\t\t\t\t} else {\n\t\t\t\t\tg.router.ApplyCooldownFromErrorForSession(ep, err, sessionID)\n\t\t\t\t}\n\t\t\t\tg.router.RecordFailure(ep)",
-        "The real escalation ladder would re-apply after the test-duration "
-        "cooldown, re-escalating the circuit state and parking the endpoint "
-        "indefinitely in tests.",
+        "\t\t\tif !isSaturated {\n\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\tg.skipSameHostOnTransportFailure(ep, err, tried)\n\t\t\t}",
+        "\t\t\tif !isSaturated {\n\t\t\t\tg.skipSameHostOnTransportFailure(ep, err, tried)\n\t\t\t}",
+        "A failed WebSocket turn would never demote the endpoint that failed, "
+        "so the ranking would keep aiming every turn at a provider that is "
+        "already refusing them, and the dashboard would report a clean chain "
+        "while clients are being failed over.",
     ),
 ]
 

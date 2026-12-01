@@ -298,33 +298,42 @@ func TestDashboardPageReadsTheInflightFieldsThePayloadEmits(t *testing.T) {
 	}
 }
 
-// TestDashboardPageReadsTheCooldownFieldsThePayloadEmits is the cooldowns
-// analogue of the inflight test: the Cooldowns card's checkbox list and clear
-// button must read the same fields the payload emits. A rename on either side
-// would leave the card rendering nothing and the clear button inert.
-func TestDashboardPageReadsTheCooldownFieldsThePayloadEmits(t *testing.T) {
+// TestDashboardPageReadsTheErrorFieldsThePayloadEmits is the errors analogue of
+// the inflight test: the errors card's checkbox list and clear button must read
+// the same fields the payload emits. A rename on either side would leave the
+// card rendering nothing and the clear button inert.
+//
+// The payload key is `errors` (EndpointErrorState entries), not the
+// pre-migration `cooldowns`/`circuits` pair.
+func TestDashboardPageReadsTheErrorFieldsThePayloadEmits(t *testing.T) {
 	cfg := &Config{Models: map[string]ModelConfig{}}
 	g := dashboardTestGateway(t, cfg)
+	g.router.RecordError(&ModelEndpoint{Provider: "p", Model: "m"}, 429, "rate limited")
 
 	dataReq := httptest.NewRequest(http.MethodGet, "/admin/dashboard/data?window=1d", nil)
 	dataReq.Header.Set("Authorization", "Bearer secret")
 	dataW := httptest.NewRecorder()
 	g.HandleAdminDashboardData(dataW, dataReq)
 	var payload struct {
-		Cooldowns map[string]struct {
-			Expiry     time.Time `json:"expiry"`
-			StatusCode int       `json:"status_code"`
-			ErrorCount int       `json:"error_count"`
-			LastError  string    `json:"last_error"`
-		} `json:"cooldowns"`
-		Circuits map[string]struct {
-			State      string    `json:"state"`
-			OpenedAt   time.Time `json:"opened_at"`
-			ProbesSent int       `json:"probes_sent"`
-		} `json:"circuits"`
+		Errors map[string]struct {
+			ModelKey   string  `json:"model_key"`
+			ErrorCount int     `json:"error_count"`
+			StatusCode int     `json:"status_code"`
+			LastError  string  `json:"last_error"`
+			Score      float64 `json:"score"`
+		} `json:"errors"`
 	}
 	if err := json.Unmarshal(dataW.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("data payload is not JSON: %v", err)
+	}
+	// The errors table must carry the recorded failure, or the card the clear
+	// button acts on is empty.
+	if len(payload.Errors) != 1 {
+		t.Fatalf("errors payload = %+v, want exactly one entry", payload)
+	}
+	e := payload.Errors["p:m"]
+	if e.ErrorCount != 1 || e.StatusCode != 429 || e.LastError != "rate limited" {
+		t.Fatalf("error entry = %+v, want error_count 1 status 429", e)
 	}
 
 	pageReq := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
@@ -337,7 +346,7 @@ func TestDashboardPageReadsTheCooldownFieldsThePayloadEmits(t *testing.T) {
 	html := pageW.Body.String()
 	for _, want := range []string{"cooldowns", "renderCooldowns", "cooldownSelection", "clearSelectedCooldowns", "model_key", "status_code", "error_count", "last_error", "/admin/cooldowns", "selectAll", "toggleSelectAll"} {
 		if !contains(html, want) {
-			t.Errorf("dashboard page does not read %q — the cooldowns card renders empty", want)
+			t.Errorf("dashboard page does not read %q — the errors card renders empty", want)
 		}
 	}
 }

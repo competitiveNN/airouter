@@ -39,7 +39,7 @@ import (
 // failed turn does not tear down a conversation.
 //
 // The upstream call still goes through the normal HTTP proxy and fallback
-// chain: a WebSocket client gets exactly the same routing, cooldowns and
+// chain: a WebSocket client gets exactly the same routing, ranking and
 // model failover as an HTTP client, it just uses a different client transport.
 var responsesUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
@@ -222,22 +222,11 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		}
 		walk.next()
 
-		ep, wait := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
 		if ep == nil {
-			if wait > 0 {
-				sleep, ok := cycleBackSleep(wait, walk, g.router.MaxInterruptionFor(req.Model))
-				if !ok {
-					g.wsSendDegraded(conn, corrID)
-					return
-				}
-				select {
-				case <-ctx.Done():
-					g.wsSendError(conn, corrID, "Request cancelled", "server_error", "cancelled")
-					return
-				case <-time.After(sleep):
-				}
-				continue
-			}
+			// No endpoint to route to (an empty chain). Nothing is time-parked,
+			// so there is nothing to wait out; the attempt and wall-clock
+			// guards above already bounded this walk.
 			g.wsSendDegraded(conn, corrID)
 			return
 		}
@@ -252,7 +241,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		// endpoint may put in front of the client. It is the smaller of the
 		// ceiling and what the fallback walk has left, so a provider configured
 		// for a short window (a local endpoint that answers in milliseconds)
-		// does not hold a client open for 30s on its cooldown.
+		// does not hold a client open for 30s on a single attempt.
 		// Command Code prefill is slower than the size-derived estimate;
 		// floor the per-attempt budget at max_interruption (see api.go).
 		perAttemptBase := timeout
@@ -281,17 +270,9 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			tried[ep.Key()] = true
 			isSaturated := errors.Is(err, ErrUpstreamSaturated)
 			if !isSaturated {
-				if g.testCooldown > 0 {
-					g.router.ApplyCooldownWithDuration(ep, 0, err.Error(), sessionID, g.testCooldown)
-				} else {
-					g.router.ApplyCooldownFromErrorForSession(ep, err, sessionID)
-				}
+				g.router.RecordErrorFromError(ep, err)
 				g.skipSameHostOnTransportFailure(ep, err, tried)
 			}
-			// ApplyCooldownFromErrorForSession already advances the circuit
-			// breaker state machine; the redundant RecordFailure call would
-			// double-count this failure and trip the circuit at half the
-			// configured threshold.
 			continue
 		}
 

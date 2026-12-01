@@ -20,9 +20,9 @@ func TestExpandChainWithAPIKeys(t *testing.T) {
 
 	// Chain with single-key, multi-key, and legacy single-key providers
 	chain := []ModelEndpoint{
-		{Provider: "single", Model: "m1", Intelligence: f64(10)},
-		{Provider: "multi", Model: "m2", Intelligence: f64(20)},
-		{Provider: "legacy", Model: "m3", Intelligence: f64(30)},
+		{Provider: "single", Model: "m1", Intelligence: floatPtr(10)},
+		{Provider: "multi", Model: "m2", Intelligence: floatPtr(20)},
+		{Provider: "legacy", Model: "m3", Intelligence: floatPtr(30)},
 	}
 
 	expanded := r.expandChainWithAPIKeys(cfg, chain)
@@ -70,8 +70,8 @@ func TestMultiKeyFallbackOrder(t *testing.T) {
 		Models: map[string]ModelConfig{
 			"smart": {
 				Chain: []ModelEndpoint{
-					{Provider: "multi", Model: "model-a", Intelligence: f64(20)},
-					{Provider: "next", Model: "model-b", Intelligence: f64(10)},
+					{Provider: "multi", Model: "model-a", Intelligence: floatPtr(20)},
+					{Provider: "next", Model: "model-b", Intelligence: floatPtr(10)},
 				},
 			},
 		},
@@ -109,11 +109,14 @@ func TestMultiKeyFallbackOrder(t *testing.T) {
 	}
 }
 
-// TestMultiKeyFallbackAfterRateLimit verifies that when the first API key
-// is rate-limited (cooldown), the router falls back to the next API key for
-// the same model.
+// TestMultiKeyFallbackAfterRateLimit verifies that when the first API key is
+// rate-limited, the router falls back to the next API key for the same model:
+// a failure demotes that key below its equally intelligent siblings instead of
+// taking it out of the chain, so the walk reaches the next key and a success
+// restores the first one.
 func TestMultiKeyFallbackAfterRateLimit(t *testing.T) {
 	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"multi": {
 				URL:        "https://multi",
@@ -123,7 +126,7 @@ func TestMultiKeyFallbackAfterRateLimit(t *testing.T) {
 		Models: map[string]ModelConfig{
 			"smart": {
 				Chain: []ModelEndpoint{
-					{Provider: "multi", Model: "model-a", Intelligence: f64(20)},
+					{Provider: "multi", Model: "model-a", Intelligence: floatPtr(20)},
 				},
 			},
 		},
@@ -132,25 +135,31 @@ func TestMultiKeyFallbackAfterRateLimit(t *testing.T) {
 	r := NewRouter(cfg, "")
 	defer r.Close()
 
-	// Apply cooldown to the first API key (index 0)
+	// Demote the first API key (index 0): the second key now outscores it.
 	firstKey := ModelEndpoint{Provider: "multi", Model: "model-a", APIKeyIndex: 0}
-	r.ApplyCooldownForSession(&firstKey, 429, "rate limit", "session-1", 0)
+	r.RecordError(&firstKey, 429, "rate limit")
 
-	// Select endpoint - should skip the cooled key and pick index 1
-	ep, wait := r.SelectEndpointForTokens("smart", "session-2", false, map[string]bool{}, 1000)
+	// Select endpoint - the request that just failed on key 0 has it in its
+	// tried set, so the walk reaches the next-best key.
+	ep, wait := r.SelectEndpointForTokens("smart", "session-2", false,
+		map[string]bool{firstKey.Key(): true}, 1000)
 	if ep == nil {
 		t.Fatal("SelectEndpoint returned nil")
 	}
 	if ep.APIKeyIndex != 1 {
 		t.Errorf("expected APIKeyIndex=1 (second key), got %d; wait=%v", ep.APIKeyIndex, wait)
 	}
+	if wait != 0 {
+		t.Errorf("expected no wait, got %v", wait)
+	}
 
-	// Apply cooldown to the second key too
+	// Demote the second key too.
 	secondKey := ModelEndpoint{Provider: "multi", Model: "model-a", APIKeyIndex: 1}
-	r.ApplyCooldownForSession(&secondKey, 429, "rate limit", "session-1", 0)
+	r.RecordError(&secondKey, 429, "rate limit")
 
 	// Should pick index 2
-	ep, wait = r.SelectEndpointForTokens("smart", "session-3", false, map[string]bool{}, 1000)
+	ep, wait = r.SelectEndpointForTokens("smart", "session-3", false,
+		map[string]bool{firstKey.Key(): true, secondKey.Key(): true}, 1000)
 	if ep == nil {
 		t.Fatal("SelectEndpoint returned nil")
 	}
@@ -158,22 +167,32 @@ func TestMultiKeyFallbackAfterRateLimit(t *testing.T) {
 		t.Errorf("expected APIKeyIndex=2 (third key), got %d; wait=%v", ep.APIKeyIndex, wait)
 	}
 
-	// Apply cooldown to the third key - all keys for this model are cooled
+	// Demote the third key as well. Nothing is hard-blocked: every key stays
+	// selectable, the walk still returns the best-scoring one and reports no
+	// wait. Only a request that has TRIED every key gets nothing.
 	thirdKey := ModelEndpoint{Provider: "multi", Model: "model-a", APIKeyIndex: 2}
-	r.ApplyCooldownForSession(&thirdKey, 429, "rate limit", "session-1", 0)
+	r.RecordError(&thirdKey, 429, "rate limit")
 
-	// Should return nil with a wait time (all keys exhausted)
 	ep, wait = r.SelectEndpointForTokens("smart", "session-4", false, map[string]bool{}, 1000)
-	if ep != nil {
-		t.Errorf("expected nil endpoint (all keys cooled), got %+v", ep)
+	if ep == nil {
+		t.Fatal("expected a selectable key after demotions (demotion never blocks)")
 	}
-	if wait <= 0 {
-		t.Errorf("expected positive wait time when all keys cooled, got %v", wait)
+	if wait != 0 {
+		t.Errorf("expected zero wait, got %v", wait)
+	}
+
+	// A request that has already tried all three keys gets nothing.
+	allTried := map[string]bool{}
+	for _, k := range []ModelEndpoint{firstKey, secondKey, thirdKey} {
+		allTried[k.Key()] = true
+	}
+	if ep, wait := r.SelectEndpointForTokens("smart", "session-5", false, allTried, 1000); ep != nil || wait != 0 {
+		t.Errorf("expected (nil, 0) once every key has been tried, got (%v, %v)", ep, wait)
 	}
 }
 
 // TestMultiKeySameModelKey verifies that Key() includes APIKeyIndex for
-// per-key cooldown tracking, while ModelKey() is the same for all keys.
+// per-key demotion tracking, while ModelKey() is the same for all keys.
 func TestMultiKeySameModelKey(t *testing.T) {
 	ep1 := ModelEndpoint{Provider: "multi", Model: "model-a", APIKeyIndex: 0}
 	ep2 := ModelEndpoint{Provider: "multi", Model: "model-a", APIKeyIndex: 1}
@@ -184,7 +203,7 @@ func TestMultiKeySameModelKey(t *testing.T) {
 		t.Errorf("ModelKey differs across API keys: %s, %s, %s", ep1.ModelKey(), ep2.ModelKey(), ep3.ModelKey())
 	}
 
-	// Key should differ for each API key index (for per-key cooldown tracking)
+	// Key should differ for each API key index (for per-key demotion tracking)
 	if ep1.Key() == ep2.Key() || ep2.Key() == ep3.Key() || ep1.Key() == ep3.Key() {
 		t.Errorf("Key should differ per API key index: %s, %s, %s", ep1.Key(), ep2.Key(), ep3.Key())
 	}
@@ -238,6 +257,7 @@ func TestMandatoryProxyPerKeyIndex(t *testing.T) {
 // share tried state for API keys.
 func TestSelectEndpointSkipsTriedAPIKeyPerRequest(t *testing.T) {
 	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"multi": {
 				URL:        "https://multi",
@@ -247,7 +267,7 @@ func TestSelectEndpointSkipsTriedAPIKeyPerRequest(t *testing.T) {
 		Models: map[string]ModelConfig{
 			"smart": {
 				Chain: []ModelEndpoint{
-					{Provider: "multi", Model: "model-a", Intelligence: f64(20)},
+					{Provider: "multi", Model: "model-a", Intelligence: floatPtr(20)},
 				},
 			},
 		},

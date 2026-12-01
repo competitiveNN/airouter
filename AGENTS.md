@@ -14,14 +14,18 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   are allowed.
 - OpenAI-compatible endpoint in and out: `/v1/chat/completions`, `/v1/responses`, 
   `/v1/responses/ws`, `/v1/models`, `/health`, `/metrics`, admin endpoints.
-- Each profile routes through a fallback chain of concrete endpoints. Chain order 
-  is configured; the router walks it in order on failure.
+- Each profile routes through a fallback chain of concrete endpoints. The chain is
+  configured, but it is RANKED by live priority score (§4) before every
+  selection; the sort is stable, so endpoints with equal scores keep their
+  configured order and multi-key providers keep their key-index grouping.
 - Authentication via env-var API keys only (`GATEWAY_API_KEY` / `-api-key`); 
   `-allow-no-auth` is the explicit opt-in to unauthenticated mode. `checkAuth` 
   fails closed on an empty gateway key. Constant-time key compare. Request body 
-  limited to 32 MiB. Hop-by-hop headers stripped.
-- Custom providers with custom URLs are supported; config is stored/read from 
-  storage (config.yaml + cooldowns.db).
+  capped at 8 MiB, 32 MiB for the `large` profile (`requestBytesForModel`). 
+  Hop-by-hop headers stripped.
+- Custom providers with custom URLs are supported; config is stored/read from
+  storage (config.yaml + cooldowns.db — the SQLite state database holding
+  endpoint error counts, observed tokens-per-second, and sticky sessions).
 - Every concrete endpoint carries an explicit `vision: true/false`. `nil` Vision 
   is treated as supported (default-on) for backward compat.
 - `/v1/models` advertises `max_context_tokens` = the SMALLEST context window in 
@@ -32,15 +36,21 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   0=never, positive=absolute). Injection mutates the raw request body and happens 
   before session derivation so affinity is preserved. Thinking tokens live outside 
   visible output and can exceed a half-context budget — document this.
-- Initial model rotation: new sessions spread across the first 
-  `preferences.initial_rotation_window` (default 8) chain positions, derived from 
-  `hash(sessionID)` (not an arrival counter) so concurrent same-session requests 
-  agree. Window is anchored to chain positions, not first N eligible endpoints, 
-  so cooldowns shrink the set; a new session's first pick can only improve. Applies 
-  only to the first endpoint of a brand-new session; pinned sessions stay sticky; 
-  retries walk strictly in configured order.
-- `intelligence:` is a real parsed field on `ModelEndpoint` (not just a comment), 
-  emitted by `regenerate_config.py`.
+- Top-K jitter replaces positional rotation: after the chain is ranked by live
+  score, a brand-new session's FIRST pick is drawn from the top
+  `preferences.top_k_jitter` endpoints (default `defaultTopK = 3`, range
+  `[minTopK = 1, maxTopK = 16]`). The draw is a pure function of `logicalModel` +
+  `sessionID` + the candidate keys (`pickTopKJitteredLocked`) — not an arrival
+  counter — so concurrent same-session requests agree while distinct sessions
+  spread across the elite tier instead of piling onto depth 0. Applies only to
+  the first pick of a brand-new session on the requested chain; pinned sessions
+  stay sticky, retries walk the ranked chain in order, and jitter never applies
+  to a substitute chain. An explicit `top_k_jitter: 1` makes the first pick
+  strictly best-first and deterministic.
+- `intelligence:` is a real parsed field on `ModelEndpoint` (not just a comment),
+  emitted by `regenerate_config.py`, and it is the first factor of the priority
+  score — a missing score drops an endpoint out of the elite tier (rule 11 in
+  `scripts/sync-instruction.txt`).
 
 ## 2. Session stickiness & fallback
 
@@ -56,34 +66,47 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   request goroutine). There is intentionally NO `triedKeys` on `sessionEntry`:
   a shared per-session tried set let one request's failures block another
   concurrent request's fallback choices (see TestConcurrentStreamingSameSession).
-  `SelectEndpoint` excludes the request's tried keys; on exhaustion, picks the
-  first endpoint even if all are tried/cooled. `RecordSuccess` clears the
-  endpoint's cooldown (tried is request-local and discarded with the request).
-- When all endpoints in a chain are cooled, `SelectEndpoint` returns `nil` + 
-  `minCooldownWait` (never the first endpoint with zero wait — that caused infinite 
-  429 retry loops).
-- Retry budget: `maxAttempts = chainLen*3 + 1`. All four fallback loops (chat 
-  non-stream, chat stream, Responses non-stream, Responses stream) and the 
-  WebSocket turn loop are bounded by `maxAttempts` AND a shared wall-clock budget 
-  (`maxFallbackWallClock = 30s`, equal to `maxSessionInterruption`). Per-attempt timeout uses `firstByteReader` 
-  (time-to-first-token guard only); the parent context stays alive for the rest of 
-  generation.
+  `SelectEndpoint` excludes the request's tried keys; when a chain has no
+  untouched endpoint left it returns `nil` with a zero wait and the caller either
+  migrates the session to a substitute chain or degrades to a 200 — it never
+  parks the request. `RecordSuccess` deletes the endpoint's error count and
+  restores its rank (tried itself is request-local and discarded with the
+  request).
+- Selection never blocks and never waits: `SelectEndpoint` /
+  `SelectEndpointForTokens` return `(*ModelEndpoint, 0)` and the second value is
+  ALWAYS zero. There is no `minCooldownWait`, and no chain member is ever
+  time-parked — the retry loop is bounded by `maxAttempts` and the shared
+  wall-clock budget, never by a sleep.
+- Retry budget: `maxAttempts = chainLen*3 + 1` (floored at 1). All four fallback
+  loops (chat non-stream, chat stream, Responses non-stream, Responses stream)
+  and the WebSocket turn loop are bounded by `maxAttempts` AND a shared
+  wall-clock budget: `fallbackBudget(timeout)` gives 12s for a small request, 20s
+  for a mid-size one, and otherwise `maxFallbackWallClock` (which is
+  `maxSessionInterruption`, 60s), never below twice the per-attempt timeout. A
+  retryable attempt may pause for a short jittered backoff (250ms base, doubled
+  on a 429) that is itself clamped to the budget that is left. Per-attempt
+  timeout uses `firstByteReader` (time-to-first-token guard only); the parent
+  context stays alive for the rest of generation.
 - On retry-budget exhaustion, migrate the session to the substitute chain instead 
   of failing.
-- Vision requests: if the chain has no vision-capable model → reply HTTP 200 with 
-  assistant message "Vision not supported" (streaming variant emits a single SSE 
-  chunk + [DONE]). If vision-capable models exist but all are cooled/noVision → 
-  "Vision currently not available". Same interception at the maxAttempts-exhausted 
-  gate so a long cooldown cannot fall through to a generic 503.
+- Vision requests: if the chain has no vision-capable model → reply HTTP 200 with
+  assistant message "Vision not supported" (streaming variant emits a single SSE
+  chunk + [DONE]). If vision-capable models exist but every one is marked by
+  `MarkNoVision` → "Vision currently not available". Both gates also run at the
+  maxAttempts-exhausted gate of the streaming handler, so a demoted vision model
+  cannot fall through to a generic degraded 503.
 - `VisionChainState` / `VisionChainStatus` inspect the chain; sticky session 
   pinned to a non-vision model cannot satisfy a vision request — the next eligible 
   model is counted.
-- Client disconnects must not cool a healthy model (classify as client disconnect).
+- Client disconnects must not demote a healthy model: they are classified as a
+  client disconnect (counted as a transport drop), never `RecordError`d.
 - Only the client-facing status is counted in `requests_total`; attempts have their 
   own counters (`recordAttempt`, `endpoint_attempt_failures`).
 - Non-200 upstream attempts that ultimately succeed must not be double-counted.
-- On upstream saturation, fall back to the next model instead of returning 503; 
-  treat saturation as gateway-wide limit and bound Responses concurrency.
+- On upstream saturation, fall back to the next model instead of returning 503;
+  treat saturation as a gateway-wide limit and bound Responses concurrency.
+  Saturation is not the endpoint's fault, so it must never call `RecordError`
+  (and must not mark the whole host skipped either).
 - Mid-stream proxy failure: retry the same endpoint DIRECT once before trying 
   another proxy (`StreamAttemptOptions.Direct`). If direct also fails, move on.
 
@@ -119,9 +142,9 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   `response.completed`). Buffered: every Responses attempt is translated into an 
   in-memory buffer and only replayed on success, so a budget-exhausted error writes 
   to a clean stream.
-- WebSocket transport carries several correlated turns over one socket; upstream 
-  calls go through the normal HTTP chain, so routing/cooldowns are shared. Budget 
-  bounded.
+- WebSocket transport carries several correlated turns over one socket; upstream
+  calls go through the normal HTTP chain, so ranking and error state are shared.
+  Budget bounded.
 - Degraded SSE writers must emit the terminating sentinel (`[DONE]` / 
   `response.completed`) so clients don't hang.
 - `ChatCompletionMessage.UnmarshalJSON` must carry `tool_calls` through; must 
@@ -131,40 +154,72 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   goroutines must exit on Close.
 - Keep streaming clients alive during silence (keepalives / SSE comments every 10s).
 
-## 4. Cooldowns & circuit breakers
+## 4. Error-driven priority ranking
 
-- Cooldowns persisted to SQLite (`cooldowns.db`) with WAL + `busy_timeout`, single 
-  connection, transactional apply/import. Survive restarts (loaded on startup, 
-  expired filtered). Atomic write (temp + fsync + rename). Debounced saves (5s). 
-  Flush pending save on `Close()`.
-- Cooldown escalation is status-aware and bounded (cap 30 min / 10 min for streaming 
-  grace). Fixed schedule replaced runaway exponential: 60s, 1h, 8h, 24h, 3d, 7d 
-  capped at 7d (per endpoint). `RecordSuccess` resets error count. ErrorCount capped 
-  at 100.
-- Status classes: 429 low cooldown; 404 high (7 days); 401/403 30 min (auth — 
-  user-side fix); client errors (400/413/422) → 0 cooldown; protocol/quota 
-  refusals elevated; timeouts ramp. `isClientRequestError`.
-- Cooldown grace for streaming requests: wait out short cooldowns instead of failing.
-- Jitter: up to 25% on 0/429/5xx, wired via `Preferences.CooldownJitterFraction()` → 
-  `NewRouter` and `ReloadConfig` (config changes take effect without restart). Clamped.
-- `Retry-After` (delta-seconds and HTTP-date) parsed via `ParseRetryAfter` and 
-  honored as a floor on computed cooldown. `ProviderError.RetryAfter` populated at 
-  every construction site with an HTTP response.
-- Circuit breaker: Closed/Open/Half-Open state machine with threshold (default 5) 
-  and probe budget (default 1). `RecordFailure`/`RecordSuccess` through all handler 
-  paths (non-stream, stream, responses, ws). Persisted in cooldowns.db with 
-  backward-compatible legacy loading. `/v1/airouter/state` exposes 
-  `GetAllCircuitsState()`. Prometheus metric for transitions.
-- Malformed circuit entry must not wipe all cooldown state: decode cooldowns and 
-  circuits independently. `loadCooldowns` tolerant.
-- Tried-endpoint retry storms prevented: mark model "tried" for the session so 
-  `SelectEndpoint` won't pick it again after cooldown expires.
-- Stale entries (cooldown/noVision/tps) cleaned up when models are removed from 
-  config.
-- `GetSession` uses RLock (not Lock).
-- DELETE `/admin/cooldowns[?model=...]` authenticated, 404 on unknown model, 
-  persists immediately.
-- Max cooldown grace 5m to prevent 503s under load.
+Temporal cooldowns and circuit breakers are GONE. Routing is priority-scored:
+`priority.go` owns the score, the ranking (`rankEndpointsLocked`) and the top-K
+jitter (`pickTopKJitteredLocked`). Nothing is ever time-parked, so every chain
+member stays selectable at a lower rank and no request waits for state to expire.
+
+- Score formula (`endpointPriorityScore`):
+  `score = intelligence * tps / (1 + errors) * hostPenalty`. `errors` is the
+  endpoint's consecutive error count, `tps` its observed tokens-per-second
+  (`defaultTPS = 20.0` when never measured, otherwise every fresh endpoint would
+  score zero and rank last), and `hostPenalty` is a factor in `(0, 1)` applied
+  while the endpoint's HOST is penalized. A nil `intelligence` scores zero and
+  ranks last — still in the chain, just below everything scored.
+- Ranking sorts a chain by descending score with a STABLE sort, so equal scores
+  keep configured order, the retry walk stays deterministic, and multi-key
+  providers keep their key-index grouping. The ranking is recomputed before every
+  selection; configured chain order is a tie-break, not the routing policy.
+- What writes state: `RecordError(ep, statusCode, errMsg)` demotes the endpoint by
+  +1 on its counter; `RecordErrorFromError(ep, err)` is the transport-level form
+  (status 0, no HTTP response); `PenalizeHost(ep, msg)` demotes every endpoint on
+  the same upstream host after an attempt that produced no HTTP response at all;
+  `RecordSuccess(ep)` DELETES the endpoint's error count and clears its host
+  penalty, restoring full rank and persisting immediately. Errors only demote —
+  nothing is hard-blocked, and one success restores the endpoint.
+- `ErrorCount` is the number of CONSECUTIVE failures, capped at
+  `maxErrorCount = 100`. `PriorityScore(ep)` (alias `HealthScore(ep)`) reports the
+  live score; `IsAvailable(ep)` is always `true`; `ProbeAvailability(ep)` returns
+  `(true, false, lastError, time.Time{})` — never "on cooldown", never a circuit
+  string, never a countdown.
+- There is no status-class cooldown table and no `Retry-After` floor. A 404, a
+  401/403, a 429 and a transport timeout all do the same thing: +1 on the error
+  count, which divides the score. What still reads the status code is (a) the
+  protocol flip — a `ModelProtocolUnsupported` refusal (`isProtocolUnsupported`)
+  makes the router remember the other wire shape for the SAME endpoint and retry
+  it, because the refusal is about the protocol, not the model's health; (b) the
+  failover reason (`airouter_failovers_total_by_reason`, including `quota`); (c)
+  retry scope — 400/401/403/404 (except protocol/quota refusals) advance the chain
+  at most once, after which the gateway answers HTTP 200 with a short assistant
+  message instead of forwarding the client's error.
+- `ParseRetryAfter` still exists (delta-seconds and HTTP-date, clamped to
+  `maxRetryAfter = 7d`) and `ProviderError.RetryAfter` is populated wherever an
+  HTTP response is available, but it no longer sets any wait: it is diagnostic
+  only and never gates routing.
+- Persistence: `cooldowns.db` (SQLite, WAL + `busy_timeout`, ONE connection,
+  per-row upserts inside a single transaction) holds endpoint error counts,
+  observed TPS and sticky sessions, and survives restarts. A row is durable while
+  `ErrorCount > 0`, regardless of the legacy `expiry` column — the router no
+  longer writes `expiry`, and legacy rows simply keep their old value and are
+  ignored. Saves are debounced by `cooldownSaveInterval = 5s`, flushed on
+  `Close()`, and diffed against the last write so healthy rows cost nothing. A
+  legacy `cooldowns.json`/`cooldowns.priority.json` is imported once; the legacy
+  `circuits` table is decoded only so an older database still loads, and nothing
+  reads or writes it.
+- Admin surface: `DELETE /admin/cooldowns[?model=<provider>:<model>]` is
+  authenticated, clears error counts (empty `model` clears everything, an unknown
+  key is a 404), and persists immediately. `GET /admin/cooldowns` and
+  `GET /v1/airouter/state` return `{"errors"/"endpoints": [...], "count": n}`,
+  each entry an `EndpointErrorState{model_key, error_count, status_code,
+  last_error}`. No endpoint, in either payload, carries an expiry, a cooldown
+  duration or a circuit state.
+- Surviving invariants: no unbounded memory — `ErrorCount` capped at
+  `maxErrorCount = 100`, `cleanupStaleEntries` drops cooldown/noVision/tps rows
+  for endpoints that left the config and re-caps counters, labels capped (§5);
+  debounced saves; flush on `Close()`; `GetSession` reads under `RLock` (never
+  `Lock`); config is swapped atomically onto one `*atomic.Pointer[Config]`.
 
 ## 5. Observability & metrics
 
@@ -186,7 +241,11 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   Counter maps also bounded (`counterStatus`, `counterFailure`); status is upstream 
   status.
 - Metrics labels must not leak storage keys (no `requests_by_model_` prefix in label).
-- CircuitState exported via `.String()` (not rune).
+- Endpoint demotion is observable as `airouter_endpoint_errors_total` (one global
+  counter, incremented by `Metrics.EndpointError`) and per endpoint as
+  `airouter_endpoint_attempt_failures_total{endpoint}`. No `airouter_*_circuit_*`
+  series may be shipped: with no breaker state there is nothing to transition, and
+  an exposition block with no writer behind it is dead code, not a metric.
 - Dead/unwired metrics must not be shipped; if a metric is exposed it must be 
   incremented at the real path.
 - Dashboard telemetry: retention ring (7d default), journal restore, prune. 
@@ -204,13 +263,16 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   `python3 scripts/check-rules.py`. `--probe-auto` records whether each chain 
   terminator actually answers; the generator refuses to write a terminator the 
   provider has refused.
-- Free-tier refusals need no sync-time handling: the daemon records them in 
-  `cooldowns.db` from real client traffic and backs the endpoint off at request 
-  time. Never hard-code a model's free status into a curated list.
-- Permanent blacklist: cooldowns.db rows reporting 404/"not found" on a model 
-  older than two weeks land in `blacklisted-models.json` (committed). The sync 
-  runs this automatically. `fetch-free-models.py --blacklist-report` prints the 
-  current blacklist. `--no-blacklist` re-admits everything and must not be left 
+- Free-tier refusals need no sync-time handling: the daemon records them in
+  `cooldowns.db` from real client traffic as an error count that demotes the
+  endpoint at request time. Never hard-code a model's free status into a curated
+  list.
+- Permanent blacklist: cooldowns.db rows reporting 404/"not found" on a model
+  whose release date is older than two weeks (`RUNTIME_MIN_AGE_DAYS = 14`, plus
+  404s on two consecutive days, and 404s on at least two endpoints for
+  multi-key providers) land in `blacklisted-models.json` (committed). The sync
+  runs this automatically. `fetch-free-models.py --blacklist-report` prints the
+  current blacklist. `--no-blacklist` re-admits everything and must not be left
   set. Rule 14 keeps a blacklisted id out of config.yaml.
 - Rule 8: every model in a chain must be in the fetched model list. Rule 6: 
   terminator comment must match probe verdict.
@@ -239,9 +301,13 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   emitted. Drop provably-dead opencode endpoints.
 - Protocol normalization parity between Python and Go (`responses_outbound.go` 
   `protocolFor`).
-- `preferences` struct: `newest_first_on_tie`, `initial_rotation_window`, 
-  `default_max_tokens`, `cooldown_jitter`, `max_label_cardinality`, 
-  `circuit_breaker_threshold`, `circuit_half_open_probes`.
+- `preferences` struct: `newest_first_on_tie`, `top_k_jitter`,
+  `default_max_tokens`, `max_label_cardinality`, `max_upstream_concurrency`
+  (alias `max_concurrent_upstreams`), `tor_instances`, plus the
+  `commandcode_*`/`max_concurrent` concurrency aliases. The removed keys
+  `initial_rotation_window`, `cooldown_jitter`, `circuit_breaker_threshold` and
+  `circuit_half_open_probes` must not reappear in config.yaml, README, RUNBOOK or
+  the generator.
 - Systemd: `scripts/run-airouter.sh` sources `.envrc` under `set -a` and execs the 
   daemon; fails closed when `.envrc` missing. Port 9090.
 
@@ -266,12 +332,25 @@ go vet clean, and pass `go test -race -count=1 ./...`.
 - `scripts/sse-negative-check.sh` proves SSE ordering tests have teeth: reintroduces 
   the historical bug, requires tests to fail, restores, requires pass + byte-identical 
   file. Exit 2 if `streamSSE` refactored past the mutation site.
-- `scripts/audit-drift-check.py` resolves every anchor in `docs/audit.md` against Go 
-  sources; fails on a missing one. Uses rglob (not root-only glob), skipping `.git` 
-  and `vendor`, sorted.
-- CI: gofmt, go vet, go test -race, config validation, generator regression tests, 
-  py_compile, sse-contract job, fuzz-gate job, unpushed-export job. 
-  `continue-on-error: false`, `fail-fast: false`.
+- `scripts/gate.sh` is the canonical entry point: one run at a time (`flock` on a
+  lock FD), a tree fingerprint taken before and after the run (a tree that changed
+  underneath is reported INVALID, never as a pass), and every stage registered
+  through `run` / `run_live` / `fmt_ok` — `go build`, `go vet`, `gofmt -l .`, both Go
+  suites, the smoke scripts, every selftest, `doc-verify`, `recovery-check`, the
+  config and mutation stages. The registry is asserted against the printed verdicts,
+  so a stage that ran without a verdict (or a verdict without a stage) fails the run.
+  Run everything through it.
+- Documentation claims are EXECUTED, not grepped: `scripts/doc-verify.sh` extracts the
+  refspecs out of `dist/README.md`'s fenced `sh` blocks and runs each against a freshly
+  generated bundle; `dist-freshness-check.sh` judges the bundle/patch against local
+  HEAD and `recovery-check.sh` proves they recover it. The audit layer
+  (`docs/audit.md`, `scripts/audit-{drift,attribution}-{check.py,selftest.sh}`) was
+  REMOVED in commit `1992d78`; no gate stage, test or CI step may call it again.
+- CI (`.github/workflows/ci.yml`): jobs `go`, `config`, `sse-contract`, plus the fuzz,
+  shell-lint, secret-scan, nomenclature and selftest stages; every job sets
+  `continue-on-error: false` and `fail-fast: false`. A step may only name a script that
+  exists in the working tree — a step calling a deleted script is a guard that is
+  permanently red or silently skipped, never a check.
 - Fuzzing: `scripts/fuzz-gate.sh` discovers targets recursively, fuzzes one package 
   per invocation, checks untracked crashers per target directory. 
   `scripts/fuzz-gate-selftest.sh` reproduces the multi-package layout.
@@ -294,10 +373,13 @@ go vet clean, and pass `go test -race -count=1 ./...`.
 - No duplicated or truncated SSE output: exactly one terminating sentinel, last; 
   no leading sentinel; comments not leaked.
 - No infinite loops: all fallback loops bounded by maxAttempts + wall clock.
-- No data races: config pointers atomic; session/cooldown maps guarded; no write 
-  under RLock; inflight uses RWMutex.
-- No unbounded memory: metrics labels capped; ErrorCount capped; stale entries 
-  cleaned; debounced saves.
+- No parked endpoints: nothing may be time-based out of rotation, so no request
+  may be delayed or failed waiting for a cooldown or a breaker probe that no
+  longer exists.
+- No data races: config pointers atomic; session/error-count maps guarded; no
+  write under RLock; inflight uses RWMutex.
+- No unbounded memory: metrics labels capped; ErrorCount capped at
+  `maxErrorCount = 100`; stale entries cleaned; debounced saves.
 - No 503 on saturation: fall back instead.
 - Config reload atomic: single atomic store onto one shared `*atomic.Pointer[Config]`.
 - HandleAdminConfig POST/PUT reuses ReloadConfig.
