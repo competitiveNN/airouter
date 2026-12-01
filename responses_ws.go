@@ -270,7 +270,19 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			tried[ep.Key()] = true
 			isSaturated := errors.Is(err, ErrUpstreamSaturated)
 			if !isSaturated {
-				g.router.RecordErrorFromError(ep, err)
+				// A proxy failure says nothing about the endpoint, so the
+				// endpoint keeps its rank and the proxy takes the penalty,
+				// exactly as the chat path (api.go) and the Responses HTTP
+				// stream loop (responses_api.go) do. Charging the endpoint
+				// here demoted a healthy model for a dead proxy.
+				var pErr *ProxyError
+				if errors.As(err, &pErr) {
+					if url := pErr.ProxyURL(); url != "" {
+						g.proxy.MarkProxyDown(url, proxyCooldown)
+					}
+				} else {
+					g.router.RecordErrorFromError(ep, err)
+				}
 				g.skipSameHostOnTransportFailure(ep, err, tried)
 			}
 			continue

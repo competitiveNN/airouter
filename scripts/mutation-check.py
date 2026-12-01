@@ -435,14 +435,54 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "responses_ws.go failed turn stops recording endpoint errors",
         "responses_ws.go",
-        "\t\t\tif !isSaturated {\n\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\tg.skipSameHostOnTransportFailure(ep, err, tried)\n\t\t\t}",
-        "\t\t\tif !isSaturated {\n\t\t\t\tg.skipSameHostOnTransportFailure(ep, err, tried)\n\t\t\t}",
+        "\t\t\t\t} else {\n\t\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\t}",
+        "\t\t\t\t} else {\n\t\t\t\t}",
         "A failed WebSocket turn would never demote the endpoint that failed, "
         "so the ranking would keep aiming every turn at a provider that is "
         "already refusing them, and the dashboard would report a clean chain "
-        "while clients are being failed over.",
+        "while clients are being failed over. The anchor moved when the proxy "
+        "guard landed: the recording is the else branch now, not the first "
+        "statement in the block.",
     ),
-]
+    Mutation(
+        "responses_ws.go failed turn charges a proxy fault to the endpoint",
+        "responses_ws.go",
+        "\t\t\t\tvar pErr *ProxyError\n\t\t\t\tif errors.As(err, &pErr) {\n\t\t\t\t\tif url := pErr.ProxyURL(); url != \"\" {\n\t\t\t\t\t\tg.proxy.MarkProxyDown(url, proxyCooldown)\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\t}",
+        "\t\t\t\tg.router.RecordErrorFromError(ep, err)",
+        "The WS turn loop was the only fallback loop with no *ProxyError guard, "
+        "so a pool proxy that refused the tunnel demoted the healthy endpoint "
+        "behind it and the dead proxy stayed in the pool for the next turn to "
+        "pick again. The chat path and the Responses HTTP stream loop both "
+        "charge the proxy and spare the endpoint.",
+    ),
+    Mutation(
+        "dashboard chain card ranks by configured order",
+        "metrics_query.go",
+        "\t\tsort.SliceStable(infos, func(i, j int) bool {\n\t\t\treturn endpointInfoScore(infos[i]) > endpointInfoScore(infos[j])\n\t\t})",
+        "\t\tsort.SliceStable(infos, func(i, j int) bool {\n\t\t\treturn endpointInfoScore(infos[i]) < endpointInfoScore(infos[j])\n\t\t})",
+        "A card ranked ASCENDING would show the worst endpoint first and hide "
+        "the demotion steering traffic away from it, so the operator would read "
+        "a chain that does not exist at request time.",
+    ),
+    Mutation(
+        "dashboard chain card ranks a scoreless member by dereferencing nil",
+        "metrics_query.go",
+        "\tif info.Priority == nil {\n\t\treturn 0\n\t}\n\treturn info.Priority.Score",
+        "\treturn info.Priority.Score",
+        "The nil-score guard is what keeps a chain with no published score on "
+        "the card at all; without it the sort panics on every callback-less "
+        "chain instead of ranking the members it has.",
+    ),
+    Mutation(
+        "published score breakdown hides the error divisor",
+        "priority.go",
+        "b.ErrorDivisor = 1.0 + float64(errCount)",
+        "b.ErrorDivisor = 1.0",
+        "The card would publish a live score next to a divisor that does not "
+        "explain it, so an operator could not reproduce the ranking from the "
+        "numbers shown and would blame intelligence instead of failures.",
+    ),
+    ]
 
 
 # A floor per test suite, in test FUNCTIONS (what test_inventory counts).
@@ -568,7 +608,13 @@ SUITE_TEST_FLOORS = {
     # 21 -- plus TestImprovementWebSocketFaultInjectionNo500: the WS mutation
     # was MISSED because its covering test existed but was never registered
     # here, so the sweep's Go suite never ran it (2026-12-01).
-    "scripts/test_go_failover.py": 21,
+    # 26 -- plus TestImprovementWebSocketProxyFaultNeverDemotesTheEndpoint: the
+    # WS turn loop charged proxy faults to the endpoint, the only fallback
+    # loop missing the *ProxyError guard its three siblings carry. Plus the
+    # chain-card tests that grade the dashboard ranking mutations: live ranking,
+    # configured-order ties, breakdown arithmetic, and the nil-callback card
+    # (whose scoreless member would nil-deref without the guard).
+    "scripts/test_go_failover.py": 26,
 
 }
 

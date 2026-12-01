@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -187,4 +188,112 @@ func TestImprovementWebSocketFaultInjectionNo500(t *testing.T) {
 			t.Fatalf("all-dead websocket turn did not report degraded completed event (sawDone=%v, sawDegraded=%v)", sawDone, sawDegraded)
 		}
 	})
+}
+
+// TestImprovementWebSocketProxyFaultNeverDemotesTheEndpoint is the WebSocket
+// counterpart of the chat path's proxy-fault test (see
+// TestHandleStream_MandatoryProxyRefusalFallsOverInsteadOfPanicking): a pool
+// proxy that REFUSES the tunnel is a proxy failure, not an endpoint failure, so
+// the endpoint behind it keeps its full rank.
+//
+// The WS turn loop charged every non-saturated transport error to the endpoint
+// with RecordErrorFromError and no *ProxyError guard, unlike the three sibling
+// fallback loops (chat non-stream, chat stream, Responses non-stream). The
+// demotion was invisible to clients -- the turn still failed over -- and
+// visible to the ranking, which then aimed every subsequent turn at a healthy
+// model demoted for a dead proxy.
+func TestImprovementWebSocketProxyFaultNeverDemotesTheEndpoint(t *testing.T) {
+	dead := deadProxyInfo(t)
+	svc := NewProxyService("", time.Minute)
+	svc.pool.set([]*ProxyInfo{dead})
+
+	// The endpoint behind the dead proxy must never see a request: the
+	// CONNECT is refused before anything is written to it.
+	proxied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the proxied endpoint was reached through a refused tunnel")
+	}))
+	t.Cleanup(proxied.Close)
+
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"id\":\"2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(healthy.Close)
+
+	cfg := &Config{
+		// k=1 is strictly best-first, so the walk meets the proxied endpoint
+		// first and the fixture's refused CONNECT is what it meets.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers: map[string]ProviderConfig{
+			"proxied": {URL: proxied.URL, APIKeyEnv: "TEST_KEY", Proxies: ProxyConfig{Retries: 1}},
+			"direct":  {URL: healthy.URL, APIKeyEnv: "TEST_KEY"},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "proxied", Model: "m1"},
+				{Provider: "direct", Model: "m2"},
+			}},
+		},
+	}
+	t.Setenv("TEST_KEY", "sk-test")
+
+	proxy := NewProxy(cfg)
+	proxy.SetProxyService(svc)
+	router := NewRouter(cfg, "")
+	t.Cleanup(router.Close)
+	gw := NewGatewayContext(router, proxy, cfg, "", "", true)
+
+	srv := httptest.NewServer(http.HandlerFunc(gw.HandleResponsesWebSocket))
+	t.Cleanup(srv.Close)
+	conn := wsDial(t, srv)
+
+	msg, _ := json.Marshal(map[string]any{
+		"id":   "turn-proxy",
+		"type": "response.create",
+		"response": map[string]any{
+			"model": "smart",
+			"input": "hi",
+		},
+	})
+	if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	var sawError, sawDone bool
+	for i := 0; i < 20; i++ {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var frame map[string]any
+		if err := json.Unmarshal(data, &frame); err != nil {
+			continue
+		}
+		if ev, _ := frame["event"].(string); ev == "error" {
+			sawError = true
+		}
+		if ev, _ := frame["event"].(string); ev == "response.completed" {
+			sawDone = true
+		}
+		if done, _ := frame["done"].(bool); done && sawDone {
+			break
+		}
+	}
+	if sawError {
+		t.Fatal("websocket turn reported an error instead of failing over")
+	}
+	if !sawDone {
+		t.Fatal("websocket turn never completed after the proxy refusal")
+	}
+
+	// The proxy took the penalty; the endpoint behind it never failed.
+	if n := gw.router.ErrorCount(&ModelEndpoint{Provider: "proxied", Model: "m1"}); n != 0 {
+		t.Errorf("endpoint error count = %d after a proxy fault, want 0: a dead "+
+			"proxy demoted a healthy endpoint out of the ranking", n)
+	}
+	if !svc.isDown(dead.URL) {
+		t.Error("the proxy that refused the tunnel was not marked down")
+	}
 }

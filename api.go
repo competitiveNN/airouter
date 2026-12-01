@@ -3009,14 +3009,23 @@ func (g *GatewayContext) HandleAdminDashboardData(w http.ResponseWriter, r *http
 	// the ranking. The dashboard ring knows nothing about either, so it must
 	// not be asked. ProbeAvailability rather than IsAvailable: the probe is
 	// read-only, so the 30s scrape cannot race the request path. The error
-	// count rides along because the chain card publishes WHY an endpoint is
-	// demoted, not merely that it is.
-	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time, int) {
+	// count and the live priority score ride along because the chain card
+	// publishes WHY an endpoint is ranked where it is, not merely that it is:
+	// the score comes with the breakdown of the sub-values behind it.
+	status := func(ep ModelEndpoint) ChainEndpointStatus {
 		ok, cd, lastErr, until := g.router.ProbeAvailability(&ep)
-		return ok, cd, lastErr, until, g.router.ErrorCount(&ep)
+		breakdown := g.router.ScoreBreakdown(&ep)
+		return ChainEndpointStatus{
+			Eligible:      ok,
+			Cooldown:      cd,
+			LastError:     lastErr,
+			CooldownUntil: until,
+			ErrorCount:    breakdown.ErrorCount,
+			Score:         &breakdown,
+		}
 	}
 
-	chains := DashboardChainStatus(cfg, eligible)
+	chains := DashboardChainStatus(cfg, status)
 	aggs := g.metrics.DashboardQuery(win)
 
 	// Derive the three leaderboards from the same aggregate set so they

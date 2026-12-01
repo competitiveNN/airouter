@@ -1,6 +1,9 @@
 package main
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // DashboardQuery sums the attempt ring over the given window and returns the
 // per-endpoint aggregates. It is the single source the three leaderboards are
@@ -146,19 +149,42 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 	return out
 }
 
+// ChainEndpointStatus is what the router reports about one chain member for
+// the dashboard's chain card: whether the endpoint is eligible, why it was
+// demoted, and the live priority score with the breakdown behind it.
+//
+// The router owns every field: the ring knows nothing about routing state, and
+// recomputing the score here would let the card disagree with the ranking.
+type ChainEndpointStatus struct {
+	Eligible      bool
+	Cooldown      bool
+	LastError     string
+	CooldownUntil time.Time
+	ErrorCount    int
+	// Score is the live priority score with its breakdown. It is nil when
+	// no score is available (no callback), in which case the card shows no
+	// score rather than a fabricated zero.
+	Score *EndpointScoreBreakdown
+}
+
 // DashboardChainStatus reports, for each logical model in cfg, how many of its
 // configured endpoints are currently eligible. Eligibility is computed by the
 // caller (which owns the router) rather than here, because the ring knows
 // nothing about routing state.
 //
-// The callback returns five values because "eligible" alone hides why an
-// endpoint is ranked where it is. Priority routing never gates a chain member:
-// a recorded error only demotes its live score, so the third value carries the
-// last error text for the page to show, the fifth the consecutive count behind
-// that demotion, and the cooldown pair stays false and nil.
+// The endpoints are returned in the chain's LIVE RANKING — descending priority
+// score, with configured order as the tie-break — because that is the order the
+// selector walks them in. A card that listed them in configured order would
+// show an operator a chain that does not exist at request time.
+//
+// The callback returns a ChainEndpointStatus because "eligible" alone hides why
+// an endpoint is ranked where it is. Priority routing never gates a chain
+// member: a recorded error only demotes its live score, so the status carries
+// the last error text, the consecutive count behind that demotion, the score
+// itself and the breakdown of the sub-values that produced it.
 func DashboardChainStatus(
 	cfg *Config,
-	eligible func(ep ModelEndpoint) (ok, cooldown bool, lastError string, cooldownUntil time.Time, errCount int),
+	status func(ep ModelEndpoint) ChainEndpointStatus,
 ) []dashboardChainStatus {
 	if cfg == nil {
 		return nil
@@ -166,36 +192,56 @@ func DashboardChainStatus(
 	out := make([]dashboardChainStatus, 0, len(cfg.Models))
 	for model, mc := range cfg.Models {
 		cs := dashboardChainStatus{
-			Model:     model,
-			Total:     len(mc.Chain),
-			Endpoints: make([]dashboardEndpointInfo, 0, len(mc.Chain)),
+			Model: model,
+			Total: len(mc.Chain),
 		}
+		infos := make([]dashboardEndpointInfo, 0, len(mc.Chain))
 		for _, ep := range mc.Chain {
-			ok, cd, lastErr, until, errCount := false, false, "", time.Time{}, 0
-			if eligible != nil {
-				ok, cd, lastErr, until, errCount = eligible(ep)
+			st := ChainEndpointStatus{}
+			if status != nil {
+				st = status(ep)
 			}
-			if ok {
+			if st.Eligible {
 				cs.Operational++
 			}
 			info := dashboardEndpointInfo{
 				Endpoint:   ep.Key(),
-				Eligible:   ok,
-				Cooldown:   cd,
-				LastError:  lastErr,
-				ErrorCount: errCount,
+				Eligible:   st.Eligible,
+				Cooldown:   st.Cooldown,
+				LastError:  st.LastError,
+				ErrorCount: st.ErrorCount,
+				Priority:   st.Score,
 			}
 			// Carry the expiry only when there is an active cooldown. A
 			// zero time would serialize as 0001-01-01 and read as a real
 			// (if nonsensical) cooldown, so omit it instead.
-			if cd && !until.IsZero() {
+			if st.Cooldown && !st.CooldownUntil.IsZero() {
+				until := st.CooldownUntil
 				info.CooldownUntil = &until
 			}
-			cs.Endpoints = append(cs.Endpoints, info)
+			infos = append(infos, info)
 		}
+		// Rank by the live score, stable: equal scores keep the configured
+		// order, so the card shows exactly the order the selector walks.
+		sort.SliceStable(infos, func(i, j int) bool {
+			return endpointInfoScore(infos[i]) > endpointInfoScore(infos[j])
+		})
+		for i := range infos {
+			infos[i].Rank = i + 1
+		}
+		cs.Endpoints = infos
 		out = append(out, cs)
 	}
 	return out
+}
+
+// endpointInfoScore returns the live score published for one chain member, or
+// zero when the payload carries none.
+func endpointInfoScore(info dashboardEndpointInfo) float64 {
+	if info.Priority == nil {
+		return 0
+	}
+	return info.Priority.Score
 }
 
 // clone returns a deep copy of a tick suitable for aggregation outside the

@@ -156,13 +156,13 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 		}},
 	}}
 
-	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time, int) {
+	status := func(ep ModelEndpoint) ChainEndpointStatus {
 		if ep.Provider == "p1" {
-			return true, false, "", time.Time{}, 0
+			return ChainEndpointStatus{Eligible: true}
 		}
-		return false, false, "", time.Time{}, 0
+		return ChainEndpointStatus{}
 	}
-	chains := DashboardChainStatus(cfg, eligible)
+	chains := DashboardChainStatus(cfg, status)
 	if len(chains) != 1 {
 		t.Fatalf("want 1 chain, got %d", len(chains))
 	}
@@ -196,8 +196,16 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 		if e.Cooldown || e.LastError != "" || e.CooldownUntil != nil || e.ErrorCount != 0 {
 			t.Fatalf("nil eligible must not populate cooldown/last error, got %+v", e)
 		}
+		// No score either: a nil callback must not publish a fabricated zero
+		// breakdown, which the card would render as a real score of 0.
+		if e.Priority != nil {
+			t.Fatalf("nil eligible must publish no score, got %+v", *e.Priority)
+		}
+		if e.Rank < 1 || e.Rank > 3 {
+			t.Fatalf("endpoint %s rank = %d, want a 1-based position in the chain", e.Endpoint, e.Rank)
+		}
 	}
-	if got := DashboardChainStatus(nil, eligible); got != nil {
+	if got := DashboardChainStatus(nil, status); got != nil {
 		t.Fatal("nil config must return nil")
 	}
 }
@@ -222,11 +230,19 @@ func TestDashboardChainCardCarriesTheErrorCount(t *testing.T) {
 	router.RecordError(&ModelEndpoint{Provider: "p1", Model: "m1"}, 500, "boom")
 	router.RecordError(&ModelEndpoint{Provider: "p1", Model: "m1"}, 500, "boom")
 
-	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time, int) {
+	status := func(ep ModelEndpoint) ChainEndpointStatus {
 		ok, cd, lastErr, until := router.ProbeAvailability(&ep)
-		return ok, cd, lastErr, until, router.ErrorCount(&ep)
+		breakdown := router.ScoreBreakdown(&ep)
+		return ChainEndpointStatus{
+			Eligible:      ok,
+			Cooldown:      cd,
+			LastError:     lastErr,
+			CooldownUntil: until,
+			ErrorCount:    breakdown.ErrorCount,
+			Score:         &breakdown,
+		}
 	}
-	chains := DashboardChainStatus(cfg, eligible)
+	chains := DashboardChainStatus(cfg, status)
 	if len(chains) != 1 || len(chains[0].Endpoints) != 2 {
 		t.Fatalf("chains = %+v, want one chain with two endpoint cards", chains)
 	}
@@ -263,11 +279,19 @@ func TestDashboardChainStatusNeverReportsCooldownOrCircuit(t *testing.T) {
 	router.RecordError(&ModelEndpoint{Provider: "p1", Model: "m1"}, 429, "rate limited")
 	router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 500, "upstream timeout")
 
-	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time, int) {
+	status := func(ep ModelEndpoint) ChainEndpointStatus {
 		ok, cd, lastErr, until := router.ProbeAvailability(&ep)
-		return ok, cd, lastErr, until, router.ErrorCount(&ep)
+		breakdown := router.ScoreBreakdown(&ep)
+		return ChainEndpointStatus{
+			Eligible:      ok,
+			Cooldown:      cd,
+			LastError:     lastErr,
+			CooldownUntil: until,
+			ErrorCount:    breakdown.ErrorCount,
+			Score:         &breakdown,
+		}
 	}
-	chains := DashboardChainStatus(cfg, eligible)
+	chains := DashboardChainStatus(cfg, status)
 	if len(chains) != 1 {
 		t.Fatalf("chains = %d, want 1", len(chains))
 	}
@@ -293,6 +317,149 @@ func TestDashboardChainStatusNeverReportsCooldownOrCircuit(t *testing.T) {
 	ok, cd, circ, until := router.ProbeAvailability(&ModelEndpoint{Provider: "p1", Model: "m1"})
 	if !ok || cd || circ != "rate limited" || !until.IsZero() {
 		t.Fatalf("ProbeAvailability = (%v, %v, %q, %v), want (true, false, \"rate limited\", zero)", ok, cd, circ, until)
+	}
+}
+
+// TestDashboardChainCardRanksByLiveScore pins the live ranking the card must
+// publish: a chain's members are listed in the order the selector walks them —
+// descending priority score, configured order breaking ties. A card in
+// CONFIGURED order would show an operator a chain that does not exist at
+// request time, which is exactly when the demotion signal matters.
+func TestDashboardChainCardRanksByLiveScore(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{
+		"work": {Chain: []ModelEndpoint{
+			{Provider: "p1", Model: "m1", Intelligence: f64(100)},
+			{Provider: "p2", Model: "m2", Intelligence: f64(900)},
+			{Provider: "p3", Model: "m3", Intelligence: f64(500)},
+		}},
+	}}
+	router := NewRouter(cfg, "")
+	defer router.Close()
+	// Two failures on the best model must demote it below the middle one.
+	router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 500, "boom")
+	router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 500, "boom")
+
+	status := func(ep ModelEndpoint) ChainEndpointStatus {
+		ok, cd, lastErr, until := router.ProbeAvailability(&ep)
+		breakdown := router.ScoreBreakdown(&ep)
+		return ChainEndpointStatus{
+			Eligible:      ok,
+			Cooldown:      cd,
+			LastError:     lastErr,
+			CooldownUntil: until,
+			ErrorCount:    breakdown.ErrorCount,
+			Score:         &breakdown,
+		}
+	}
+	chains := DashboardChainStatus(cfg, status)
+	if len(chains) != 1 || len(chains[0].Endpoints) != 3 {
+		t.Fatalf("chains = %+v, want one chain with three endpoint cards", chains)
+	}
+	if chains[0].Operational != 3 {
+		t.Fatalf("operational = %d, want 3: a demoted endpoint stays selectable", chains[0].Operational)
+	}
+	// Live scores: p1 100*tps, p2 900*tps/3, p3 500*tps. The configured order
+	// (p1, p2, p3) is not the ranking at ANY position, so this order can only
+	// come from the score.
+	wantOrder := []string{"p3:m3", "p2:m2", "p1:m1"}
+	for i, want := range wantOrder {
+		got := chains[0].Endpoints[i]
+		if got.Endpoint != want {
+			t.Fatalf("endpoints[%d] = %s, want %s -- the card ranks by live score, not configured order", i, got.Endpoint, want)
+		}
+		if got.Rank != i+1 {
+			t.Fatalf("endpoint %s rank = %d, want %d", got.Endpoint, got.Rank, i+1)
+		}
+		if got.Priority == nil {
+			t.Fatalf("endpoint %s card published no score", want)
+		}
+	}
+	if s := chains[0].Endpoints[1].Priority.Score; s != 900*defaultTPS/3 {
+		t.Fatalf("demoted endpoint score = %v, want %v (intelligence * default tps / (1+errors))", s, 900*defaultTPS/3)
+	}
+}
+
+// TestDashboardChainCardTiesKeepConfiguredOrder pins the tie-break: equal live
+// scores must not be reordered, because the ranking's stability is what makes
+// the selector's walk deterministic.
+func TestDashboardChainCardTiesKeepConfiguredOrder(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{
+		"fast": {Chain: []ModelEndpoint{
+			{Provider: "p1", Model: "m1", Intelligence: f64(500)},
+			{Provider: "p2", Model: "m2", Intelligence: f64(500)},
+			{Provider: "p3", Model: "m3"},
+		}},
+	}}
+	status := func(ep ModelEndpoint) ChainEndpointStatus {
+		breakdown := endpointScoreBreakdown(ep, 0, 0, 1.0)
+		return ChainEndpointStatus{Eligible: true, Score: &breakdown}
+	}
+	chains := DashboardChainStatus(cfg, status)
+	want := []string{"p1:m1", "p2:m2", "p3:m3"}
+	for i, w := range want {
+		got := chains[0].Endpoints[i]
+		if got.Endpoint != w {
+			t.Fatalf("endpoints[%d] = %s, want %s -- equal scores keep configured order", i, got.Endpoint, w)
+		}
+		if got.Rank != i+1 {
+			t.Fatalf("endpoint %s rank = %d, want %d", w, got.Rank, i+1)
+		}
+	}
+	// An unknown-quality endpoint ranks last but never drops off the card, and
+	// the card must say its intelligence is unknown rather than a real 0.
+	last := chains[0].Endpoints[2]
+	if last.Priority == nil || last.Priority.KnownIntelligence || last.Priority.Score != 0 {
+		t.Fatalf("no-intelligence endpoint = %+v, want unknown intelligence and a zero score", last)
+	}
+}
+
+// TestRouterScoreBreakdownMatchesSelector pins that the card's published
+// arithmetic is the ranking's arithmetic: every sub-value in the breakdown must
+// recompute the score endpointPriorityScore ranks by. A dashboard that published
+// its own formula would describe a ranking that does not exist.
+func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{
+		"work": {Chain: []ModelEndpoint{
+			{Provider: "p1", Model: "m1", Intelligence: f64(900)},
+			{Provider: "p2", Model: "m2"},
+		}},
+	}}
+	router := NewRouter(cfg, "")
+	defer router.Close()
+	// The pointer carries the intelligence, exactly as the dashboard handler
+	// passes the chain member: the router keys its state by provider+model but
+	// the quality index lives on the endpoint itself.
+	ep1 := &ModelEndpoint{Provider: "p1", Model: "m1", Intelligence: f64(900)}
+	router.RecordError(ep1, 500, "boom")
+	router.RecordError(ep1, 500, "boom")
+
+	b := router.ScoreBreakdown(ep1)
+	if b.ErrorCount != 2 || b.ErrorDivisor != 3 {
+		t.Fatalf("breakdown = %+v, want error_count 2 behind a divisor of 3", b)
+	}
+	if b.TPS != 0 || b.EffectiveTPS != defaultTPS {
+		t.Fatalf("breakdown tps = %v (effective %v), want unmeasured 0 assuming defaultTPS", b.TPS, b.EffectiveTPS)
+	}
+	if b.HostPenalty != 1.0 {
+		t.Fatalf("breakdown host penalty = %v, want 1.0 on a healthy host", b.HostPenalty)
+	}
+	if b.Base != 900*defaultTPS {
+		t.Fatalf("breakdown base = %v, want %v (intelligence * effective tps)", b.Base, 900*defaultTPS)
+	}
+	if want := 900 * defaultTPS / 3; b.Score != want {
+		t.Fatalf("breakdown score = %v, want %v", b.Score, want)
+	}
+	if b.Score != endpointPriorityScore(*ep1, 2, 0, 1.0) {
+		t.Fatal("breakdown score must equal the score the selector ranks by")
+	}
+	if !b.KnownIntelligence || b.Intelligence != 900 {
+		t.Fatalf("breakdown intelligence = %v (known %v), want 900 known", b.Intelligence, b.KnownIntelligence)
+	}
+	// An endpoint with no intelligence scores zero and ranks last, but stays
+	// in the chain and stays on the card.
+	b2 := router.ScoreBreakdown(&ModelEndpoint{Provider: "p2", Model: "m2"})
+	if b2.KnownIntelligence || b2.Score != 0 || b2.ErrorCount != 0 {
+		t.Fatalf("no-intelligence breakdown = %+v, want unknown intelligence and a zero score", b2)
 	}
 }
 
