@@ -272,6 +272,107 @@ func TestATimeoutDemotesTheWholeHostAndAGenericFailureDoesNot(t *testing.T) {
 	}
 }
 
+// TestHostPenaltySurvivesTheSweepUntilItsTTL pins the expiry contract the
+// hourly sweeper reads. PenalizeHost writes no Expiry time at all (the zero
+// value), and cleanupStaleEntries prunes a host entry by expiry alone, so a
+// penalty without an expiry was deleted at the very next tick: every sibling
+// key stampeded a host that had not answered in under an hour.
+func TestHostPenaltySurvivesTheSweepUntilItsTTL(t *testing.T) {
+	cfg := timeoutBackoffConfig()
+	r := NewRouter(cfg, "")
+	defer r.Close()
+
+	ep := ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash"}
+	r.PenalizeHost(ep, "i/o timeout")
+
+	host := r.hostKeyForProviderLocked(ep.Provider)
+	if host == "" {
+		t.Fatal("no host key for a configured provider")
+	}
+	r.mu.RLock()
+	hc, ok := r.hostCooldowns[host]
+	r.mu.RUnlock()
+	if !ok {
+		t.Fatal("host penalty was not recorded")
+	}
+	if hc.Expiry.IsZero() {
+		t.Fatal("host penalty carries a zero expiry: the sweeper reads that as " +
+			"already expired and deletes the penalty on its next tick")
+	}
+	if !time.Now().Before(hc.Expiry) {
+		t.Errorf("host penalty expiry %v is already past (ttl %v)", hc.Expiry, hostPenaltyTTL)
+	}
+
+	// The sweeper must keep it: the host is still dark.
+	r.cleanupStaleEntries()
+	r.mu.RLock()
+	_, still := r.hostCooldowns[host]
+	r.mu.RUnlock()
+	if !still {
+		t.Error("the hourly sweep deleted a live host penalty: siblings would " +
+			"immediately stampede an upstream that never answers")
+	}
+
+	// Once the TTL has lapsed the entry must go, so a host that stopped
+	// receiving traffic cannot pin its key string in memory forever.
+	r.mu.Lock()
+	hc.Expiry = time.Now().Add(-time.Second)
+	r.hostCooldowns[host] = hc
+	r.mu.Unlock()
+	r.cleanupStaleEntries()
+	r.mu.RLock()
+	_, gone := r.hostCooldowns[host]
+	r.mu.RUnlock()
+	if gone {
+		t.Error("an expired host penalty survived the sweep")
+	}
+}
+
+// TestClearErrorsClearsHostPenalties covers the operator path: DELETE
+// /admin/cooldowns is documented to restore recorded state to a clean slate,
+// but it only rewrote the per-endpoint counters, leaving every host penalty
+// demoting whole key groups that the operator just asked to clear.
+func TestClearErrorsClearsHostPenalties(t *testing.T) {
+	cfg := timeoutBackoffConfig()
+	r := NewRouter(cfg, "")
+	defer r.Close()
+
+	first := ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash"}
+	sibling := ModelEndpoint{Provider: "nvidia3", Model: "meta/llama-4"}
+	r.RecordError(&first, 429, "rate limited")
+	r.PenalizeHost(first, "i/o timeout")
+
+	host := r.hostKeyForProviderLocked(first.Provider)
+	penalized := func() float64 {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		return r.hostPenaltyLocked(host)
+	}
+	if penalized() >= 1.0 {
+		t.Fatal("setup: host was not penalized")
+	}
+
+	// Bulk clear: the endpoint counter AND the host penalty must go.
+	if n := r.ClearErrors(""); n == 0 {
+		t.Fatal("bulk clear removed nothing")
+	}
+	if got := penalized(); got != 1.0 {
+		t.Errorf("host penalty %v after a bulk ClearErrors, want 1.0", got)
+	}
+
+	// A named clear takes the named endpoint's host with it, even when the
+	// endpoint itself had no recorded counter left to remove.
+	r.RecordError(&sibling, 429, "rate limited")
+	r.PenalizeHost(sibling, "i/o timeout")
+	if penalized() >= 1.0 {
+		t.Fatal("setup: host was not re-penalized")
+	}
+	r.ClearErrors(sibling.Key())
+	if got := penalized(); got != 1.0 {
+		t.Errorf("host penalty %v after ClearErrors(%s), want 1.0", got, sibling.Key())
+	}
+}
+
 // TestAStatusedFailureKeepsItsStatusAndNeverEntersTheDeadlinePath proves the
 // direction the old text check existed to prevent, now structural: a provider
 // that answers WITH a status keeps that status in the recorded state whatever

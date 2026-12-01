@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"sort"
+	"time"
 )
 
 // Routing is priority-scored instead of cooldown-gated. Every endpoint in a
@@ -32,6 +33,14 @@ const (
 	// been measured. Without it, every fresh endpoint would score zero and
 	// rank below every measured one regardless of intelligence.
 	defaultTPS = 20.0
+
+	// hostPenaltyTTL is how long one no-HTTP-response failure keeps an upstream
+	// host demoted. The hourly sweeper prunes a host entry by expiry, so the
+	// entry must carry one: a zero Expiry reads as already expired and the penalty
+	// would be deleted at the next tick, letting every sibling key stampede a
+	// host that never answered. Each new failure refreshes the expiry, so a host
+	// that stays dark stays demoted; a success clears it immediately anyway.
+	hostPenaltyTTL = 10 * time.Minute
 )
 
 // endpointPriorityScore is the live routing score for one endpoint.
@@ -195,6 +204,9 @@ func (r *Router) PenalizeHost(ep ModelEndpoint, errMsg string) {
 	}
 	hc.StatusCode = 0
 	hc.LastError = truncateErr(errMsg, 200)
+	// Refresh on every failure: the sweeper prunes by expiry, so this is the
+	// only thing keeping a repeatedly-dark host out of the ranking.
+	hc.Expiry = time.Now().Add(hostPenaltyTTL)
 	r.hostCooldowns[hk] = hc
 	r.mu.Unlock()
 	log.Printf("[debug] host penalty %s errors=%d: %s", hk, hc.ErrorCount, truncateErr(errMsg, 120))

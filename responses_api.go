@@ -289,12 +289,18 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			}
 			tried[ep.Key()] = true
 			g.recordFallback(ep, lastErr, 0, lastErr.Error(), usedProxy)
-			if !errors.As(lastErr, &pErr) {
+			isSaturated := errors.Is(lastErr, ErrUpstreamSaturated)
+			if !errors.As(lastErr, &pErr) && !isSaturated {
 				// Only demote the endpoint for non-proxy errors; a proxy
 				// fault already landed on the proxy via MarkProxyDown above.
+				// Upstream saturation is a gateway-wide concurrency limit, not
+				// an endpoint fault, so it must not demote or skip the endpoint
+				// either (same rule as the chat path in api.go).
 				g.router.RecordErrorFromError(ep, lastErr)
 			}
-			g.skipSameHostOnTransportFailure(ep, lastErr, tried)
+			if !isSaturated {
+				g.skipSameHostOnTransportFailure(ep, lastErr, tried)
+			}
 			g.recordEndpointError()
 			continue
 		}
@@ -309,7 +315,9 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			g.recordFallback(ep, readErr, 502, readErr.Error(), usedProxy)
 			g.router.RecordErrorFromError(ep, readErr)
 			g.recordEndpointError()
-			g.recordRequest(req.Model, 502, time.Since(start))
+			// Deliberately NOT recordRequest: the walk continues, so this 502
+			// belongs to one upstream ATTEMPT (recordAttempt above counts it),
+			// not to the client-facing outcome the loop will still produce.
 			continue
 		}
 		if len(respBody) > maxUpstreamBodyBytes {
@@ -319,7 +327,6 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			g.recordFallback(ep, readErr, 502, readErr.Error(), usedProxy)
 			g.router.RecordErrorFromError(ep, readErr)
 			g.recordEndpointError()
-			g.recordRequest(req.Model, 502, time.Since(start))
 			continue
 		}
 
@@ -344,7 +351,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			// else is charged for this failure.
 			g.router.RecordError(ep, resp.StatusCode, string(respBody))
 			g.recordEndpointError()
-			g.recordRequest(req.Model, resp.StatusCode, time.Since(start))
+			// Attempt-level status, not the client-facing one: the walk continues.
 			continue
 		}
 
@@ -365,7 +372,6 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			g.recordFallback(ep, err, 0, err.Error(), usedProxy)
 			g.router.RecordError(ep, 502, err.Error())
 			g.recordEndpointError()
-			g.recordRequest(req.Model, 502, time.Since(start))
 			continue
 		}
 

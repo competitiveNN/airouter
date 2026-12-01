@@ -1905,6 +1905,28 @@ def test_generator_refuses_to_collapse_smart_and_work(tmp_path):
     assert cfg.read_text() == before, "a degenerate candidate list must not touch the config"
 
 
+def test_the_collapse_guard_does_not_fire_on_a_small_test_fixture(tmp_path):
+    """Small synthetic fixtures (the CLI ladder tests) stay writable: the guard
+    is about a large list whose scores collapsed, not about list size itself."""
+    models = tmp_path / "models.json"
+    models.write_text(json.dumps([
+        {
+            "id": "qwen/qwen3.8-27b:free",
+            "provider": "kilocode",
+            "context_length": 1000000,
+            "intelligence": 33.7,
+            "released": "2026-01-01",
+            "capabilities": {"vision": False},
+            "raw": {},
+        },
+    ]))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(CONFIG.read_text())
+    gen.main(["--models", str(models), "--config", str(cfg), "--write"])
+    text = cfg.read_text()
+    assert "qwen/qwen3.8-27b:free" in text
+
+
 def test_nemotron_ultra_super_restricted_to_large_profile():
     """Nemotron 3 Ultra and Super models must be restricted to the large profile only,
     preventing their unintended assignment to smart, work, or fast profiles."""

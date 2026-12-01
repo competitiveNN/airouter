@@ -137,7 +137,7 @@ What each failure kind does:
 |---------|--------|
 | Any non-200 (`RecordError`) | +1 on the endpoint's error count → the score is divided → it ranks below every healthier sibling |
 | Transport failure, no HTTP response (`RecordErrorFromError`) | +1, status code recorded as 0 |
-| Host answered with no HTTP response at all (`PenalizeHost`) | +1 on every endpoint sharing that upstream host URL (nvidia/nvidia2/nvidia3 share one host) |
+| Host answered with no HTTP response at all (`PenalizeHost`) | +1 on every endpoint sharing that upstream host URL (nvidia/nvidia2/nvidia3 share one host), refreshed with a 10m expiry |
 | Any 200 | Error count deleted, host penalty cleared, full rank restored, saved immediately |
 | Client disconnect | Nothing. Classified as a client disconnect, never counted against the endpoint |
 | Gateway-wide upstream saturation | Nothing. A concurrency limit, not an endpoint fault |
@@ -225,7 +225,7 @@ unauthenticated scrape is an information leak, not a health check — use
 
 | Series | Type | Use |
 |--------|------|-----|
-| `airouter_requests_total{model,status}` | counter | Traffic per profile |
+| `airouter_requests_total{model,status}` | counter | Traffic per profile, CLIENT-FACING status only — a failed upstream attempt that the walk recovered from is counted by `airouter_endpoint_errors_total`, never here |
 | `airouter_failures_total{status}` | counter | Client-visible failure codes |
 | `airouter_request_duration_seconds` | histogram | End-to-end latency |
 | `airouter_fallbacks_total`, `airouter_fallbacks_total_by_endpoint{endpoint}` | counter | Which endpoint is failing over |

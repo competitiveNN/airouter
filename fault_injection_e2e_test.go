@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1884,4 +1885,219 @@ func TestE2ECommandCodeAllDeadNeverReturns503(t *testing.T) {
 			t.Fatalf("stream=%v: expected status 200, got %d", stream, resp.StatusCode)
 		}
 	}
+}
+
+// assertRequestsTotalCountsTheClientStatusOnce asserts the requests_total
+// contract for one logical model. The family is keyed by model AND by status,
+// so one served request contributes exactly one sample of each -- and a
+// failed-but-recovered upstream attempt must contribute NEITHER: its status
+// belongs to recordAttempt, not to the client-facing counter.
+func assertRequestsTotalCountsTheClientStatusOnce(t *testing.T, m *Metrics, model string, forbiddenStatuses ...string) {
+	t.Helper()
+	var modelSamples, statusSamples int
+	for _, line := range strings.Split(renderMetricsBody(m).String(), "\n") {
+		if line == `airouter_requests_total{model="`+model+`"} 1` {
+			modelSamples++
+		}
+		if strings.HasPrefix(line, `airouter_requests_total{status="`) {
+			for _, s := range forbiddenStatuses {
+				if strings.HasPrefix(line, `airouter_requests_total{status="`+s+`"} `) {
+					t.Errorf("requests_total charged an attempt-level status to the client: %s", line)
+				}
+			}
+			if strings.HasSuffix(line, " 1") {
+				statusSamples++
+			}
+		}
+	}
+	if modelSamples != 1 {
+		t.Errorf("requests_total{model=%q} samples = %d, want 1 (one served request)", model, modelSamples)
+	}
+	if statusSamples != 1 {
+		t.Errorf("requests_total status samples = %d, want 1 (the single client-facing status)", statusSamples)
+	}
+}
+
+// TestE2EResponsesNonStreamCountsTheClientStatusOnce pins the requests_total
+// contract on the Responses surface: a non-200 from one upstream attempt must
+// not be charged as a client request just because the walk will continue.
+//
+// The Responses non-stream loop used to call recordRequest with the attempt's
+// own status before falling through, so one request served after a 500 was
+// counted as BOTH a 500 and a 200 -- inflating the failure rates the dashboard
+// and the operator judge the gateway by. Attempts have their own counters
+// (recordAttempt, airouter_endpoint_errors_total).
+func TestE2EResponsesNonStreamCountsTheClientStatusOnce(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`boom`))
+	}))
+	defer failing.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer healthy.Close()
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"bad":     {URL: failing.URL, APIKeyEnv: "K"},
+			"healthy": {URL: healthy.URL, APIKeyEnv: "K"},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "bad", Model: "m-bad"},
+				{Provider: "healthy", Model: "m-healthy"},
+			}},
+		},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+	}
+	t.Setenv("K", "key")
+	router := NewRouter(cfg, "")
+	t.Cleanup(router.Close)
+	proxy := NewProxy(cfg)
+	g := NewGatewayContext(router, proxy, cfg, "", "", true)
+	router.SetMetrics(g.metrics)
+	proxy.SetMetrics(g.metrics)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"smart","input":"hi"}`))
+	rec := httptest.NewRecorder()
+	g.HandleResponses(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("client saw %d: %s", rec.Code, rec.Body.String())
+	}
+	assertRequestsTotalCountsTheClientStatusOnce(t, g.metrics, "smart", "500")
+}
+
+// TestE2EChatNonStreamCountsTheClientStatusOnceAfterAReadFailure covers the
+// chat surface's body-size branch: the upstream answers with more body than
+// the gateway buffers, so the attempt fails while the walk continues. That 502
+// belongs to the attempt (recordAttempt counts it), never to requests_total.
+func TestE2EChatNonStreamCountsTheClientStatusOnceAfterAnOversizedBody(t *testing.T) {
+	oversized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// One byte past the buffering cap: a fallback trigger, not a client
+		// outcome. Padding rather than real JSON -- nothing parses it.
+		w.Header().Set("Content-Length", strconv.Itoa(maxUpstreamBodyBytes+1))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), maxUpstreamBodyBytes+1))
+	}))
+	defer oversized.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer healthy.Close()
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"bad":     {URL: oversized.URL, APIKeyEnv: "K"},
+			"healthy": {URL: healthy.URL, APIKeyEnv: "K"},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "bad", Model: "m-bad"},
+				{Provider: "healthy", Model: "m-healthy"},
+			}},
+		},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+	}
+	t.Setenv("K", "key")
+	router := NewRouter(cfg, "")
+	t.Cleanup(router.Close)
+	proxy := NewProxy(cfg)
+	g := NewGatewayContext(router, proxy, cfg, "", "", true)
+	router.SetMetrics(g.metrics)
+	proxy.SetMetrics(g.metrics)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	g.HandleChatCompletions(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("client saw %d: %s", rec.Code, rec.Body.String())
+	}
+	assertRequestsTotalCountsTheClientStatusOnce(t, g.metrics, "smart", "502")
+}
+
+// TestE2EResponsesNonStreamSaturationNeverDemotesTheEndpoint proves saturation
+// is treated as the gateway-wide limit it is: the walk moves on to the next
+// model (AGENTS.md: no client-visible error on saturation), and the endpoint
+// that merely could not get an attempt slot keeps a clean error count and an
+// unpenalized host. Charging it would demote a healthy model for a limit that
+// has nothing to do with it.
+func TestE2EResponsesNonStreamSaturationNeverDemotesTheEndpoint(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer healthy.Close()
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"sat":     {URL: healthy.URL, APIKeyEnv: "K"},
+			"healthy": {URL: healthy.URL, APIKeyEnv: "K"},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "sat", Model: "m-sat"},
+				{Provider: "healthy", Model: "m-ok"},
+			}},
+		},
+		Preferences: &Preferences{
+			TopKJitter:             intPtr(1),
+			MaxUpstreamConcurrency: intPtr(1),
+		},
+	}
+	t.Setenv("K", "key")
+	router := NewRouter(cfg, "")
+	t.Cleanup(router.Close)
+	proxy := NewProxy(cfg)
+	g := NewGatewayContext(router, proxy, cfg, "", "", true)
+	router.SetMetrics(g.metrics)
+	proxy.SetMetrics(g.metrics)
+
+	sat := ModelEndpoint{Provider: "sat", Model: "m-sat"}
+	satHost := router.hostKeyForProviderLocked(sat.Provider)
+	if satHost == "" {
+		t.Fatal("no host key for the saturating provider")
+	}
+
+	// Hold the single upstream slot long enough for the first attempt to fail
+	// fast as saturated (the wait is 250ms +/- 25% jitter), then hand it back
+	// so the walk's next endpoint can be served.
+	proxy.upstreamSlots <- struct{}{}
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		<-proxy.upstreamSlots
+	}()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"smart","input":"hi"}`))
+	rec := httptest.NewRecorder()
+	g.HandleResponses(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("client saw %d on a saturated gateway: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "ok") {
+		t.Fatalf("gateway did not fall back to the healthy model: %s", rec.Body.String())
+	}
+	if n := router.ErrorCount(&sat); n != 0 {
+		t.Errorf("saturated endpoint recorded %d errors, want 0: a concurrency limit is not an endpoint fault", n)
+	}
+	ok := ModelEndpoint{Provider: "healthy", Model: "m-ok"}
+	if n := router.ErrorCount(&ok); n != 0 {
+		t.Errorf("healthy endpoint recorded %d errors, want 0", n)
+	}
+	router.mu.RLock()
+	hostPenalty := router.hostPenaltyLocked(satHost)
+	router.mu.RUnlock()
+	if hostPenalty != 1.0 {
+		t.Errorf("host penalty %v after saturation, want 1.0: saturation must not penalize the upstream", hostPenalty)
+	}
+	assertRequestsTotalCountsTheClientStatusOnce(t, g.metrics, "smart", "502", "500")
 }
