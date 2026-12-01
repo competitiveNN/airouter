@@ -245,8 +245,8 @@ func (g *GatewayContext) HandleWebChatModels(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, 400, "Invalid endpoint url: "+err.Error(), "invalid_request_error", "invalid_url")
 		return
 	}
-	if ep.APIKey != "" {
-		upstream.Header.Set("Authorization", "Bearer "+ep.APIKey)
+	if v := AuthHeaderForURL(ep.URL, ep.APIKey); v != "" {
+		upstream.Header.Set("Authorization", v)
 	}
 
 	resp, err := chatHTTPClient.Do(upstream)
@@ -341,8 +341,11 @@ func (g *GatewayContext) handleChatProxy(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	upstream.Header.Set("Content-Type", "application/json")
-	if ep.APIKey != "" {
-		upstream.Header.Set("Authorization", "Bearer "+ep.APIKey)
+	// The client names the upstream here, so the auth shape is inferred from
+	// that URL: a Kilo gateway takes the bare token and answers `Bearer` with
+	// 401 INVALID_TOKEN.
+	if v := AuthHeaderForURL(ep.URL, ep.APIKey); v != "" {
+		upstream.Header.Set("Authorization", v)
 	}
 
 	// Timing starts before the request is sent, not when

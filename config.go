@@ -204,6 +204,24 @@ func (p ProviderConfig) AuthHeader(apiKey string) string {
 	return "Bearer " + apiKey
 }
 
+// AuthHeaderForURL returns the Authorization header value for apiKey sent to
+// rawURL, using the same inference as ProviderConfig.AuthHeader.
+//
+// It exists for the paths that talk to an upstream the CLIENT named rather
+// than one the config describes -- the web-chat proxy -- which have no
+// ProviderConfig to ask. Without it those paths would send `Bearer` to a Kilo
+// gateway and get the same 401 INVALID_TOKEN this inference exists to
+// prevent.
+func AuthHeaderForURL(rawURL, apiKey string) string {
+	if apiKey == "" {
+		return ""
+	}
+	if isKiloGatewayURL(rawURL) {
+		return apiKey
+	}
+	return "Bearer " + apiKey
+}
+
 // opencodeBase62 is the alphabet OpenCode mints session ids from.
 const opencodeBase62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 

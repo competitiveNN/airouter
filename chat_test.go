@@ -148,6 +148,48 @@ func TestChatProxyForwardsToEndpointAndKey(t *testing.T) {
 	}
 }
 
+// TestChatProxyKiloEndpointGetsRawToken pins the web-chat path's auth shape.
+// The client names the upstream here, so the shape is inferred from that URL:
+// a Kilo gateway takes the bare token and answers `Bearer` with 401
+// INVALID_TOKEN, which reads exactly like a dead credential.
+func TestChatProxyKiloEndpointGetsRawToken(t *testing.T) {
+	var gotAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer upstream.Close()
+
+	// Every host is redirected to the stub, so the request can be addressed to
+	// a real Kilo gateway URL while it lands on the test server.
+	orig := chatHTTPClient.Transport
+	t.Cleanup(func() { chatHTTPClient.Transport = orig })
+	chatHTTPClient.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		clone := r.Clone(r.Context())
+		clone.URL.Scheme = "http"
+		clone.URL.Host = strings.TrimPrefix(upstream.URL, "http://")
+		return orig.RoundTrip(clone)
+	})
+
+	g := newChatTestGateway(t)
+	payload := `{"endpoint":{"url":"https://api.kilo.ai/api/gateway/v1","api_key":"kilo-key"},"model":"smart","messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	g.HandleWebChatCompletions(rec, chatTestRequest(t, http.MethodPost, "/chat/completions", payload))
+
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if gotAuth != "kilo-key" {
+		t.Errorf("expected the bare token upstream, got %q (a Bearer prefix is answered with 401 INVALID_TOKEN)", gotAuth)
+	}
+}
+
+// roundTripperFunc adapts a function to http.RoundTripper.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // TestChatProxyCompletionsStreamingMetrics is the core
 // correctness property of the streaming measurement: the
 // client sees the upstream stream unmodified, followed by one
