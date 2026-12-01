@@ -109,6 +109,13 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   (and must not mark the whole host skipped either).
 - Mid-stream proxy failure: retry the same endpoint DIRECT once before trying 
   another proxy (`StreamAttemptOptions.Direct`). If direct also fails, move on.
+- A stale keep-alive socket must not cost the client content. An upstream that
+  answers and then drops the pooled connection without `Connection: close`
+  hands the next attempt an EOF Go's transport refuses to retry once it has
+  written the request, so `Proxy.doWithStaleRetry` rebuilds the body from
+  `GetBody` and retries that one attempt (`doWithStaleRetry`,
+  `staleKeepAlive`). A genuinely dead endpoint is NOT retried: only the
+  EOF/reset/broken-pipe/idle-closed shapes are.
 
 ## 3. Streaming, SSE framing & Responses API invariants
 
@@ -220,7 +227,11 @@ member stays selectable at a lower rank and no request waits for state to expire
   `GET /v1/airouter/state` return `{"errors"/"endpoints": [...], "count": n}`,
   each entry an `EndpointErrorState{model_key, error_count, status_code,
   last_error}`. No endpoint, in either payload, carries an expiry, a cooldown
-  duration or a circuit state. A clear must take the host penalties with it
+  duration or a circuit state. The dashboard's chain card publishes the same
+  demotion per endpoint — `chains[].endpoints[]{endpoint, eligible, cooldown
+  (always false), cooldown_until, last_error, error_count}` — so the operator
+  sees WHY an endpoint sank, not only that it did (`api.go` builds the count
+  into the eligibility callback). A clear must take the host penalties with it
   (`ClearErrors` bulk AND named) — an operator asking for a clean slate who is
   left with demoted key groups is the defect the pair of tests in
   `cooldown_timeout_backoff_test.go` exists to prevent.

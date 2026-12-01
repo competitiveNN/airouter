@@ -156,11 +156,11 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 		}},
 	}}
 
-	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time) {
+	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time, int) {
 		if ep.Provider == "p1" {
-			return true, false, "", time.Time{}
+			return true, false, "", time.Time{}, 0
 		}
-		return false, false, "", time.Time{}
+		return false, false, "", time.Time{}, 0
 	}
 	chains := DashboardChainStatus(cfg, eligible)
 	if len(chains) != 1 {
@@ -173,8 +173,8 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 	if len(c.Endpoints) != 3 {
 		t.Fatalf("want 3 endpoints, got %d", len(c.Endpoints))
 	}
-	if c.Endpoints[0].Endpoint != "p1:m1" || !c.Endpoints[0].Eligible {
-		t.Fatalf("endpoints[0] = %+v, want p1:m1 eligible", c.Endpoints[0])
+	if c.Endpoints[0].Endpoint != "p1:m1" || !c.Endpoints[0].Eligible || c.Endpoints[0].ErrorCount != 0 {
+		t.Fatalf("endpoints[0] = %+v, want p1:m1 eligible with no errors", c.Endpoints[0])
 	}
 	// An endpoint the callback marks ineligible renders as down with no
 	// reason attached: the callback returns an empty last error, so the
@@ -193,12 +193,54 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 	// A nil callback must not leave the Cooldown/LastError fields populated
 	// from a previous iteration — they are zero values, not inherited state.
 	for _, e := range nilChains[0].Endpoints {
-		if e.Cooldown || e.LastError != "" || e.CooldownUntil != nil {
+		if e.Cooldown || e.LastError != "" || e.CooldownUntil != nil || e.ErrorCount != 0 {
 			t.Fatalf("nil eligible must not populate cooldown/last error, got %+v", e)
 		}
 	}
 	if got := DashboardChainStatus(nil, eligible); got != nil {
 		t.Fatal("nil config must return nil")
+	}
+}
+
+// TestDashboardChainCardCarriesTheErrorCount pins the field the priority
+// migration promised and then dropped: the chain card must publish the
+// consecutive error count behind a demotion, not only the last error text.
+// The dashboard page sorts and labels endpoints by that count, and
+// scripts/smoke_dashboard.sh asserts it against a live gateway, so a card
+// that lost it is silent about why an endpoint sank in the chain.
+func TestDashboardChainCardCarriesTheErrorCount(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{
+		"work": {Chain: []ModelEndpoint{
+			{Provider: "p1", Model: "m1"},
+			{Provider: "p2", Model: "m2"},
+		}},
+	}}
+	router := NewRouter(cfg, "")
+	defer router.Close()
+	// Two failures on one endpoint and one on the other: the counts are the
+	// whole point, so they must differ rather than both collapsing to "err".
+	router.RecordError(&ModelEndpoint{Provider: "p1", Model: "m1"}, 500, "boom")
+	router.RecordError(&ModelEndpoint{Provider: "p1", Model: "m1"}, 500, "boom")
+
+	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time, int) {
+		ok, cd, lastErr, until := router.ProbeAvailability(&ep)
+		return ok, cd, lastErr, until, router.ErrorCount(&ep)
+	}
+	chains := DashboardChainStatus(cfg, eligible)
+	if len(chains) != 1 || len(chains[0].Endpoints) != 2 {
+		t.Fatalf("chains = %+v, want one chain with two endpoint cards", chains)
+	}
+	for _, e := range chains[0].Endpoints {
+		want := 2
+		if e.Endpoint == "p2:m2" {
+			want = 0
+		}
+		if e.ErrorCount != want {
+			t.Fatalf("endpoint %s card error_count = %d, want %d", e.Endpoint, e.ErrorCount, want)
+		}
+		if (e.ErrorCount > 0) != (e.LastError != "") {
+			t.Fatalf("endpoint %s card = %+v, want a last error next to a rising count", e.Endpoint, e)
+		}
 	}
 }
 
@@ -221,8 +263,9 @@ func TestDashboardChainStatusNeverReportsCooldownOrCircuit(t *testing.T) {
 	router.RecordError(&ModelEndpoint{Provider: "p1", Model: "m1"}, 429, "rate limited")
 	router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 500, "upstream timeout")
 
-	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time) {
-		return router.ProbeAvailability(&ep)
+	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time, int) {
+		ok, cd, lastErr, until := router.ProbeAvailability(&ep)
+		return ok, cd, lastErr, until, router.ErrorCount(&ep)
 	}
 	chains := DashboardChainStatus(cfg, eligible)
 	if len(chains) != 1 {
@@ -238,6 +281,12 @@ func TestDashboardChainStatusNeverReportsCooldownOrCircuit(t *testing.T) {
 		// text, so a state name would mean the breaker came back.
 		if !e.Eligible || e.Cooldown || e.CooldownUntil != nil || isCircuitState(e.LastError) {
 			t.Fatalf("endpoint %s card = %+v, want eligible with no cooldown and no breaker state", e.Endpoint, e)
+		}
+		// The error column must carry the consecutive count that produced the
+		// demotion: a card that reports the last error but not how many errors
+		// preceded it leaves the operator unable to see the trend.
+		if e.ErrorCount < 1 {
+			t.Fatalf("endpoint %s card = %+v, want error_count >= 1 on a demoted endpoint", e.Endpoint, e)
 		}
 	}
 	// The last error still reaches the card as text; only the gating went away.

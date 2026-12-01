@@ -707,7 +707,7 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 		return "", nil, err
 	}
 	defer release()
-	resp, err := client.Do(req)
+	resp, err := g.proxy.doWithStaleRetry(client, req)
 	if err != nil {
 		// proxyAttribution, not proxyFault: a bare CONNECT status-text rejection
 		// has no wrapper for proxyFault to match, so it used to land on the

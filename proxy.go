@@ -1380,7 +1380,7 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 		}
 	}
 
-	resp, err := client.Do(req)
+	resp, err := p.doWithStaleRetry(client, req)
 	if err != nil {
 		// Nothing has reached the client yet, so a proxy fault here is safe to
 		// retry on the same endpoint with a different proxy. See proxyAttribution
@@ -1610,6 +1610,48 @@ func applyAttemptTimeouts(tr *http.Transport, timeout time.Duration) {
 	}
 }
 
+// staleKeepAlive reports whether err is the shape of a pooled keep-alive
+// connection the upstream closed between the transport parking it and the next
+// request reusing it. Go's transport retries that case itself only while it
+// has written nothing; once the request is on the wire it hands the EOF back
+// to the caller. Without the retry declared next to it, a perfectly healthy
+// fallback endpoint fails its attempt over an upstream that never refused
+// anything, and a client that asked for content gets a degraded answer.
+func staleKeepAlive(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, shape := range []string{
+		"EOF",
+		"connection reset by peer",
+		"broken pipe",
+		"server closed idle connection",
+	} {
+		if strings.Contains(msg, shape) {
+			return true
+		}
+	}
+	return false
+}
+
+// doWithStaleRetry performs one upstream request, rebuilding and retrying it
+// when the transport reports a stale keep-alive connection. The retry is safe:
+// nothing has reached the client, no response bytes were consumed, and the
+// body is replayable (a nil GetBody declines the retry).
+func (p *Proxy) doWithStaleRetry(client *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := client.Do(req)
+	if err == nil || req.GetBody == nil || !staleKeepAlive(err) {
+		return resp, err
+	}
+	replay, berr := req.GetBody()
+	if berr != nil {
+		return resp, err
+	}
+	req.Body = replay
+	return client.Do(req)
+}
+
 func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Flusher, body []byte, endpoint ModelEndpoint, timeout time.Duration, sessionID string, options ...StreamAttemptOptions) (string, []streamToolCall, int, error) {
 	release, err := p.acquireUpstream(ctx)
 	if err != nil {
@@ -1786,7 +1828,7 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 		}
 	}
 
-	resp, err := client.Do(req)
+	resp, err := p.doWithStaleRetry(client, req)
 	if err != nil {
 		if errors.Is(context.Cause(attemptCtx), attemptTimeoutCause) {
 			err = fmt.Errorf("upstream attempt timed out after %v: %w", timeout, context.DeadlineExceeded)

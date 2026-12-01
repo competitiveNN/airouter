@@ -151,14 +151,14 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 // caller (which owns the router) rather than here, because the ring knows
 // nothing about routing state.
 //
-// The callback returns four values because "eligible" alone hides why an
+// The callback returns five values because "eligible" alone hides why an
 // endpoint is ranked where it is. Priority routing never gates a chain member:
 // a recorded error only demotes its live score, so the third value carries the
-// last error text for the page to show, while the cooldown pair stays false and
-// nil.
+// last error text for the page to show, the fifth the consecutive count behind
+// that demotion, and the cooldown pair stays false and nil.
 func DashboardChainStatus(
 	cfg *Config,
-	eligible func(ep ModelEndpoint) (ok, cooldown bool, lastError string, cooldownUntil time.Time),
+	eligible func(ep ModelEndpoint) (ok, cooldown bool, lastError string, cooldownUntil time.Time, errCount int),
 ) []dashboardChainStatus {
 	if cfg == nil {
 		return nil
@@ -171,18 +171,19 @@ func DashboardChainStatus(
 			Endpoints: make([]dashboardEndpointInfo, 0, len(mc.Chain)),
 		}
 		for _, ep := range mc.Chain {
-			ok, cd, lastErr, until := false, false, "", time.Time{}
+			ok, cd, lastErr, until, errCount := false, false, "", time.Time{}, 0
 			if eligible != nil {
-				ok, cd, lastErr, until = eligible(ep)
+				ok, cd, lastErr, until, errCount = eligible(ep)
 			}
 			if ok {
 				cs.Operational++
 			}
 			info := dashboardEndpointInfo{
-				Endpoint:  ep.Key(),
-				Eligible:  ok,
-				Cooldown:  cd,
-				LastError: lastErr,
+				Endpoint:   ep.Key(),
+				Eligible:   ok,
+				Cooldown:   cd,
+				LastError:  lastErr,
+				ErrorCount: errCount,
 			}
 			// Carry the expiry only when there is an active cooldown. A
 			// zero time would serialize as 0001-01-01 and read as a real
