@@ -324,14 +324,13 @@ func (rp *midStreamRelayProxy) seedPool(p *Proxy) {
 //     endpoint, so the client got its own content a second time)
 //   - isClientDisconnect matching the gateway<->proxy reset before the
 //     ProxyError was considered, which returned a 499 and never resumed
-//   - the fallback cooldown not excluding ProxyError, which cooled a healthy
+//   - the penalty path not excluding ProxyError, which charged a healthy
 //     endpoint for a fault that belonged to the proxy
 //
 // The relay RSTs rather than closing cleanly on purpose: a FIN reaches
 // streamSSE as a well-formed end of events that bufio.Scanner records as a
 // clean EOF, so the attempt reports success and none of the paths above run.
 func TestHandleStream_ProxyMidStreamFailureDoesNotRetryEndpoint(t *testing.T) {
-	noRotation := 0
 	rp := newMidStreamRelayProxy(t)
 	defer rp.close()
 
@@ -353,7 +352,9 @@ func TestHandleStream_ProxyMidStreamFailureDoesNotRetryEndpoint(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		// k=1 is strictly best-first: the chain head is the proxied endpoint,
+		// so the session starts on the relay the fixture exists to exercise.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			// The proxied one. The provider carries the proxy budget, so the
 			// router picks the relay and nothing else.
@@ -372,7 +373,6 @@ func TestHandleStream_ProxyMidStreamFailureDoesNotRetryEndpoint(t *testing.T) {
 	proxy := NewProxy(cfg)
 	rp.seedPool(proxy)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(200 * time.Millisecond)
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -400,13 +400,13 @@ func TestHandleStream_ProxyMidStreamFailureDoesNotRetryEndpoint(t *testing.T) {
 		t.Errorf("client saw the first model's content %d times, want exactly 1:\n%s",
 			strings.Count(out, "Hello "), out)
 	}
-	// The endpoint behind the dead proxy must not be cooling down: it never
-	// failed, so taking a penalty here would drop a healthy model from rotation
-	// over a fault that belonged to the proxy. Cooldowns are keyed by endpoint
-	// key, so a key naming backend1 or m1 means the penalty landed wrong.
-	for key, cd := range router.GetAllCooldowns() {
+	// The endpoint behind the dead proxy must carry no error count: it never
+	// failed, so recording one would demote a healthy model over a fault that
+	// belonged to the proxy. Error entries are keyed by endpoint key, so a key
+	// naming backend1 or m1 means the penalty landed wrong.
+	for key, entry := range router.GetAllCooldowns() {
 		if strings.Contains(key, "backend1") || strings.Contains(key, "m1") {
-			t.Errorf("endpoint %s was cooled down for a proxy failure: %+v", key, cd)
+			t.Errorf("endpoint %s was charged an error for a proxy failure: %+v", key, entry)
 		}
 	}
 }
@@ -437,10 +437,10 @@ func (s *stalledReader) Close() error {
 // non-2xx status is turned by net/http into a bare errors.New(reason phrase), so
 // NO proxyFault branch matches it -- no net.OpError, no TLS error, no net.Error
 // timeout, no EOF. The old call sites used proxyFault there, so the fault
-// reached api.go as a ProviderError, the endpoint's cooldown took the hit, and
-// the broken proxy stayed in rotation.
+// reached api.go as a ProviderError, the endpoint took the penalty, and the
+// broken proxy stayed in rotation.
 //
-// Both strings below were measured in cooldowns.json on 2026-10-21, charged to
+// Both strings below were measured in the persisted backoff state on 2026-10-21, charged to
 // the endpoints rather than to the proxies: kilocode's
 // minimax/minimax-m3.1-flash:free at 23 errors ("Not Allowed") and opencode's
 // deepseek-v4.1-flash-free at 14 errors ("Bad Gateway"), both with status_code 0
@@ -458,7 +458,7 @@ func TestProxyAttributionChargesTheProxyForWhatProxyFaultCannotSee(t *testing.T)
 		t.Fatal("setup: expected the transport to refuse the CONNECT")
 	}
 	// The shape net/http records for a non-2xx CONNECT reply, wrapped in the
-	// url.Error client.Do returns. This is what the live cooldowns contained.
+	// url.Error client.Do returns. This is what the live backoff state contained.
 	statusRejection := &url.Error{
 		Op:  "Post",
 		URL: "https://api.kilo.ai/api/gateway/v1/chat/completions",
@@ -523,7 +523,7 @@ func TestProxyErrorNilProxyIsNoProxyInThePath(t *testing.T) {
 		t.Errorf("ProxyURL() = %q, want empty: no proxy carried the attempt", got)
 	}
 	// Error() must render rather than panic: it is what lands in the fallback
-	// log line and in the cooldown record.
+	// log line and in the recorded error.
 	msg := noProxy.Error()
 	if !strings.Contains(msg, "mandatory proxy routing enabled") {
 		t.Errorf("Error() = %q, want the underlying cause named", msg)
@@ -610,14 +610,16 @@ func TestHandleStream_MandatoryProxyRefusalFallsOverInsteadOfPanicking(t *testin
 	defer backend2.Close()
 
 	// Seeded by hand rather than through seedPool so the test can assert on the
-	// state the gateway wrote back (the dead proxy's cooldown).
+	// state the gateway wrote back (the dead proxy's down-mark).
 	svc := &ProxyService{pool: proxyPool{list: []*ProxyInfo{{
 		URL:      deadProxyURL,
 		Protocol: "https",
 	}}}}
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: new(int)},
+		// k=1 is strictly best-first, so the chain head is the endpoint behind
+		// the mandatory provider and the refusal is what the walk meets first.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			// Only this provider carries a proxy budget, so the router has
 			// exactly one proxied endpoint and picks it (see the relay test
@@ -641,7 +643,6 @@ func TestHandleStream_MandatoryProxyRefusalFallsOverInsteadOfPanicking(t *testin
 	proxy := NewProxy(cfg)
 	proxy.SetProxyService(svc)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(200 * time.Millisecond)
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -681,10 +682,10 @@ func TestHandleStream_MandatoryProxyRefusalFallsOverInsteadOfPanicking(t *testin
 	if !svc.isDown(deadProxyURL) {
 		t.Error("the proxy that refused the attempt was not marked down")
 	}
-	// The endpoint never failed, so it must stay in rotation.
-	for key, cd := range router.GetAllCooldowns() {
+	// The endpoint never failed, so it keeps its full rank.
+	for key, entry := range router.GetAllCooldowns() {
 		if strings.Contains(key, "backend1") || strings.Contains(key, "m1") {
-			t.Errorf("endpoint %s was cooled down for a proxy fault: %+v", key, cd)
+			t.Errorf("endpoint %s was charged an error for a proxy fault: %+v", key, entry)
 		}
 	}
 }

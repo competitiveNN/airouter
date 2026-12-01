@@ -9,10 +9,10 @@ package main
 //     many are currently eligible, and the models serving sessions right now.
 //   - Leaderboards: speed, volume, failure-rate and session leaders over a
 //     selectable window (1d or 7d, matching the ring retention).
-//   - Errors, Cooldowns & SQLite Stats: the raw cooldown/circuit tables (the
-//     operator surface for clearing backoffs) and a read-only dump of every
-//     table in the SQLite state database (priorities/TPS, sticky sessions and
-//     meta), so the persisted state is visible without opening cooldowns.db.
+//   - Endpoint Errors & SQLite Stats: the raw endpoint-error table (the
+//     operator surface for clearing recorded errors) and a read-only dump of
+//     every table in the SQLite state database (priorities/TPS, sticky sessions
+//     and meta), so the persisted state is visible without opening cooldowns.db.
 //
 // The page refreshes on a 30 s timer so an operator can leave it open.
 
@@ -67,8 +67,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
 .pill .pct{white-space:nowrap}
 .pill.ok{background:#dcfce7;color:#166534}
 .pill.no{background:#fee2e2;color:#991b1b}
-.pill.cooldown{background:#fef9c3;color:#854d0e}
-.pill.circuit{background:#f3e8ff;color:#6b21a8}
+.pill.demoted{background:#fef9c3;color:#854d0e}
 .pill.tor-ready{background:#dcfce7;color:#166534}
 .pill.tor-bootstrap{background:#fef9c3;color:#854d0e}
 .pill.tor-unreachable{background:#fee2e2;color:#991b1b}
@@ -113,7 +112,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
 <nav class="tabs">
   <button id="tab-btn-1" class="active" onclick="switchTab(1)">Chains &amp; Inflight</button>
   <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
-  <button id="tab-btn-3" onclick="switchTab(3)">Errors, Cooldowns &amp; SQLite Stats</button>
+  <button id="tab-btn-3" onclick="switchTab(3)">Endpoint Errors &amp; SQLite Stats</button>
   <button id="tab-btn-4" onclick="switchTab(4)">Routing Priorities</button>
 </nav>
 <main>
@@ -122,7 +121,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
 <div id="page-1" class="page active">
   <div class="card">
     <h2>Chains</h2>
-    <p>How many endpoints in each logical model's fallback chain are currently eligible.</p>
+    <p>How many endpoints in each logical model's fallback chain are currently eligible. A recorded error only divides an endpoint's live score (intelligence &times; tps &divide; (1 + errors)); it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
     <div id="chains"></div>
   </div>
   <div class="card">
@@ -198,11 +197,11 @@ details.tree[open]>summary{margin-bottom:.3rem}
 </div>
 </div>
 
-<!-- PAGE 3: Errors, Cooldowns & SQLite Stats -->
+<!-- PAGE 3: Endpoint Errors & SQLite Stats -->
 <div id="page-3" class="page">
   <div class="card">
-    <h2>Cooldowns &amp; Circuits</h2>
-    <p>Endpoints currently on cooldown or with open circuits. Check entries to clear.</p>
+    <h2>Endpoint Errors</h2>
+    <p>Endpoints with recorded errors. Each error divides the live score down until a success clears it; nothing is time-parked. Check entries to clear.</p>
     <div class="search-bar" id="errorSearchBar">
       <input type="search" id="errorSearch" placeholder="Filter errors by model, provider, or error text" autocomplete="off" spellcheck="false">
       <button id="errorSearchClear" class="wsel" title="Clear search">×</button>
@@ -258,42 +257,37 @@ function renderWindowSel(){
   }
 }
 
-function renderChains(chains, breaker){
+function renderChains(chains, errMap){
   const c=document.getElementById('chains');
   c.innerHTML='';
   if(!chains || !chains.length){ c.textContent='No chains configured.'; return; }
+  const errs=errMap||{};
   for(const ch of chains){
     const row=el('div','chain');
     const head=el('div','chainhead');
     head.appendChild(el('b',null,ch.model));
     const sum=el('span','sum',ch.operational+'/'+ch.total+' eligible');
-    if(!breaker) sum.title='circuit breaker is disabled; the circuit column is inactive';
+    sum.title='A recorded error only lowers an endpoint\'s live score; nothing gates it out of the chain.';
     head.appendChild(sum);
     row.appendChild(head);
     const eps=el('div','eps');
+    // Nothing is time-parked, so the only thing needing an operator's eye is
+    // the endpoint with the highest consecutive error count.
     const sorted=(ch.endpoints||[]).slice().sort((a,b)=>{
-      if(a.circuit && a.circuit!=='closed' && (!b.circuit||b.circuit==='closed')) return -1;
-      if(b.circuit && b.circuit!=='closed' && (!a.circuit||a.circuit==='closed')) return 1;
-      if(!a.eligible && b.eligible) return -1;
-      if(a.eligible && !b.eligible) return 1;
-      if(a.cooldown && !b.cooldown) return -1;
-      if(!a.cooldown && b.cooldown) return 1;
+      const ae=(errs[a.endpoint]||{}).error_count||0, be=(errs[b.endpoint]||{}).error_count||0;
+      if(ae!==be) return be-ae;
+      if(a.eligible!==b.eligible) return a.eligible?-1:1;
       return 0;
     });
     for(const ep of sorted){
+      // last_error is the router's last recorded error text, carried through
+      // the eligibility callback. It demotes the score; it never gates.
+      const count=(errs[ep.endpoint]||{}).error_count||0;
       let cls='ok', txt='eligible';
-      if(ep.circuit && ep.circuit!=='closed'){ cls='circuit'; txt='circuit '+ep.circuit; }
-      else if(!ep.eligible){
-        if(ep.cooldown){
-          cls='cooldown';
-          if(ep.cooldown_until && typeof serverNow==='number'){
-            const left=Math.max(0, Math.ceil((new Date(ep.cooldown_until).getTime()-serverNow)/1000));
-            txt='cooldown ('+left+'s)';
-          } else { txt='cooldown'; }
-        } else { cls='no'; txt='down'; }
-      }
+      if(!ep.eligible){ cls='no'; txt='down'; }
+      else if(ep.last_error){ cls='demoted'; txt='err '+count; }
       const pill=el('div','pill '+cls);
-      pill.title=ep.endpoint;
+      pill.title=ep.last_error||ep.endpoint;
       pill.appendChild(el('span','pnm',ep.endpoint));
       pill.appendChild(el('span','pct',txt));
       eps.appendChild(pill);
@@ -422,122 +416,66 @@ function renderBoard(id, rows, cols){
 }
 
 let cooldownSelection=new Set();
-let cooldownPage=0, circuitPage=0;
+let errorPage=0;
 function renderCooldowns(data){
   const c=document.getElementById('cooldowns');
   c.innerHTML='';
-  const cdMap=data.cooldowns||{};
-  const circMap=data.circuits||{};
-  const cdKeys=Object.keys(cdMap);
-  const circKeys=Object.keys(circMap);
+  // The payload's errors map is keyed by model_key; each value carries the
+  // status code, the consecutive error_count and the last_error text. Nothing
+  // is time-parked, so there is no expiry to count down.
+  const errMap=data.errors||{};
+  const keys=Object.keys(errMap);
   const actions=document.getElementById('cooldownActions');
 
-  if(!cdKeys.length && !circKeys.length){
-    c.textContent='No models currently on cooldown or with open circuits.';
+  if(!keys.length){
+    c.textContent='No endpoints have recorded errors.';
     if(actions) actions.style.display='none';
     return;
   }
   if(actions) actions.style.display='block';
 
-  const grid=el('div','grid');
-  // Left: cooldown errors grouped by status code, expandable.
-  const left=el('div');
-  left.appendChild(el('h3',null,'Cooldown errors'));
-  const cdRows=Object.entries(cdMap).map(([k,v])=>({model_key:k, expiry:v.expiry||null, status_code:v.status_code||0, error_count:v.error_count||0, last_error:v.last_error||'', state:''}));
-  const circRows=Object.entries(circMap).map(([k,v])=>({model_key:k, expiry:null, status_code:-1, error_count:v.probes_sent||0, last_error:'', state:'circuit '+v.state, probes:v.probes_sent||0, opened:v.opened_at||null}));
-  const pageSize=20;
-  const totalCdPages=Math.max(1, Math.ceil(cdRows.length/pageSize));
-  cooldownPage=Math.min(cooldownPage, totalCdPages-1);
-  const cdStart=cooldownPage*pageSize;
-  const pageCd=cdRows.slice(cdStart, cdStart+pageSize);
-  const groups={};
-  for(const r of pageCd){
-    let key = r.status_code>0 ? r.status_code : 'unknown';
-    if(r.status_code===0){
-      const le=(r.last_error||'').toLowerCase();
-      if(le.includes('timeout')||le.includes('timed out')||le.includes('timedout')||le.includes('upstream timedout')||le.includes('upstream timed out')||le.includes('upstream timeout')||le.includes('deadline exceeded')||le.includes('i/o timeout')||le.includes('tls handshake timeout')||le.includes('client.timeout exceeded')||le.includes('timeout awaiting response headers')){
-        key='timeout';
-      }
-    }
-    (groups[key]=groups[key]||[]).push(r);
-  }
-  const groupKeys=Object.keys(groups).sort();
-  if(!groupKeys.length){ left.appendChild(el('p',null,'No cooldown errors.')); }
-  for(const key of groupKeys){
-    const det=el('details','tree');
-    det.open=true;
-    const sum=el('summary',null,(key==='timeout'?'Timeout':'Error '+key)+' ('+groups[key].length+')');
-    det.appendChild(sum);
-    const table=document.createElement('table');
-    const thead=document.createElement('thead');
-    const thr=document.createElement('tr');
-    for(const h of ['','Model','Expiry','Status','Errors','Last error']){
-      const th=document.createElement('th'); th.textContent=h; thr.appendChild(th);
-    }
-    thead.appendChild(thr); table.appendChild(thead);
-    const tbody=document.createElement('tbody');
-    for(const r of groups[key]){
-      const tr=document.createElement('tr');
-      const cb=document.createElement('input'); cb.type='checkbox'; cb.value=r.model_key;
-      if(cooldownSelection.has(r.model_key)) cb.checked=true;
-      cb.onchange=e=>{ if(e.target.checked) cooldownSelection.add(r.model_key); else cooldownSelection.delete(r.model_key); updateClearButton(); };
-      const td0=document.createElement('td'); td0.appendChild(cb); tr.appendChild(td0);
-      const td1=document.createElement('td'); td1.className='clamp'; td1.textContent=r.model_key; td1.title=r.model_key; tr.appendChild(td1);
-      const td2=document.createElement('td'); td2.textContent=r.expiry?new Date(r.expiry).toLocaleString():'—'; tr.appendChild(td2);
-      const td3=document.createElement('td'); td3.textContent=(r.state||r.status_code); tr.appendChild(td3);
-      const td4=document.createElement('td'); td4.className='num'; td4.textContent=r.error_count||0; tr.appendChild(td4);
-      const td5=document.createElement('td'); td5.className='clamp'; td5.textContent=(r.last_error||'').slice(0,120); td5.title=r.last_error||''; tr.appendChild(td5);
-      tbody.appendChild(tr);
-    }
-    table.appendChild(tbody);
-    det.appendChild(table);
-    left.appendChild(det);
-  }
-  if(cdRows.length>pageSize){
-    const pag=el('div','pag');
-    const prev=el('button',null,'Prev'); prev.disabled=cooldownPage===0; prev.onclick=()=>{cooldownPage--; renderCooldowns(data);};
-    const info=el('span',null,(cooldownPage+1)+'/'+totalCdPages);
-    const next=el('button',null,'Next'); next.disabled=cooldownPage>=totalCdPages-1; next.onclick=()=>{cooldownPage++; renderCooldowns(data);};
-    pag.appendChild(prev); pag.appendChild(info); pag.appendChild(next);
-    left.appendChild(pag);
-  }
-  grid.appendChild(left);
+  const rows=keys.map(model_key=>{
+    const v=errMap[model_key]||{};
+    return {model_key:model_key, status_code:v.status_code||0, error_count:v.error_count||0, last_error:v.last_error||''};
+  });
+  rows.sort((a,b)=>(b.error_count-a.error_count)||(a.model_key<b.model_key?-1:1));
 
-  // Right: circuits separate table.
-  const right=el('div');
-  right.appendChild(el('h3',null,'Circuits'));
-  const totalCircPages=Math.max(1, Math.ceil(circRows.length/pageSize));
-  circuitPage=Math.min(circuitPage, totalCircPages-1);
-  const circStart=circuitPage*pageSize;
-  const pageCirc=circRows.slice(circStart, circStart+pageSize);
-  const ctable=document.createElement('table');
-  const cthead=document.createElement('thead');
-  const cthr=document.createElement('tr');
-  for(const h of ['Model','State','Opened','Probes']){
-    const th=document.createElement('th'); th.textContent=h; cthr.appendChild(th);
+  const pageSize=20;
+  const totalPages=Math.max(1, Math.ceil(rows.length/pageSize));
+  errorPage=Math.min(errorPage, totalPages-1);
+  const pageRows=rows.slice(errorPage*pageSize, errorPage*pageSize+pageSize);
+
+  const table=document.createElement('table');
+  const thead=document.createElement('thead');
+  const thr=document.createElement('tr');
+  for(const h of ['','Model','Status','Errors','Last error']){
+    const th=document.createElement('th'); th.textContent=h; thr.appendChild(th);
   }
-  cthead.appendChild(cthr); ctable.appendChild(cthead);
-  const ctbody=document.createElement('tbody');
-  for(const r of pageCirc){
+  thead.appendChild(thr); table.appendChild(thead);
+  const tbody=document.createElement('tbody');
+  for(const r of pageRows){
     const tr=document.createElement('tr');
-    const td0=document.createElement('td'); td0.className='clamp'; td0.textContent=r.model_key; td0.title=r.model_key; tr.appendChild(td0);
-    const td1=document.createElement('td'); td1.textContent=r.state; tr.appendChild(td1);
-    const td2=document.createElement('td'); td2.textContent=r.opened?new Date(r.opened).toLocaleString():'—'; tr.appendChild(td2);
-    const td3=document.createElement('td'); td3.className='num'; td3.textContent=r.probes||0; tr.appendChild(td3);
-    ctbody.appendChild(tr);
+    const cb=document.createElement('input'); cb.type='checkbox'; cb.value=r.model_key;
+    if(cooldownSelection.has(r.model_key)) cb.checked=true;
+    cb.onchange=e=>{ if(e.target.checked) cooldownSelection.add(r.model_key); else cooldownSelection.delete(r.model_key); updateClearButton(); };
+    const td0=document.createElement('td'); td0.appendChild(cb); tr.appendChild(td0);
+    const td1=document.createElement('td'); td1.className='clamp'; td1.textContent=r.model_key; td1.title=r.model_key; tr.appendChild(td1);
+    const td2=document.createElement('td'); td2.textContent=r.status_code>0?String(r.status_code):'transport'; tr.appendChild(td2);
+    const td3=document.createElement('td'); td3.className='num'; td3.textContent=r.error_count; tr.appendChild(td3);
+    const td4=document.createElement('td'); td4.className='clamp'; td4.textContent=(r.last_error||'\u2014').slice(0,160); td4.title=r.last_error||''; tr.appendChild(td4);
+    tbody.appendChild(tr);
   }
-  ctable.appendChild(ctbody);
-  right.appendChild(ctable);
-  if(circRows.length>pageSize){
+  table.appendChild(tbody);
+  c.appendChild(table);
+
+  if(rows.length>pageSize){
     const pag=el('div','pag');
-    const prev=el('button',null,'Prev'); prev.disabled=circuitPage===0; prev.onclick=()=>{circuitPage--; renderCooldowns(data);};
-    const info=el('span',null,(circuitPage+1)+'/'+totalCircPages);
-    const next=el('button',null,'Next'); next.disabled=circuitPage>=totalCircPages-1; next.onclick=()=>{circuitPage++; renderCooldowns(data);};
+    const prev=el('button',null,'Prev'); prev.disabled=errorPage===0; prev.onclick=()=>{errorPage--; renderCooldowns(data);};
+    const info=el('span',null,(errorPage+1)+'/'+totalPages);
+    const next=el('button',null,'Next'); next.disabled=errorPage>=totalPages-1; next.onclick=()=>{errorPage++; renderCooldowns(data);};
     pag.appendChild(prev); pag.appendChild(info); pag.appendChild(next);
-    right.appendChild(pag);
+    c.appendChild(pag);
   }
-  grid.appendChild(right);
-  c.appendChild(grid);
   updateClearButton();
 }
 
@@ -700,7 +638,7 @@ async function refresh(){
       if(elc) elc.textContent='Config updated '+new Date(d.config_updated_at).toLocaleString();
     }
     renderWindowSel();
-    renderChains(d.chains||[], d.circuit_breaker);
+    renderChains(d.chains||[], d.errors||{});
     renderInflight(d.inflight||[]);
     renderBoard('speed', d.speed||[], [[r=>r.rate,v=>v.toFixed(1)],[r=>r.tokens,v=>v],[r=>r.latency_percentiles?r.latency_percentiles.p50_ms:null,v=>v===null?'—':v.toFixed(1)+'ms'],[r=>r.latency_percentiles?r.latency_percentiles.p95_ms:null,v=>v===null?'—':v.toFixed(1)+'ms'],[r=>r.latency_percentiles?r.latency_percentiles.p99_ms:null,v=>v===null?'—':v.toFixed(1)+'ms']]);
     renderBoard('volume', d.volume||[], [[r=>r.rate,v=>v.toFixed(3)],[r=>r.attempts,v=>v]]);
@@ -709,14 +647,14 @@ async function refresh(){
     for(const m of (d.inflight||[])){ for(const e of (m.endpoints||[])){ sessRows.push({endpoint:e.endpoint, sessions:e.sessions||0}); } }
     sessRows.sort((a,b)=>b.sessions-a.sessions);
     renderBoard('sessions', sessRows, [[r=>r.sessions,v=>v]]);
-    if(d.cooldowns||d.circuits) renderCooldowns(d);
+    renderCooldowns(d);
     setupSearch();
 if(location.hash === '#priorities' || location.hash === '#tab4') { switchTab(4); }
 
     if(d.sqlite_stats) renderSqliteStats(d.sqlite_stats);
     if(d.proxy_sources) renderProxySources(d.proxy_sources);
     if(d.tor) renderTorStatus(d.tor);
-    const errCount = (d.cooldowns ? Object.keys(d.cooldowns).length : 0) + (d.circuits ? Object.keys(d.circuits).length : 0);
+    const errCount = (d.errors ? Object.keys(d.errors).length : 0);
     const ecEl=document.getElementById('errorCount');
     if(ecEl) ecEl.textContent = errCount + ' error' + (errCount===1 ? '' : 's') + (searchQuery.trim() ? ' matching' : '');
     document.getElementById('status').textContent='Updated '+new Date(d.generated).toLocaleTimeString();

@@ -25,10 +25,9 @@ func responsesGateway(t *testing.T, handler http.HandlerFunc, chain ...ModelEndp
 }
 
 // responsesGatewayWith is responsesGateway plus a hook to adjust the gateway
-// before it starts serving, for tests that need to shorten cooldown backoff
-// or otherwise tune router behaviour.
+// before it starts serving, for tests that need to tune router behaviour.
 //
-// tune receives the *GatewayContext so callers can call SetTestCooldown or
+// tune receives the *GatewayContext so callers can call ResetTestErrors or
 // similar. Passing nil skips the hook.
 func responsesGatewayWith(t *testing.T, handler http.HandlerFunc, tune func(*GatewayContext), chain ...ModelEndpoint) *httptest.Server {
 	t.Helper()
@@ -36,6 +35,9 @@ func responsesGatewayWith(t *testing.T, handler http.HandlerFunc, tune func(*Gat
 	t.Cleanup(backend.Close)
 
 	cfg := &Config{
+		// k=1 is strictly best-first: a new session starts on the head of the
+		// chain, so a multi-endpoint chain is walked in configured order.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"openai": {URL: backend.URL, APIKeyEnv: "TEST_KEY"},
 		},
@@ -287,6 +289,9 @@ func TestResponsesFallsBackOn500(t *testing.T) {
 	defer backend.Close()
 
 	cfg := &Config{
+		// k=1 keeps the first pick on the chain head, so the fallback follows
+		// the configured order rather than a jittered pick.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"a": {URL: backend.URL, APIKeyEnv: "K"},
 			"b": {URL: backend.URL, APIKeyEnv: "K"},
@@ -425,6 +430,9 @@ func TestResponsesNoContentOnEarlyStreamError(t *testing.T) {
 	defer backend.Close()
 
 	cfg := &Config{
+		// k=1 keeps the first pick on the chain head, so the fallback follows
+		// the configured order rather than a jittered pick.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"a": {URL: backend.URL, APIKeyEnv: "K"},
 			"b": {URL: backend.URL, APIKeyEnv: "K"},
@@ -617,9 +625,9 @@ func TestResponsesStream_TerminationContract(t *testing.T) {
 // abort so the gateway falls back, rather than finalizing a contentless but
 // successful-looking response.completed that hides the upstream error.
 func TestResponsesStream_UpstreamErrorMidStreamFailsOver(t *testing.T) {
-	// The chain has one endpoint, so the gateway correctly retries it a few
-	// times before giving up. Shorten the cooldown so the retry backoff does
-	// not dominate this test's runtime — at the default it takes ~60s.
+	// The chain has one endpoint: once it is tried the selector has nothing
+	// left, and the gateway degrades immediately. There is no backoff to wait
+	// out, so the whole walk is fast.
 	srv := responsesGatewayWith(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
@@ -628,7 +636,7 @@ func TestResponsesStream_UpstreamErrorMidStreamFailsOver(t *testing.T) {
 		flusher.Flush()
 		fmt.Fprint(w, `data: {"error":{"message":"upstream died","type":"server_error"}}`+"\n\n")
 		flusher.Flush()
-	}, func(g *GatewayContext) { g.SetTestCooldown(10 * time.Millisecond) },
+	}, nil,
 		ModelEndpoint{Provider: "openai", Model: "gpt-4"})
 
 	req, _ := http.NewRequest("POST", srv.URL+"/v1/responses", strings.NewReader(`{"model":"smart","input":"hi","stream":true}`))
@@ -741,7 +749,7 @@ func TestResponsesNonStreaming_FailsFastAfterAllEndpointsTried(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(429)
 		fmt.Fprint(w, `{"error":{"message":"rate limited"}}`)
-	}, func(g *GatewayContext) { g.SetTestCooldown(200 * time.Millisecond) },
+	}, nil,
 		ModelEndpoint{Provider: "openai", Model: "m1"},
 		ModelEndpoint{Provider: "openai", Model: "m2"},
 	)

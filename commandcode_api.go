@@ -19,7 +19,7 @@ package main
 //
 // What it does share with the gateway proper is everything that makes failure
 // invisible: the same request budget (requestTimeout), the same stream
-// translation and mid-stream failover (Proxy.StreamToClient), the same cooldown
+// translation and mid-stream failover (Proxy.StreamToClient), the same ranking
 // store (so a key that just 429'd is skipped by both surfaces), and the same
 // authentication.
 //
@@ -421,7 +421,7 @@ func (s *CommandCodeShim) HandleChatCompletions(w http.ResponseWriter, r *http.R
 	// Command Code prefill is slower than the default 1s/10k estimate assumes;
 	// floor the per-attempt budget at the provider's max_interruption so a
 	// moderately large context does not time out (and then poison the provider
-	// with a cooldown that fails every subsequent request). Large contexts have
+	// with an error count that fails every subsequent request). Large contexts have
 	// already been given a bigger budget above, so this floor only raises the
 	// small/medium case.
 	if providerCfg.MaxInterruption > 0 && providerCfg.MaxInterruption > timeout {
@@ -598,7 +598,7 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 		if resp.StatusCode != http.StatusOK {
 			status, payload := resp.StatusCode, respBody
 			// Remap the Command Code statuses onto the OpenAI-equivalent the
-			// client and the cooldown classifier expect (402 -> 429, 5xx ->
+			// client and the ranking expect (402 -> 429, 5xx ->
 			// retryable, unlisted -> 502).
 			if mapped := ccMapError(resp.StatusCode, respBody); mapped != nil {
 				status, payload = mapped.StatusCode, mapped.Body
@@ -647,10 +647,10 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 	writeAPIError(w, http.StatusBadGateway, msg, "server_error", "upstream_unavailable")
 }
 
-// penalize applies the gateway's cooldown policy to a failed attempt: a
-// transport-level error is classified by ApplyCooldownFromErrorForSession, an
-// upstream status by ApplyCooldownForSession. A proxy-owned failure is never
-// charged to the endpoint, mirroring the chat path.
+// penalize charges a failed attempt to the endpoint: a transport-level error
+// goes through RecordErrorFromError, an upstream status through RecordError,
+// and both only demote the endpoint in the ranking. A proxy-owned failure is
+// never charged, mirroring the chat path.
 func (s *CommandCodeShim) penalize(ep *ModelEndpoint, err error, status int, sessionID string) {
 	var pErr *ProxyError
 	if err != nil && errors.As(err, &pErr) {
@@ -659,15 +659,15 @@ func (s *CommandCodeShim) penalize(ep *ModelEndpoint, err error, status int, ses
 	// Upstream saturation is a gateway-wide concurrency limit, not an endpoint
 	// fault: do not cool the endpoint.
 	if err != nil && errors.Is(err, ErrUpstreamSaturated) {
-		s.gateway.recordCooldown()
+		s.gateway.recordEndpointError()
 		return
 	}
 	if err != nil {
-		s.gateway.router.ApplyCooldownFromErrorForSession(ep, err, sessionID)
+		s.gateway.router.RecordErrorFromError(ep, err)
 	} else {
-		s.gateway.router.ApplyCooldownForSession(ep, status, "", sessionID, 0)
+		s.gateway.router.RecordError(ep, status, "")
 	}
-	s.gateway.recordCooldown()
+	s.gateway.recordEndpointError()
 }
 
 // HandleModels lists the Command Code models the gateway knows about.
@@ -792,7 +792,7 @@ func (s *CommandCodeShim) handleModelsFallback(w http.ResponseWriter, r *http.Re
 
 // HandleHealth is the shim's liveness probe. It reports the providers it would
 // use and whether each is currently available, so an operator can tell a
-// misconfigured provider list from a cooled-down one.
+// misconfigured provider list from a failing one.
 func (s *CommandCodeShim) HandleHealth(w http.ResponseWriter, r *http.Request) {
 	cfg := s.gateway.config.Load()
 	type providerHealth struct {

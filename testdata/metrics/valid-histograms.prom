@@ -13,10 +13,10 @@
 # TYPE airouter_fallbacks_total counter
 # HELP airouter_fallbacks_total_by_endpoint Number of fallbacks triggered by each endpoint
 # TYPE airouter_fallbacks_total_by_endpoint counter
-# HELP airouter_cooldowns_applied_total Number of cooldown applications
-# TYPE airouter_cooldowns_applied_total counter
-# HELP airouter_circuit_state_transitions Number of circuit breaker state transitions
-# TYPE airouter_circuit_state_transitions counter
+# HELP airouter_failovers_total_by_reason Number of model fallbacks by the reason the chain advanced
+# TYPE airouter_failovers_total_by_reason counter
+# HELP airouter_midstream_fallbacks_total Number of mid-stream (post-content) model failovers
+# TYPE airouter_midstream_fallbacks_total counter
 # HELP airouter_request_duration_seconds Request latency in seconds
 # TYPE airouter_request_duration_seconds histogram
 # HELP airouter_sse_comments_routed_out SSE comment lines dropped instead of being parsed as events

@@ -7,14 +7,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // TestMultiKeyFallbackIntegration verifies end-to-end that when the first API key
 // for a provider returns a 429 rate limit, the router and gateway automatically
 // fall back to the second API key for the SAME model before moving on to other models.
 func TestMultiKeyFallbackIntegration(t *testing.T) {
-	noRotation := 0
 
 	// Track which API key received requests
 	var receivedKeys []string
@@ -44,7 +42,7 @@ func TestMultiKeyFallbackIntegration(t *testing.T) {
 	t.Setenv("TEST_KEY_2", "key-2")
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"myprovider": {
 				URL:        backend.URL,
@@ -63,7 +61,7 @@ func TestMultiKeyFallbackIntegration(t *testing.T) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(100 * time.Millisecond)
+	gateway.ResetTestErrors()
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hello"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))

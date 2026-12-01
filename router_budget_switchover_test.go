@@ -8,7 +8,7 @@ import (
 func TestSessionRetryBudgetExhaustionMigratesToSubstituteChain(t *testing.T) {
 	cfg := &Config{
 		Providers:   map[string]ProviderConfig{},
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Models: map[string]ModelConfig{
 			"work":  {Chain: xcChain("work", 1)},
 			"large": {Chain: xcChain("large", 1)},
@@ -84,7 +84,7 @@ func TestSessionRetryBudgetExhaustionMigratesToSubstituteChain(t *testing.T) {
 func TestSessionRetryBudgetExhaustionNoMigrationWhenNoSubstitute(t *testing.T) {
 	cfg := &Config{
 		Providers:   map[string]ProviderConfig{},
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Models: map[string]ModelConfig{
 			"work": {Chain: xcChain("work", 1)},
 		},

@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestContextFits(t *testing.T) {
@@ -45,9 +44,18 @@ func TestContextFits(t *testing.T) {
 	}
 }
 
+// contextTestRouter builds a router over chains with a deterministic first pick
+// (top-K jitter width 1 is strictly best-first), so a test that asserts a
+// specific endpoint keeps exercising strict ranked order. Jitter itself is
+// covered by the priority tests.
 func contextTestRouter(t *testing.T, chains map[string][]ModelEndpoint) *Router {
 	t.Helper()
-	cfg := &Config{Providers: map[string]ProviderConfig{}, Models: map[string]ModelConfig{}}
+	return contextTestRouterPrefs(t, chains, &Preferences{TopKJitter: intPtr(1)})
+}
+
+func contextTestRouterPrefs(t *testing.T, chains map[string][]ModelEndpoint, prefs *Preferences) *Router {
+	t.Helper()
+	cfg := &Config{Preferences: prefs, Providers: map[string]ProviderConfig{}, Models: map[string]ModelConfig{}}
 	for name, chain := range chains {
 		cfg.Models[name] = ModelConfig{Chain: chain}
 	}
@@ -123,7 +131,7 @@ func TestSelectEndpointSubstitutesWhenChainTooSmall(t *testing.T) {
 }
 
 // ContextCapacity answers "is this request possible here at all", across every
-// chain the walk may substitute into, and does not care about cooldowns.
+// chain the walk may substitute into, and does not care about error state.
 func TestContextCapacity(t *testing.T) {
 	small := ModelEndpoint{Provider: "p", Model: "small", ContextLength: 131072}
 	big := ModelEndpoint{Provider: "p", Model: "big", ContextLength: 1000000}
@@ -139,11 +147,13 @@ func TestContextCapacity(t *testing.T) {
 		t.Fatalf("ContextCapacity(work, 2M) = (%v, %d), want (false, 1000000)", fits, largest)
 	}
 
-	// Cool every endpoint down: the request is still possible, just not now.
-	r.ApplyCooldownForSession(&small, 429, "rate limited", "", 0)
-	r.ApplyCooldownForSession(&big, 429, "rate limited", "", 0)
+	// Fail every endpoint: the request is still possible. ContextCapacity
+	// asks whether the gateway can serve the prompt at all; ranking state is
+	// the walk's problem, not this answer's.
+	r.RecordError(&small, 429, "rate limited")
+	r.RecordError(&big, 429, "rate limited")
 	if fits, _ := r.ContextCapacity("work", 340000); !fits {
-		t.Fatal("a transient cooldown must not make a possible request look impossible")
+		t.Fatal("a demoted endpoint must not make a possible request look impossible")
 	}
 }
 
@@ -233,8 +243,6 @@ func TestChatAcceptsRequestThatFits(t *testing.T) {
 	proxy := NewProxy(cfg)
 	proxy.SetProtocolResolver(router.ProtocolFor)
 	g := NewGatewayContext(router, proxy, cfg, "", testGatewayKey, false)
-	// Keep the test fast if the attempt ever fails.
-	g.SetTestCooldown(time.Millisecond)
 
 	srv := httptest.NewServer(http.HandlerFunc(g.HandleChatCompletions))
 	t.Cleanup(srv.Close)
@@ -280,14 +288,16 @@ func TestStickySessionMovesWhenPromptOutgrowsWindow(t *testing.T) {
 	}
 }
 
-// New-session rotation derives its starting depth from the session ID, so a
-// prompt that only one endpoint can hold must still be handed to that endpoint
-// for EVERY session: a rotation filter that ignored the window would send some
-// of them straight to the too-small head.
+// A brand-new session's first pick is jittered across the top of the ranked
+// chain, so a prompt that only one endpoint can hold must still be handed to
+// that endpoint for EVERY session: an eligibility filter that ignored the
+// window would let the jitter send some sessions straight to the too-small
+// head.
 func TestRotationNeverPicksTooSmallHead(t *testing.T) {
 	small := ModelEndpoint{Provider: "p", Model: "small", ContextLength: 131072}
 	big := ModelEndpoint{Provider: "p", Model: "big", ContextLength: 1000000}
-	r := contextTestRouter(t, map[string][]ModelEndpoint{"smart": {small, big}})
+	// No jitter override: the live default tier width must survive the filter.
+	r := contextTestRouterPrefs(t, map[string][]ModelEndpoint{"smart": {small, big}}, nil)
 
 	for i := 0; i < 128; i++ {
 		id := fmt.Sprintf("rot-%d", i)

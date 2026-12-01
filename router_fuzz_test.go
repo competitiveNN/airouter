@@ -66,18 +66,26 @@ func FuzzRetryAfterParsing(f *testing.F) {
 	})
 }
 
-// FuzzCircuitBreakerStateTransitions fizzes sequences of operations (RecordSuccess,
-// RecordFailure, time advancement, availability checks, reset, and concurrent execution)
-// against a router and its circuit breaker state machine, asserting strict invariants:
-// 1. Circuit state transitions (Closed <-> Open <-> Half-Open) follow valid paths.
-// 2. Failure counts and probe budgets never violate bounds.
-// 3. No panics, data races, or deadlocks under randomized concurrent operations.
-func FuzzCircuitBreakerStateTransitions(f *testing.F) {
+// FuzzEndpointErrorScoring drives sequences of operations (RecordSuccess,
+// RecordError, RecordErrorFromError, selection, reads, and a concurrent burst)
+// against a router, asserting the scoring invariants that replaced the old
+// circuit breaker:
+//
+//  1. The error count stays inside [0, maxErrorCount].
+//  2. A failure can only demote: the score is never above the clean score, and
+//     never rises as failures accumulate.
+//  3. Nothing is parked or hard-blocked: selection always answers immediately
+//     (wait == 0) and never returns nil for a non-empty chain.
+//  4. RecordSuccess restores the endpoint to its exact clean score.
+//  5. No panics, data races, or deadlocks under randomized concurrent
+//     operations.
+func FuzzEndpointErrorScoring(f *testing.F) {
 	f.Add([]byte{1, 1, 1, 0, 3, 4, 5})
 	f.Add([]byte{0, 0, 0})
 	f.Add([]byte{1, 1, 1, 1, 1, 1, 1})
 	f.Add([]byte{1, 1, 3, 5, 1, 1})
 	f.Add([]byte{1, 2, 3, 4, 0, 1, 2})
+	f.Add([]byte{1, 0, 1, 0, 4, 6, 0})
 
 	f.Fuzz(func(t *testing.T, opBytes []byte) {
 		if len(opBytes) == 0 {
@@ -85,19 +93,24 @@ func FuzzCircuitBreakerStateTransitions(f *testing.F) {
 		}
 
 		cfg := &Config{
+			Preferences: &Preferences{TopKJitter: intPtr(1)},
 			Providers: map[string]ProviderConfig{
 				"p": {URL: "https://p.example.com/v1"},
 			},
 			Models: map[string]ModelConfig{
-				"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
-			},
-			Preferences: &Preferences{
-				CircuitBreakerThreshold: intPtr(3),
-				CircuitHalfOpenProbes:   1,
+				"smart": {Chain: []ModelEndpoint{
+					{Provider: "p", Model: "m1", Intelligence: floatPtr(100)},
+					{Provider: "p", Model: "m2", Intelligence: floatPtr(100)},
+				}},
 			},
 		}
 		router := NewRouter(cfg, "")
+		defer router.Close()
 		ep := &ModelEndpoint{Provider: "p", Model: "m1"}
+		clean := router.PriorityScore(ep)
+		// The counter is capped, so the score has a floor: at the cap the
+		// endpoint is heavily demoted but never scored out of the ranking.
+		floor := clean / float64(1+maxErrorCount)
 
 		var wg sync.WaitGroup
 
@@ -106,59 +119,59 @@ func FuzzCircuitBreakerStateTransitions(f *testing.F) {
 			case 0:
 				router.RecordSuccess(ep)
 			case 1:
-				router.ApplyCooldown(ep, 500, "server error")
+				router.RecordError(ep, 500, "server error")
 			case 2:
-				router.ApplyCooldown(ep, 404, "not found")
+				router.RecordError(ep, 429, "rate limited")
 			case 3:
-				_ = router.IsAvailable(ep)
+				router.RecordErrorFromError(ep, &bareTransportError{msg: "connection reset by peer"})
 			case 4:
-				router.ResetCircuit(ep)
+				// Nothing is parked: the wait return is always zero and a
+				// non-empty chain always yields an endpoint.
+				pick, wait := router.SelectEndpoint("smart", "fuzz-session", false, nil)
+				if wait != 0 {
+					t.Fatalf("SelectEndpoint returned a %v wait; priority routing never parks", wait)
+				}
+				if pick == nil {
+					t.Fatal("SelectEndpoint returned nil for a chain that always has a member")
+				}
+				if !router.IsAvailable(ep) {
+					t.Fatal("an endpoint must stay selectable however often it fails")
+				}
 			case 5:
-				// Shorten cooldown to force expiry and trigger half-open transition
-				router.ApplyCooldownWithDuration(ep, 500, "fast expiry", "", 1*time.Millisecond)
-				time.Sleep(2 * time.Millisecond)
+				// The read paths must agree with the write paths.
+				if c := router.ErrorCount(ep); c < 0 || c > maxErrorCount {
+					t.Fatalf("ErrorCount out of bounds [0, %d]: %d", maxErrorCount, c)
+				}
+				if s := router.PriorityScore(ep); s > clean || s < floor {
+					t.Fatalf("PriorityScore = %v, want inside [%v, %v]", s, floor, clean)
+				}
+				for _, st := range router.GetAllEndpointState() {
+					if st.ModelKey == ep.Key() && (st.ErrorCount < 0 || st.ErrorCount > maxErrorCount) {
+						t.Fatalf("admin state ErrorCount out of bounds: %d", st.ErrorCount)
+					}
+				}
+				if eligible, onCooldown, _, _ := router.ProbeAvailability(ep); !eligible || onCooldown {
+					t.Fatalf("ProbeAvailability = (%v, %v), want (true, false)", eligible, onCooldown)
+				}
 			case 6:
-				// Concurrent burst to test data race freedom
+				// Concurrent burst to test data-race freedom.
 				wg.Add(2)
 				go func() {
 					defer wg.Done()
-					router.ApplyCooldown(ep, 500, "concurrent")
+					router.RecordError(ep, 500, "concurrent")
 				}()
 				go func() {
 					defer wg.Done()
-					_ = router.IsAvailable(ep)
+					_, _ = router.SelectEndpoint("smart", "fuzz-concurrent", false, nil)
 				}()
 			}
 
-			// Invariant checks after every operation:
-			state := router.GetCircuitState(ep)
-			// State must be one of the valid enum values
-			if state != CircuitClosed && state != CircuitOpen && state != CircuitHalfOpen {
-				t.Fatalf("invalid circuit state: %v", state)
+			// Invariants after every operation.
+			if c := router.ErrorCount(ep); c < 0 || c > maxErrorCount {
+				t.Fatalf("ErrorCount out of bounds [0, %d]: %d", maxErrorCount, c)
 			}
-
-			// Check internal circuit breaker bounds if present. Read the
-			// values under the lock, then assert after releasing it: a
-			// t.Fatalf while holding RLock would Goexit without unlocking,
-			// leaving the concurrent workers in this iteration deadlocked.
-			var probes int
-			var errorCount int
-			var haveCircuit, haveCooldown bool
-			router.mu.RLock()
-			if cb, ok := router.circuits[ep.Key()]; ok {
-				probes = cb.ProbesSent
-				haveCircuit = true
-				if cd, hasCd := router.cooldowns[ep.Key()]; hasCd {
-					errorCount = cd.ErrorCount
-					haveCooldown = true
-				}
-			}
-			router.mu.RUnlock()
-			if haveCircuit && probes < 0 {
-				t.Fatalf("negative ProbesSent: %d", probes)
-			}
-			if haveCooldown && (errorCount < 0 || errorCount > 100) {
-				t.Fatalf("ErrorCount out of bounds [0, 100]: %d", errorCount)
+			if s := router.PriorityScore(ep); s > clean {
+				t.Fatalf("score %v exceeded the clean %v: a failure can only demote", s, clean)
 			}
 		}
 

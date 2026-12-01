@@ -12,8 +12,8 @@ package main
 // (c) wrap the OpenAI Chat Completions request in the CC envelope, and
 // (d) translate the CC NDJSON event stream back into Chat Completions
 // SSE. Everything after that -- the router, the fallback walk, the
-// cooldown classifier, the dashboard -- keeps speaking the one canonical
-// Chat Completions shape.
+// ranking, the dashboard -- keeps speaking the one canonical Chat
+// Completions shape.
 //
 // The wire protocol replicated here was recovered from the official CLI's
 // network traffic (command-code@1.53.1). Field names, the envelope key
@@ -1513,11 +1513,11 @@ func (r *ccStreamToChatReader) translateLine(line []byte) []byte {
 	case "error":
 		// The upstream event also carries statusCode / code / isRetryable
 		// (ccEventError). They are deliberately NOT turned into a status
-		// here: a mid-stream error event reaches the cooldown classifier
-		// as an ordinary statusless failure (ExtractSSEError ->
-		// ApplyCooldownFromErrorForSession), which the router treats as
-		// transient and bounded. That is a pinned policy -- a failure type
-		// deciding its own penalty is what cooldown_classification_test.go
+		// here: a mid-stream error event reaches the router as an ordinary
+		// statusless failure (ExtractSSEError -> RecordErrorFromError), which
+		// demotes the endpoint by one error. That is a pinned policy -- a
+		// failure type deciding its own penalty is what
+		// cooldown_classification_test.go
 		// TestASSEErrorTakesTheTransientPath exists to prevent.
 		msg := ev.Message
 		if ev.Error != nil && ev.Error.Message != "" {
@@ -1675,7 +1675,7 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 		return nil, &ProviderError{StatusCode: 502, Body: []byte(`{"error":{"message":"Upstream stream ended without a completion finish (no finish event) — response was truncated","type":"upstream_error"}}`), RetryAfter: 10 * time.Second}
 	}
 	if upstreamError != "" {
-		// Remap the upstream status code so the cooldown classifier
+		// Remap the upstream status code so the ranking
 		// sees the OpenAI-equivalent (402->429, 404 page-not-found->502, etc.)
 		status := upstreamErrorStatus
 		if status == 0 {
@@ -1738,7 +1738,7 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 // ccMapError maps a Command Code HTTP error status to the
 // OpenAI-style error the gateway reports, following the
 // proxy's CC_STATUS_MAP. The returned ProviderError carries
-// the remapped status so both the client and the cooldown
+// the remapped status so both the client and the ranking
 // classifier see the OpenAI-equivalent (402 payment-required
 // is a rate limit, 5xx is a retryable upstream error, and an
 // unlisted status becomes a 502 rather than a generic failure).
@@ -1796,9 +1796,9 @@ func ccMapError(status int, body []byte) *ProviderError {
 // to a 429 rate limit. Measured live 2026-10-12: commandcode's
 // free-tier accounts answer every request with exactly that 400,
 // and classifying it as a client error left the endpoint in
-// rotation with a zero-second cooldown -- 708 failed round trips
+// rotation with no penalty at all -- 708 failed round trips
 // in 90 minutes, 100% failure. Mapping it onto the 429 family
-// gives it the transient cooldown curve and lets the circuit
+// demotes it in the ranking and lets the walk
 // breaker count it.
 func ccStatusMap(status int, body []byte) (int, string) {
 	// A Go-style "404 page not found" is NOT a real model-not-found decision:
@@ -1806,7 +1806,7 @@ func ccStatusMap(status int, body []byte) (int, string) {
 	// does not know (typically because a command-code request was misrouted to
 	// a host that speaks plain chat). Treating it as a permanent 404 misban
 	// blocks the endpoint for 7 days. Surface it as a transient upstream
-	// failure so the cooldown stays short and the endpoint gets retried.
+	// failure so the endpoint's rank drops only a little and it keeps serving.
 	if status == 404 && strings.Contains(string(body), "page not found") {
 		return 502, "upstream_error"
 	}

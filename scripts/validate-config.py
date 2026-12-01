@@ -210,6 +210,26 @@ def main() -> int:
                 f"{MIN_LABEL_CARDINALITY} and {MAX_LABEL_CARDINALITY}, got {cap}"
             )
 
+    # preferences.top_k_jitter is the width of the elite tier a brand-new
+    # session's first pick is spread across. TopKJitterValue clamps anything
+    # outside [minTopK, maxTopK], so a copy-paste typo (0, 99, or a string)
+    # would silently route differently from the file while looking honoured;
+    # reject it at config time instead. Keep these bounds in sync with
+    # minTopK / maxTopK in priority.go.
+    MIN_TOP_K_JITTER = 1
+    MAX_TOP_K_JITTER = 16
+    top_k = prefs.get("top_k_jitter")
+    if top_k is not None:
+        if not isinstance(top_k, int) or isinstance(top_k, bool):
+            problems.append(
+                f"preferences.top_k_jitter must be an integer, got {top_k!r}"
+            )
+        elif not (MIN_TOP_K_JITTER <= top_k <= MAX_TOP_K_JITTER):
+            problems.append(
+                f"preferences.top_k_jitter must be between "
+                f"{MIN_TOP_K_JITTER} and {MAX_TOP_K_JITTER}, got {top_k}"
+            )
+
     # providers[].max_interruption shortens that provider's interruption
     # window but can never widen it past maxSessionInterruption (30s), the
     # hard client contract. Values are Go durations ("10s", "5m", ...).

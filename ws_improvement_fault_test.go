@@ -70,7 +70,7 @@ func TestImprovementWebSocketFaultInjectionNo500(t *testing.T) {
 				}},
 			},
 		}
-		_, srv := wsFaultGateway(t, cfg)
+		gw, srv := wsFaultGateway(t, cfg)
 		conn := wsDial(t, srv)
 
 		msg, _ := json.Marshal(map[string]any{
@@ -110,6 +110,12 @@ func TestImprovementWebSocketFaultInjectionNo500(t *testing.T) {
 		}
 		if !sawDone {
 			t.Fatalf("websocket turn never completed")
+		}
+		// The mid-stream reset is an endpoint fault: the failed turn must
+		// demote the endpoint that dropped it, so the ranking aims the next
+		// turn at the healthy one instead of retrying the dead first.
+		if n := gw.router.ErrorCount(&ModelEndpoint{Provider: "first", Model: "m-first"}); n == 0 {
+			t.Fatal("resolved mid-stream upstream failure recorded no endpoint error")
 		}
 	})
 

@@ -78,11 +78,15 @@ func TestRouterSkipSameHostIsANoOpForUnknownProviders(t *testing.T) {
 // TestRouterPenalizeHostBacksOffTheWholeUpstream pins the persistent half of
 // the host-level backoff. SkipSameHost only retires an upstream for the request
 // that saw the failure; a NEW request would otherwise pick the same silent host
-// again (session rotation) and spend its whole budget on one attempt timeout.
+// again (a fresh session's first pick) and spend its whole budget on one
+// attempt timeout.
+//
+// Every endpoint is equally intelligent here on purpose: the ONLY thing that can
+// reorder this chain is the host penalty, so the assertion is about the
+// penalty and not about a ranking the config already settled.
 func TestRouterPenalizeHostBacksOffTheWholeUpstream(t *testing.T) {
-	zero := 0
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &zero},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"nv1":   {URL: "https://integrate.api.nvidia.com/v1"},
 			"nv2":   {URL: "https://integrate.api.nvidia.com/v1/"},
@@ -90,9 +94,9 @@ func TestRouterPenalizeHostBacksOffTheWholeUpstream(t *testing.T) {
 		},
 		Models: map[string]ModelConfig{
 			"work": {Chain: []ModelEndpoint{
-				{Provider: "nv1", Model: "a"},
-				{Provider: "nv2", Model: "b"},
-				{Provider: "other", Model: "c"},
+				{Provider: "nv1", Model: "a", Intelligence: floatPtr(100)},
+				{Provider: "nv2", Model: "b", Intelligence: floatPtr(100)},
+				{Provider: "other", Model: "c", Intelligence: floatPtr(100)},
 			}},
 		},
 	}

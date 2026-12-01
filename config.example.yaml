@@ -54,9 +54,8 @@ providers:
   #                in progress.
   #
   #   max_interruption: <duration>   Maximum time this provider's endpoint may
-  #                leave a client without new output during a fallback walk,
-  #                including cooldown wait time. 0 or omitted uses the
-  #                global 30s ceiling. Cannot exceed 30s.
+  #                leave a client without new output during a fallback walk.
+  #                0 or omitted uses the global 30s ceiling. Cannot exceed 30s.
   #
   #   proxies:   Nested provider-wide proxy configuration:
   #     mandatory_index: <N>   Index (1-based) in the api_key_envs list at
@@ -163,30 +162,29 @@ providers:
 
 preferences:
   newest_first_on_tie: true
-  # newest_first_on_tie: when true, the router prefers the newest/champion
-  #   model at chain depth 0 for new sessions; when false, sessions are
-  #   rotated across the top of the chain by initial_rotation_window.
+  # newest_first_on_tie: when true, the newest/champion model wins a tie on
+  #   live score; when false, an equal score keeps the chain's configured
+  #   order.
   #
-  # initial_rotation_window: how many endpoints at the head of a chain are
-  #   rotated between for the first pick of each new session. 0 disables
-  #   rotation (every new session starts at depth 0). Omitting the key uses
-  #   the built-in default. Only affects brand-new sessions; once a session
-  #   is pinned it stays sticky.
-  initial_rotation_window: 8
+  # Routing is priority-scored, not time-gated. Every endpoint in a chain
+  # carries a live score
+  #     score = intelligence * tps / (1 + errors) * hostPenalty
+  # and the router takes the best-scoring eligible endpoint. An endpoint
+  # failure only demotes that endpoint inside the ranking; a success restores
+  # its full rank. Nothing is parked for a while and no breaker opens, so an
+  # endpoint is never unreachable and a failing chain degrades to its
+  # next-best model instead of returning 503.
   #
-  # cooldown_jitter: random fraction (0.0 to 0.25) added to transient
-  #   cooldowns (429/5xx) so concurrent clients hitting the same
-  #   rate-limited provider don't all wake up at once. 0 disables jitter.
-  cooldown_jitter: 0.25
-  #
-  # circuit_breaker_threshold: number of consecutive failures that trips the
-  #   circuit breaker for a provider. Explicit 0 disables it entirely.
-  #   Omitting the key uses the built-in default.
-  circuit_breaker_threshold: 5
-  #
-  # circuit_half_open_probes: max probes allowed in half-open state before
-  #   another request is blocked. Omitting uses the built-in default.
-  circuit_half_open_probes: 1
+  # top_k_jitter: how many top-ranked endpoints a brand-new session's FIRST
+  #   pick is spread across. Default 3, valid range [1, 16]; values outside
+  #   it are clamped. 1 = strictly best-first (deterministic, the setting
+  #   tests and single-client setups want). The pick is a pure function of
+  #   the session id, so concurrent clients spread over the top-K models
+  #   instead of stampeding the single best one, while every request that
+  #   shares a session still lands on the same endpoint. Retries always walk
+  #   the ranking in order, so this affects only the first pick of a
+  #   brand-new session; a pinned session stays sticky.
+  top_k_jitter: 3
   # default_max_tokens: 0   # Controls the output-token ceiling applied to requests that omit
   #   max_tokens. nil (absent) = auto (half of profile context window);
   #   0 = never default (send to provider as-is); positive = absolute value.

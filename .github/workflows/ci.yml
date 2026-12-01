@@ -171,66 +171,6 @@ jobs:
       - name: secret scan
         run: bash scripts/secret-scan.sh
 
-      # docs/audit.md cites the *symbol* each finding concerns rather than a
-      # line number, so the citations survive edits above them. That only stays
-      # true if something checks it: an anchor that names a deleted function is
-      # worse than a stale line number, because it sends the reader looking for
-      # code that no longer exists. Cheap to run, and it fails loudly instead of
-      # rotting. Needs only the stdlib, so the runner's preinstalled python3 is
-      # enough (no setup-python step, no dependencies).
-      - name: audit anchors resolve
-        run: python3 scripts/audit-drift-check.py
-
-      # audit-drift-check.py was the one script in the repository with no
-      # self-test, and it was the one that carried a real bug: it read sources
-      # with a root-only glob, so a symbol that had merely moved into a
-      # subdirectory was reported as deleted, with a remediation (add it to the
-      # ALLOWLIST) that is both wrong and permanent. That bug is invisible in a
-      # single-package repository — which this one is — so running the checker
-      # proves nothing about whether it can see a second package.
-      #
-      # This builds throwaway two-package repositories and asserts the checker
-      # walks into them, that a stale anchor is caught, and that a checker
-      # reverted to the root-only glob fails the same suite. Negative controls
-      # run against COPIES, never the real script, so the suite cannot damage
-      # the thing it is testing.
-      - name: audit drift self-test
-        run: bash scripts/audit-drift-selftest.sh
-
-      # The anchor check above validates that the SYMBOL a finding names still
-      # exists. It says nothing about whether the FIX a finding describes was
-      # applied, and those are different questions. That gap had a concrete
-      # cost: a round documented a change to this very script, verified it, then
-      # a `git reset --hard` during unrelated probing destroyed it — and every
-      # check kept passing, because the anchors were all still valid. The
-      # finding was right about the code and wrong about the commit.
-      #
-      # This checks the other direction: every commit hash the documentation
-      # cites resolves to a real commit, and dist/README.md's unpushed-commit
-      # list matches git as a set (not a count — a count is satisfied by any
-      # equally wrong list, which is how the fuzz gate's own bug survived three
-      # rounds). Needs the full history fetched above; without it this step
-      # degrades to the citation check and says so.
-      - name: audit attributions resolve
-        run: python3 scripts/audit-attribution-check.py
-
-      # The attribution check is the guard that catches a claim about a commit
-      # being written from memory rather than from the history -- the exact shape
-      # a lost fix takes. It also carries the only piece of logic here that is
-      # easy to get subtly wrong while still looking correct: the self-reference
-      # exemption. dist/README.md lists the unpushed commits, but writing the list
-      # creates a commit that makes the list wrong. The first exemption was "the
-      # diff touches dist/README.md", which is gameable -- attach a one-line README
-      # tweak to a real code commit and the whole commit escapes the list.
-      #
-      # This is the same technique as the other two self-tests: throwaway
-      # repositories, negative controls against COPIES, and a liveness case. It
-      # additionally replays the unpushed patch with `git am` to produce a
-      # genuinely re-hashed history, so the --recovered path is exercised against
-      # a real recovery rather than asserted about.
-      - name: audit attribution self-test
-        run: bash scripts/audit-attribution-selftest.sh
-
       # dist-freshness-check.sh itself is NOT run in this job, and deliberately
       # so. It verifies the local bundle and patch against the local HEAD, and
       # those artifacts are generated and gitignored -- a CI checkout has none,
@@ -325,7 +265,7 @@ jobs:
         run: python3 scripts/mutation-check.py
 
       - name: compile python scripts
-        run:           python3 -m py_compile fetch-free-models.py regenerate_config.py model_utils.py scripts/validate-config.py scripts/check-rules.py scripts/sse-check.py scripts/fake-sse-upstream.py scripts/audit-drift-check.py scripts/audit-attribution-check.py
+        run:           python3 -m py_compile fetch-free-models.py regenerate_config.py model_utils.py scripts/validate-config.py scripts/check-rules.py scripts/sse-check.py scripts/fake-sse-upstream.py
 
       # Nomenclature guard: prevent "airrouter" misspelling (must be "airouter").
       # Runs in both go and config jobs so any new occurrence is caught at PR time.

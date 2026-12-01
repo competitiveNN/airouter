@@ -124,13 +124,16 @@ fi
 # --- the fixture -------------------------------------------------------------
 # All four chains lead with one healthy endpoint, so every model the chat page
 # can select is served and a benchmark can run against any of them.
+# top_k_jitter: 1 keeps routing deterministic: a brand-new session takes the
+# top-ranked endpoint instead of one of the top-K, so a benchmark always hits
+# the same model.
 cat > "$WORK/config.yaml" <<YAML
 providers:
   fake:
     url: http://127.0.0.1:$UPSTREAM_PORT
     api_key_env: SMOKE_FAKE_KEY
 preferences:
-  initial_rotation_window: 0
+  top_k_jitter: 1
 models:
   smart:
     chain:

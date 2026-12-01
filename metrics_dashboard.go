@@ -65,8 +65,8 @@ type dashboardLeaderboardEntry struct {
 }
 
 // dashboardChainStatus is one logical model's chain as seen by the dashboard:
-// the chain's configured endpoints, how many of them are currently eligible
-// (not on cooldown, circuit not open), and the total chain length.
+// the chain's configured endpoints, how many of them are currently eligible,
+// and the total chain length.
 type dashboardChainStatus struct {
 	Model       string                  `json:"model"`
 	Total       int                     `json:"total"`
@@ -76,17 +76,19 @@ type dashboardChainStatus struct {
 
 // dashboardEndpointInfo is one endpoint within a chain's status view.
 //
-// CooldownUntil carries the expiry of an active cooldown, when present, so the
-// page can render "down — cooldown until 14:22" instead of a bare "down". It
-// is nil when the endpoint is not on cooldown; leaving it nil rather than
-// zeroing it is what lets the renderer tell "no cooldown" from "cooldown that
-// expired a microsecond ago".
+// LastError is the router's last recorded error text for the endpoint, carried
+// through the eligibility callback so the page can say WHY an endpoint is
+// ranked lower. Priority routing never gates a chain member, so a non-empty
+// LastError is a ranking signal, not an outage.
+//
+// Cooldown and CooldownUntil stay for the callback's shape: nothing is
+// time-parked, so they are always false and nil.
 type dashboardEndpointInfo struct {
 	Endpoint      string     `json:"endpoint"`
 	Eligible      bool       `json:"eligible"`
 	Cooldown      bool       `json:"cooldown"`
 	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
-	Circuit       string     `json:"circuit"`
+	LastError     string     `json:"last_error"`
 }
 
 // dashboardInflightEndpoint is one upstream endpoint within an
@@ -173,15 +175,9 @@ type dashboardInflightModel struct {
 // /admin/dashboard/data. It bundles the five sections the dashboard renders
 // (chains, inflight, speed, volume, failures) so a single request populates the page.
 //
-// Now carries the gateway's wall clock for the same reason the cooldown
-// pills carry an expiry rather than a duration: the browser renders the
-// countdown as expiry minus its own clock, and a clock skew between the
-// browser and the gateway would make it run fast or slow. Anchoring the
-// countdown to the gateway's clock — the same clock that decided the
-// cooldown is still active — keeps the page honest regardless of which
-// clock the user's laptop thinks it is. It is the server's notion of "now",
-// not the client's, because the gateway is the authority on whether the
-// endpoint is still cooling down.
+// Now carries the gateway's wall clock so the page can render timestamps
+// against the clock that produced them. The client's clock may be skewed, and
+// a row rendered from it would disagree with every other row.
 type dashboardResponse struct {
 	Chains   []dashboardChainStatus      `json:"chains"`
 	Speed    []dashboardLeaderboardEntry `json:"speed"`
@@ -196,27 +192,20 @@ type dashboardResponse struct {
 	Window    string                   `json:"window"`
 	Now       time.Time                `json:"now"`
 	Generated time.Time                `json:"generated"`
-	// CircuitBreaker is whether the router's breaker is on at all. It is
-	// surfaced rather than left implicit because the column it governs looks
-	// identical either way when the breaker is off: every endpoint renders
-	// "" or "closed", and an operator cannot tell from the page alone whether
-	// the circuit column means anything. The field says so.
-	CircuitBreaker bool `json:"circuit_breaker"`
-	// Cooldowns is the raw cooldown map keyed by <provider>:<model>, and
-	// Circuits the same for open breakers. They are the raw state, not the
-	// rendered chain view: the dashboard's Cooldowns card is the operator
-	// surface for clearing it, and a card that could clear state would have
-	// to import the whole payload anyway. Without them the operator has no
-	// way to see the backoff the chains card only summarises, and no way to
-	// clear it without restarting the daemon.
-	Cooldowns map[string]CooldownEntry `json:"cooldowns"`
+	// Errors is the raw endpoint-error-count map keyed by
+	// <provider>:<model>. It is the raw state, not the rendered chain view:
+	// the dashboard's Errors card is the operator surface for clearing it, and
+	// a card that could clear state would have to import the whole payload
+	// anyway. Without it the operator has no way to see the ranking penalties
+	// the chains card only summarises, and no way to clear them without
+	// restarting the daemon.
+	Errors map[string]CooldownEntry `json:"errors"`
 	// ProxySources carries per-source proxy failure rates for the dashboard.
 	ProxySources []ProxySourceStat `json:"proxy_sources"`
 	// Tor carries the Tor-backed proxy pool state for the dashboard: whether
 	// Tor mode is on, how many instances are configured and ready, and each
 	// instance's bootstrap state (ready, still bootstrapping, unreachable).
-	Tor      TorStatus                  `json:"tor"`
-	Circuits map[string]*CircuitBreaker `json:"circuits"`
+	Tor TorStatus `json:"tor"`
 	// SqliteStats carries a read-only snapshot of every table in the state
 	// database (priorities/TPS, sticky sessions, meta) plus its path and
 	// on-disk size. Surfaced so the dashboard can render the persisted state

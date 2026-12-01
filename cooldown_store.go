@@ -24,8 +24,50 @@ import (
 // temp-file-plus-rename dance.
 const defaultCooldownDBName = "cooldowns.db"
 
+// CircuitState and CircuitBreaker survive only so the legacy migration can
+// still decode the circuit rows an older release wrote. Nothing in the
+// running router consults them: routing is priority-scored now (see
+// priority.go) and new writes never touch the circuits table.
+type CircuitState int
+
+const (
+	CircuitClosed CircuitState = iota
+	CircuitOpen
+	CircuitHalfOpen
+)
+
+// String returns a lowercase label for CircuitState, used in log lines and
+// Prometheus labels.
+func (s CircuitState) String() string {
+	switch s {
+	case CircuitClosed:
+		return "closed"
+	case CircuitOpen:
+		return "open"
+	case CircuitHalfOpen:
+		return "half-open"
+	}
+	return "unknown"
+}
+
+type CircuitBreaker struct {
+	State      CircuitState `json:"state"`
+	OpenedAt   time.Time    `json:"opened_at"`
+	ProbesSent int          `json:"probes_sent"`
+}
+
+// cooldownsState is the legacy on-disk envelope from cooldowns.json, decoded
+// once by the SQLite migration. The legacy bare map[string]CooldownEntry
+// shape is still accepted (see parseLegacyCooldownState) so upgrades from
+// older releases don't lose backoff state.
+type cooldownsState struct {
+	Cooldowns map[string]CooldownEntry  `json:"cooldowns"`
+	Circuits  map[string]CircuitBreaker `json:"circuits"`
+}
+
 // cooldownStore owns the SQLite handle for the router's rapidly-changing
-// state: cooldowns, circuit breakers, and observed tokens-per-second.
+// state: endpoint error counts, observed tokens-per-second, and sticky
+// sessions.
 //
 // The pragmas below are applied to every connection through the DSN. The pool
 // is capped at one connection on purpose: the router already serializes its
@@ -97,7 +139,8 @@ type cooldownStore struct {
 // cooldownDiff is the set of rows a single flush must change. It is computed
 // by comparing the router's current maps with the snapshot that was last
 // successfully written, so a save touches only the endpoints whose state
-// actually moved.
+// actually moved. upsertCircuits/deleteCircuits stay in the shape for the
+// legacy import path only; the router never fills them.
 type cooldownDiff struct {
 	upsertCooldowns  map[string]CooldownEntry
 	deleteCooldowns  []string
@@ -360,6 +403,9 @@ func parseLegacyCooldownState(data []byte) (map[string]CooldownEntry, map[string
 	return active(state.Cooldowns), keptCircuits
 }
 
+// importLegacy is the ONLY writer of the circuits table. It runs once, behind
+// the legacy_cooldowns_imported meta flag, and carries rows forward for
+// inspection only; the router never reads them back into routing decisions.
 func (s *cooldownStore) importLegacy(cds map[string]CooldownEntry, cbs map[string]CircuitBreaker, tps map[string]float64) error {
 	if len(cds) == 0 && len(cbs) == 0 && len(tps) == 0 {
 		return nil
@@ -433,7 +479,10 @@ func (s *cooldownStore) loadCooldowns(now time.Time) (map[string]CooldownEntry, 
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`DELETE FROM cooldowns WHERE expiry <= ?`, unixNano(now)); err != nil {
+	// Rows are kept while they carry an error count: the count is durable
+	// ranking state now, not a backoff window. Rows with no count and a past
+	// expiry are noise.
+	if _, err := tx.Exec(`DELETE FROM cooldowns WHERE expiry <= ? AND error_count <= 0`, unixNano(now)); err != nil {
 		return nil, nil, err
 	}
 
@@ -604,8 +653,8 @@ func (s *cooldownStore) loadAllStats() (map[string]interface{}, error) {
 }
 
 // apply writes one diff in a single transaction. Statements are row-scoped:
-// a single endpoint failure updates one cooldown row and possibly one circuit
-// row, instead of rewriting every entry in the state file.
+// a single endpoint failure updates one error-count row instead of rewriting
+// every entry in the state file. Only the legacy import path writes circuits.
 func (s *cooldownStore) apply(d cooldownDiff, now time.Time) error {
 	if d.empty() {
 		return nil
@@ -700,8 +749,9 @@ func (s *cooldownStore) apply(d cooldownDiff, now time.Time) error {
 	}
 
 	// Expiries are wall-clock values, so the database can be swept without
-	// the router having observed each individual cooldown ending.
-	if _, err := tx.Exec(`DELETE FROM cooldowns WHERE expiry <= ?`, unixNano(now)); err != nil {
+	// the router having observed each individual cooldown ending. Error counts
+	// outlive the legacy expiry column (see loadCooldowns).
+	if _, err := tx.Exec(`DELETE FROM cooldowns WHERE expiry <= ? AND error_count <= 0`, unixNano(now)); err != nil {
 		return err
 	}
 	return tx.Commit()

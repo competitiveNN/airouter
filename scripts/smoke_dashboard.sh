@@ -5,8 +5,8 @@
 # synthetic metrics. This proves the WIRING, which is the part that was wrong
 # most often while the dashboard was being built: endpoints registered in
 # main.go, token recording reaching all four response paths, the ring actually
-# ticking, cooldowns reaching the chain-status panel, and the page the browser
-# gets back being the page the handler renders.
+# ticking, endpoint errors reaching the chain-status panel, and the page the
+# browser gets back being the page the handler renders.
 #
 # Hermetic: the upstream is a fake on loopback and the provider key is a
 # dummy, so no credentials are needed and the check runs everywhere. It IS
@@ -17,9 +17,9 @@
 #
 # A chain of only healthy endpoints would let this check pass while the
 # failure leaderboard and the "operational N/M" panel were both dead code:
-# every path that turns a 429 into a ring observation and a cooldown entry
-# would go unexercised. So the `work` chain leads with an endpoint that
-# answers 429 and falls back to a healthy one, which is exactly the
+# every path that turns a 500 into a ring observation and an endpoint error
+# entry would go unexercised. So the `work` chain leads with an endpoint that
+# answers 500 and falls back to a healthy one, which is exactly the
 # contract the gateway promises the client: the client sees 200, and the
 # telemetry records the failure the client did not see.
 #
@@ -136,9 +136,9 @@ fi
 # --- the fake upstream -------------------------------------------------------
 # One handler that answers two models differently:
 #   fake-model   -> 200 SSE with a usage event carrying completion_tokens
-#   broken-model -> 429 with an OpenAI-shaped error body
-# The 429 shape is what the gateway reads to classify the fault, so it must be
-# the real one rather than a bare status line.
+#   broken-model -> 500 with an OpenAI-shaped error body
+# The error body is what the gateway records as the endpoint's last error, so
+# it must be the real one rather than a bare status line.
 cat > "$WORK/upstream.py" <<'PY'
 import json
 import sys
@@ -146,13 +146,12 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1])
-# The broken endpoint flips after its first failure. That is the whole
-# point of this fixture: the first request to broken-model produces the 500
-# that both cools the endpoint and opens its circuit, and the second one
-# answers 200 so the half-open probe succeeds and the breaker closes again.
-# Without the flip the recovery half of the state machine would only ever
-# be exercised by unit tests, which is exactly how the circuit column went
-# unproven by real traffic before.
+# The broken endpoint flips after its first failure. That is the whole point
+# of this fixture: the first request to broken-model produces the 500 that
+# demotes it inside the ranking (an error count the chain card publishes),
+# and the second one answers 200 so the success clears that demotion. Without
+# the flip the recovery half -- a success restoring an endpoint's rank -- would
+# only ever be exercised by unit tests.
 broken_becomes_healthy = False
 
 
@@ -180,11 +179,10 @@ class Handler(BaseHTTPRequestHandler):
         if model == "broken-model":
             global broken_becomes_healthy
             if not broken_becomes_healthy:
-                # The first request produces the 500 that both cools the
-                # endpoint and opens its circuit. The flip is what lets the
-                # smoke run also prove the recovery half of the state
-                # machine: the second request finds the circuit half-open,
-                # the probe succeeds, and the breaker closes again.
+                # The first request produces the 500 that demotes the
+                # endpoint inside the ranking. The flip is what lets the
+                # smoke run also prove the recovery half: the second request
+                # succeeds, and a success clears the demotion.
                 broken_becomes_healthy = True
                 body = json.dumps({
                     "error": {"message": "internal server error", "type": "internal_error"},
@@ -270,23 +268,18 @@ if ! wait_for_port "$UPSTREAM_PORT"; then
 fi
 
 # --- the fixture -------------------------------------------------------------
-# initial_rotation_window: 0 so a new session always starts at depth 0. With the
-# default window the head of a chain is rotated between, and the "work" chain
-# below depends on its broken endpoint being tried FIRST so the 429 and the
-# fallback both actually happen.
+# top_k_jitter: 1 keeps the first pick deterministic: a brand-new session takes
+# the top-ranked endpoint instead of one of the top-K. The "work" chain below
+# depends on its broken endpoint being ranked FIRST so the 500 and the fallback
+# both actually happen -- with the default K the session could land on the
+# healthy depth-1 endpoint and the failure would never be recorded.
 cat > "$WORK/config.yaml" <<YAML
 providers:
   fake:
     url: http://127.0.0.1:$UPSTREAM_PORT
     api_key_env: SMOKE_FAKE_KEY
 preferences:
-  initial_rotation_window: 0
-  # A threshold of 1 means the FIRST failure trips the breaker. That is the
-  # setting that lets this run prove the circuit column of the chain card
-  # with a single request: the 500 from broken-model both produces a
-  # cooldown and opens its circuit, so the card must show an open breaker
-  # rather than a bare "down".
-  circuit_breaker_threshold: 1
+  top_k_jitter: 1
 models:
   smart:
     chain:
@@ -383,7 +376,7 @@ curl -s -H "$AUTH" -H 'Content-Type: application/json' \
 grep -q "PING" "$WORK/smart.out" || bad "smart stream produced no content"
 grep -q "data: \[DONE\]" "$WORK/smart.out" || bad "smart stream did not terminate with [DONE]"
 
-# `work`: leads with the 429 endpoint and falls back to the healthy one. The
+# `work`: leads with the 500 endpoint and falls back to the healthy one. The
 # client must see a complete, successful stream -- that is the promise the
 # whole router exists to keep -- while the telemetry records the failure.
 curl -s -H "$AUTH" -H 'Content-Type: application/json' \
@@ -416,10 +409,10 @@ if ! grep -q "fake-model" <<<"$DATA"; then
   bad "dashboard payload never mentions fake-model; the ring is not fed"
 fi
 
-# Chain status reflects cooldowns, not just configuration: `work` has two
-# endpoints and one of them is in cooldown after the 429. A dashboard that
-# only ever echoed the config would report 2/2 here, and the "operational"
-# panel would be decoration.
+# Chain status reflects live routing state, not just configuration: `work` has
+# two endpoints and one of them has demoted itself with a failure. A dashboard
+# that only ever echoed the config would report no error on either endpoint,
+# and the "operational N/M" panel would be decoration.
 WORK_JSON="$(python3 - "$DATA" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -440,36 +433,39 @@ c = json.loads(sys.argv[1])
 if c["total"] != 2:
     print(f"  FAIL work chain should list 2 endpoints, got {c['total']}", file=sys.stderr)
     sys.exit(1)
-if c["operational"] != 1:
-    print(f"  FAIL work chain should report 1/2 operational after the 429, "
-          f"got {c['operational']}/{c['total']}", file=sys.stderr)
+eps = {e["endpoint"]: e for e in c["endpoints"]}
+b = eps.get("fake:broken-model")
+if b is None:
+    print(f"  FAIL work chain has no card for fake:broken-model, got {sorted(eps)}", file=sys.stderr)
     sys.exit(1)
-down = [e for e in c["endpoints"] if not e["eligible"]]
-if len(down) != 1 or down[0]["endpoint"] != "fake:broken-model":
-    print(f"  FAIL the cooled endpoint should be fake:broken-model, got "
-          f"{[e['endpoint'] for e in down]}", file=sys.stderr)
+# Nothing is parked: priority routing demotes an endpoint inside the ranking,
+# it never makes it unreachable, so both endpoints stay eligible and the chain
+# is fully operational. A chain where a failure parks an endpoint for a while
+# fails here rather than at the browser.
+if not all(e["eligible"] for e in c["endpoints"]):
+    print(f"  FAIL a failed endpoint must stay eligible -- nothing is "
+          f"time-parked any more -- got {c['endpoints']}", file=sys.stderr)
     sys.exit(1)
-# The card must say WHY it is down, and the two reasons must be
-# distinguishable: a 500 at threshold 1 produces both a cooldown AND an
-# open circuit, so the card carries both. A dashboard that rendered a
-# bare "down" here would fail this assertion while still reporting
-# 1/2 operational, which is exactly how the circuit column went
-# unexercised before.
-#
-# This payload was captured BEFORE the recovery request, so the breaker is
-# still open. The recovery path is asserted separately below, against a
-# fresh payload, because asserting "open" here and "closed" there on the
-# same snapshot would be asserting two different things about one moment.
-b = down[0]
-if not b["cooldown"] or b.get("cooldown_until") is None:
-    print(f"  FAIL broken-model should carry a cooldown with an expiry, got {b}", file=sys.stderr)
+if c["operational"] != c["total"]:
+    print(f"  FAIL work chain should report {c['total']}/{c['total']} "
+          f"operational after the 500, got {c['operational']}/{c['total']}", file=sys.stderr)
     sys.exit(1)
-if b["circuit"] != "open":
-    print(f"  FAIL broken-model's circuit should be open after a 500 at "
-          f"threshold 1, got {b}", file=sys.stderr)
+# The card must say WHY the endpoint is demoted: the error column is the
+# evidence the client never saw the 500. A dashboard that rendered a bare
+# "down", or that silently dropped the failure, fails here while still
+# reporting a fully operational chain.
+if b.get("error_count", 0) < 1:
+    print(f"  FAIL broken-model should carry the 500 in its error count, got {b}", file=sys.stderr)
     sys.exit(1)
-print("  ok work chain reports 1/2 operational, with the broken endpoint "
-      "carrying a cooldown AND an open circuit")
+if not b.get("last_error"):
+    print(f"  FAIL broken-model should carry its last error text, got {b}", file=sys.stderr)
+    sys.exit(1)
+h = eps.get("fake:fake-model")
+if h is not None and (h.get("error_count") or h.get("last_error")):
+    print(f"  FAIL the healthy endpoint should carry no error, got {h}", file=sys.stderr)
+    sys.exit(1)
+print("  ok work chain reports both endpoints eligible, with the break one "
+      "carrying the failure in the error column")
 PY
 fi
 
@@ -497,7 +493,7 @@ if healthy is not None and healthy["failures"] >= broken["failures"] and broken[
     print(f"  FAIL the healthy endpoint reports {healthy['failures']} failures, "
           f"at least as many as the broken one", file=sys.stderr)
     sys.exit(1)
-print(f"  ok failures leaderboard attributes the 429 to fake:broken-model "
+print(f"  ok failures leaderboard attributes the 500 to fake:broken-model "
       f"({broken['failures']}/{broken['attempts']})")
 PY
 
@@ -614,11 +610,11 @@ grep -q "fake-model" <<<"$METRICS" \
 grep -q "broken-model" <<<"$METRICS" \
   || bad "/metrics has no series for fake:broken-model; the failed attempt is missing"
 
-# The cooldown the 429 produced is visible through the admin surface, which is
-# how an operator would confirm the same fact by hand.
+# The error the 500 produced is visible through the admin surface, which is
+# how an operator would confirm the same fact by hand (and clear it).
 COOLDOWNS="$(curl -s -H "$AUTH" "$BASE/admin/cooldowns")"
 grep -q "broken-model" <<<"$COOLDOWNS" \
-  || bad "the 429 produced no cooldown entry for fake:broken-model"
+  || bad "the 500 produced no error entry for fake:broken-model"
 
 # The payload carries the gateway's clock, which the cooldown countdown is
 # anchored to. A browser's clock is not trustworthy here -- a laptop five
@@ -648,31 +644,20 @@ if abs(parsed - time.time()) > 5:
 print(f"  ok payload carries the gateway's clock ({now}) for the countdown anchor")
 PY
 
-# The cooldown_until field is the same contract seen from the other side:
-# it is the instant the countdown counts down TO, and it must be in the
-# future for the endpoint that is actually cooling down.
+# Eligibility is the new contract seen from the other side: a failure demotes
+# an endpoint inside the ranking but never removes it, so EVERY endpoint of
+# every chain must report eligible. An endpoint that reports ineligible is
+# time-parked, which is exactly what the priority router stopped doing.
 python3 - "$DATA" <<'PY' || fail=1
-import json, sys, time
+import json, sys
 d = json.loads(sys.argv[1])
-for c in d.get("chains", []):
-    for e in c.get("endpoints", []):
-        if not e.get("eligible"):
-            u = e.get("cooldown_until")
-            if u is None:
-                print(f"  FAIL {e['endpoint']} is down but carries no cooldown_until",
-                      file=sys.stderr)
-                sys.exit(1)
-            try:
-                parsed = time.mktime(time.strptime(u[:19], "%Y-%m-%dT%H:%M:%S"))
-            except ValueError:
-                print(f"  FAIL cooldown_until is not an ISO timestamp: {u!r}",
-                      file=sys.stderr)
-                sys.exit(1)
-            if parsed <= time.time():
-                print(f"  FAIL {e['endpoint']} cooldown_until {u!r} is in the past, "
-                      f"so the endpoint should be eligible", file=sys.stderr)
-                sys.exit(1)
-print("  ok every down endpoint carries a future cooldown_until")
+parked = [(c["model"], e["endpoint"]) for c in d.get("chains", [])
+          for e in c.get("endpoints", []) if not e.get("eligible")]
+if parked:
+    print(f"  FAIL ineligible (time-parked) endpoints: {parked}", file=sys.stderr)
+    sys.exit(1)
+print("  ok every endpoint of every chain is eligible: failures demote, they "
+      "never park")
 PY
 
 # --- the inflight panel: a session being served RIGHT NOW -------------
@@ -743,20 +728,18 @@ if "large" not in rows:
 print("  ok inflight panel retains sessions within sessionTTL")
 PY
 
-# The RECOVERY half of the circuit breaker, asserted against a fresh payload
-# taken after the recovery request below. The fake upstream flips
-# broken-model to answering 200 on its second call, so that request finds
-# the circuit half-open, the probe succeeds, and the breaker closes again.
-# The client must see a complete stream in both phases -- that is the
-# promise the router exists to keep -- while the telemetry records the
-# failure the client did not see.
+# The RECOVERY half, asserted against a fresh payload taken after the recovery
+# request below. The fake upstream flips broken-model to answering 200 on its
+# second call, so that request succeeds and its success clears the demotion.
+# The client must see a complete stream in both phases -- that is the promise
+# the router exists to keep -- while the telemetry records the failure the
+# client did not see.
 #
-# The cooldown is cleared through the admin API first, for two reasons.
-# One: the recovery probe is blocked by the cooldown, so without clearing
-# it the second request never reaches the flipped endpoint and the
-# half-open transition goes unexercised. Two: the admin clear is itself a
-# real operator action this dashboard exists to support, so proving the
-# recovery path through it covers both the state machine and the control
+# The error entry is cleared through the admin API first, for two reasons.
+# One: RecordSuccess already deletes the entry on a success, so clearing it
+# isolates the recovery to the single state change under test. Two: the admin
+# clear is itself a real operator action this dashboard exists to support, so
+# proving the recovery path through it covers both the ranking and the control
 # surface in one go.
 curl -s -X DELETE -H "$AUTH" "$BASE/admin/cooldowns?model=fake:broken-model" >/dev/null
 sleep 1
@@ -780,26 +763,20 @@ for c in d.get("chains", []):
     if broken is None:
         print("  FAIL the recovered payload has no broken-model endpoint", file=sys.stderr)
         sys.exit(1)
-    # The breaker closed again after the successful probe, and ResetCircuit
-    # clears the record, so there is no circuit entry at all. The endpoint is
-    # eligible because the cooldown was cleared and the probe succeeded.
-    # What it must NOT carry is the open circuit or the cooldown from the
-    # first request: those belong to the moment before recovery, and
-    # asserting them here would be asserting two different things about one
-    # snapshot.
-    if broken["circuit"] != "":
-        print(f"  FAIL broken-model's circuit should be gone after the successful "
-              f"probe closed it, got {broken}", file=sys.stderr)
-        sys.exit(1)
-    if broken["cooldown"]:
-        print(f"  FAIL broken-model should not be on cooldown after the admin clear, "
-              f"got {broken}", file=sys.stderr)
+    # A success restores the rank and the admin clear removes whatever was
+    # left, so the error column must be empty again. What it must NOT carry is
+    # the failure from the first request: that belongs to the moment before
+    # recovery, and asserting it here would be asserting two different things
+    # about one snapshot.
+    if broken.get("error_count") or broken.get("last_error"):
+        print(f"  FAIL broken-model should carry no error after the successful "
+              f"request and the admin clear, got {broken}", file=sys.stderr)
         sys.exit(1)
     if not broken["eligible"]:
-        print(f"  FAIL broken-model should be eligible again after the probe succeeded, "
+        print(f"  FAIL broken-model should be eligible again after the success, "
               f"got {broken}", file=sys.stderr)
         sys.exit(1)
-    print("  ok broken-model recovered: eligible, circuit closed, cooldown cleared")
+    print("  ok broken-model recovered: eligible, error column clear")
     break
 else:
     print("  FAIL the recovered payload has no 'work' chain", file=sys.stderr)
@@ -927,7 +904,7 @@ global.fetch = async () => resp;
   // wall of text. Assert the structure the layout depends on: each
   // .chain carries a .chainhead and an .eps, every pill lives
   // inside an .eps, and endpoints that need an operator's eye
-  // (cooldown, circuit, down) sort ahead of eligible ones -- a
+  // (an error, down) sort ahead of clean ones -- a
   // revert to the old paragraph layout fails here, not in a grep.
   const rankOf = p => /^pill /.test(p.className) && !p.className.includes('ok') ? 0 : 1;
   for (const chain of store['chains'].children) {

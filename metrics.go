@@ -68,7 +68,7 @@ type Metrics struct {
 	// Operators use this to answer "which endpoints are failing and WHY"
 	// without log grepping. Bounded like the other single-label maps.
 	fallbacksByReason                map[labelKey]*atomic.Int64
-	cooldownsApplied                 atomic.Int64
+	endpointErrors                   atomic.Int64
 	degradedFallbacksTotal           atomic.Int64
 	degradedFallbacksByType          map[labelKey]*atomic.Int64
 	sessionRetryBudgetExhaustedTotal atomic.Int64
@@ -77,12 +77,8 @@ type Metrics struct {
 	// latencyBuckets[i] is the count of requests whose latency fell at or
 	// below the boundary defined by latencyBoundaries[i]. The last bucket
 	// (+Inf) catches everything above the largest finite boundary.
-	latencyBuckets    []atomic.Int64
-	latencyBoundaries []float64 // seconds, e.g. 0.005, 0.01, ..., 10, +Inf
-	// circuitTransitions tracks circuit breaker state changes
-	// (from="closed",to="open",endpoint="..."). Low-cardinality and
-	// actionable: operators can see which endpoints are flapping.
-	circuitTransitions     map[labelKey]*atomic.Int64
+	latencyBuckets         []atomic.Int64
+	latencyBoundaries      []float64 // seconds, e.g. 0.005, 0.01, ..., 10, +Inf
 	fallbackChainLengths   map[labelKey]*atomic.Int64
 	upstreamSaturatedTotal atomic.Int64
 	// fallbackChainTransitionSumNS and count track the time spent transitioning
@@ -254,7 +250,8 @@ var attemptLatencyBoundaries = []float64{
 // fallbackChainTransitionBoundaries are the histogram boundaries for the time
 // spent transitioning between a failed attempt and the next endpoint selection
 // in the fallback walk, in seconds. The interesting range is sub-second for
-// healthy chains and seconds for chains that hit cooldown waits.
+// healthy chains and seconds when the next selection itself has to walk a
+// long chain.
 var fallbackChainTransitionBoundaries = []float64{
 	0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10,
 }
@@ -268,7 +265,6 @@ func NewMetrics() *Metrics {
 		midstreamFallbacksByEndpoint: make(map[labelKey]*atomic.Int64),
 		fallbacksByReason:            make(map[labelKey]*atomic.Int64),
 		degradedFallbacksByType:      make(map[labelKey]*atomic.Int64),
-		circuitTransitions:           make(map[labelKey]*atomic.Int64),
 		fallbackChainLengths:         make(map[labelKey]*atomic.Int64),
 		attemptsByEndpoint:           make(map[labelKey]*atomic.Int64),
 		attemptFailuresByEnd:         make(map[labelKey]*atomic.Int64),
@@ -536,9 +532,13 @@ func (m *Metrics) TransportDrop() {
 	m.transportDropsTotal.Add(1)
 }
 
-// Cooldown records a model cooldown application.
-func (m *Metrics) Cooldown() {
-	m.cooldownsApplied.Add(1)
+// EndpointError records that an upstream attempt failed against one
+// endpoint. The count feeds the endpoint's priority-ranking demotion.
+func (m *Metrics) EndpointError() {
+	if m == nil {
+		return
+	}
+	m.endpointErrors.Add(1)
 }
 
 // ProxyRequestDecision records whether an attempt used the proxy pool or went direct
@@ -559,17 +559,6 @@ func (m *Metrics) ProxyRequestDecision(decision string) {
 		}
 	}
 	m.proxyRequestsTotal[key].Add(1)
-}
-
-// CircuitTransition records a circuit breaker state change for an endpoint.
-func (m *Metrics) CircuitTransition(from, to CircuitState, endpoint string) {
-	m.counterCircuitTransition(circuitTransitionKey(from, to, endpoint)).Add(1)
-}
-
-// counterCircuitTransition returns the atomic counter for a circuit state
-// transition key, creating it on first access.
-func (m *Metrics) counterCircuitTransition(key labelKey) *atomic.Int64 {
-	return m.admitCollapsible(m.circuitTransitions, key, labelNameEndpoint)
 }
 
 // SSECommentRoutedOut records that an SSE comment line was dropped rather than
@@ -899,8 +888,8 @@ func (m *Metrics) rollUpToOverflowLocked(victim labelKey) {
 
 // boundLabelValue maps a raw label value onto the value that will actually be
 // used as a map key, folding unknown values into a single overflow bucket once
-// the map is full. Used by the single-key maps (per-model requests, per-endpoint
-// fallbacks, circuit transitions); the attempt telemetry decides once up front
+// the map is full. Used by the single-key maps (per-model and per-status requests, per-endpoint
+// fallbacks, failover reasons); the attempt telemetry decides once up front
 // in boundedAttemptKeyLocked instead, because it spans four maps that must
 // agree and has to stay atomic against eviction.
 //
@@ -1017,16 +1006,17 @@ func overflowKeyFor(labelName labelKey) labelKey {
 //
 //   - requestsByModel, fallbacksByFromEndpoint, attemptsByEndpoint keyed on a
 //     BARE value ("p:m") and escaped it at export time.
-//   - circuitTransitions keyed on a PRE-RENDERED label set
+//   - the retired circuit-transition map keyed on a three-label set
 //     (`from="..",to="..",endpoint=".."`) that the exporter spliced in raw,
 //     because escaping had already happened when the key was built.
 //
 // The second shape means the map's key is no longer a label *value* but a
 // whole label *set*, so the overflow bucket — which is a single bare value —
-// no longer fits the key space. An at-cap transition was therefore stored under
-// the bare key `__overflow__` and printed as
+// no longer fits the key space. An at-cap three-label map was therefore
+// stored under the bare key `__overflow__`, and the exporter printed that bare
+// value in the label-set position:
 //
-//	airouter_circuit_state_transitions{__overflow__} 4
+//	{__overflow__} 4
 //
 // which is not a legal sample. A Prometheus scrape is all-or-nothing, so
 // reaching the cardinality cap would have taken down every dashboard, alert and
@@ -1072,18 +1062,6 @@ func singleLabelKey(name, value string) labelKey {
 // hand-written concatenation with a comment.
 func bareKey(name, escapedValue string) labelKey {
 	return labelKey(name + `="` + escapedValue + `"`)
-}
-
-// circuitTransitionKey builds the key for a (from, to, endpoint) transition.
-// from.String()/to.String() rather than string(from): CircuitState is an
-// int-backed enum, so a direct conversion emits the rune for the state number
-// ("\x00", "\x01") instead of "closed"/"open"/"half-open". The String form is
-// closed over four values so it needs no escaping, but it is escaped anyway so
-// this stays correct if that ever changes.
-func circuitTransitionKey(from, to CircuitState, endpoint string) labelKey {
-	return bareKey("from", labelEscape(from.String())) + "," +
-		bareKey("to", labelEscape(to.String())) + "," +
-		bareKey("endpoint", labelEscape(endpoint))
 }
 
 // writeSample writes one already-labelled integer series. Every bounded map's
@@ -1200,9 +1178,9 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.RUnlock()
 
-	fmt.Fprintln(w, "# HELP airouter_cooldowns_applied_total Number of cooldown applications")
-	fmt.Fprintln(w, "# TYPE airouter_cooldowns_applied_total counter")
-	fmt.Fprintf(w, "airouter_cooldowns_applied_total %d\n", m.cooldownsApplied.Load())
+	fmt.Fprintln(w, "# HELP airouter_endpoint_errors_total Upstream attempt failures recorded against an endpoint")
+	fmt.Fprintln(w, "# TYPE airouter_endpoint_errors_total counter")
+	fmt.Fprintf(w, "airouter_endpoint_errors_total %d\n", m.endpointErrors.Load())
 
 	fmt.Fprintln(w, "# HELP airouter_degraded_fallbacks_total Number of degraded responses served on fallback chain exhaustion")
 	fmt.Fprintln(w, "# TYPE airouter_degraded_fallbacks_total counter")
@@ -1263,19 +1241,6 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.RUnlock()
 	// -- end mid-stream ---------------------------------------------------
-
-	// Circuit state transitions: per (from, to, endpoint) counters.
-	fmt.Fprintln(w, "# HELP airouter_circuit_state_transitions Number of circuit breaker state transitions")
-	fmt.Fprintln(w, "# TYPE airouter_circuit_state_transitions counter")
-	m.mu.RLock()
-	for k, c := range m.circuitTransitions {
-		// No special case for the overflow bucket: it is a well-formed one-label
-		// key like every other, so it writes out through the same path. That
-		// used to be the one line in this function that could emit an illegal
-		// sample — see labelKey.
-		writeSample(w, "airouter_circuit_state_transitions", k, c.Load())
-	}
-	m.mu.RUnlock()
 
 	// Latency histogram (Prometheus _bucket / _sum / _count).
 	fmt.Fprintln(w, "# HELP airouter_request_duration_seconds Request latency in seconds")

@@ -8,7 +8,9 @@ import (
 
 func f64(v float64) *float64 { return &v }
 
-// rrChain builds a chain of n endpoints scoring 40.0 each.
+// eqChain builds a chain of n endpoints scoring 40.0 each: equal scores, so the
+// stable ranking keeps configured order and the only thing that can move a
+// first pick is the top-K spread.
 func rrChain(n int) []ModelEndpoint {
 	chain := make([]ModelEndpoint, 0, n)
 	for i := 0; i < n; i++ {
@@ -21,11 +23,11 @@ func rrChain(n int) []ModelEndpoint {
 	return chain
 }
 
-func rrRouter(t *testing.T, chain []ModelEndpoint, window int) *Router {
+func rrRouter(t *testing.T, chain []ModelEndpoint, topK int) *Router {
 	t.Helper()
 	cfg := &Config{
 		Providers:   map[string]ProviderConfig{},
-		Preferences: &Preferences{InitialRotationWindow: &window},
+		Preferences: &Preferences{TopKJitter: &topK},
 		Models:      map[string]ModelConfig{"work": {Chain: chain}},
 	}
 	for _, ep := range chain {
@@ -54,48 +56,49 @@ func depthCounts(r *Router, chain []ModelEndpoint, n int) map[int]int {
 	return counts
 }
 
-// TestInitialPickRotatesDepthWithinWindow is the core requirement: consecutive
-// new sessions must start at successive depths within the window, evenly.
-func TestInitialPickRotatesDepthWithinWindow(t *testing.T) {
-	const window = 8
+// TestInitialPickSpreadsAcrossTopK is the core requirement: distinct new
+// sessions must spread across the elite tier instead of piling onto depth 0,
+// which is what leaves the rest of a chain as idle capacity that only gets used
+// after a failure.
+func TestInitialPickSpreadsAcrossTopK(t *testing.T) {
+	const topK = 8
 	chain := rrChain(20)
-	r := rrRouter(t, chain, window)
+	r := rrRouter(t, chain, topK)
 
-	counts := depthCounts(r, chain, window*100)
-	for d := 0; d < window; d++ {
+	counts := depthCounts(r, chain, topK*100)
+	for d := 0; d < topK; d++ {
 		if counts[d] == 0 {
-			t.Errorf("depth %d never used; the window is not spreading at all", d)
+			t.Errorf("depth %d never used; the elite tier is not spreading at all", d)
 		}
 	}
 	// The hash spreads evenly on average, so each depth should take roughly
 	// 1/8 of the sessions. Allow a tolerance rather than demanding exactness.
-	depths := make([]int, 0, window)
-	for d := 0; d < window; d++ {
+	depths := make([]int, 0, topK)
+	for d := 0; d < topK; d++ {
 		depths = append(depths, d)
 	}
-	assertWithinTolerance(t, counts, window*100, 0.10, depths...)
-	// Nothing beyond the window may be used for a first pick.
-	for d := window; d < 20; d++ {
+	assertWithinTolerance(t, counts, topK*100, 0.10, depths...)
+	// Nothing beyond the tier may be used for a first pick.
+	for d := topK; d < 20; d++ {
 		if counts[d] != 0 {
-			t.Errorf("depth %d got %d sessions, want 0: rotation must stay inside the window", d, counts[d])
+			t.Errorf("depth %d got %d sessions, want 0: the spread must stay inside the tier", d, counts[d])
 		}
 	}
 }
 
-// TestInitialPickWindowRespectsChainLength verifies a window larger than the
-// chain degrades to "use the whole chain" rather than misbehaving.
-func TestInitialPickWindowRespectsChainLength(t *testing.T) {
+// TestInitialPickTopKRespectsChainLength verifies a tier wider than the chain
+// degrades to "use the whole chain" rather than misbehaving.
+func TestInitialPickTopKRespectsChainLength(t *testing.T) {
 	chain := rrChain(3)
 	r := rrRouter(t, chain, 8)
 	counts := depthCounts(r, chain, 300)
 	assertAllDepthsUsed(t, counts, 300, 0, 1, 2)
-	// Within tolerance: the hash spreads evenly but not exactly.
 	assertWithinTolerance(t, counts, 300, 0.15, 0, 1, 2)
 }
 
-// TestInitialPickWindowOneBehavesLikeHead verifies a window of 1 reproduces the
+// TestInitialPickTopKOneIsStrictlyBestFirst verifies a tier of 1 reproduces the
 // original "always depth 0" behaviour, which is the compatibility case.
-func TestInitialPickWindowOneBehavesLikeHead(t *testing.T) {
+func TestInitialPickTopKOneIsStrictlyBestFirst(t *testing.T) {
 	chain := rrChain(5)
 	r := rrRouter(t, chain, 1)
 	counts := depthCounts(r, chain, 25)
@@ -104,43 +107,54 @@ func TestInitialPickWindowOneBehavesLikeHead(t *testing.T) {
 	}
 }
 
-// TestInitialPickRotationDisabled verifies a zero window disables rotation.
-func TestInitialPickRotationDisabled(t *testing.T) {
+// TestInitialPickOutOfRangeTopKClampsToOne verifies a zero tier does not disable
+// the spread by accident but clamps to the minimum, which is strictly best-first.
+// An absent key uses the default instead; an explicit out-of-range value must
+// land somewhere defined rather than emptying the tier.
+func TestInitialPickOutOfRangeTopKClampsToOne(t *testing.T) {
 	chain := rrChain(5)
 	r := rrRouter(t, chain, 0)
 	counts := depthCounts(r, chain, 25)
 	if counts[0] != 25 {
-		t.Errorf("rotation disabled but depth 0 got %d, want 25", counts[0])
+		t.Errorf("out-of-range top-K clamps to 1, so depth 0 got %d, want 25", counts[0])
 	}
 }
 
-// TestInitialPickSkipsCooledWithoutLeavingHole verifies a cooled member is
-// passed over and does not consume a rotation slot, so the surviving members
-// still share the load evenly.
-func TestInitialPickSkipsCooledWithoutLeavingHole(t *testing.T) {
-	const window = 4
+// TestInitialPickDemotedEndpointLeavesTheTier verifies the tier is ranked, not
+// anchored to configured depths: an endpoint with errors drops below its
+// undamaged siblings, so the sessions it would have taken go to the next best
+// live member and the tier stays full.
+func TestInitialPickDemotedEndpointLeavesTheTier(t *testing.T) {
+	const topK = 4
 	chain := rrChain(10)
-	r := rrRouter(t, chain, window)
+	r := rrRouter(t, chain, topK)
 
-	// Cool depth 1, which is inside the window.
-	r.ApplyCooldown(&chain[1], 429, "rate limited")
+	// Fail depth 1, which is inside the tier.
+	r.RecordError(&chain[1], 429, "rate limited")
 
 	counts := depthCounts(r, chain, 300)
 	if counts[1] != 0 {
-		t.Errorf("cooled depth 1 got %d sessions, want 0", counts[1])
+		t.Errorf("demoted depth 1 got %d sessions, want 0: the ranking must sink it", counts[1])
 	}
-	// The window is now 3 live members (0,2,3), so load splits across those
-	// three rather than piling onto the survivors.
-	assertAllDepthsUsed(t, counts, 300, 0, 2, 3)
-	assertWithinTolerance(t, counts, 300, 0.15, 0, 2, 3)
-	// Depth 4 is beyond the window and must stay unused.
-	if counts[4] != 0 {
-		t.Errorf("depth 4 got %d, want 0: a cooldown must not widen the window", counts[4])
+	// The tier is still four live members: 0, 2, 3 and the endpoint that took
+	// the demoted one's place.
+	assertAllDepthsUsed(t, counts, 300, 0, 2, 3, 4)
+	assertWithinTolerance(t, counts, 300, 0.15, 0, 2, 3, 4)
+	// ...and it is exactly one of them, not a widened window.
+	if got := counts[4]; got == 0 {
+		t.Error("the tier shrank to three: a demoted member's slot must be taken " +
+			"by the next best live endpoint, not left empty")
+	}
+	for d := 5; d < 10; d++ {
+		if counts[d] != 0 {
+			t.Errorf("depth %d got %d sessions, want 0: the tier width is fixed at %d",
+				d, counts[d], topK)
+		}
 	}
 }
 
-// TestInitialPickStickySessionUnaffected verifies the rotation applies only to
-// the FIRST pick: a pinned session never moves afterwards.
+// TestInitialPickStickySessionUnaffected verifies the spread applies only to the
+// FIRST pick: a pinned session never moves afterwards.
 func TestInitialPickStickySessionUnaffected(t *testing.T) {
 	chain := rrChain(8)
 	r := rrRouter(t, chain, 8)
@@ -155,17 +169,19 @@ func TestInitialPickStickySessionUnaffected(t *testing.T) {
 	}
 }
 
-// TestFallbackWithinRequestIsNotRotated verifies that a retrying request walks
-// the chain strictly in order. This is the safety property: rotation must never
-// make a failure escalate more slowly, and a rotated session that fails must
-// still fall through to the endpoints above it.
-func TestFallbackWithinRequestIsNotRotated(t *testing.T) {
+// TestFallbackWithinRequestIsNotSpread verifies that a retrying request does not
+// keep sampling the elite tier. This is the safety property: the spread must
+// never make a failure escalate more slowly, and a request that has already
+// burned its first pick must reach for the best endpoint it has not tried.
+func TestFallbackWithinRequestIsNotSpread(t *testing.T) {
 	chain := rrChain(8)
 	r := rrRouter(t, chain, 8)
 
 	// Walk a session through its first pick, then fail it repeatedly and
-	// record the order the fallback visits. It must be strictly increasing
-	// depth, starting from the top of the chain.
+	// record the order the fallback visits. Equal scores rank in configured
+	// order, so the walk is that order minus what has been tried: never a
+	// repeat, and it starts from the top of the chain rather than from
+	// wherever the session happened to start.
 	ep, _ := r.SelectEndpoint("work", "req", false, map[string]bool{})
 	if ep == nil {
 		t.Fatal("no first pick")
@@ -173,7 +189,7 @@ func TestFallbackWithinRequestIsNotRotated(t *testing.T) {
 	firstDepth := depthOf(chain, ep.Key())
 
 	tried := map[string]bool{ep.Key(): true}
-	prev := firstDepth
+	prev := -1
 	for step := 0; step < 4; step++ {
 		next, _ := r.SelectEndpoint("work", "req", false, tried)
 		if next == nil {
@@ -183,26 +199,24 @@ func TestFallbackWithinRequestIsNotRotated(t *testing.T) {
 		if d <= prev {
 			t.Fatalf("fallback depth did not increase: %d -> %d (chain %v)", prev, d, tried)
 		}
-		// Crucially, fallback may walk ABOVE the session's starting depth:
-		// a rotated session that fails should still reach the better models.
-		if d != 0 && prev != 0 && d > prev {
-			// expected: strictly increasing from wherever it was
+		if tried[next.Key()] {
+			t.Fatalf("fallback returned %s, which this request already tried", next.Key())
 		}
 		prev = d
 		tried[next.Key()] = true
 	}
-	// The first fallback step from a rotated session should be allowed to go
-	// back to depth 0 (the best model) rather than being trapped in the window.
+	// Crucially, fallback walks ABOVE the session's starting depth: a request
+	// whose first pick was spread to depth 5 still reaches the better models.
 	if firstDepth > 0 {
 		probe := map[string]bool{ep.Key(): true}
 		next, _ := r.SelectEndpoint("work", "req2", false, probe)
 		if next == nil || depthOf(chain, next.Key()) != 0 {
-			t.Errorf("fallback from rotated depth %d went to %v, want depth 0", firstDepth, next)
+			t.Errorf("fallback from spread depth %d went to %v, want depth 0", firstDepth, next)
 		}
 	}
 }
 
-// TestInitialPickRespectsVision verifies a rotated pick never hands a new vision
+// TestInitialPickRespectsVision verifies a spread pick never hands a new vision
 // session a text-only endpoint.
 func TestInitialPickRespectsVision(t *testing.T) {
 	no := false
@@ -227,37 +241,39 @@ func TestInitialPickRespectsVision(t *testing.T) {
 		}
 		seen[ep.Key()] = true
 	}
-	// All three vision-capable endpoints should be in use.
+	// All three vision-capable endpoints should be in use: the tier is filtered
+	// BEFORE it is spread, so a text-only member cannot consume a slot.
 	if len(seen) != 3 {
 		t.Errorf("vision sessions used %d endpoints (%v), want 3", len(seen), seen)
 	}
 }
 
-// TestInitialPickRespectsCooldownAcrossWholeChain verifies that when the entire
-// window is cooled, selection continues deeper into the chain rather than
-// returning nil.
-func TestInitialPickRespectsCooldownAcrossWholeChain(t *testing.T) {
+// TestInitialPickReachesPastFailedTier verifies that when the whole tier has
+// errors on it, selection continues deeper into the chain rather than returning
+// nil: demotion moves an endpoint down the ranking, it never removes it.
+func TestInitialPickReachesPastFailedTier(t *testing.T) {
 	chain := rrChain(8)
 	r := rrRouter(t, chain, 4)
 
 	for i := 0; i < 4; i++ {
-		r.ApplyCooldown(&chain[i], 500, "down")
+		r.RecordError(&chain[i], 500, "down")
 	}
 	counts := depthCounts(r, chain, 20)
 	for d := 0; d < 4; d++ {
 		if counts[d] != 0 {
-			t.Errorf("cooled depth %d got %d sessions, want 0", d, counts[d])
+			t.Errorf("demoted depth %d got %d sessions, want 0", d, counts[d])
 		}
 	}
 	if counts[4] == 0 {
-		t.Errorf("no sessions reached depth 4+, want fallback past the cooled window")
+		t.Errorf("no sessions reached depth 4+, want the ranking to sink the failed tier")
 	}
 }
 
-// TestInitialPickDefaultWindowWhenUnset verifies a config with no preferences
-// block still rotates, using the default window.
-func TestInitialPickDefaultWindowWhenUnset(t *testing.T) {
-	chain := rrChain(DefaultInitialRotationWindow)
+// TestInitialPickDefaultTopKWhenUnset verifies a config with no preferences
+// block still spreads, using the default tier width.
+func TestInitialPickDefaultTopKWhenUnset(t *testing.T) {
+	const topK = defaultTopK
+	chain := rrChain(topK)
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{},
 		Models:    map[string]ModelConfig{"work": {Chain: chain}},
@@ -268,9 +284,9 @@ func TestInitialPickDefaultWindowWhenUnset(t *testing.T) {
 	r := NewRouter(cfg, "")
 	defer r.Close()
 
-	counts := depthCounts(r, chain, DefaultInitialRotationWindow*5)
-	if len(counts) != DefaultInitialRotationWindow {
-		t.Errorf("used %d distinct depths (%v), want %d", len(counts), counts, DefaultInitialRotationWindow)
+	counts := depthCounts(r, chain, topK*5)
+	if len(counts) != topK {
+		t.Errorf("used %d distinct depths (%v), want %d", len(counts), counts, topK)
 	}
 }
 
@@ -316,11 +332,11 @@ func depthOf(chain []ModelEndpoint, key string) int {
 // starting endpoint, so the first burst of a new session never fans out
 // across several models.
 func TestInitialPickConcurrentSameSessionAgrees(t *testing.T) {
-	const window = 8
+	const topK = 8
 	chain := rrChain(20)
-	r := rrRouter(t, chain, window)
+	r := rrRouter(t, chain, topK)
 
-	// Many distinct sessions must spread across the window...
+	// Many distinct sessions must spread across the tier...
 	spread := map[string]bool{}
 	for i := 0; i < 500; i++ {
 		ep, _ := r.SelectEndpoint("work", fmt.Sprintf("conv-%d", i), false, map[string]bool{})
@@ -328,8 +344,8 @@ func TestInitialPickConcurrentSameSessionAgrees(t *testing.T) {
 			spread[ep.Key()] = true
 		}
 	}
-	if len(spread) != window {
-		t.Errorf("500 distinct sessions used %d endpoints (%v), want %d", len(spread), spread, window)
+	if len(spread) != topK {
+		t.Errorf("500 distinct sessions used %d endpoints (%v), want %d", len(spread), spread, topK)
 	}
 
 	// ...but concurrent requests for ONE session must never disagree.

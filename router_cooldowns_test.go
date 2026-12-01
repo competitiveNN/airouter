@@ -40,13 +40,14 @@ models:
 
 // TestLoadCooldownsSurvivesMalformedCircuit is a regression test for a real
 // operational incident: a hand-edited cooldowns.json carried a circuits entry
-// with "state":"open" (a string) where CircuitState is an int (router.go
-// CircuitState type). The merged-envelope json.Unmarshal is all-or-nothing, so
-// that single bad value aborted the parse and dropped EVERY cooldown on disk.
+// with "state":"open" (a string) where CircuitState is an int. The
+// merged-envelope json.Unmarshal is all-or-nothing, so that single bad value
+// aborted the parse and dropped EVERY cooldown on disk.
 //
-// The result was that a manual cooldown edit silently reset all backoff state,
-// and the router re-hammered every failing endpoint from a cold start. A bad
-// circuit must now cost only that circuit.
+// The result was that a manual cooldown edit silently reset all error state,
+// and the router re-hammered every failing endpoint from a cold start. Circuit
+// breakers are gone from routing (priority.go), but the legacy envelope is
+// still decoded section by section, so a bad circuit must cost only itself.
 func TestLoadCooldownsSurvivesMalformedCircuit(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cooldowns.json")
@@ -79,14 +80,13 @@ func TestLoadCooldownsSurvivesMalformedCircuit(t *testing.T) {
 			t.Errorf("cooldown %s lost to a malformed sibling circuit", k)
 		}
 	}
-	// The malformed circuit itself must be dropped rather than half-applied.
-	if _, ok := r.GetAllCircuits()["test:bad-circuit"]; ok {
-		t.Error("malformed circuit should not have been restored")
-	}
+	// What the malformed circuit cost is itself, and nothing else: with the
+	// breaker gone from routing there is no circuit state to read back here,
+	// so the surviving cooldowns ARE the whole contract.
 }
 
 // TestLoadCooldownsValidFileUnchanged guards the fix: a well-formed file must
-// still restore both cooldowns and circuits exactly as before.
+// still restore cooldowns and error counts exactly as before.
 func TestLoadCooldownsValidFileUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cooldowns.json")
@@ -110,12 +110,9 @@ func TestLoadCooldownsValidFileUnchanged(t *testing.T) {
 	if got := len(r.GetAllCooldowns()); got != 1 {
 		t.Errorf("cooldowns: got %d, want 1", got)
 	}
-	cb, ok := r.GetAllCircuits()["test:good-1"]
-	if !ok {
-		t.Fatal("open circuit not restored from valid file")
-	}
-	if cb.State != CircuitOpen {
-		t.Errorf("circuit state: got %v, want CircuitOpen", cb.State)
+	cd := r.GetAllCooldowns()["test:good-1"]
+	if cd.ErrorCount != 3 {
+		t.Errorf("error count: got %d, want 3", cd.ErrorCount)
 	}
 }
 
@@ -136,8 +133,7 @@ func keysOf(m map[string]CooldownEntry) []string {
 func TestAdminCooldownsDeleteOne(t *testing.T) {
 	cfg := loadTestConfig(t)
 	cfg.Preferences = &Preferences{
-		InitialRotationWindow:   &noRotation,
-		CircuitBreakerThreshold: intPtr(2),
+		TopKJitter: intPtr(1),
 	}
 	router := NewRouter(cfg, "")
 	gateway := NewGatewayContext(router, NewProxy(cfg), cfg, "", "secret-key")
@@ -145,11 +141,11 @@ func TestAdminCooldownsDeleteOne(t *testing.T) {
 	bad := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 	good := &ModelEndpoint{Provider: "openai", Model: "gpt-4o"}
 	for _, ep := range []*ModelEndpoint{bad, good} {
-		router.ApplyCooldown(ep, 500, "server error")
-		router.ApplyCooldown(ep, 500, "server error")
+		router.RecordError(ep, 500, "server error")
+		router.RecordError(ep, 500, "server error")
 	}
 	if len(router.GetAllCooldowns()) != 2 {
-		t.Fatalf("setup: want 2 cooldowns, got %d", len(router.GetAllCooldowns()))
+		t.Fatalf("setup: want 2 error entries, got %d", len(router.GetAllCooldowns()))
 	}
 
 	req := httptest.NewRequest(http.MethodDelete, "/admin/cooldowns?model="+bad.Key(), nil)
@@ -181,7 +177,7 @@ func TestAdminCooldownsDeleteOne(t *testing.T) {
 	// The named endpoint is gone; the untouched one must survive.
 	got := router.GetAllCooldowns()
 	if _, ok := got[bad.Key()]; ok {
-		t.Error("targeted cooldown was not cleared")
+		t.Error("targeted endpoint error state was not cleared")
 	}
 	if _, ok := got[good.Key()]; !ok {
 		t.Error("clearing one model also cleared an unrelated one")
@@ -196,15 +192,14 @@ func TestAdminCooldownsDeleteOne(t *testing.T) {
 func TestAdminCooldownsDeleteMultiple(t *testing.T) {
 	cfg := loadTestConfig(t)
 	cfg.Preferences = &Preferences{
-		InitialRotationWindow:   &noRotation,
-		CircuitBreakerThreshold: intPtr(2),
+		TopKJitter: intPtr(1),
 	}
 	router := NewRouter(cfg, "")
 	gateway := NewGatewayContext(router, NewProxy(cfg), cfg, "", "secret-key")
 
 	for _, m := range []string{"gpt-4", "gpt-4o", "o3"} {
 		ep := &ModelEndpoint{Provider: "openai", Model: m}
-		router.ApplyCooldown(ep, 500, "server error")
+		router.RecordError(ep, 500, "server error")
 	}
 
 	// Clear two of the three; the third survives.
@@ -223,8 +218,8 @@ func TestAdminCooldownsDeleteMultiple(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if resp.Cleared != 4 {
-		t.Errorf("cleared: got %d, want 4 (each model clears both its cooldown and its circuit)", resp.Cleared)
+	if resp.Cleared != 2 {
+		t.Errorf("cleared: got %d, want 2 (one error entry per model)", resp.Cleared)
 	}
 	if len(resp.Models) != 2 {
 		t.Fatalf("models: got %v, want 2 entries", resp.Models)
@@ -255,16 +250,15 @@ func TestAdminCooldownsDeleteMultiple(t *testing.T) {
 func TestAdminCooldownsDeleteAll(t *testing.T) {
 	cfg := loadTestConfig(t)
 	cfg.Preferences = &Preferences{
-		InitialRotationWindow:   &noRotation,
-		CircuitBreakerThreshold: intPtr(2),
+		TopKJitter: intPtr(1),
 	}
 	router := NewRouter(cfg, "")
 	gateway := NewGatewayContext(router, NewProxy(cfg), cfg, "", "secret-key")
 
 	for _, m := range []string{"gpt-4", "gpt-4o", "o3"} {
 		ep := &ModelEndpoint{Provider: "openai", Model: m}
-		router.ApplyCooldown(ep, 500, "server error")
-		router.ApplyCooldown(ep, 500, "server error")
+		router.RecordError(ep, 500, "server error")
+		router.RecordError(ep, 500, "server error")
 	}
 
 	req := httptest.NewRequest(http.MethodDelete, "/admin/cooldowns", nil)
@@ -276,10 +270,7 @@ func TestAdminCooldownsDeleteAll(t *testing.T) {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	if n := len(router.GetAllCooldowns()); n != 0 {
-		t.Errorf("cooldowns after clear-all: got %d, want 0", n)
-	}
-	if n := len(router.GetAllCircuits()); n != 0 {
-		t.Errorf("circuits after clear-all: got %d, want 0", n)
+		t.Errorf("error state after clear-all: got %d, want 0", n)
 	}
 }
 
@@ -289,12 +280,12 @@ func TestAdminCooldownsDeleteAll(t *testing.T) {
 // the GET it shares a route with.
 func TestAdminCooldownsDeleteRequiresAuth(t *testing.T) {
 	cfg := loadTestConfig(t)
-	cfg.Preferences = &Preferences{InitialRotationWindow: &noRotation}
+	cfg.Preferences = &Preferences{TopKJitter: intPtr(1)}
 	router := NewRouter(cfg, "")
 	gateway := NewGatewayContext(router, NewProxy(cfg), cfg, "", "secret-key")
 
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
-	router.ApplyCooldown(ep, 500, "server error")
+	router.RecordError(ep, 500, "server error")
 
 	req := httptest.NewRequest(http.MethodDelete, "/admin/cooldowns", nil)
 	rec := httptest.NewRecorder()
@@ -312,7 +303,7 @@ func TestAdminCooldownsDeleteRequiresAuth(t *testing.T) {
 // successful clear — the operator needs to know nothing was reset.
 func TestAdminCooldownsDeleteUnknownModelIs404(t *testing.T) {
 	cfg := loadTestConfig(t)
-	cfg.Preferences = &Preferences{InitialRotationWindow: &noRotation}
+	cfg.Preferences = &Preferences{TopKJitter: intPtr(1)}
 	router := NewRouter(cfg, "")
 	gateway := NewGatewayContext(router, NewProxy(cfg), cfg, "", "secret-key")
 
@@ -340,8 +331,7 @@ func TestFallbackWallClockBoundIsSane(t *testing.T) {
 		t.Fatal("maxFallbackWallClock must be positive")
 	}
 	// A client must never be left without output for longer than this. The
-	// fallback walk, the attempt timeouts, and the cooldown wait all share the
-	// same ceiling.
+	// fallback walk and the attempt timeouts share the same ceiling.
 	if maxFallbackWallClock != maxSessionInterruption {
 		t.Errorf("maxFallbackWallClock = %v, want the session interruption ceiling %v", maxFallbackWallClock, maxSessionInterruption)
 	}
@@ -826,7 +816,6 @@ func assertSSEWellFormed(t *testing.T, out string) {
 // sibling test TestProviderProxyStreamingMidStreamResume drives the proxy loop
 // by hand and so never exercises the deferred sendDone()).
 func TestHandleStream_MidStreamFallbackEmitsDoneOnce(t *testing.T) {
-	noRotation := 0
 
 	// backend1 flushes one content chunk, then an SSE error. It never reaches
 	// [DONE] itself — the error event terminates the attempt.
@@ -854,7 +843,7 @@ func TestHandleStream_MidStreamFallbackEmitsDoneOnce(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"backend1": {URL: backend1.URL},
 			"backend2": {URL: backend2.URL},
@@ -869,7 +858,6 @@ func TestHandleStream_MidStreamFallbackEmitsDoneOnce(t *testing.T) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(200 * time.Millisecond)
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -894,7 +882,6 @@ func TestHandleStream_MidStreamFallbackEmitsDoneOnce(t *testing.T) {
 // own sentinel unconditionally, so the question is whether handleStream's
 // deferred sendDone() stacks a further one on top.
 func TestHandleStream_UpstreamClosesWithoutDoneAcrossFallback(t *testing.T) {
-	noRotation := 0
 
 	backend1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -921,7 +908,7 @@ func TestHandleStream_UpstreamClosesWithoutDoneAcrossFallback(t *testing.T) {
 	defer backend2.Close()
 
 	cfg := &Config{
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Providers: map[string]ProviderConfig{
 			"backend1": {URL: backend1.URL},
 			"backend2": {URL: backend2.URL},
@@ -936,7 +923,6 @@ func TestHandleStream_UpstreamClosesWithoutDoneAcrossFallback(t *testing.T) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	gateway.SetTestCooldown(200 * time.Millisecond)
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -1207,11 +1193,10 @@ func TestCooldownDBMigratesLegacyJSONAndPriorities(t *testing.T) {
 	router := NewRouter(loadCooldownsTestConfig(t), dbPath)
 	defer router.Close()
 
-	if _, ok := router.GetAllCooldowns()[ep.Key()]; !ok {
+	if got, ok := router.GetAllCooldowns()[ep.Key()]; !ok {
 		t.Fatal("legacy cooldown was not imported")
-	}
-	if got := router.GetCircuitState(ep); got != CircuitOpen {
-		t.Errorf("legacy circuit state = %v, want open", got)
+	} else if got.ErrorCount != 2 {
+		t.Errorf("legacy error count = %d, want 2", got.ErrorCount)
 	}
 	router.mu.RLock()
 	gotTPS := router.tps[ep.Key()]
@@ -1238,7 +1223,7 @@ func TestCooldownDBCloseCheckpointsWAL(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, defaultCooldownDBName)
 	router := NewRouter(loadCooldownsTestConfig(t), dbPath)
-	router.ApplyCooldown(&ModelEndpoint{Provider: "test", Model: "m1"}, 429, "rate limited")
+	router.RecordError(&ModelEndpoint{Provider: "test", Model: "m1"}, 429, "rate limited")
 	router.saveCooldowns()
 	router.Close()
 
@@ -1309,75 +1294,5 @@ func TestLargeContextAttemptAndBudget(t *testing.T) {
 	}
 	if got := requestAttemptTimeout(10_000_000); got != maxLargeContextAttemptTimeout {
 		t.Fatalf("huge prompt timeout = %v, want the %v ceiling", got, maxLargeContextAttemptTimeout)
-	}
-}
-
-// TestCycleBackSleepComparesTheRealCooldownToTheBudget pins the difference
-// between the capped sleep and the real cooldown. Sleeping 30s out of a
-// 16-minute cooldown, re-checking and repeating spends the whole budget and
-// returns exactly the 503 the request would have returned immediately. Only a
-// cooldown that can actually expire inside the remaining budget is worth
-// waiting for (2026-11-07).
-func TestCycleBackSleepComparesTheRealCooldownToTheBudget(t *testing.T) {
-	start := time.Now()
-	walk := &budgetState{start: start, budget: 2 * time.Minute, lastProgress: start}
-
-	if _, ok := cycleBackSleep(16*time.Minute, walk, maxSessionInterruption); ok {
-		t.Fatal("waited for a cooldown that outlasts the remaining budget")
-	}
-	if _, ok := cycleBackSleep(0, walk, maxSessionInterruption); ok {
-		t.Fatal("waited with no cooldown pending")
-	}
-	sleep, ok := cycleBackSleep(20*time.Second, walk, maxSessionInterruption)
-	if !ok {
-		t.Fatal("refused a cooldown that fits the budget")
-	}
-	if sleep <= 0 || sleep > 20*time.Second {
-		t.Fatalf("sleep = %v, want a positive duration bounded by the cooldown", sleep)
-	}
-}
-
-// TestCycleBackSleepWaitsOutAShortCooldownWithinGrace pins the 2026-11-07 503
-// fix: a streaming request may wait past its nominal budget for a free-tier
-// 429 that clears in tens of seconds, because the SSE idle keepalive keeps the
-// client connected. The grace is charged and the walk is extended so the retry
-// after the wait is not killed by the exhaustion check.
-func TestCycleBackSleepWaitsOutAShortCooldownWithinGrace(t *testing.T) {
-	start := time.Now().Add(-6 * time.Second)
-	walk := &budgetState{
-		start: start, budget: 20 * time.Second, lastProgress: start,
-		cooldownGrace: maxCooldownGrace,
-	}
-	// 14s of budget left, a 30s cooldown: 16s of overrun, well inside 90s.
-	sleep, ok := cycleBackSleep(30*time.Second, walk, maxSessionInterruption)
-	if !ok {
-		t.Fatal("refused a short cooldown with grace available")
-	}
-	if sleep <= 0 || sleep > maxSessionInterruption {
-		t.Fatalf("sleep = %v, want a positive duration capped by the ceiling", sleep)
-	}
-	if walk.remaining() <= 0 {
-		t.Fatalf("walk budget was not extended for the retry: remaining = %v", walk.remaining())
-	}
-	if walk.cooldownGrace >= maxCooldownGrace {
-		t.Fatalf("grace was not charged: %v", walk.cooldownGrace)
-	}
-}
-
-func TestCycleBackSleepRefusesACooldownBeyondTheGrace(t *testing.T) {
-	start := time.Now()
-	walk := &budgetState{
-		start: start, budget: 20 * time.Second, lastProgress: start,
-		cooldownGrace: maxCooldownGrace,
-	}
-	if _, ok := cycleBackSleep(20*time.Second+maxCooldownGrace+time.Second, walk, maxSessionInterruption); ok {
-		t.Fatal("waited for a cooldown that exceeds the grace")
-	}
-}
-
-func TestNonStreamingRequestsDoNotGetCooldownGrace(t *testing.T) {
-	walk := newBudgetState(time.Now(), 7*time.Second)
-	if walk.cooldownGrace != 0 {
-		t.Fatalf("non-streaming budget has grace %v, want 0 (no keepalives)", walk.cooldownGrace)
 	}
 }

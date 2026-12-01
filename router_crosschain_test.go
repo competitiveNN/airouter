@@ -42,7 +42,7 @@ func xcRouter(t *testing.T) *Router {
 	t.Helper()
 	cfg := &Config{
 		Providers:   map[string]ProviderConfig{},
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: xcChain("smart", 2)},
 			"work":  {Chain: xcChain("work", 2)},
@@ -60,18 +60,19 @@ func xcRouter(t *testing.T) *Router {
 	return r
 }
 
-// xcCool parks an endpoint on a long cooldown: the state a real rate limit
-// leaves behind for the rest of the request's walk.
-func xcCool(r *Router, ep *ModelEndpoint) {
-	r.ApplyCooldownWithDuration(ep, 429, "rate limited", "", time.Hour)
-}
-
-// xcCoolChain parks every endpoint of a named chain on a long cooldown.
-func xcCoolChain(r *Router, name string) {
-	chain := r.Config().Models[name].Chain
-	for i := range chain {
-		xcCool(r, &chain[i])
+// xcExhaust returns a per-request tried set that already contains every
+// endpoint of the named chains: the state a real walk leaves behind once those
+// chains have failed, which is what now forces a cross-chain failover. There is
+// no cooldown to wait out any more, so exhaustion is the only trigger.
+func xcExhaust(r *Router, names ...string) map[string]bool {
+	tried := map[string]bool{}
+	for _, name := range names {
+		chain := r.Config().Models[name].Chain
+		for i := range chain {
+			tried[chain[i].Key()] = true
+		}
 	}
+	return tried
 }
 
 // xcChainOf reports which logical chain owns ep.
@@ -94,13 +95,12 @@ func xcSessionChain(r *Router, sessionID string) string {
 }
 
 // TestChainExhaustionFailsOverToAnotherChain is the core requirement: a
-// session whose own chain has no usable endpoint left is served by another
+// session whose own chain has no endpoint left to try is served by another
 // chain, and is RE-PINNED onto it.
 func TestChainExhaustionFailsOverToAnotherChain(t *testing.T) {
 	r := xcRouter(t)
-	xcCoolChain(r, "smart")
 
-	ep, _ := r.SelectEndpoint("smart", "swap", false, nil)
+	ep, _ := r.SelectEndpoint("smart", "swap", false, xcExhaust(r, "smart"))
 	if ep == nil {
 		t.Fatal("expected the session to be served by another chain, got no endpoint")
 	}
@@ -123,9 +123,8 @@ func TestChainExhaustionFailsOverToAnotherChain(t *testing.T) {
 // this feature exists to remove.
 func TestFailedOverSessionKeepsItsSubstituteChain(t *testing.T) {
 	r := xcRouter(t)
-	xcCoolChain(r, "smart")
 
-	first, _ := r.SelectEndpoint("smart", "sticky-swap", false, nil)
+	first, _ := r.SelectEndpoint("smart", "sticky-swap", false, xcExhaust(r, "smart"))
 	if first == nil {
 		t.Fatal("expected the session to be served by a substitute chain")
 	}
@@ -145,10 +144,8 @@ func TestFailedOverSessionKeepsItsSubstituteChain(t *testing.T) {
 // keeps moving until it lands on a chain whose models work.
 func TestSessionKeepsSwappingChainsUntilOneWorks(t *testing.T) {
 	r := xcRouter(t)
-	xcCoolChain(r, "smart")
-	xcCoolChain(r, "work")
 
-	ep, _ := r.SelectEndpoint("smart", "keep-swapping", false, nil)
+	ep, _ := r.SelectEndpoint("smart", "keep-swapping", false, xcExhaust(r, "smart", "work"))
 	if ep == nil {
 		t.Fatal("expected the session to be served by the next working chain")
 	}
@@ -156,10 +153,10 @@ func TestSessionKeepsSwappingChainsUntilOneWorks(t *testing.T) {
 		t.Fatalf("expected the session to land on `large`, got %s", got)
 	}
 
-	// `large` goes down as well: the session must swap AGAIN rather than
+	// `large` runs dry as well: the session must swap AGAIN rather than
 	// stay on a dead chain or fail the request.
-	xcCoolChain(r, "large")
-	next, _ := r.SelectEndpoint("smart", "keep-swapping", false, nil)
+	next, _ := r.SelectEndpoint("smart", "keep-swapping", false,
+		xcExhaust(r, "smart", "work", "large"))
 	if next == nil {
 		t.Fatal("expected the session to swap on to the next working chain")
 	}
@@ -174,9 +171,8 @@ func TestSessionKeepsSwappingChainsUntilOneWorks(t *testing.T) {
 // requested chain must win over the chain the session failed over to.
 func TestClientModelChangeWinsOverTheFailedOverChain(t *testing.T) {
 	r := xcRouter(t)
-	xcCoolChain(r, "smart")
 
-	if _, _ = r.SelectEndpoint("smart", "new-target", false, nil); false {
+	if _, _ = r.SelectEndpoint("smart", "new-target", false, xcExhaust(r, "smart")); false {
 		t.Fatal("unreachable")
 	}
 	// The session must have failed over to a REAL substitute chain first:
@@ -223,37 +219,42 @@ func TestLegacySessionEntryWithoutChainStaysSticky(t *testing.T) {
 	}
 }
 
-// TestAllChainsExhaustedReportsTheShortestWait pins the wait that is reported
-// when nothing anywhere is usable: the SHORTEST remaining cooldown across all
-// the chains, not the requested chain's. Waiting out a chain whose cooldown
-// outlasts another chain's buys nothing, and it is the difference between
-// recovering in a minute and recovering in an hour.
-func TestAllChainsExhaustedReportsTheShortestWait(t *testing.T) {
+// TestAllChainsDemotedStillServeTheBestEndpoint pins what replaced the
+// shortest-wait contract: nothing is time-parked any more, so a chain full of
+// failures is still served rather than reported as a 503 the caller has to wait
+// out. The selector reports a wait of zero because there is no wait to report:
+// the request retries, and the retry is bounded by maxAttempts and the shared
+// wall-clock budget rather than by a cooldown table.
+func TestAllChainsDemotedStillServeTheBestEndpoint(t *testing.T) {
 	r := xcRouter(t)
-
-	// `smart` is down for an hour, `work` for a minute, and the rest for an
-	// hour as well.
-	smart := r.Config().Models["smart"].Chain
-	for i := range smart {
-		r.ApplyCooldownWithDuration(&smart[i], 429, "rate limited", "", time.Hour)
+	for _, name := range []string{"smart", "work", "large", "fast"} {
+		chain := r.Config().Models[name].Chain
+		for i := range chain {
+			r.RecordError(&chain[i], 429, "failed")
+		}
 	}
-	work := r.Config().Models["work"].Chain
-	for i := range work {
-		r.ApplyCooldownWithDuration(&work[i], 429, "rate limited", "", time.Minute)
-	}
-	xcCoolChain(r, "large")
-	xcCoolChain(r, "fast")
 
 	ep, wait := r.SelectEndpoint("smart", "shortest", false, nil)
-	if ep != nil {
-		t.Fatalf("expected no endpoint when every chain is down, got %s", ep.Key())
+	if ep == nil {
+		t.Fatal("expected the best demoted endpoint, got none: demotion must " +
+			"never empty a chain")
 	}
-	// Nothing is usable, but everything is only COOLED (nothing was tried in
-	// this request). Report the shortest wait so the caller can recover
-	// instead of returning an immediate 503. Only already-tried endpoints are
-	// excluded from the retry set.
-	if wait < 50*time.Second || wait > time.Minute {
-		t.Fatalf("expected the work chain's one-minute cooldown, got %v", wait)
+	if wait != 0 {
+		t.Errorf("wait = %v, want 0: there is no cooldown left to report", wait)
+	}
+	if got := xcChainOf(r, ep); got != "smart" {
+		t.Errorf("served from %s, want the requested chain smart", got)
+	}
+	// Every endpoint has the same error count, so equal scores keep configured
+	// order and the walk is deterministic: the session's first failure goes to
+	// the chain's second endpoint, not back to the one that just failed.
+	tried := map[string]bool{ep.Key(): true}
+	next, _ := r.SelectEndpoint("smart", "shortest", false, tried)
+	if next == nil {
+		t.Fatal("no second endpoint in a chain that still has members")
+	}
+	if next.Key() == ep.Key() {
+		t.Error("the walk returned the endpoint this request already tried")
 	}
 }
 
@@ -281,9 +282,8 @@ func TestSubstituteChainOrderPutsTheSmallContextChainLast(t *testing.T) {
 // request moves on and stays moved.
 func TestFailoverDoesNotReEnterTheDeadChainWithinARequest(t *testing.T) {
 	r := xcRouter(t)
-	xcCoolChain(r, "smart")
 
-	ep, _ := r.SelectEndpoint("smart", "within-request", false, nil)
+	ep, _ := r.SelectEndpoint("smart", "within-request", false, xcExhaust(r, "smart"))
 	if ep == nil {
 		t.Fatal("expected the session to be served by a substitute chain")
 	}
@@ -311,7 +311,7 @@ func TestFailoverDoesNotReEnterTheDeadChainWithinARequest(t *testing.T) {
 func TestCrossChainFailoverPrioritizesSmarterModels(t *testing.T) {
 	cfg := &Config{
 		Providers:   map[string]ProviderConfig{},
-		Preferences: &Preferences{InitialRotationWindow: &noRotation},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
 				{Provider: "smart", Model: "smart-0", Intelligence: f64(10.0)},
@@ -330,10 +330,8 @@ func TestCrossChainFailoverPrioritizesSmarterModels(t *testing.T) {
 	r := NewRouter(cfg, "")
 	defer r.Close()
 
-	// Cool the smart chain so the session fails over to large.
-	xcCoolChain(r, "smart")
-
-	ep, _ := r.SelectEndpoint("smart", "swap-smart", false, nil)
+	// Run the smart chain dry so the session fails over to large.
+	ep, _ := r.SelectEndpoint("smart", "swap-smart", false, xcExhaust(r, "smart"))
 	if ep == nil {
 		t.Fatal("expected failover to large, got nil")
 	}

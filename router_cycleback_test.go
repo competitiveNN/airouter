@@ -6,57 +6,53 @@ import (
 	"time"
 )
 
-// This file pins the chain-completeness guarantees of the fallback
-// walk, so the "depth-based chunk" failure mode cannot regress
-// silently:
+// This file pins the chain-completeness guarantees of the fallback walk, so a
+// request can never be trapped in a corner of its chain:
 //
-//   - A session's fallback is never confined to the depths at or after
-//     its starting depth. Whatever depth a session starts at (rotation
-//     assigns new sessions to depths 0..window-1), once its pinned
-//     model fails, the walk covers the WHOLE chain, head included.
-//   - When every endpoint has been tried, the walk cycles back to the
-//     first eligible one -- the last model in the chain leads back to
-//     the first -- so a request whose candidates have all failed still
-//     gets another chance at any endpoint that has recovered.
-//   - A new session whose rotation window (its depth-based chunk at the
-//     head of the chain) is fully unavailable falls through to the
-//     first eligible model deeper in the chain, rather than failing.
-//   - When NO endpoint is eligible, the router reports the shortest
-//     remaining cooldown instead of an endpoint; every fallback loop
-//     bounds its retries by that wait, the wall-clock budget, and the
-//     attempt counter, so a request can fail but never spins forever.
+//   - A session's fallback is never confined to the depths at or after its
+//     starting depth. Whatever depth a session starts at (a new session's
+//     first pick is spread across the top-K tier), once its pinned model
+//     fails, the walk covers the WHOLE chain, head included.
+//   - When every endpoint has been tried in one request, the walk returns
+//     nothing rather than cycling back to a model that already failed, and it
+//     reports no wait: nothing is time-parked, so the retry loop's own bound
+//     is the only thing left.
+//   - A new session whose whole elite tier is demoted falls through to the
+//     best-scoring model deeper in the chain, rather than failing.
+//   - When every endpoint has been tried, the selector returns nil and zero
+//     wait so the handler fails fast instead of hammering them again.
 
-// pinSession pins sessionID to ep, the state a session is in after its
-// first successful selection (or after a fallback step re-pinned it).
+// pinSession pins sessionID to ep, the state a session is in after its first
+// selection (or after a fallback step re-pinned it).
 func pinSession(r *Router, sessionID string, ep ModelEndpoint) {
 	r.mu.Lock()
 	r.sessions[sessionID] = sessionEntry{ep: ep, lastUsed: time.Now()}
 	r.mu.Unlock()
 }
 
-// coolFor parks an endpoint on a long cooldown, the state a real
-// 429/auth failure leaves behind for the rest of the request's walk.
-func coolFor(r *Router, ep *ModelEndpoint, sessionID string) {
-	r.ApplyCooldownWithDuration(ep, 429, "rate limited", sessionID, time.Hour)
+// demote records a failure against ep: the state a real 429 or transport error
+// leaves behind for the rest of the request's walk.
+func demote(r *Router, ep *ModelEndpoint) {
+	r.RecordError(ep, 429, "rate limited")
 }
 
-// TestFallbackReachesChainHeadFromAnyDepth pins that a session's
-// fallback is never confined to a depth-based chunk: whatever depth the
-// session started at, once its pinned model fails, the walk reaches the
-// HEAD of the chain -- including depths the session never tried.
+// TestFallbackReachesChainHeadFromAnyDepth pins that a session's fallback is
+// never confined to a depth-based chunk: whatever depth the session started
+// at, once its pinned model fails, the walk reaches the HEAD of the chain --
+// including depths the session never tried.
 func TestFallbackReachesChainHeadFromAnyDepth(t *testing.T) {
 	for d := 0; d < 5; d++ {
-		// A fresh router per depth: each iteration cools its pinned
-		// model, and cooldowns from an earlier depth must not leak
-		// into the next one's expectation.
+		// A fresh router per depth: demotions from an earlier depth must not
+		// leak into the next one's expectation.
 		chain := rrChain(5)
-		r := rrRouter(t, chain, 0) // rotation off: pinning is deterministic
+		r := rrRouter(t, chain, 1) // k=1: deterministic best-first
 		sessionID := fmt.Sprintf("session-depth-%d", d)
 		pinSession(r, sessionID, chain[d])
 
-		// The pinned model failed in this request's fallback walk.
+		// The pinned model failed in this request's fallback walk, so the
+		// request's own tried set retires it and the failure demotes it.
 		tried := map[string]bool{chain[d].Key(): true}
-		coolFor(r, &chain[d], sessionID)
+		demote(r, &chain[d])
 
 		ep, _ := r.SelectEndpoint("work", sessionID, false, tried)
 		if ep == nil {
@@ -65,8 +61,8 @@ func TestFallbackReachesChainHeadFromAnyDepth(t *testing.T) {
 		if ep.Key() == chain[d].Key() {
 			t.Fatalf("depth %d: fallback returned the failed model %s", d, ep.Key())
 		}
-		// The walk starts at the head, so depth 0's fallback is the
-		// second model and every deeper depth's fallback is the head.
+		// The walk starts at the head, so depth 0's fallback is the second
+		// model and every deeper depth's fallback is the head.
 		want := 0
 		if d == 0 {
 			want = 1
@@ -77,37 +73,37 @@ func TestFallbackReachesChainHeadFromAnyDepth(t *testing.T) {
 	}
 }
 
-// TestFallbackSkipsUnavailableHeadToReachTail is the mirror of the
-// rotation-window case for an established session: consecutive depths
-// at the head of the chain (where the walk starts) are on cooldown, and
-// the fallback must continue past all of them to the first eligible
-// model deeper in the chain.
-func TestFallbackSkipsUnavailableHeadToReachTail(t *testing.T) {
+// TestFallbackSkipsDemotedHeadToReachTail is the mirror of the elite-tier case
+// for an established session: the models at the head of the chain are demoted
+// by failures, and the fallback must continue past all of them to the first
+// healthy model deeper in the chain.
+func TestFallbackSkipsDemotedHeadToReachTail(t *testing.T) {
 	chain := rrChain(4)
-	r := rrRouter(t, chain, 0)
+	r := rrRouter(t, chain, 1)
 	sessionID := "head-down"
 	pinSession(r, sessionID, chain[0])
 
-	// The first two depths of the chain are unavailable.
-	coolFor(r, &chain[0], sessionID)
-	coolFor(r, &chain[1], sessionID)
+	// The first two depths failed and were tried in this request.
+	tried := map[string]bool{chain[0].Key(): true, chain[1].Key(): true}
+	demote(r, &chain[0])
+	demote(r, &chain[1])
 
-	ep, _ := r.SelectEndpoint("work", sessionID, false, map[string]bool{})
+	ep, _ := r.SelectEndpoint("work", sessionID, false, tried)
 	if ep == nil {
-		t.Fatal("no endpoint after the head of the chain went down; the walk must continue past cooled models")
+		t.Fatal("no endpoint after the head of the chain went down; the walk must continue past demoted models")
 	}
 	if ep.Key() != chain[2].Key() {
-		t.Fatalf("expected the first model past the cooled head (%s), got %s", chain[2].Key(), ep.Key())
+		t.Fatalf("expected the first model past the demoted head (%s), got %s", chain[2].Key(), ep.Key())
 	}
 }
 
 // TestSelectEndpointFailsFastAfterAllEndpointsTried pins the
-// one-attempt-per-model policy: a session pinned to the LAST model
-// in the chain, having tried every endpoint, gets nil (no cycle-back)
-// instead of re-trying the first one.
+// one-attempt-per-model policy: a session pinned to the LAST model in the
+// chain, having tried every endpoint, gets nil (no cycle-back) instead of
+// re-trying the first one.
 func TestSelectEndpointFailsFastAfterAllEndpointsTried(t *testing.T) {
 	chain := rrChain(3)
-	r := rrRouter(t, chain, 0)
+	r := rrRouter(t, chain, 1)
 	sessionID := "no-cycle-back"
 	// The session is pinned to the last model in the chain.
 	pinSession(r, sessionID, chain[2])
@@ -117,10 +113,8 @@ func TestSelectEndpointFailsFastAfterAllEndpointsTried(t *testing.T) {
 	for i := range chain {
 		tried[chain[i].Key()] = true
 	}
-	// The deeper models are still on cooldown; the head's has expired,
-	// so it WOULD be eligible again under the old cycle-back behavior.
-	coolFor(r, &chain[1], sessionID)
-	coolFor(r, &chain[2], sessionID)
+	demote(r, &chain[1])
+	demote(r, &chain[2])
 
 	ep, wait := r.SelectEndpoint("work", sessionID, false, tried)
 	if ep != nil {
@@ -131,42 +125,39 @@ func TestSelectEndpointFailsFastAfterAllEndpointsTried(t *testing.T) {
 	}
 }
 
-// TestNewSessionSurvivesFullyUnavailableRotationWindow pins that a
-// request whose depth-based chunk -- the rotation window at the head of
-// the chain -- is fully unavailable still gets a chance: the initial
-// pick falls through to the first eligible model deeper in the chain
-// instead of failing the request.
-func TestNewSessionSurvivesFullyUnavailableRotationWindow(t *testing.T) {
+// TestNewSessionFallsPastTheDemotedTier pins that a request whose elite tier
+// (the top-K a new session's first pick is spread across) is fully demoted
+// still gets a chance: the initial pick falls through to the best-scoring
+// model deeper in the chain instead of failing the request.
+func TestNewSessionFallsPastTheDemotedTier(t *testing.T) {
 	chain := rrChain(5)
-	const window = 2
-	r := rrRouter(t, chain, window)
+	const k = 2
+	r := rrRouter(t, chain, k)
 
-	// The whole rotation window (depths 0 and 1) is on cooldown. The
-	// session ID cannot matter here: with no eligible window member
-	// there is no hash to compute, so the fall-through is deterministic.
-	sessionID := "chunk-down"
-	coolFor(r, &chain[0], sessionID)
-	coolFor(r, &chain[1], sessionID)
+	// The whole elite tier (depths 0 and 1) has failed.
+	sessionID := "tier-down"
+	demote(r, &chain[0])
+	demote(r, &chain[1])
 
 	ep, _ := r.SelectEndpoint("work", sessionID, false, map[string]bool{})
 	if ep == nil {
-		t.Fatal("expected a deeper model when the rotation window is fully unavailable, got nil")
+		t.Fatal("expected a deeper model when the elite tier is demoted, got nil")
 	}
-	if ep.Key() != chain[2].Key() {
-		t.Fatalf("expected the first model outside the window (%s), got %s", chain[2].Key(), ep.Key())
+	if d := depthOf(chain, ep.Key()); d < k || d >= len(chain) {
+		t.Fatalf("expected a model past the demoted tier (depth %d+), got depth %d (%s)", k, d, ep.Key())
 	}
 }
 
-// TestSelectEndpointFullyUnavailableChainIsBounded pins the failure mode
-// when NO endpoint in the chain is eligible: the router returns nil and
-// zero wait (no cycle-back) so the handler fails fast rather than
-// hammering cooled models.
+// TestSelectEndpointFullyUnavailableChainIsBounded pins the failure mode when
+// every endpoint in the chain has been tried: the router returns nil and zero
+// wait (no cycle-back) so the handler fails fast rather than re-hammering
+// models that already failed.
 func TestSelectEndpointFullyUnavailableChainIsBounded(t *testing.T) {
 	chain := rrChain(3)
 	r := rrRouter(t, chain, 2)
 	sessionID := "all-down"
 	for i := range chain {
-		coolFor(r, &chain[i], sessionID)
+		demote(r, &chain[i])
 	}
 	tried := map[string]bool{}
 	for i := range chain {
@@ -175,7 +166,7 @@ func TestSelectEndpointFullyUnavailableChainIsBounded(t *testing.T) {
 
 	ep, wait := r.SelectEndpoint("work", sessionID, false, tried)
 	if ep != nil {
-		t.Fatalf("expected no endpoint when the whole chain is on cooldown, got %s", ep.Key())
+		t.Fatalf("expected no endpoint when every endpoint has been tried, got %s", ep.Key())
 	}
 	if wait != 0 {
 		t.Fatalf("expected wait=0 (no cycle-back wait), got %v", wait)

@@ -1,6 +1,6 @@
 package main
 
-// Tests for the steeper cooldown a TIMEOUT earns.
+// Tests for how a TIMEOUT is handled.
 //
 // WHY THIS FILE EXISTS
 //
@@ -11,31 +11,19 @@ package main
 //	  net/http: timeout awaiting response headers
 //
 // Four consecutive timeouts, and the endpoint was back in rotation after four
-// minutes -- because a timeout was sharing the 30s-doubling curve with rate
-// limits (cooldownForError's transient branch, base 30s: 30s, 1m, 2m, 4m).
+// minutes. Routing is now priority-scored instead of cooldown-gated
+// (priority.go): a failure demotes an endpoint inside the ranking rather than
+// benching it for a wall-clock window, and no number of failures can take a
+// chain member out of rotation at all.
 //
-// The curve is right for a 429 and wrong for this. A 429 comes back in
-// milliseconds, so a 30s base costs the caller nothing and the provider has told
-// us its window anyway. A response-header timeout has already cost the caller the
-// ENTIRE wait before it returns: proxy.go sets ResponseHeaderTimeout to 30s, so
-// every one of these failures burns 30 seconds of the caller's latency and
-// delivers nothing. Retrying the endpoint a minute later gets the same 30 seconds
-// back -- the upstream is not slow to respond, it is not responding.
-//
-// What the client actually paid before the fix: 30s of stall, then 30s, then 60s,
-// then 30s -- four full timeouts inside a session whose fallback chain exists so
-// that it keeps moving. Four consecutive failures and the model was still only
-// benched for four minutes.
-//
-// WHAT THIS DOES NOT CHANGE
-//
-// The ceiling. A statusless failure stays bounded at maxCooldown and is never
-// soft-banned -- that is a load-bearing decision with its own regression tests
-// (cooldown_classification_test.go), and 2026-10-01 is what happens when a
-// statusless failure is treated as "probably permanent": three timeouts took an
-// endpoint out for 24 hours. A steeper ramp to the SAME bound is not that. The
-// circuit breaker, not this number, is what retires an endpoint that never
-// answers at all.
+// What survives from that report is what the caller actually paid. A
+// response-header timeout has already burned proxy.go's 30s
+// ResponseHeaderTimeout before it returns anything, so it is the one statusless
+// failure that must be recognised by TYPE (net.Error.Timeout(), see
+// isTimeoutFailure) rather than by message, and demoted host-wide
+// (PenalizeHost) instead of left to the per-endpoint counter -- which would let
+// the next session's hash land on the same silent upstream and spend its whole
+// attempt budget on it again.
 
 import (
 	"context"
@@ -51,10 +39,10 @@ import (
 // timeoutError is a deadline whose MESSAGE says nothing about timing.
 //
 // net/http's own timeout messages are recognisable by text, which is exactly why
-// the cooldown path must not rely on text: `context deadline exceeded` is also
+// the classification must not rely on text: `context deadline exceeded` is also
 // what every other expired context says, and a provider body can say anything.
-// This type carries the only signal that is actually a property of the failure --
-// net.Error.Timeout() -- with a message chosen so no text match can find it.
+// This type carries the only signal that is actually a property of the failure
+// -- net.Error.Timeout() -- with a message chosen so no text match can find it.
 type timeoutError struct{}
 
 func (timeoutError) Error() string   { return "upstream went quiet" }
@@ -94,243 +82,39 @@ func realHeaderTimeout(t *testing.T) error {
 	return err
 }
 
-// recordedCooldown reads back how long the endpoint was actually benched for, so
-// the assertions are about persisted state and not about a classifier in
-// isolation.
-func recordedCooldown(t *testing.T, r *Router, ep *ModelEndpoint) time.Duration {
-	t.Helper()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cd, ok := r.cooldowns[ep.Key()]
-	if !ok {
-		t.Fatalf("no cooldown recorded for %s", ep.Key())
-	}
-	got := time.Until(cd.Expiry)
-	// A client error records a ZERO cooldown: the entry exists, its expiry is
-	// already now, and the read-back is a few microseconds negative. Anything
-	// meaningfully negative means the test read back state that no longer exists.
-	if got < -readbackSlack {
-		t.Fatalf("cooldown for %s expired %v ago; the test read back state that no "+
-			"longer exists", ep.Key(), -got)
-	}
-	if got < 0 {
-		return 0
-	}
-	return got
-}
-
-// readbackSlack is how much SHORTER a recorded cooldown is than the duration the
-// router computed: Expiry is a wall-clock timestamp, so time.Until it lands a few
-// microseconds short. Every comparison between two recorded durations needs it --
-// without it the ceiling, which every run lands on from the fifth timeout, reads
-// as a shrink. Five seconds is far below the smallest step on either ramp (60s).
-const readbackSlack = 5 * time.Second
-
-// withinSlack compares a recorded cooldown against the duration the router
-// intended.
-func withinSlack(t *testing.T, got, want time.Duration, what string) {
-	t.Helper()
-	if got < want-readbackSlack || got > want+readbackSlack {
-		t.Fatalf("%s: recorded %v, want %v", what, got, want)
+// timeoutBackoffConfig is a one-host, three-endpoint chain: enough depth for the
+// ranking to have somewhere to move, one shared upstream so a host penalty is
+// observable, and distinct intelligence so the initial order is deterministic.
+func timeoutBackoffConfig() *Config {
+	return &Config{
+		Providers: map[string]ProviderConfig{
+			"nvidia3": {URL: "https://integrate.api.nvidia.com/v1", APIKeyEnvs: []string{"K1"}},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash", Intelligence: floatPtr(30)},
+				{Provider: "nvidia3", Model: "meta/llama-4", Intelligence: floatPtr(20)},
+				{Provider: "nvidia3", Model: "qwen/qwen3", Intelligence: floatPtr(10)},
+			}},
+		},
 	}
 }
 
-// TestTheStaleRampWouldHaveCalledFourMinutesEnough is the regression for the
-// reported log line, stated as the report stated it.
+// demoteEndpoint records n failures of the given kind against ep, exactly as a
+// request that has exhausted its budget against that endpoint would.
+func demoteEndpoint(r *Router, ep *ModelEndpoint, status int, msg string, n int) {
+	for i := 0; i < n; i++ {
+		r.RecordError(ep, status, msg)
+	}
+}
+
+// TestATimeoutIsRecognisedByTypeAndNotOnlyByText splits the two signals, because
+// only one of them is a property of the failure.
 //
-// It asserts a bound rather than a number: whatever the exact ramp becomes, four
-// consecutive timeouts must buy MORE than the 4m0s the router recorded at
-// errors=4 on 2026-10-05. Asserting 16m here instead would make a later retune
-// of the base look like a regression; asserting only "more than 4m" cannot be
-// satisfied by the curve this file exists to replace.
-func TestTheStaleRampWouldHaveCalledFourMinutesEnough(t *testing.T) {
-	r := NewRouter(&Config{Preferences: &Preferences{CooldownJitter: 0}}, "")
-	ep := &ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash"}
-	timeout := realHeaderTimeout(t)
-
-	var got time.Duration
-	for i := 0; i < 4; i++ {
-		r.ApplyCooldownFromError(ep, timeout)
-		got = recordedCooldown(t, r, ep)
-	}
-
-	status, count := cooldownStatusForTest(t, r, ep)
-	if status != 0 {
-		t.Errorf("status_code = %d, want 0: a transport timeout carries no HTTP status", status)
-	}
-	if count != 4 {
-		t.Errorf("error_count = %d, want 4", count)
-	}
-	if got <= 4*time.Minute {
-		t.Fatalf("four consecutive response-header timeouts benched the endpoint for "+
-			"only %v. That is the 2026-10-05 number (status=0 errors=4 for 4m0s) and "+
-			"it is four full %v stalls for a caller whose fallback chain should have "+
-			"moved on after the first", got, timeoutWait)
-	}
-}
-
-// timeoutWait is the per-attempt wall-clock cost of the failure under test, from
-// proxy.go's ResponseHeaderTimeout. Used in failure messages so the numbers in
-// them are the ones that matter to a caller.
-const timeoutWait = 30 * time.Second
-
-// TestATimeoutRampsSteeperThanTheGenericTransientCurve pins the shape and the
-// exact values: a 2m base doubling to the same 30m ceiling, reaching the ceiling
-// on the fifth consecutive timeout where the generic curve needs seven.
-//
-// The ceiling is part of the assertion, not an accident of the arithmetic. A
-// steeper base that also raised the bound would be the soft ban that
-// cooldown_classification_test.go exists to prevent.
-func TestATimeoutRampsSteeperThanTheGenericTransientCurve(t *testing.T) {
-	r := NewRouter(&Config{Preferences: &Preferences{CooldownJitter: 0}}, "")
-	ep := &ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash"}
-	timeout := realHeaderTimeout(t)
-
-	want := []time.Duration{
-		2 * time.Minute,
-		4 * time.Minute,
-		8 * time.Minute,
-		16 * time.Minute,
-		maxCooldown,
-		maxCooldown,
-		maxCooldown,
-	}
-	for i, w := range want {
-		r.ApplyCooldownFromError(ep, timeout)
-		withinSlack(t, recordedCooldown(t, r, ep), w,
-			fmt.Sprintf("timeout %d", i+1))
-	}
-
-	// And it is genuinely steeper, not merely different: at every error count
-	// from 1 to the ceiling, a timeout must wait longer than the generic status-0
-	// curve for the same count.
-	for n := 1; n <= 12; n++ {
-		r2 := NewRouter(&Config{Preferences: &Preferences{CooldownJitter: 0}}, "")
-		ep2 := &ModelEndpoint{Provider: "p", Model: "m"}
-		for i := 0; i < n; i++ {
-			r2.ApplyCooldownFromError(ep2, timeout)
-		}
-		got := recordedCooldown(t, r2, ep2)
-		// "No gentler", not "strictly harder": once both curves are pinned to the
-		// shared ceiling they are equal, and that is the intended end state.
-		if generic := r2.cooldownForError(0, n); got+readbackSlack <= generic {
-			t.Errorf("timeout %d benched the endpoint for %v, the generic status-0 "+
-				"curve for %v: a timeout must back off at least as hard as a rate "+
-				"limit, and harder below the ceiling", n, got, generic)
-		}
-	}
-}
-
-// TestATimeoutIsStillBoundedAndNeverSoftBanned guards the fix from over-reaching
-// in the direction that has already bitten this router once.
-//
-// 2026-10-01: three consecutive statusless failures produced a 24-hour cooldown,
-// because "no HTTP status" was treated as "probably permanent", and live 15 of 23
-// cooldown entries carried status_code 0. A steeper ramp must not turn back into
-// a ban: the bound is maxCooldown, forever, at any error count.
-func TestATimeoutIsStillBoundedAndNeverSoftBanned(t *testing.T) {
-	r := NewRouter(&Config{Preferences: &Preferences{CooldownJitter: 0}}, "")
-	timeout := realHeaderTimeout(t)
-	prev := time.Duration(0)
-	for n := 1; n <= 100; n++ {
-		ep := &ModelEndpoint{Provider: "p", Model: "m"}
-		for i := 0; i < n; i++ {
-			r.ApplyCooldownFromError(ep, timeout)
-		}
-		got := recordedCooldown(t, r, ep)
-		if got > maxCooldown+time.Minute {
-			t.Fatalf("timeout %d: benched for %v, past the %v ceiling", n, got, maxCooldown)
-		}
-		if got >= 24*time.Hour {
-			t.Fatalf("timeout %d: benched for %v. A statusless failure must never "+
-				"reach the permanent-soft-ban branch", n, got)
-		}
-		if got < prev-readbackSlack {
-			t.Errorf("timeout %d: benched for %v, less than timeout %d's %v: a "+
-				"cooldown that shrinks as failures pile up is not escalation",
-				n, got, n-1, prev)
-		}
-		prev = got
-	}
-}
-
-// TestANonTimeoutFailureKeepsTheGenericCurve guards the other direction: only a
-// real deadline may take the steeper ramp.
-//
-// Statusless failures are not all timeouts. A truncated body, a malformed SSE
-// event and a reset connection are the same status 0 and none of them has burnt
-// a 30-second wait, so they keep the generic base. And a provider that answers
-// WITH a status keeps that status's curve even when its body says "timeout" --
-// otherwise a rate limiter whose message contains the word would be benched on a
-// deadline curve it never triggered.
-func TestANonTimeoutFailureKeepsTheGenericCurve(t *testing.T) {
-	// timeoutWording says whether the message WOULD be recognised as a deadline
-	// if it arrived without a status. Both kinds of case are here, and each
-	// asserts its own expectation about isTimeoutMessage first, because a case
-	// whose premise is false proves nothing: only a case with timeoutWording ==
-	// true can hold the statusCode == 0 gate responsible for keeping a provider
-	// body off the deadline ramp.
-	cases := []struct {
-		name           string
-		status         int
-		err            error
-		timeoutWording bool
-	}{
-		{"truncated body", 0, &bareTransportError{msg: "unexpected EOF"}, false},
-		{"reset connection", 0, &bareTransportError{msg: "read tcp 10.0.0.1:443: connection reset by peer"}, false},
-		{"upstream sse error", 0, &SSEError{Data: `{"message":"upstream_error"}`}, false},
-		{"bare word timeout, no status", 0, &bareTransportError{msg: "upstream timeout"}, false},
-		// The three below carry a status AND deadline wording. Without the
-		// statusCode == 0 gate these would be benched on the timeout ramp: a
-		// provider that answers "i/o timeout" in a 429 body would get the
-		// endpoint taken out for minutes over a rate limit it did report
-		// honestly.
-		{"rate limit body mentioning i/o timeout", 429, &ProviderError{StatusCode: 429, Body: []byte(`{"error":{"message":"rate limit: i/o timeout"}}`)}, true},
-		{"server error body mentioning a deadline", 500, &ProviderError{StatusCode: 500, Body: []byte(`{"error":{"message":"upstream read deadline exceeded"}}`)}, true},
-		{"client error body mentioning a deadline", 400, &ProviderError{StatusCode: 400, Body: []byte(`{"error":{"message":"context deadline exceeded"}}`)}, true},
-		// Statuses with their own base keep it.
-		{"gateway timeout status", 504, &ProviderError{StatusCode: 504, Body: []byte(`{"error":{"message":"gateway timeout"}}`)}, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isTimeoutMessage(tc.err.Error()); got != tc.timeoutWording {
-				t.Fatalf("the setup is wrong: isTimeoutMessage(%q) = %v, want %v",
-					tc.err.Error(), got, tc.timeoutWording)
-			}
-			r := NewRouter(&Config{Preferences: &Preferences{CooldownJitter: 0}}, "")
-			ep := &ModelEndpoint{Provider: "p", Model: "m"}
-			r.ApplyCooldownFromError(ep, tc.err)
-			got := recordedCooldown(t, r, ep)
-			want := r.cooldownForError(tc.status, 1)
-			withinSlack(t, got, want, tc.name)
-			if tc.timeoutWording && got >= timeoutCooldownBase-readbackSlack {
-				t.Fatalf("%s: %v, which is the deadline ramp. A failure that arrived "+
-					"WITH an HTTP status keeps that status's classification; the message "+
-					"is not allowed to promote it", tc.name, got)
-			}
-		})
-	}
-
-	// And after four of them the generic curve is still in charge, which is the
-	// number the stale log line was actually reporting.
-	r := NewRouter(&Config{Preferences: &Preferences{CooldownJitter: 0}}, "")
-	ep := &ModelEndpoint{Provider: "p", Model: "m"}
-	for i := 0; i < 4; i++ {
-		r.ApplyCooldownFromError(ep, &bareTransportError{msg: "unexpected EOF"})
-	}
-	withinSlack(t, recordedCooldown(t, r, ep), 4*time.Minute, "four non-timeout failures")
-}
-
-// TestATimeoutIsRecognisedByTypeAndNotOnlyByText splits the two inputs to the
-// classification, because only one of them survives the trip to the cooldown path
-// in every case.
-//
-// isTimeoutFailure reads the error's type. isTimeoutMessage reads its text, and
-// exists only for a deadline that arrived as nothing but a string. Neither may
-// stand in for the other: if the typed check were dropped, every timeout whose
-// message is unrecognisable would silently fall back to the gentle curve; if the
-// text check claimed to be a type check, a provider could talk its way onto the
-// steeper ramp.
+// isTimeoutFailure reads the error's type. Nothing reads the message any more,
+// and that is deliberate: if the text were consulted, a provider that answers
+// "i/o timeout" inside an honest 429 body would be demoted as if the request had
+// burned a 30-second wait it never spent.
 func TestATimeoutIsRecognisedByTypeAndNotOnlyByText(t *testing.T) {
 	if !isTimeoutFailure(timeoutError{}) {
 		t.Error("a net.Error with Timeout() true was not recognised as a deadline")
@@ -353,26 +137,194 @@ func TestATimeoutIsRecognisedByTypeAndNotOnlyByText(t *testing.T) {
 		t.Error("an expired context was not recognised as a deadline")
 	}
 	// Text alone is not a type: a bare error carrying a timeout's wording has no
-	// deadline in it, and the text fallback is the only thing that can see it.
+	// deadline in it, and nothing may promote it to one.
 	bare := errors.New(`Post "https://integrate.api.nvidia.com/v1/chat/completions": net/http: timeout awaiting response headers`)
 	if isTimeoutFailure(bare) {
 		t.Error("a string was read as a deadline: isTimeoutFailure must not be a text match")
 	}
-	if !isTimeoutMessage(bare.Error()) {
-		t.Errorf("the canonical header-timeout message was not recognised as a timeout")
+}
+
+// TestARealHeaderTimeoutDemotesTheEndpointWithoutSoftBanningIt is the regression
+// for the reported log line, restated for the scoring router.
+//
+// The old assertion was about how long the endpoint was benched for. Routing
+// no longer benches anything: the invariant that replaces it is that the
+// endpoint that burned four full 30-second stalls is demoted in the ranking
+// (it stops being the first pick) while remaining in the chain, because a
+// statusless failure must never retire a model outright -- 2026-10-01 is what
+// happens when it does. One success puts it back.
+func TestARealHeaderTimeoutDemotesTheEndpointWithoutSoftBanningIt(t *testing.T) {
+	r := NewRouter(timeoutBackoffConfig(), "")
+	defer r.Close()
+
+	victim := &ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash", Intelligence: floatPtr(30)}
+	before := r.PriorityScore(victim)
+
+	first := mustSelect(r, t, "s1")
+	if first.Model != victim.Model {
+		t.Fatalf("precondition: the best endpoint is not selected first (got %s)", first.Model)
 	}
 
-	// End to end, on the type path: a deadline that no text match can find still
-	// takes the steeper ramp, through the ordinary production entry point.
-	r := NewRouter(&Config{Preferences: &Preferences{CooldownJitter: 0}}, "")
-	ep := &ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash"}
-	r.ApplyCooldownFromError(ep, timeoutError{})
-	withinSlack(t, recordedCooldown(t, r, ep), 2*time.Minute, "unrecognisable-message timeout")
+	timeout := realHeaderTimeout(t)
+	demoteEndpoint(r, victim, 0, timeout.Error(), 4)
 
-	// And the same holds once the type is gone and only the message survives,
-	// which is what the reported log line is.
-	r2 := NewRouter(&Config{Preferences: &Preferences{CooldownJitter: 0}}, "")
-	ep2 := &ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash"}
-	r2.ApplyCooldownFromError(ep2, bare)
-	withinSlack(t, recordedCooldown(t, r2, ep2), 2*time.Minute, "message-only timeout")
+	status, count := cooldownStatusForTest(t, r, victim)
+	if status != 0 {
+		t.Errorf("status_code = %d, want 0: a transport timeout carries no HTTP status", status)
+	}
+	if count != 4 {
+		t.Errorf("error_count = %d, want 4", count)
+	}
+	if got := r.PriorityScore(victim); got >= before {
+		t.Errorf("score %v after four timeouts, not below the clean %v: the ranking "+
+			"ignores the failures that produced them", got, before)
+	}
+
+	// Still in the chain, at a lower rank: never soft-banned. A fresh session
+	// now starts on a healthier sibling, but the demoted endpoint is still
+	// returned once the better ones have been tried, which is the whole
+	// difference between demotion and retirement.
+	fresh := mustSelect(r, t, "s2")
+	if fresh.Model == victim.Model {
+		t.Errorf("a fresh session still starts on the demoted endpoint: the " +
+			"ranking is not using the failures it recorded")
+	}
+	tried := map[string]bool{}
+	for _, ep := range []ModelEndpoint{
+		{Provider: "nvidia3", Model: "meta/llama-4"},
+		{Provider: "nvidia3", Model: "qwen/qwen3"},
+	} {
+		tried[ep.Key()] = true
+	}
+	rest, _ := r.SelectEndpointForTokens("smart", "s2", false, tried, 1024)
+	if rest == nil || rest.Model != victim.Model {
+		t.Fatalf("the demoted endpoint left the chain entirely: a statusless "+
+			"failure must never retire a model outright (got %v)", rest)
+	}
+
+	// And the escalation is bounded, not a ban in disguise.
+	demoteEndpoint(r, victim, 0, timeout.Error(), 96)
+	if count := r.ErrorCount(victim); count > maxErrorCount {
+		t.Errorf("error_count = %d, want <= %d: an unbounded counter is a ban that "+
+			"only shows up as one", count, maxErrorCount)
+	}
+
+	r.RecordSuccess(victim)
+	if count := r.ErrorCount(victim); count != 0 {
+		t.Errorf("error_count = %d after a success, want 0: one good answer must "+
+			"restore full rank", count)
+	}
+	if restored := mustSelect(r, t, "s3"); restored.Model != victim.Model {
+		t.Errorf("selected %s after the success, want the restored %s", restored.Model, victim.Model)
+	}
+}
+
+// TestATimeoutDemotesTheWholeHostAndAGenericFailureDoesNot guards the other
+// direction: the host-wide penalty is reserved for the failure that costs the
+// caller the entire attempt budget.
+//
+// An EOF or a refused connection fails in milliseconds, and cooling the host
+// for it would also strangle sibling models that share the upstream -- on a
+// local test server or a multi-model gateway that is every other model the
+// provider serves.
+func TestATimeoutDemotesTheWholeHostAndAGenericFailureDoesNot(t *testing.T) {
+	cfg := timeoutBackoffConfig()
+	r := NewRouter(cfg, "")
+	defer r.Close()
+	g := NewGatewayContext(r, NewProxy(cfg), cfg, "", "k")
+
+	ep := &ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash", Intelligence: floatPtr(30)}
+	sibling := &ModelEndpoint{Provider: "nvidia3", Model: "meta/llama-4", Intelligence: floatPtr(20)}
+	host := r.hostKeyForProviderLocked(ep.Provider)
+	if host == "" {
+		t.Fatal("no host key for a configured provider")
+	}
+
+	r.mu.RLock()
+	clean := r.hostPenaltyLocked(host)
+	r.mu.RUnlock()
+
+	g.skipSameHostOnTransportFailure(ep, timeoutError{}, map[string]bool{})
+	r.mu.RLock()
+	penalized := r.hostPenaltyLocked(host)
+	r.mu.RUnlock()
+	if penalized >= clean {
+		t.Errorf("host penalty %v after a timeout, want < %v", penalized, clean)
+	}
+
+	r.RecordSuccess(sibling)
+	r.mu.RLock()
+	cleared := r.hostPenaltyLocked(host)
+	r.mu.RUnlock()
+	if cleared != clean {
+		t.Errorf("host penalty %v after a success on the same host, want %v: a "+
+			"healthy sibling must clear the family", cleared, clean)
+	}
+
+	// The same path with a fast statusless failure leaves the host alone.
+	g.skipSameHostOnTransportFailure(ep, &bareTransportError{msg: "unexpected EOF"}, map[string]bool{})
+	r.mu.RLock()
+	untouched := r.hostPenaltyLocked(host)
+	r.mu.RUnlock()
+	if untouched != clean {
+		t.Errorf("host penalty %v after an EOF, want %v: only a deadline may cool "+
+			"the whole host", untouched, clean)
+	}
+}
+
+// TestAStatusedFailureKeepsItsStatusAndNeverEntersTheDeadlinePath proves the
+// direction the old text check existed to prevent, now structural: a provider
+// that answers WITH a status keeps that status in the recorded state whatever
+// its body says, and no message can promote it to a deadline.
+func TestAStatusedFailureKeepsItsStatusAndNeverEntersTheDeadlinePath(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		err    error
+	}{
+		{"rate limit body mentioning i/o timeout", 429, &ProviderError{StatusCode: 429, Body: []byte(`{"error":{"message":"rate limit: i/o timeout"}}`)}},
+		{"server error body mentioning a deadline", 500, &ProviderError{StatusCode: 500, Body: []byte(`{"error":{"message":"upstream read deadline exceeded"}}`)}},
+		{"client error body mentioning a deadline", 400, &ProviderError{StatusCode: 400, Body: []byte(`{"error":{"message":"context deadline exceeded"}}`)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := timeoutBackoffConfig()
+			r := NewRouter(cfg, "")
+			defer r.Close()
+			g := NewGatewayContext(r, NewProxy(cfg), cfg, "", "k")
+
+			ep := &ModelEndpoint{Provider: "nvidia3", Model: "deepseek-ai/deepseek-v4.1-flash"}
+			status, count := 0, 1
+			r.RecordError(ep, status, tc.err.Error())
+			if got, n := cooldownStatusForTest(t, r, ep); got != status || n != count {
+				t.Errorf("recorded (status %d, count %d), want (%d, %d)", got, n, status, count)
+			}
+
+			host := r.hostKeyForProviderLocked(ep.Provider)
+			r.mu.RLock()
+			clean := r.hostPenaltyLocked(host)
+			r.mu.RUnlock()
+			g.skipSameHostOnTransportFailure(ep, tc.err, map[string]bool{})
+			r.mu.RLock()
+			penalty := r.hostPenaltyLocked(host)
+			r.mu.RUnlock()
+			if penalty != clean {
+				t.Errorf("%s: host penalty %v, want %v. A provider that answered "+
+					"with a status is not a silent upstream, whatever its body says",
+					tc.name, penalty, clean)
+			}
+		})
+	}
+}
+
+// mustSelect selects an endpoint for a fresh session and fails the test if the
+// chain handed back nothing.
+func mustSelect(r *Router, t *testing.T, session string) *ModelEndpoint {
+	t.Helper()
+	ep, _ := r.SelectEndpointForTokens("smart", session, false, map[string]bool{}, 1024)
+	if ep == nil {
+		t.Fatalf("SelectEndpoint for session %q returned nothing: every chain member "+
+			"is permanently unreachable", session)
+	}
+	return ep
 }

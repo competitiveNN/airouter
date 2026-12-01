@@ -142,10 +142,11 @@ func TestRecordDashboardTokensRejectsNonPositive(t *testing.T) {
 // dashboard renders as "operational/total", including the nil-callback case
 // (no eligibility function means nothing is eligible, not a panic).
 //
-// The callback returns three values, not one, because "eligible" is a summary
-// that hides the two different reasons an endpoint can be down. This test
-// exercises both: p2 is down for a cooldown, p3 for an open circuit, and the
-// page must be able to tell them apart rather than rendering both as "down".
+// Priority routing leaves an endpoint nothing to fail: ProbeAvailability always
+// answers ok=true and cooldown=false with a zero expiry, whatever the endpoint
+// recorded, so a chain of failed members still counts every one of them
+// operational. The fixture keeps one ineligible endpoint so the "down, no
+// reason to render" branch stays exercised.
 func TestDashboardChainStatusCountsEligible(t *testing.T) {
 	cfg := &Config{Models: map[string]ModelConfig{
 		"smart": {Chain: []ModelEndpoint{
@@ -156,16 +157,10 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 	}}
 
 	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time) {
-		switch ep.Provider {
-		case "p1":
-			return true, false, "closed", time.Time{}
-		case "p2":
-			return false, true, "closed", time.Now().Add(time.Hour) // down, and the reason is the cooldown
-		case "p3":
-			return false, false, "open", time.Time{} // down, and the reason is the breaker
-		default:
-			return false, false, "", time.Time{}
+		if ep.Provider == "p1" {
+			return true, false, "", time.Time{}
 		}
+		return false, false, "", time.Time{}
 	}
 	chains := DashboardChainStatus(cfg, eligible)
 	if len(chains) != 1 {
@@ -181,28 +176,25 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 	if c.Endpoints[0].Endpoint != "p1:m1" || !c.Endpoints[0].Eligible {
 		t.Fatalf("endpoints[0] = %+v, want p1:m1 eligible", c.Endpoints[0])
 	}
-	if c.Endpoints[1].Eligible || !c.Endpoints[1].Cooldown || c.Endpoints[1].CooldownUntil == nil {
-		t.Fatalf("endpoints[1] = %+v, want p2:m2 ineligible on cooldown with an expiry", c.Endpoints[1])
+	// An endpoint the callback marks ineligible renders as down with no
+	// reason attached: the callback returns an empty last error, so the
+	// reason column must stay empty rather than print a breaker state.
+	if c.Endpoints[1].Eligible || c.Endpoints[1].Cooldown || c.Endpoints[1].LastError != "" || c.Endpoints[1].CooldownUntil != nil {
+		t.Fatalf("endpoints[1] = %+v, want ineligible with no cooldown and no reported error", c.Endpoints[1])
 	}
-	if c.Endpoints[2].Eligible || c.Endpoints[2].Cooldown || c.Endpoints[2].Circuit != "open" || c.Endpoints[2].CooldownUntil != nil {
-		t.Fatalf("endpoints[2] = %+v, want p3:m3 ineligible, circuit open, no cooldown", c.Endpoints[2])
-	}
-	// The cooldown pill must carry a future expiry, not nil: cooldownLabel
-	// renders "cooldown NaN:NaN" when cooldown_until is missing, so every
-	// down-on-cooldown endpoint must have a non-nil CooldownUntil.
-	if c.Endpoints[1].CooldownUntil == nil || c.Endpoints[1].CooldownUntil.IsZero() {
-		t.Fatalf("endpoints[1] = %+v, want non-nil non-zero CooldownUntil", c.Endpoints[1])
+	if c.Endpoints[2].Eligible || c.Endpoints[2].Cooldown || c.Endpoints[2].LastError != "" || c.Endpoints[2].CooldownUntil != nil {
+		t.Fatalf("endpoints[2] = %+v, want ineligible with no cooldown and no reported error", c.Endpoints[2])
 	}
 
 	nilChains := DashboardChainStatus(cfg, nil)
 	if len(nilChains) != 1 || nilChains[0].Operational != 0 {
 		t.Fatalf("nil eligible must report 0 operational, got %+v", nilChains)
 	}
-	// A nil callback must not leave the Cooldown/Circuit fields populated from
-	// a previous iteration — they are zero values, not inherited state.
+	// A nil callback must not leave the Cooldown/LastError fields populated
+	// from a previous iteration — they are zero values, not inherited state.
 	for _, e := range nilChains[0].Endpoints {
-		if e.Cooldown || e.Circuit != "" || e.CooldownUntil != nil {
-			t.Fatalf("nil eligible must not populate cooldown/circuit, got %+v", e)
+		if e.Cooldown || e.LastError != "" || e.CooldownUntil != nil {
+			t.Fatalf("nil eligible must not populate cooldown/last error, got %+v", e)
 		}
 	}
 	if got := DashboardChainStatus(nil, eligible); got != nil {
@@ -210,36 +202,60 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 	}
 }
 
-// TestDashboardChainStatusDistinguishesCooldownFromCircuit is the property the
-// three-value callback exists for: an endpoint down for a cooldown and one
-// down for an open circuit must render as different states, so the dashboard
-// can show "cooldown until 14:22" rather than a bare "down" that gives the
-// operator no idea which lever to pull.
-func TestDashboardChainStatusDistinguishesCooldownFromCircuit(t *testing.T) {
+// TestDashboardChainStatusNeverReportsCooldownOrCircuit pins the replacement
+// for the old cooldown-vs-circuit distinction. The eligibility callback is the
+// router's ProbeAvailability, and priority routing has neither state left to
+// report: recorded errors demote a score, they never gate a chain member, so
+// every endpoint renders operational with the reason columns empty. The two
+// endpoints failed for different reasons (429 and 500) and must still render
+// identically, because the dashboard has no cooldown or circuit to show.
+func TestDashboardChainStatusNeverReportsCooldownOrCircuit(t *testing.T) {
 	cfg := &Config{Models: map[string]ModelConfig{
 		"fast": {Chain: []ModelEndpoint{
 			{Provider: "p1", Model: "m1"},
 			{Provider: "p2", Model: "m2"},
 		}},
 	}}
+	router := NewRouter(cfg, "")
+	defer router.Close()
+	router.RecordError(&ModelEndpoint{Provider: "p1", Model: "m1"}, 429, "rate limited")
+	router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 500, "upstream timeout")
+
 	eligible := func(ep ModelEndpoint) (bool, bool, string, time.Time) {
-		if ep.Provider == "p1" {
-			return false, true, "closed", time.Now().Add(time.Hour)
-		}
-		return false, false, "open", time.Time{}
+		return router.ProbeAvailability(&ep)
 	}
 	chains := DashboardChainStatus(cfg, eligible)
+	if len(chains) != 1 {
+		t.Fatalf("chains = %d, want 1", len(chains))
+	}
 	c := chains[0]
-	if c.Operational != 0 {
-		t.Fatalf("operational = %d, want 0", c.Operational)
+	if c.Total != 2 || c.Operational != c.Total {
+		t.Fatalf("chain = %+v, want 2 total and 2 operational: a recorded error must not gate a chain member", c)
 	}
-	// The two failure reasons must differ in at least one rendered field —
-	// which is the whole point of the four-value callback.
-	if c.Endpoints[0].Cooldown == c.Endpoints[1].Cooldown &&
-		c.Endpoints[0].Circuit == c.Endpoints[1].Circuit &&
-		(c.Endpoints[0].CooldownUntil == nil) == (c.Endpoints[1].CooldownUntil == nil) {
-		t.Fatalf("both endpoints render identically: %+v, %+v — the two failure reasons must differ", c.Endpoints[0], c.Endpoints[1])
+	for _, e := range c.Endpoints {
+		// No cooldown, no expiry to count down, and no breaker state in the
+		// reason column: the third callback value now carries the last error
+		// text, so a state name would mean the breaker came back.
+		if !e.Eligible || e.Cooldown || e.CooldownUntil != nil || isCircuitState(e.LastError) {
+			t.Fatalf("endpoint %s card = %+v, want eligible with no cooldown and no breaker state", e.Endpoint, e)
+		}
 	}
+	// The last error still reaches the card as text; only the gating went away.
+	ok, cd, circ, until := router.ProbeAvailability(&ModelEndpoint{Provider: "p1", Model: "m1"})
+	if !ok || cd || circ != "rate limited" || !until.IsZero() {
+		t.Fatalf("ProbeAvailability = (%v, %v, %q, %v), want (true, false, \"rate limited\", zero)", ok, cd, circ, until)
+	}
+}
+
+// isCircuitState reports whether s is one of the breaker state names. The
+// priority router has no breaker, so any of these rendering in the chain card's
+// reason column means the circuit distinction came back.
+func isCircuitState(s string) bool {
+	switch s {
+	case "closed", "open", "half-open":
+		return true
+	}
+	return false
 }
 
 // TestDashboardSpeedDividesByBusyTime pins the property that distinguishes the
@@ -362,11 +378,10 @@ func TestHandleAdminDashboardDataServesPayload(t *testing.T) {
 	g.metrics.Attempt("p1:m1", 100*time.Millisecond, true)
 	g.metrics.Attempt("p2:m2", 100*time.Millisecond, false)
 	g.metrics.RecordDashboardTokens("p1:m1", 500)
-	// Put p2:m2 on cooldown so the chain card renders a cooldown reason with
-	// an expiry, rather than a bare "down". A 429 is the status that produces
-	// a cooldown without tripping the circuit breaker, which is what the card
-	// assertions below rely on.
-	g.router.ApplyCooldown(&ModelEndpoint{Provider: "p2", Model: "m2"}, 429, "rate limited")
+	// Record a failure against p2:m2. A 429 now only demotes its priority
+	// score, so the chain card must still render it operational, with no
+	// cooldown expiry and no circuit to show.
+	g.router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 429, "rate limited")
 
 	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard/data?window=1d", nil)
 	req.Header.Set("Authorization", "Bearer secret")
@@ -394,33 +409,28 @@ func TestHandleAdminDashboardDataServesPayload(t *testing.T) {
 	if resp.Failures[0].Endpoint != "p2:m2" {
 		t.Fatalf("failures leaderboard = %+v, want p2:m2 first", resp.Failures)
 	}
-	// The chain card must carry the reason an endpoint is down, not just a
-	// bare "down": the handler asks ProbeAvailability (read-only) and threads
-	// the cooldown expiry through so the page can say "cooldown until 14:22".
+	// The chain card: ProbeAvailability is read-only and never gates, so both
+	// endpoints render operational with the reason columns empty even though
+	// p2:m2 recorded a failure.
 	c := resp.Chains[0]
 	byEp := map[string]dashboardEndpointInfo{}
 	for _, e := range c.Endpoints {
 		byEp[e.Endpoint] = e
 	}
-	if !byEp["p1:m1"].Eligible || byEp["p1:m1"].Cooldown || byEp["p1:m1"].Circuit != "" {
-		t.Fatalf("p1:m1 card = %+v, want eligible with no cooldown and no circuit", byEp["p1:m1"])
+	if !byEp["p1:m1"].Eligible || byEp["p1:m1"].Cooldown || byEp["p1:m1"].LastError != "" || byEp["p1:m1"].CooldownUntil != nil {
+		t.Fatalf("p1:m1 card = %+v, want eligible with no cooldown and nothing reported", byEp["p1:m1"])
 	}
-	if byEp["p2:m2"].Eligible || !byEp["p2:m2"].Cooldown || byEp["p2:m2"].CooldownUntil == nil {
-		t.Fatalf("p2:m2 card = %+v, want ineligible on cooldown with an expiry", byEp["p2:m2"])
+	// p2:m2 recorded a 429, but nothing is gated: it stays operational, the
+	// countdown column stays empty, and the reason column carries the last
+	// error text rather than a breaker state.
+	if !byEp["p2:m2"].Eligible || byEp["p2:m2"].Cooldown || byEp["p2:m2"].CooldownUntil != nil ||
+		byEp["p2:m2"].LastError != "rate limited" {
+		t.Fatalf("p2:m2 card = %+v, want operational with the 429 message and no countdown", byEp["p2:m2"])
 	}
-	// The circuit field is "closed", not empty: ApplyCooldown creates a
-	// CircuitBreaker record for the endpoint (see applyCooldown), so the
-	// probe sees a real breaker that happens to be closed. That is the honest
-	// answer and a better one than "" would have been — it says the breaker
-	// exists and is healthy, so the endpoint's problem is the cooldown and
-	// that is what the cooldown column says. The card must not paper over
-	// either value: "" (no breaker yet) and "closed" (breaker, healthy) both
-	// mean "not the circuit's fault", and the renderer treats them the same.
-	if byEp["p2:m2"].Circuit != "closed" {
-		t.Fatalf("p2:m2 card = %+v, want circuit \"closed\" — the 429 produced a cooldown, not a breaker trip", byEp["p2:m2"])
-	}
-	if byEp["p1:m1"].Circuit != "" {
-		t.Fatalf("p1:m1 card = %+v, want no circuit — it never failed", byEp["p1:m1"])
+	// The recorded failure is the operator's answer to "why is this endpoint
+	// ranked lower", so it must reach the error table the payload emits.
+	if e := resp.Errors["p2:m2"]; e.ErrorCount != 1 || e.StatusCode != 429 || e.LastError != "rate limited" {
+		t.Fatalf("p2:m2 error entry = %+v, want error_count 1 status 429", e)
 	}
 }
 
@@ -497,15 +507,14 @@ func TestDashboardHandlerServesHTML(t *testing.T) {
 			t.Errorf("dashboard page missing %q", want)
 		}
 	}
-	// The page advertises the failure reasons it renders. Pinning these as
-	// static strings is what catches a regression that removes the
-	// cooldown/circuit distinction from the renderer without touching
-	// anything else: the data endpoint would still return the fields, the
-	// leaderboards would still render, and only the pills would silently
-	// collapse back to "down".
-	for _, want := range []string{"cooldown", "circuit", "cooldown_until", "1d", "7d"} {
+	// The page pins the payload fields it renders and the window labels it
+	// offers. Static strings are what catch a regression that stops the page
+	// reading data.errors and last_error: the data endpoint would still
+	// return the fields, the leaderboards would still render, and only the
+	// error table would silently empty out.
+	for _, want := range []string{"d.errors", "last_error", "error_count", "renderCooldowns(d)", "'1d'", "'7d'"} {
 		if !contains(body, want) {
-			t.Errorf("dashboard page missing %q — the cooldown/circuit rendering or the window selector is gone", want)
+			t.Errorf("dashboard page missing %q — the endpoint-error rendering or the window selector is gone", want)
 		}
 	}
 	// The speed leaderboard must not be labelled "tokens per second of
@@ -514,12 +523,11 @@ func TestDashboardHandlerServesHTML(t *testing.T) {
 	if !contains(body, "tokens/s") {
 		t.Errorf("dashboard page missing the tokens/s rate column — the speed leaderboard has no rate")
 	}
-	// The circuit column carries a label so an operator can tell whether it
-	// means anything at all. When the breaker is off every endpoint renders
-	// "" or "closed", and without the label the column looks like
-	// decoration.
-	if !contains(body, "circuit breaker is disabled") {
-		t.Errorf("dashboard page missing the circuit-breaker state label — the circuit column cannot be read without it")
+	// The chain card demotes an endpoint on its recorded error, so the pill
+	// must read ep.last_error: without that accessor an endpoint's score only
+	// drops with nothing on the page saying why.
+	if !contains(body, "ep.last_error") {
+		t.Error("dashboard page never reads ep.last_error — a demoted endpoint renders with no reason")
 	}
 }
 
@@ -1014,7 +1022,7 @@ func TestDashboardPageReadsTheFieldsThePayloadEmits(t *testing.T) {
 // search UI: a search input, a clear button, a matching counter, debounced
 // fetching of the data endpoint with a q parameter, real-time results, and
 // Escape-key clear state. A rename on either side would leave operators
-// unable to filter the cooldowns table.
+// unable to filter the endpoint-error table.
 func TestDashboardPageReadsTheErrorSearchFields(t *testing.T) {
 	cfg := &Config{Models: map[string]ModelConfig{}}
 	g := dashboardTestGateway(t, cfg)
@@ -1071,7 +1079,7 @@ func TestDashboardErrorMatches(t *testing.T) {
 }
 
 // TestHandleAdminDashboardDataFiltersErrorLogs pins the server-side ?q=
-// filter on /admin/dashboard/data: cooldowns and circuits are filtered by
+// filter on /admin/dashboard/data: recorded endpoint errors are filtered by
 // provider, model name, or error string; an empty query returns everything.
 func TestHandleAdminDashboardDataFiltersErrorLogs(t *testing.T) {
 	cfg := &Config{Models: map[string]ModelConfig{}}
@@ -1079,9 +1087,9 @@ func TestHandleAdminDashboardDataFiltersErrorLogs(t *testing.T) {
 	stop := g.metrics.StartDashboardTelemetry("")
 	defer stop()
 
-	g.router.ApplyCooldown(&ModelEndpoint{Provider: "anthropic", Model: "claude-3-5-sonnet"}, 429, "rate limited")
-	g.router.ApplyCooldown(&ModelEndpoint{Provider: "google", Model: "gemini-2.5-pro"}, 500, "upstream timeout")
-	g.router.ApplyCooldown(&ModelEndpoint{Provider: "openai", Model: "gpt-4o"}, 404, "model not found")
+	g.router.RecordError(&ModelEndpoint{Provider: "anthropic", Model: "claude-3-5-sonnet"}, 429, "rate limited")
+	g.router.RecordError(&ModelEndpoint{Provider: "google", Model: "gemini-2.5-pro"}, 500, "upstream timeout")
+	g.router.RecordError(&ModelEndpoint{Provider: "openai", Model: "gpt-4o"}, 404, "model not found")
 
 	data := func(q string) map[string]CooldownEntry {
 		path := "/admin/dashboard/data?window=1d"
@@ -1096,31 +1104,31 @@ func TestHandleAdminDashboardDataFiltersErrorLogs(t *testing.T) {
 			t.Fatalf("status = %d, want 200 (q=%q)", w.Code, q)
 		}
 		var payload struct {
-			Cooldowns map[string]CooldownEntry `json:"cooldowns"`
+			Errors map[string]CooldownEntry `json:"errors"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 			t.Fatalf("payload not JSON: %v", err)
 		}
-		return payload.Cooldowns
+		return payload.Errors
 	}
 
 	all := data("")
 	if len(all) != 3 {
-		t.Fatalf("unfiltered cooldowns = %d, want 3", len(all))
+		t.Fatalf("unfiltered errors = %d, want 3", len(all))
 	}
 
 	byProvider := data("anthropic")
-	if len(byProvider) != 1 || !cooldownMapHas(byProvider, "anthropic:claude-3-5-sonnet") {
+	if len(byProvider) != 1 || !errorMapHas(byProvider, "anthropic:claude-3-5-sonnet") {
 		t.Fatalf("provider filter = %v, want anthropic:claude-3-5-sonnet only", byProvider)
 	}
 
 	byModel := data("gemini")
-	if len(byModel) != 1 || !cooldownMapHas(byModel, "google:gemini-2.5-pro") {
+	if len(byModel) != 1 || !errorMapHas(byModel, "google:gemini-2.5-pro") {
 		t.Fatalf("model filter = %v, want google:gemini-2.5-pro only", byModel)
 	}
 
 	byError := data("timeout")
-	if len(byError) != 1 || !cooldownMapHas(byError, "google:gemini-2.5-pro") {
+	if len(byError) != 1 || !errorMapHas(byError, "google:gemini-2.5-pro") {
 		t.Fatalf("error filter = %v, want google:gemini-2.5-pro only", byError)
 	}
 
@@ -1130,7 +1138,9 @@ func TestHandleAdminDashboardDataFiltersErrorLogs(t *testing.T) {
 	}
 }
 
-func cooldownMapHas(m map[string]CooldownEntry, key string) bool {
+// errorMapHas reports whether the /admin/dashboard/data error table carries
+// modelKey. Keys are "<provider>:<model>".
+func errorMapHas(m map[string]CooldownEntry, key string) bool {
 	_, ok := m[key]
 	return ok
 }
