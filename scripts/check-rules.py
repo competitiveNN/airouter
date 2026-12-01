@@ -120,11 +120,17 @@ PROFILE_RULES = {
     # drop is NOT waived for dedicated code models: cohere/north-mini-code
     # scores 9.9, so it stays out of `work` and only qualifies via `large`.
     "work": {"min_intelligence": 10.0},
-    # fast: intelligence >= 5 and < 10. No cap - all qualifying models included.
-    "fast": {"min_intelligence": 5.0, "max_intelligence": 10.0},
+    # fast: intelligence < 10, no lower floor and no cap.
+    "fast": {"max_intelligence": 10.0},
     # large: context_length >= 500000 and intelligence >= 10, sorted by ctx desc then score desc.
     "large": {"min_context": 500000, "min_intelligence": 10.0},
 }
+
+
+def _is_nemotron_3_ultra_or_super(model_id: str) -> bool:
+    """Nemotron 3 Ultra/Super are explicitly allowed in `large` even if ctx < 500k."""
+    id_lower = model_id.lower()
+    return ('nemotron-3-ultra' in id_lower) or ('nemotron-3-super' in id_lower)
 
 
 def load_generator():
@@ -432,12 +438,19 @@ def check(
             if src.context_length != ctx:
                 ctx_mismatches.append((tag, ctx, src.context_length))
 
-        # rule 4: best-first by intelligence (large is ctx-first by rule 5).
+    # rule 4: best-first by intelligence (large is ctx-first by rule 5).
         if profile == "large":
             keys = list(zip(contexts, scores))
             if keys != sorted(keys, reverse=True):
                 problems.append("rule5: large is not sorted by context_length desc, then intelligence desc")
-            if contexts and min(contexts) < rules["min_context"]:
+            # Nemotron 3 Ultra/Super are explicitly allowed in large even if
+            # ctx < 500k (is_large_profile_only), so they are exempt from the
+            # context floor the same way the generator exempts them.
+            filtered_contexts = [
+                ctx for i, ctx in enumerate(contexts)
+                if not _is_nemotron_3_ultra_or_super(rest[i].get("model", ""))
+            ]
+            if filtered_contexts and min(filtered_contexts) < rules["min_context"]:
                 problems.append(f"rule5: large has an entry below context_length {rules['min_context']}")
         elif scores:
             # Rule 4: chains are best-first by intelligence descending, with

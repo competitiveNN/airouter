@@ -570,7 +570,8 @@ HEADERS = {
 # Format: "provider/model-id": intelligence_score (float)
 INTELLIGENCE_OVERRIDES: dict[str, float] = {
     "poolside/laguna-xs-2.1": 10.0,
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": 2.5,
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": 5.0,
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": 5.0,
     "big-pickle": 5.0,
 }
 

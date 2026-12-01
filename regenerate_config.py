@@ -248,6 +248,18 @@ class Model:
         return False
 
     @property
+    def is_large_profile_only(self) -> bool:
+        """Check if model is Nemotron 3 Ultra/Super - restricted to large profile only.
+
+        These are high-context, lower-performance models that should only be used
+        in the 'large' profile for long-context tasks, not in smart/work/fast.
+        """
+        id_lower = self.id.lower()
+        # Match Nemotron 3 Ultra and Super variants across providers
+        # Covers: nemotron-3-ultra, nemotron-3-super, nvidia/nemotron-3-ultra-550b-a55b, etc.
+        return ('nemotron-3-ultra' in id_lower) or ('nemotron-3-super' in id_lower)
+
+    @property
     def is_auto_fallback(self) -> bool:
         """Check if this is an auto-fallback model"""
         return self.id == 'big-pickle'
@@ -388,7 +400,8 @@ def sort_models(
 def filter_smart(models: list[Model]) -> list[Model]:
     """smart: strongest generalists, intelligence >= 15, any context length"""
     return [m for m in models
-            if m.score is not None and m.score >= 15 and m.is_chain_candidate]
+            if m.score is not None and m.score >= 15 and m.is_chain_candidate
+            and not m.is_large_profile_only]
 
 
 def filter_work(models: list[Model]) -> list[Model]:
@@ -401,17 +414,20 @@ def filter_work(models: list[Model]) -> list[Model]:
     """
     return [m for m in models
             if m.score is not None and m.score >= 10
-            and not m.is_excluded and m.is_chain_candidate]
+            and not m.is_excluded and m.is_chain_candidate
+            and not m.is_large_profile_only]
 
 
 def filter_fast(models: list[Model]) -> list[Model]:
-    """fast: small/cheap models only - intelligence >= 5 and < 10.
+    """fast: small/cheap models only - intelligence < 10.
     All qualifying models included, sorted descending by intelligence."""
     candidates = []
     for m in models:
         if m.score is None or not m.is_chain_candidate:
             continue
-        if 5 <= m.score < 10:
+        if m.is_large_profile_only:
+            continue
+        if m.score < 10:
             candidates.append(m)
     # Sort by intelligence desc - all qualifying models included
     candidates.sort(key=lambda x: x.score, reverse=True)
@@ -420,11 +436,16 @@ def filter_fast(models: list[Model]) -> list[Model]:
 
 def filter_large(models: list[Model]) -> list[Model]:
     """large: context_length >= 500000 and intelligence >= 10. Sort by context_length desc, then intelligence desc.
-    Per rule 4: skip null-intelligence models; auto models only appear as the trailing entry."""
+    Per rule 4: skip null-intelligence models; auto models only appear as the trailing entry.
+
+    Additionally includes Nemotron 3 Ultra/Super models (is_large_profile_only) even if
+    they don't meet the context_length threshold, as they are explicitly restricted
+    to the large profile.
+    """
     candidates = [m for m in models
-                  if m.context_length >= 500000
-                  and m.score is not None and m.score >= 10
-                  and m.is_chain_candidate]
+                  if ((m.context_length >= 500000 or m.is_large_profile_only)
+                      and m.score is not None and m.score >= 10
+                      and m.is_chain_candidate)]
     candidates.sort(key=lambda x: (x.context_length, x.score or 0), reverse=True)
     return candidates
 

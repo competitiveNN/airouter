@@ -22,6 +22,13 @@ free-models-cache.json
 arena-code-cache.json
 aa-enrichment-cache.json
 opencode-probe-cache.json
+# The four registry caches written by the cross-reference pass in
+# fetch-free-models.py: all regenerable, and an untracked file in the root
+# would flip a gate run's tree fingerprint to INVALID.
+models-dev-cache.json
+litellm-cache.json
+openrouter-cache.json
+genai-prices-cache.json
 
 # Runtime state (regenerated on startup)
 cooldowns.db

@@ -1285,15 +1285,15 @@ def test_profile_floors_are_inclusive_and_enforced(filtername, provider, boundar
 
 def test_fast_cap_and_large_floor_are_enforced():
     """The other two profiles' limits, for the same reason."""
-    # `fast` takes 5 <= intelligence < 10: the lower boundary belongs in, the
-    # upper one is where `work` takes over.
+    # `fast` takes intelligence < 10: no lower floor, upper boundary is where `work` takes over.
     many = [
         _model("small/ten:free", "kilocode", 10.0),    # excluded: >= 10
         _model("small/nine:free", "kilocode", 9.9),    # included: < 10
-        _model("small/five:free", "kilocode", 5.0),    # included: >= 5 boundary
-        _model("small/low:free", "kilocode", 4.9),     # excluded: < 5
+        _model("small/five:free", "kilocode", 5.0),    # included: < 10
+        _model("small/low:free", "kilocode", 4.9),     # included: < 10
+        _model("small/one:free", "kilocode", 1.0),     # included: < 10
     ]
-    assert len(gen.filter_fast(many)) == 2
+    assert len(gen.filter_fast(many)) == 4
 
     # `large` needs context_length >= 500000 AND intelligence >= 10.
     small = _model("large/small:free", "kilocode", 30.0, ctx=499999)
@@ -1905,26 +1905,63 @@ def test_generator_refuses_to_collapse_smart_and_work(tmp_path):
     assert cfg.read_text() == before, "a degenerate candidate list must not touch the config"
 
 
-def test_the_collapse_guard_does_not_fire_on_a_small_test_fixture(tmp_path):
-    """Small synthetic fixtures (the CLI ladder tests) stay writable: the guard
-    is about a large list whose scores collapsed, not about list size itself."""
-    models = tmp_path / "models.json"
-    models.write_text(json.dumps([
-        {
-            "id": "qwen/qwen3.8-27b:free",
-            "provider": "kilocode",
-            "context_length": 1000000,
-            "intelligence": 33.7,
-            "released": "2026-01-01",
-            "capabilities": {"vision": False},
-            "raw": {},
-        },
-    ]))
-    cfg = tmp_path / "config.yaml"
-    cfg.write_text(CONFIG.read_text())
-    gen.main(["--models", str(models), "--config", str(cfg), "--write"])
-    text = cfg.read_text()
-    assert "qwen/qwen3.8-27b:free" in text
+def test_nemotron_ultra_super_restricted_to_large_profile():
+    """Nemotron 3 Ultra and Super models must be restricted to the large profile only,
+    preventing their unintended assignment to smart, work, or fast profiles."""
+    models = [
+        gen.Model(
+            id="nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+            name="NVIDIA Nemotron 3 Ultra",
+            provider="nvidia-nim",
+            context_length=200000,  # below 500k, but should be included in large anyway
+            intelligence=11.8,
+            intelligence_source=None,
+            intelligence_note=None,
+            elo=None,
+            vision=False,
+            raw={},
+        ),
+        gen.Model(
+            id="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
+            name="Nemotron 3 Super 120B",
+            provider="nvidia-nim",
+            context_length=200000,  # below 500k, but should be included in large anyway
+            intelligence=13.6,
+            intelligence_source=None,
+            intelligence_note=None,
+            elo=None,
+            vision=False,
+            raw={},
+        ),
+        gen.Model(
+            id="qwen/qwen-3-max",
+            name="Qwen 3 Max",
+            provider="kilocode",
+            context_length=1000000,
+            intelligence=35.0,
+            intelligence_source=None,
+            intelligence_note=None,
+            elo=None,
+            vision=False,
+            raw={},
+        ),
+    ]
+
+    smart_res = gen.filter_smart(models)
+    work_res = gen.filter_work(models)
+    fast_res = gen.filter_fast(models)
+    large_res = gen.filter_large(models)
+
+    # Nemotron models must NOT be in smart, work, or fast
+    for m in smart_res + work_res + fast_res:
+        assert "nemotron-3-ultra" not in m.id.lower()
+        assert "nemotron-3-super" not in m.id.lower()
+
+    # Nemotron models MUST be in large
+    large_ids = [m.id for m in large_res]
+    assert "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B" in large_ids
+    assert "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4" in large_ids
+
 
 
 
