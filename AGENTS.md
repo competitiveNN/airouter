@@ -179,6 +179,12 @@ member stays selectable at a lower rank and no request waits for state to expire
   `RecordSuccess(ep)` DELETES the endpoint's error count and clears its host
   penalty, restoring full rank and persisting immediately. Errors only demote —
   nothing is hard-blocked, and one success restores the endpoint.
+- A host penalty MUST carry an `Expiry` (`hostPenaltyTTL = 10m`, refreshed on
+  every failure). `hostCooldowns` is not keyed by any config entry, so the
+  hourly `cleanupStaleEntries` prunes it by expiry alone — a zero `Expiry` reads
+  as already expired and the penalty is deleted at the next tick, letting every
+  sibling key stampede a host that never answered. The TTL lapses only for a host
+  that stopped receiving traffic; one that stays dark keeps being refreshed.
 - `ErrorCount` is the number of CONSECUTIVE failures, capped at
   `maxErrorCount = 100`. `PriorityScore(ep)` (alias `HealthScore(ep)`) reports the
   live score; `IsAvailable(ep)` is always `true`; `ProbeAvailability(ep)` returns
@@ -214,7 +220,10 @@ member stays selectable at a lower rank and no request waits for state to expire
   `GET /v1/airouter/state` return `{"errors"/"endpoints": [...], "count": n}`,
   each entry an `EndpointErrorState{model_key, error_count, status_code,
   last_error}`. No endpoint, in either payload, carries an expiry, a cooldown
-  duration or a circuit state.
+  duration or a circuit state. A clear must take the host penalties with it
+  (`ClearErrors` bulk AND named) — an operator asking for a clean slate who is
+  left with demoted key groups is the defect the pair of tests in
+  `cooldown_timeout_backoff_test.go` exists to prevent.
 - Surviving invariants: no unbounded memory — `ErrorCount` capped at
   `maxErrorCount = 100`, `cleanupStaleEntries` drops cooldown/noVision/tps rows
   for endpoints that left the config and re-caps counters, labels capped (§5);

@@ -1209,6 +1209,25 @@ func (r *Router) SkipSameHost(ep ModelEndpoint, tried map[string]bool) {
 	}
 }
 
+// hostKeyForEndpointKeyLocked is hostKeyForProviderLocked for a stored endpoint
+// key ("provider:model"): it finds the chain entry behind the key and returns
+// the penalty key of its upstream, or "" when the key is not in the current
+// config or its provider has no URL. Callers hold r.mu.
+func (r *Router) hostKeyForEndpointKeyLocked(modelKey string) string {
+	cfg := r.config.Load()
+	if cfg == nil {
+		return ""
+	}
+	for _, mc := range cfg.Models {
+		for _, ep := range mc.Chain {
+			if ep.Key() == modelKey {
+				return r.hostKeyForProviderLocked(ep.Provider)
+			}
+		}
+	}
+	return ""
+}
+
 // hostKeyForProviderLocked is the penalty key for the upstream behind a
 // provider, or "" when the provider has no URL (a built-in that is not
 // configured). Callers hold r.mu (or accept the atomic config read).
@@ -1551,10 +1570,21 @@ func (r *Router) ClearErrors(modelKey string) int {
 	if modelKey == "" {
 		removed = len(r.cooldowns)
 		r.cooldowns = make(map[string]CooldownEntry)
+		// Host penalties demote every sibling key sharing an upstream, so a
+		// bulk clear must take them too: leaving them behind would keep half
+		// of each key group demoted after the operator asked for a clean
+		// slate, and no success on a single endpoint could reach them all.
+		r.hostCooldowns = make(map[string]CooldownEntry)
 	} else {
 		if _, ok := r.cooldowns[modelKey]; ok {
 			delete(r.cooldowns, modelKey)
 			removed++
+		}
+		// The named endpoint's host penalty is just as much recorded state as
+		// its own counter; drop it so this endpoint is fully restored, not
+		// merely undistinguished from its penalized siblings.
+		if hk := r.hostKeyForEndpointKeyLocked(modelKey); hk != "" {
+			delete(r.hostCooldowns, hk)
 		}
 	}
 	r.mu.Unlock()

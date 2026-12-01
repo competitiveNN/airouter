@@ -2116,7 +2116,8 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			g.router.RecordError(ep, 502, readErr.Error())
 			g.skipSameHostOnTransportFailure(ep, readErr, tried)
 			g.recordEndpointError()
-			g.recordRequest(req.Model, 502, time.Since(start))
+			// Same policy as the non-200 branch below: an attempt-level status
+			// must not be charged to requests_total while the walk continues.
 			continue
 		}
 		if len(raw) > maxUpstreamBodyBytes {
@@ -2126,7 +2127,6 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			g.recordFallback(ep, readErr, 502, readErr.Error(), usedProxy)
 			g.router.RecordError(ep, 502, readErr.Error())
 			g.recordEndpointError()
-			g.recordRequest(req.Model, 502, time.Since(start))
 			continue
 		}
 		respBody := raw
