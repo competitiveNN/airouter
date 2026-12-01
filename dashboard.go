@@ -62,6 +62,21 @@ details.tree[open]>summary{margin-bottom:.3rem}
 .chainhead{display:flex;gap:.5rem;align-items:baseline;margin-bottom:.4rem}
 .chainhead b{min-width:5rem}
 .eps{display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:.35rem .6rem}
+/* The chain card is one unified vertical list per profile: every member of
+   the chain is a row, ranked by its live priority score, with the score and
+   the breakdown of the sub-values behind it on the row itself. */
+.chainlist{display:flex;flex-direction:column;gap:.35rem}
+.chainrow{display:flex;flex-direction:column;gap:.3rem;padding:.5rem .7rem;border:1px solid #e2e8f0;border-radius:8px;background:#fff}
+.chainrow .top{display:flex;align-items:baseline;gap:.5rem}
+.chainrow .rank{font-family:ui-monospace,monospace;font-size:.72rem;color:#94a3b8;min-width:1.4rem;text-align:right;flex:none}
+.chainrow .pnm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,monospace;font-size:.8rem;color:#1e293b}
+.chainrow .score{font-variant-numeric:tabular-nums;font-weight:700;font-size:.95rem;color:#0f172a;white-space:nowrap}
+.chainrow .breakdown{display:flex;flex-wrap:wrap;gap:.2rem .4rem;font-size:.7rem;color:#64748b}
+.chainrow .metric{background:#f1f5f9;border-radius:4px;padding:.1rem .35rem;white-space:nowrap;font-family:ui-monospace,monospace}
+.chainrow .metric .mk{color:#94a3b8;margin-right:.25rem}
+.chainrow .metric .mv{color:#334155;font-weight:600}
+.chainrow .formula{font-family:ui-monospace,monospace;font-size:.72rem;color:#475569}
+.chainrow .errmsg{font-size:.72rem;color:#b45309;word-break:break-word}
 .pill{display:flex;align-items:baseline;gap:.4rem;padding:.15rem .5rem;border-radius:999px;font-size:.75rem;font-family:ui-monospace,monospace}
 .pill .pnm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pill .pct{white-space:nowrap}
@@ -121,7 +136,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
 <div id="page-1" class="page active">
   <div class="card">
     <h2>Chains</h2>
-    <p>How many endpoints in each logical model's fallback chain are currently eligible. A recorded error only divides an endpoint's live score (intelligence &times; tps &divide; (1 + errors)); it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
+    <p>Each profile's fallback chain as one vertical list, ranked by live priority score (intelligence &times; tps &divide; (1 + errors), host-penalized). Every entry carries its score and the breakdown of the sub-values behind it. A recorded error only divides an endpoint's score; it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
     <div id="chains"></div>
   </div>
   <div class="card">
@@ -257,6 +272,101 @@ function renderWindowSel(){
   }
 }
 
+function scoreNum(v){
+  if(typeof v!=='number'||isNaN(v)) return null;
+  return v;
+}
+function fmtScore(v){
+  const n=scoreNum(v);
+  if(n===null) return '—';
+  if(n===0) return '0';
+  if(Math.abs(n)>=1000) return n.toFixed(0);
+  if(Math.abs(n)>=100) return n.toFixed(1);
+  return n.toFixed(2);
+}
+function fmtTps(v){
+  const n=scoreNum(v);
+  if(n===null) return '—';
+  if(n>=100) return n.toFixed(0);
+  return n.toFixed(2);
+}
+// The error divisor is 1 + errors: always a whole number, so it is shown as
+// one ("÷4"), never as a rounded fraction.
+function fmtDivisor(v){
+  const n=scoreNum(v);
+  if(n===null) return '—';
+  return String(Math.round(n));
+}
+// The live priority score of one chain member, or null when the payload
+// carries none (an older build). Never fabricate a zero: a zero score means
+// "ranked last", which is a different statement from "not reported".
+function scoreOf(ep){
+  const p=(ep&&ep.priority)||null;
+  if(!p) return null;
+  return scoreNum(p.score);
+}
+// The formula the router ranked by, spelled out: intelligence × tps ÷
+// (1 + errors), multiplied by the host penalty when the host is penalized.
+function formulaText(p){
+  if(!p) return '';
+  const intel=scoreNum(p.intelligence);
+  const known=p.known_intelligence!==false && intel!==null;
+  const eff=scoreNum(p.effective_tps);
+  const div=scoreNum(p.error_divisor);
+  const host=scoreNum(p.host_penalty);
+  const parts=[];
+  // An endpoint with no recorded quality index has no product to show: it
+  // scores zero because the first factor is unknown, not because it is bad.
+  if(!known) return 'unknown intelligence → score '+fmtScore(scoreNum(p.score));
+  parts.push(fmtScore(intel));
+  parts.push('× '+fmtTps(eff));
+  parts.push('÷ '+fmtDivisor(div));
+  if(host!==null && host<1) parts.push('× '+fmtScore(host));
+  parts.push('= '+fmtScore(scoreNum(p.score)));
+  return parts.join(' ');
+}
+// One chain member's breakdown: every sub-value that went into the score,
+// each labelled, plus the arithmetic that produced the total.
+function buildBreakdown(ep){
+  const wrap=el('div','breakdown');
+  const p=(ep&&ep.priority)||null;
+  if(!p){
+    wrap.appendChild(el('span','metric','no priority score published'));
+    return wrap;
+  }
+  const intel=scoreNum(p.intelligence);
+  const known=p.known_intelligence!==false && intel!==null;
+  const tps=scoreNum(p.tps);
+  const eff=scoreNum(p.effective_tps);
+  const errCount=scoreNum(p.error_count)||0;
+  const divisor=scoreNum(p.error_divisor);
+  const host=scoreNum(p.host_penalty);
+  const base=scoreNum(p.base);
+  const metric=(label,value,title)=>{
+    const m=el('span','metric');
+    m.title=title||'';
+    m.appendChild(el('span','mk',label));
+    m.appendChild(el('span','mv',value));
+    wrap.appendChild(m);
+  };
+  metric('intelligence', known?fmtScore(intel):'unknown',
+    'Quality index recorded for the model. An endpoint without one scores zero and ranks last, but stays in the chain.');
+  metric('tps', eff===null?'—':fmtTps(eff)+(tps?' observed':' default'),
+    'Tokens per second used by the score. An endpoint that was never measured uses the default of 20.');
+  metric('errors', String(errCount)+' → ÷'+fmtDivisor(divisor),
+    'Consecutive failures. Each one divides the score by (1 + errors); a success clears the count.');
+  if(host!==null && host<1){
+    metric('host penalty','×'+fmtScore(host),
+      'The upstream host answered with no HTTP response at all, so every endpoint on that host is multiplied down.');
+  }
+  if(base!==null){
+    metric('base',fmtScore(base),
+      'intelligence × effective tps: the score before the error divisor and the host penalty.');
+  }
+  wrap.appendChild(el('div','formula',formulaText(p)));
+  return wrap;
+}
+
 function renderChains(chains, errMap){
   const c=document.getElementById('chains');
   c.innerHTML='';
@@ -270,32 +380,54 @@ function renderChains(chains, errMap){
     sum.title='A recorded error only lowers an endpoint\'s live score; nothing gates it out of the chain.';
     head.appendChild(sum);
     row.appendChild(head);
-    const eps=el('div','eps');
+    // One unified vertical list per profile: every member of the chain is a
+    // row, in the order the router ranks them (descending live score).
+    const list=el('div','chainlist');
     // Nothing is time-parked, so the only thing needing an operator's eye is
     // the endpoint with the highest consecutive error count.
     // The card carries its own count now; the error table stays the fallback
     // for a payload served by an older build.
     const ecnt=e=>(errs[e.endpoint]||{}).error_count||e.error_count||0;
     const sorted=(ch.endpoints||[]).slice().sort((a,b)=>{
+      const sa=scoreOf(a), sb=scoreOf(b);
+      if(sa!==null && sb!==null && sa!==sb) return sb-sa;
+      // A payload without scores keeps the configured order, with the
+      // operator's attention (errors first) as the tie-break.
+      if(sa!==null && sb===null) return -1;
+      if(sa===null && sb!==null) return 1;
       const ae=ecnt(a), be=ecnt(b);
       if(ae!==be) return be-ae;
       if(a.eligible!==b.eligible) return a.eligible?-1:1;
       return 0;
     });
-    for(const ep of sorted){
+    for(let i=0;i<sorted.length;i++){
+      const ep=sorted[i];
       // last_error is the router's last recorded error text, carried through
       // the eligibility callback. It demotes the score; it never gates.
       const count=ecnt(ep);
       let cls='ok', txt='eligible';
       if(!ep.eligible){ cls='no'; txt='down'; }
       else if(ep.last_error){ cls='demoted'; txt='err '+count; }
-      const pill=el('div','pill '+cls);
+      const entry=el('div','chainrow');
+      const top=el('div','top');
+      top.appendChild(el('span','rank',ep.rank||i+1));
+      const nm=el('span','pnm',ep.endpoint);
+      nm.title=ep.endpoint;
+      top.appendChild(nm);
+      const pill=el('span','pill '+cls,txt);
       pill.title=ep.last_error||ep.endpoint;
-      pill.appendChild(el('span','pnm',ep.endpoint));
-      pill.appendChild(el('span','pct',txt));
-      eps.appendChild(pill);
+      top.appendChild(pill);
+      const score=el('span','score',fmtScore(scoreOf(ep)));
+      score.title=formulaText(ep.priority)||ep.endpoint;
+      top.appendChild(score);
+      entry.appendChild(top);
+      entry.appendChild(buildBreakdown(ep));
+      if(ep.last_error){
+        entry.appendChild(el('div','errmsg',ep.last_error));
+      }
+      list.appendChild(entry);
     }
-    row.appendChild(eps);
+    row.appendChild(list);
     c.appendChild(row);
   }
 }
