@@ -89,6 +89,7 @@ type dashboardEndpointInfo struct {
 	Cooldown      bool       `json:"cooldown"`
 	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 	LastError     string     `json:"last_error"`
+	ErrorCount    int        `json:"error_count"`
 }
 
 // dashboardInflightEndpoint is one upstream endpoint within an

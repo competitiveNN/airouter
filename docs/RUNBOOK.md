@@ -141,6 +141,7 @@ What each failure kind does:
 | Any 200 | Error count deleted, host penalty cleared, full rank restored, saved immediately |
 | Client disconnect | Nothing. Classified as a client disconnect, never counted against the endpoint |
 | Gateway-wide upstream saturation | Nothing. A concurrency limit, not an endpoint fault |
+| Stale keep-alive EOF (upstream answered, then dropped the pooled connection without `Connection: close`) | Nothing. The single attempt is retried on a fresh socket (`doWithStaleRetry`) and the client keeps its content |
 
 Read the state:
 
@@ -150,6 +151,10 @@ curl -H "Authorization: Bearer $KEY" http://127.0.0.1:9090/admin/cooldowns | jq
 #             "error_count":4,"status_code":429,"last_error":"..."}],"count":1}
 curl -H "Authorization: Bearer $KEY" http://127.0.0.1:9090/v1/airouter/state | jq
 ```
+
+The dashboard repeats the demotion per chain card — `chains[].endpoints[]`
+carries `error_count` and `last_error` alongside `eligible` — so the panel
+answers "why did this endpoint sink" without a second request.
 
 Clear it (immediate persist, `404` when the named key has no recorded error):
 

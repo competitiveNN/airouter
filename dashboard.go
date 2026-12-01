@@ -273,8 +273,11 @@ function renderChains(chains, errMap){
     const eps=el('div','eps');
     // Nothing is time-parked, so the only thing needing an operator's eye is
     // the endpoint with the highest consecutive error count.
+    // The card carries its own count now; the error table stays the fallback
+    // for a payload served by an older build.
+    const ecnt=e=>(errs[e.endpoint]||{}).error_count||e.error_count||0;
     const sorted=(ch.endpoints||[]).slice().sort((a,b)=>{
-      const ae=(errs[a.endpoint]||{}).error_count||0, be=(errs[b.endpoint]||{}).error_count||0;
+      const ae=ecnt(a), be=ecnt(b);
       if(ae!==be) return be-ae;
       if(a.eligible!==b.eligible) return a.eligible?-1:1;
       return 0;
@@ -282,7 +285,7 @@ function renderChains(chains, errMap){
     for(const ep of sorted){
       // last_error is the router's last recorded error text, carried through
       // the eligibility callback. It demotes the score; it never gates.
-      const count=(errs[ep.endpoint]||{}).error_count||0;
+      const count=ecnt(ep);
       let cls='ok', txt='eligible';
       if(!ep.eligible){ cls='no'; txt='down'; }
       else if(ep.last_error){ cls='demoted'; txt='err '+count; }

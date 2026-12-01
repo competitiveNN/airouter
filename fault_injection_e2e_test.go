@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -2100,4 +2101,225 @@ func TestE2EResponsesNonStreamSaturationNeverDemotesTheEndpoint(t *testing.T) {
 		t.Errorf("host penalty %v after saturation, want 1.0: saturation must not penalize the upstream", hostPenalty)
 	}
 	assertRequestsTotalCountsTheClientStatusOnce(t, g.metrics, "smart", "502", "500")
+}
+
+// staleConnRoundTripper is a net/http.RoundTripper whose responses come from
+// a function, so a transport failure can be scripted without a socket race.
+type staleConnRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f staleConnRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// TestDoWithStaleRetryRebuildsBodyAndSucceeds pins the keep-alive retry: a
+// pooled connection the upstream closed between parking and reuse surfaces as
+// an EOF AFTER the request body was written, so Go's transport refuses to
+// retry it and the gateway must. The retry has to rebuild the body, because
+// the failed attempt consumed it: a nil second body would fail for a reason
+// that has nothing to do with the upstream.
+func TestDoWithStaleRetryRebuildsBodyAndSucceeds(t *testing.T) {
+	var attempts int
+	var bodies []string
+	client := &http.Client{Transport: staleConnRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		b, _ := io.ReadAll(req.Body)
+		bodies = append(bodies, string(b))
+		if attempts == 1 {
+			return nil, fmt.Errorf(`Post "%s": EOF`, req.URL.String())
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(
+				`{"id":"1","choices":[{"message":{"content":"ok"}}]}`)),
+			Request: req,
+		}, nil
+	})}
+	p := NewProxy(&Config{})
+
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:9/v1/chat/completions",
+		strings.NewReader(`{"model":"m","messages":[]}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := p.doWithStaleRetry(client, req)
+	if err != nil {
+		t.Fatalf("stale keep-alive retry returned an error: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want exactly one retry", attempts)
+	}
+	for i, b := range bodies {
+		if b != `{"model":"m","messages":[]}` {
+			t.Fatalf("attempt %d body = %q, want the request replayed intact", i+1, b)
+		}
+	}
+}
+
+// TestDoWithStaleRetryDeclinesAGenuineTransportFailure pins the other side of
+// the retry: an upstream that is really unreachable must not be asked twice.
+// Retrying "connection refused" would double the latency budget of every dead
+// provider in the chain for no gain.
+func TestDoWithStaleRetryDeclinesAGenuineTransportFailure(t *testing.T) {
+	var attempts int
+	client := &http.Client{Transport: staleConnRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		return nil, fmt.Errorf(`Post "%s": dial tcp 127.0.0.1:9: connect: connection refused`, req.URL.String())
+	})}
+	p := NewProxy(&Config{})
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:9/v1/chat/completions",
+		strings.NewReader(`{"model":"m","messages":[]}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if _, err := p.doWithStaleRetry(client, req); err == nil {
+		t.Fatal("expected the transport failure to surface")
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1: a dead endpoint must not be retried", attempts)
+	}
+}
+
+// deadKeepAliveUpstream is a one-connection-at-a-time upstream that answers
+// the first request for `broken` with a real 500 and then closes that
+// connection WITHOUT the header that would let Go's transport park it as
+// closed -- the shape a threaded server leaves behind -- after a moment's
+// delay, so the first attempt has definitely pooled it before it dies. The
+// next request reuses that socket and gets an EOF back, which Go's transport
+// refuses to retry once it has written a request.
+func deadKeepAliveUpstream(t *testing.T, broken string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveKeepAliveConn(conn, broken)
+		}
+	}()
+	return "http://" + ln.Addr().String()
+}
+
+func serveKeepAliveConn(conn net.Conn, broken string) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	br := bufio.NewReader(conn)
+	var req bytes.Buffer
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		req.WriteString(line)
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	head := req.String()
+	length := 0
+	for _, l := range strings.Split(head, "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(strings.ToLower(l), "content-length:") {
+			length, _ = strconv.Atoi(strings.TrimSpace(l[len("content-length:"):]))
+		}
+	}
+	body := make([]byte, length)
+	if _, err := io.ReadFull(br, body); err != nil {
+		return
+	}
+
+	if strings.Contains(string(body), broken) {
+		payload := []byte(`{"error":{"message":"internal server error","type":"internal_error"}}`)
+		resp := "HTTP/1.1 500 Internal Server Error\r\n" +
+			"Content-Type: application/json\r\n" +
+			"Content-Length: " + strconv.Itoa(len(payload)) + "\r\n\r\n"
+		_, _ = conn.Write([]byte(resp))
+		_, _ = conn.Write(payload)
+		// Close AFTER the client has had time to park the connection: no
+		// Connection: close travels with the response, so the next attempt
+		// reuses this very socket.
+		time.Sleep(20 * time.Millisecond)
+		return
+	}
+	var buf bytes.Buffer
+	for _, chunk := range []string{
+		`{"object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"PING"},"finish_reason":null}]}`,
+		`{"object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"completion_tokens":2}}`,
+	} {
+		buf.WriteString("data: " + chunk + "\n\n")
+	}
+	buf.WriteString("data: [DONE]\n\n")
+	resp := "HTTP/1.1 200 OK\r\n" +
+		"Content-Type: text/event-stream\r\n" +
+		"Content-Length: " + strconv.Itoa(buf.Len()) + "\r\n\r\n"
+	_, _ = conn.Write([]byte(resp))
+	_, _ = conn.Write(buf.Bytes())
+}
+
+// TestE2EStreamingFallbackSurvivesAStaleKeepAliveSocket drives the failure
+// scripts/smoke_dashboard.sh caught live: the depth-0 endpoint answers a real
+// 500 and drops the keep-alive connection without asking for it to be closed,
+// so Go's transport hands the fallback attempt the pooled socket nobody told
+// it was dead and the round trip dies with an EOF the transport refuses to
+// retry on its own. Without the gateway side retry a client that asked for
+// content gets a degraded answer over an upstream that never refused
+// anything.
+//
+// The chain starts at `broken` by pinning top_k_jitter to 1, so the pick is
+// deterministic and the stale socket is the first thing the fallback meets.
+func TestE2EStreamingFallbackSurvivesAStaleKeepAliveSocket(t *testing.T) {
+	upstream := deadKeepAliveUpstream(t, "broken-model")
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			// ONE host for both chain members: that is what puts the fallback
+			// on the connection the failed attempt just left behind.
+			"shared": {URL: upstream},
+		},
+		Models: map[string]ModelConfig{
+			"work": {Chain: []ModelEndpoint{
+				{Provider: "shared", Model: "broken-model"},
+				{Provider: "shared", Model: "fake-model"},
+			}},
+		},
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+	}
+	router := NewRouter(cfg, "")
+	defer router.Close()
+	proxy := NewProxy(cfg)
+	gw := NewGatewayContext(router, proxy, cfg, "", "", true)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"work","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	rec := httptest.NewRecorder()
+	gw.HandleChatCompletions(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("client saw status %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, "PING") {
+		t.Fatalf("client lost its content after the fallback: %s", out)
+	}
+	if !strings.Contains(out, "data: [DONE]") {
+		t.Fatalf("stream never terminated with [DONE]: %s", out)
+	}
+	fallback := ModelEndpoint{Provider: "shared", Model: "fake-model"}
+	if n := router.ErrorCount(&fallback); n != 0 {
+		t.Errorf("healthy endpoint recorded %d errors, want 0: a stale keep-alive socket is not its fault", n)
+	}
+	brokenEp := ModelEndpoint{Provider: "shared", Model: "broken-model"}
+	if n := router.ErrorCount(&brokenEp); n == 0 {
+		t.Error("the 500 was never recorded: without the demotion the fixture never ran")
+	}
 }
