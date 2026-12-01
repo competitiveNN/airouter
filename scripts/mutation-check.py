@@ -565,7 +565,10 @@ SUITE_TEST_FLOORS = {
     # 500 test used a two-entry chain, where the non-retryable one-advance
     # allowance still reached the healthy model. The direct classification test
     # pins the branch the defect removed (2026-11-01).
-    "scripts/test_go_failover.py": 20,
+    # 21 -- plus TestImprovementWebSocketFaultInjectionNo500: the WS mutation
+    # was MISSED because its covering test existed but was never registered
+    # here, so the sweep's Go suite never ran it (2026-12-01).
+    "scripts/test_go_failover.py": 21,
 
 }
 

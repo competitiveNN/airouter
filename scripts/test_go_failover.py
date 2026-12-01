@@ -101,3 +101,7 @@ def test_E2EMidStreamFallbackLogLinePresent():
 def test_IsRetryableForChainClassifies5xxRetryable():
     _run("TestIsRetryableForChainClassifies5xxRetryable")
 
+
+def test_ImprovementWebSocketFaultInjectionNo500():
+    _run("TestImprovementWebSocketFaultInjectionNo500")
+
