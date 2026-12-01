@@ -83,13 +83,20 @@ type dashboardChainStatus struct {
 //
 // Cooldown and CooldownUntil stay for the callback's shape: nothing is
 // time-parked, so they are always false and nil.
+//
+// Priority carries the live routing score with its breakdown (intelligence,
+// observed t/s, the error divisor and the host penalty), so the card can show
+// the arithmetic that ranked this endpoint instead of only the outcome.
+// Rank is the endpoint's 1-based position in the chain's live ranking.
 type dashboardEndpointInfo struct {
-	Endpoint      string     `json:"endpoint"`
-	Eligible      bool       `json:"eligible"`
-	Cooldown      bool       `json:"cooldown"`
-	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
-	LastError     string     `json:"last_error"`
-	ErrorCount    int        `json:"error_count"`
+	Endpoint      string                  `json:"endpoint"`
+	Eligible      bool                    `json:"eligible"`
+	Cooldown      bool                    `json:"cooldown"`
+	CooldownUntil *time.Time              `json:"cooldown_until,omitempty"`
+	LastError     string                  `json:"last_error"`
+	ErrorCount    int                     `json:"error_count"`
+	Priority      *EndpointScoreBreakdown `json:"priority,omitempty"`
+	Rank          int                     `json:"rank"`
 }
 
 // dashboardInflightEndpoint is one upstream endpoint within an

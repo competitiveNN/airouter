@@ -186,6 +186,12 @@ member stays selectable at a lower rank and no request waits for state to expire
   `RecordSuccess(ep)` DELETES the endpoint's error count and clears its host
   penalty, restoring full rank and persisting immediately. Errors only demote —
   nothing is hard-blocked, and one success restores the endpoint.
+- A `*ProxyError` is NEVER charged to an endpoint. Every fallback loop (chat
+  non-stream, chat stream, Responses non-stream, Responses stream, and the
+  WebSocket turn loop) must guard with `errors.As(err, &pErr)` and instead mark
+  the proxy down (`MarkProxyDown(url, proxyCooldown)`, 30s). A dead middleman
+  says nothing about the model behind it, and charging the endpoint demoted a
+  healthy model for a dead proxy while the dead proxy stayed in the pool.
 - A host penalty MUST carry an `Expiry` (`hostPenaltyTTL = 10m`, refreshed on
   every failure). `hostCooldowns` is not keyed by any config entry, so the
   hourly `cleanupStaleEntries` prunes it by expiry alone — a zero `Expiry` reads
@@ -197,6 +203,13 @@ member stays selectable at a lower rank and no request waits for state to expire
   live score; `IsAvailable(ep)` is always `true`; `ProbeAvailability(ep)` returns
   `(true, false, lastError, time.Time{})` — never "on cooldown", never a circuit
   string, never a countdown.
+- The admin chain card must publish the ranking it needs to explain:
+  `DashboardChainStatus` returns each chain's members in LIVE ranking order
+  (descending score, configured order breaking ties) with a 1-based `rank`, and
+  every member carries `Router.ScoreBreakdown`'s breakdown — intelligence (and
+  whether it is known), effective t/s, `error_count` with its divisor, host
+  penalty — so the card's numbers are the selector's arithmetic via
+  `endpointScoreBreakdown`, never a second opinion about it.
 - There is no status-class cooldown table and no `Retry-After` floor. A 404, a
   401/403, a 429 and a transport timeout all do the same thing: +1 on the error
   count, which divides the score. What still reads the status code is (a) the

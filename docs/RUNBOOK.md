@@ -141,6 +141,7 @@ What each failure kind does:
 | Any 200 | Error count deleted, host penalty cleared, full rank restored, saved immediately |
 | Client disconnect | Nothing. Classified as a client disconnect, never counted against the endpoint |
 | Gateway-wide upstream saturation | Nothing. A concurrency limit, not an endpoint fault |
+| Proxy refused the tunnel / died mid-tunnel (`ProxyError`) | Nothing on the endpoint: the PROXY is marked down (`proxyCooldown` = 30s) and the endpoint keeps its full rank, because a dead middleman says nothing about the model behind it. Every fallback loop (chat non-stream, chat stream, Responses non-stream, Responses stream, WebSocket turn) must carry the same `errors.As(err, &pErr)` guard |
 | Stale keep-alive EOF (upstream answered, then dropped the pooled connection without `Connection: close`) | Nothing. The single attempt is retried on a fresh socket (`doWithStaleRetry`) and the client keeps its content |
 
 Read the state:
@@ -200,10 +201,14 @@ sweeper (`cleanupStaleEntries`), which also re-caps counters.
 require the same bearer token as the rest of the admin surface. The page shows,
 for a selectable window:
 
-- **Chain status** — per logical model, the configured endpoints, all of them
-  counted as eligible: priority routing parks nothing, so the panel is an inventory
-  of the chain rather than a health view. Its payload carries no cooldown countdown
-  and no circuit state. Read health from the two items below.
+- **Chain status** — per logical model, the configured endpoints listed in their
+  LIVE ranking (descending priority score, `rank` 1, 2, 3…), each carrying the
+  score with the breakdown that produced it — intelligence (and whether it is
+  known), effective t/s, `error_count` with its divisor, host penalty — so the
+  panel shows why an endpoint sits where it does, not merely that it does. All of
+  them count as eligible: priority routing parks nothing, so the panel is an
+  inventory of the chain rather than a health view. Its payload carries no
+  cooldown countdown and no circuit state. Read health from the two items below.
 - **Leaderboards** — fastest, busiest, highest failure ratio, most tokens, slowest,
   derived from the same per-endpoint attempt aggregates as the
   `airouter_endpoint_attempt_*` series. A high failure ratio is the dashboard's

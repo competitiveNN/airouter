@@ -64,6 +64,59 @@ func endpointPriorityScore(ep ModelEndpoint, errCount int, tps float64, hostPena
 	return score
 }
 
+// EndpointScoreBreakdown is an endpoint's live priority score together with
+// every sub-value that produced it. The dashboard renders the breakdown so an
+// operator can see WHICH factor demoted an endpoint, not merely that it sank:
+// a model with no intelligence scores zero, a failing endpoint is divided by
+// (1 + errors), and a dark upstream host multiplies the whole thing down.
+type EndpointScoreBreakdown struct {
+	// Score is the final routing score the selector ranks by.
+	Score float64 `json:"score"`
+	// Intelligence is the model's quality index. KnownIntelligence is false
+	// when the endpoint carries none, in which case the score is zero and
+	// the endpoint ranks last while staying in the chain.
+	Intelligence      float64 `json:"intelligence"`
+	KnownIntelligence bool    `json:"known_intelligence"`
+	// TPS is the observed throughput (0 when the endpoint was never
+	// measured); EffectiveTPS is what the score actually used, i.e.
+	// defaultTPS for an unmeasured endpoint.
+	TPS          float64 `json:"tps"`
+	EffectiveTPS float64 `json:"effective_tps"`
+	// ErrorCount is the consecutive failure count; ErrorDivisor is
+	// (1 + ErrorCount), the factor the score is divided by.
+	ErrorCount   int     `json:"error_count"`
+	ErrorDivisor float64 `json:"error_divisor"`
+	// HostPenalty is the multiplier applied while the endpoint's upstream
+	// host is penalized (1 when the host is healthy).
+	HostPenalty float64 `json:"host_penalty"`
+	// Base is Intelligence * EffectiveTPS: the score before the error
+	// divisor and the host penalty.
+	Base float64 `json:"base"`
+}
+
+// endpointScoreBreakdown computes the breakdown of one endpoint's live score.
+// It is the single source of the score's inputs, so the dashboard's numbers
+// and the selector's ranking can never drift apart.
+func endpointScoreBreakdown(ep ModelEndpoint, errCount int, tps float64, hostPenalty float64) EndpointScoreBreakdown {
+	b := EndpointScoreBreakdown{
+		ErrorCount:  errCount,
+		TPS:         tps,
+		HostPenalty: hostPenalty,
+	}
+	if ep.Intelligence != nil {
+		b.Intelligence = *ep.Intelligence
+		b.KnownIntelligence = true
+	}
+	b.EffectiveTPS = tps
+	if b.EffectiveTPS <= 0 {
+		b.EffectiveTPS = defaultTPS
+	}
+	b.ErrorDivisor = 1.0 + float64(errCount)
+	b.Base = b.Intelligence * b.EffectiveTPS
+	b.Score = endpointPriorityScore(ep, errCount, tps, hostPenalty)
+	return b
+}
+
 // rankEndpointsLocked sorts endpoints by descending priority score. The sort is
 // stable, so endpoints with equal scores keep their configured order and the
 // retry walk stays deterministic. Callers hold r.mu.
@@ -242,4 +295,23 @@ func (r *Router) PriorityScore(ep *ModelEndpoint) float64 {
 		hostPenalty = r.hostPenaltyLocked(hk)
 	}
 	return endpointPriorityScore(*ep, errCount, r.tps[key], hostPenalty)
+}
+
+// ScoreBreakdown reports the live priority score of an endpoint together with
+// every sub-value behind it. It reads the same state the selector ranks by
+// (error count, observed t/s, host penalty) under one lock, so the dashboard's
+// breakdown is the ranking's arithmetic, not a second opinion about it.
+func (r *Router) ScoreBreakdown(ep *ModelEndpoint) EndpointScoreBreakdown {
+	if ep == nil {
+		return EndpointScoreBreakdown{}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	key := ep.Key()
+	errCount := r.cooldowns[key].ErrorCount
+	hostPenalty := 1.0
+	if hk := r.hostKeyForProviderLocked(ep.Provider); hk != "" {
+		hostPenalty = r.hostPenaltyLocked(hk)
+	}
+	return endpointScoreBreakdown(*ep, errCount, r.tps[key], hostPenalty)
 }

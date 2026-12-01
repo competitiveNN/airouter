@@ -105,3 +105,23 @@ def test_IsRetryableForChainClassifies5xxRetryable():
 def test_ImprovementWebSocketFaultInjectionNo500():
     _run("TestImprovementWebSocketFaultInjectionNo500")
 
+
+def test_ImprovementWebSocketProxyFaultNeverDemotesTheEndpoint():
+    _run("TestImprovementWebSocketProxyFaultNeverDemotesTheEndpoint")
+
+
+def test_DashboardChainCardRanksByLiveScore():
+    _run("TestDashboardChainCardRanksByLiveScore")
+
+
+def test_DashboardChainCardTiesKeepConfiguredOrder():
+    _run("TestDashboardChainCardTiesKeepConfiguredOrder")
+
+
+def test_RouterScoreBreakdownMatchesSelector():
+    _run("TestRouterScoreBreakdownMatchesSelector")
+
+
+def test_DashboardChainStatusCountsEligible():
+    _run("TestDashboardChainStatusCountsEligible")
+
