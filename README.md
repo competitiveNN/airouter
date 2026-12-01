@@ -400,6 +400,28 @@ Use the admin endpoint, not a hand edit, while the daemon is running: the router
 holds the authoritative copy in memory and rewrites changed rows from it on the
 next flush, so an edit made while it runs is reverted within seconds.
 
+### The chain card
+
+The dashboard's **Chains** section (`/admin/dashboard`) shows one unified
+vertical list per profile. Every entry is one member of that profile's fallback
+chain, in the order the router ranks it — descending live score, configured
+order breaking ties — with a 1-based `rank`, the score itself and the
+breakdown of every sub-value behind it:
+
+| Sub-value | What it is |
+|---|---|
+| `intelligence` | The model's quality index, and whether it is known at all. An endpoint without one scores zero and ranks last, but stays in the chain. |
+| `tps` | Observed tokens per second, and the effective value the score used (`defaultTPS` = 20 for an endpoint that was never measured). |
+| `errors` / `error_divisor` | The consecutive failure count and the `(1 + errors)` factor the score is divided by. |
+| `host_penalty` | The multiplier applied while the endpoint's upstream host answered with no HTTP response at all (1 when the host is healthy). |
+| `base` | `intelligence × effective tps`, the score before the divisor and the penalty. |
+
+The numbers are the selector's arithmetic, not a second opinion about it: the
+card reads them from the same `endpointScoreBreakdown` the ranking is computed
+from, so an operator can reproduce the ranking from the card and see WHICH
+factor demoted an endpoint. The payload behind the page carries the same
+fields (`chains[].endpoints[].priority`).
+
 ## Observability
 
 `GET /metrics` (Prometheus text format) and `GET /health`. Both metrics and

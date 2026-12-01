@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -744,6 +745,52 @@ func TestDashboardHandlerServesHTML(t *testing.T) {
 	// drops with nothing on the page saying why.
 	if !contains(body, "ep.last_error") {
 		t.Error("dashboard page never reads ep.last_error — a demoted endpoint renders with no reason")
+	}
+}
+
+// TestDashboardChainCardRendersTheScoreBreakdown pins the page's half of the
+// chain-card contract: each profile is ONE unified vertical list, and every
+// entry renders the endpoint's live priority score together with the
+// breakdown of the sub-values behind it.
+//
+// The backend publishes the breakdown (see TestRouterScoreBreakdownMatchesSelector);
+// this is the half that puts it in front of an operator. A card that showed
+// the score without its breakdown would leave the reader unable to tell WHICH
+// factor demoted an endpoint, and a card that went back to a grid of pills
+// would have nowhere to put either.
+func TestDashboardChainCardRendersTheScoreBreakdown(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{}}
+	g := dashboardTestGateway(t, cfg)
+	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	g.HandleAdminDashboard(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"chainlist", "chainrow", "ep.priority", "ep.rank",
+		"known_intelligence", "effective_tps", "error_divisor", "host_penalty",
+		"intelligence", "tps", "errors",
+	} {
+		if !contains(body, want) {
+			t.Errorf("dashboard page missing %q — the chain card lost the score breakdown", want)
+		}
+	}
+	// The card is one vertical list per profile: renderChains must not go
+	// back to a grid of pills.
+	start := strings.Index(body, "function renderChains(")
+	if start < 0 {
+		t.Fatal("dashboard page has no renderChains")
+	}
+	end := strings.Index(body[start:], "\nfunction ")
+	if end < 0 {
+		end = len(body) - start
+	}
+	render := body[start : start+end]
+	if strings.Contains(render, "'eps'") {
+		t.Error("renderChains still renders a pill grid — the chain card must be one vertical list")
 	}
 }
 

@@ -273,6 +273,16 @@ fi
 # depends on its broken endpoint being ranked FIRST so the 500 and the fallback
 # both actually happen -- with the default K the session could land on the
 # healthy depth-1 endpoint and the failure would never be recorded.
+#
+# The intelligence values are what make the chain card's priority score
+# non-trivial: without them every endpoint scores zero (an unknown quality
+# index ranks last) and the card's ranking and breakdown would be untested.
+# The broken endpoint carries one so it leads its chain even after the 500
+# divides its score (90 * tps / 2 errors still beats an unknown-quality
+# sibling's zero), and the recovery half of this check keeps reaching it.
+# The healthy sibling deliberately has NO intelligence: an endpoint with an
+# unknown quality index ranks last but stays selectable, which is exactly the
+# behaviour this fixture needs to keep proving.
 cat > "$WORK/config.yaml" <<YAML
 providers:
   fake:
@@ -289,12 +299,14 @@ models:
     chain:
       - provider: fake
         model: broken-model
+        intelligence: 90
       - provider: fake
         model: fake-model
   large:
     chain:
       - provider: fake
         model: slow-model
+        intelligence: 30
 YAML
 
 SMOKE_FAKE_KEY=dummy GATEWAY_API_KEY="$APIKEY" \
@@ -464,8 +476,55 @@ h = eps.get("fake:fake-model")
 if h is not None and (h.get("error_count") or h.get("last_error")):
     print(f"  FAIL the healthy endpoint should carry no error, got {h}", file=sys.stderr)
     sys.exit(1)
+# Every card carries the live priority score with the breakdown of the
+# sub-values behind it. The operator must be able to reproduce the ranking
+# from the numbers on the card: a score with no breakdown (or a breakdown that
+# does not recompute it) describes a ranking that does not exist.
+for e in c["endpoints"]:
+    p = e.get("priority")
+    if not isinstance(p, dict):
+        print(f"  FAIL {e['endpoint']} card carries no priority breakdown: {e}",
+              file=sys.stderr)
+        sys.exit(1)
+    for k in ("score", "intelligence", "known_intelligence", "tps",
+              "effective_tps", "error_count", "error_divisor", "host_penalty"):
+        if k not in p:
+            print(f"  FAIL {e['endpoint']} breakdown is missing {k}: {p}",
+                  file=sys.stderr)
+            sys.exit(1)
+    intel = p["intelligence"] if p["known_intelligence"] else 0.0
+    want = intel * p["effective_tps"] / p["error_divisor"]
+    if 0 < p["host_penalty"] < 1:
+        want *= p["host_penalty"]
+    if abs(want - p["score"]) > 1e-6:
+        print(f"  FAIL {e['endpoint']} score {p['score']} does not match its "
+              f"own breakdown {p}", file=sys.stderr)
+        sys.exit(1)
+    if p["error_count"] != e.get("error_count"):
+        print(f"  FAIL {e['endpoint']} card error_count {e.get('error_count')} "
+              f"disagrees with the breakdown's {p['error_count']}", file=sys.stderr)
+        sys.exit(1)
+    if abs(p["error_divisor"] - (1 + p["error_count"])) > 1e-9:
+        print(f"  FAIL {e['endpoint']} error divisor {p['error_divisor']} is "
+              f"not 1 + {p['error_count']} errors", file=sys.stderr)
+        sys.exit(1)
+# The card is ranked by live score, with a 1-based rank on every entry: a
+# card in configured order would show a chain that does not exist at request
+# time.
+scores = [e["priority"]["score"] for e in c["endpoints"]]
+if scores != sorted(scores, reverse=True):
+    print(f"  FAIL work chain is not ranked by descending score: {scores}",
+          file=sys.stderr)
+    sys.exit(1)
+for i, e in enumerate(c["endpoints"]):
+    if e.get("rank") != i + 1:
+        print(f"  FAIL {e['endpoint']} rank {e.get('rank')} != {i + 1}",
+              file=sys.stderr)
+        sys.exit(1)
 print("  ok work chain reports both endpoints eligible, with the break one "
       "carrying the failure in the error column")
+print("  ok every chain card carries a live score whose breakdown recomputes "
+      "it, ranked with a 1-based rank")
 PY
 fi
 
@@ -900,27 +959,85 @@ global.fetch = async () => resp;
       process.exit(1);
     }
   }
-  // The chains card is a header line over a grid of pills, not a
-  // wall of text. Assert the structure the layout depends on: each
-  // .chain carries a .chainhead and an .eps, every pill lives
-  // inside an .eps, and endpoints that need an operator's eye
-  // (an error, down) sort ahead of clean ones -- a
-  // revert to the old paragraph layout fails here, not in a grep.
-  const rankOf = p => /^pill /.test(p.className) && !p.className.includes('ok') ? 0 : 1;
-  for (const chain of store['chains'].children) {
-    const names = chain.children.map(c => c.className);
-    if (!names.includes('chainhead') || !names.includes('eps')) {
+  // The chains card is one unified vertical list per profile: a header over
+  // a .chainlist of .chainrow entries, each carrying the endpoint's live
+  // priority score and the breakdown of the sub-values behind it. Assert the
+  // structure the layout depends on AND that the rendered score is the score
+  // the payload published -- a card that rendered its own number would
+  // describe a ranking that does not exist.
+  const chains = payload.chains || [];
+  if (!chains.length) { console.error('payload carries no chains'); process.exit(1); }
+  const scoreText = n => {
+    if (n === 0) return '0';
+    if (Math.abs(n) >= 1000) return n.toFixed(0);
+    if (Math.abs(n) >= 100) return n.toFixed(1);
+    return n.toFixed(2);
+  };
+  for (const chain of chains) {
+    const row = store['chains'].children.find(c => {
+      const h = c.children.find(x => x.className === 'chainhead');
+      return h && h.children.some(x => x.textContent === chain.model);
+    });
+    if (!row) {
+      console.error('no rendered chain for profile ' + chain.model);
+      process.exit(1);
+    }
+    const names = row.children.map(c => c.className);
+    if (!names.includes('chainhead') || !names.includes('chainlist')) {
       console.error('chain child classes ' + JSON.stringify(names));
       process.exit(1);
     }
-    const eps = chain.children.find(c => c.className === 'eps');
-    if (!eps.children.length) { console.error('.eps is empty'); process.exit(1); }
-    const ranks = eps.children.map(rankOf);
-    const ordered = ranks.every((r, i) => i === 0 || ranks[i - 1] <= r);
-    if (!ordered) {
-      console.error('pills not sorted by operator attention: '
-        + JSON.stringify(eps.children.map(c => c.className)));
+    const list = row.children.find(c => c.className === 'chainlist');
+    const eps = chain.endpoints || [];
+    if (list.children.length !== eps.length) {
+      console.error('chainlist has ' + list.children.length + ' rows for '
+        + eps.length + ' endpoints');
       process.exit(1);
+    }
+    let prev = Infinity;
+    for (let i = 0; i < eps.length; i++) {
+      const ep = eps[i];
+      const entry = list.children[i];
+      const top = entry.children.find(c => c.className === 'top');
+      if (!top) { console.error('chain row has no .top'); process.exit(1); }
+      const pnm = top.children.find(c => c.className === 'pnm');
+      if (!pnm || pnm.textContent !== ep.endpoint) {
+        console.error('row ' + i + ' names ' + (pnm && pnm.textContent)
+          + ', want ' + ep.endpoint);
+        process.exit(1);
+      }
+      const score = top.children.find(c => c.className === 'score');
+      const want = ep.priority ? scoreText(ep.priority.score) : '—';
+      if (!score || score.textContent !== want) {
+        console.error('row ' + i + ' score ' + (score && score.textContent)
+          + ', want ' + want);
+        process.exit(1);
+      }
+      if (ep.priority && ep.priority.score > prev) {
+        console.error('chain rows are not ranked by descending score');
+        process.exit(1);
+      }
+      if (ep.priority) prev = ep.priority.score;
+      const bd = entry.children.find(c => c.className === 'breakdown');
+      if (!bd) { console.error('chain row has no .breakdown'); process.exit(1); }
+      const bdText = bd.textContent;
+      for (const label of ['intelligence', 'tps', 'errors']) {
+        if (!bdText.includes(label)) {
+          console.error('breakdown is missing the ' + label + ' metric: ' + bdText);
+          process.exit(1);
+        }
+      }
+      const formula = bd.children.find(c => c.className === 'formula');
+      // The formula either shows the arithmetic (intelligence × tps ÷
+      // (1 + errors)) or states that the quality index is unknown, which is
+      // why an endpoint with no intelligence scores zero.
+      const fText = formula ? formula.textContent : '';
+      const arithmetic = fText.includes('÷') && fText.includes('=');
+      const unknown = fText.includes('unknown intelligence');
+      if (!formula || (!arithmetic && !unknown)) {
+        console.error('breakdown carries no formula: ' + bdText);
+        process.exit(1);
+      }
     }
   }
   // The inflight card answers the chains card's question at a single
