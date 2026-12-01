@@ -197,6 +197,17 @@ as an OpenCode gateway and gets client-attribution headers
 (`X-Session-ID`, a versioned `User-Agent`) automatically, without which
 the upstream rejects free-tier models from non-OpenCode clients.
 
+`auth_style` selects how the key is presented upstream. `bearer` (the
+default) sends `Authorization: Bearer <key>`; `raw` sends the key alone.
+The Kilo Code gateway (`api.kilo.ai`) is the one upstream that needs
+`raw`: it answers a `Bearer` request with `401 INVALID_TOKEN` ("Your
+authentication token is invalid. Please sign in again.") and serves the
+identical request with the bare token, so a live key reads as a dead
+one. Leave it unset and the style is inferred from the provider URL, so
+a Kilo gateway host gets `raw` even under a custom provider name; set
+it explicitly to pin the behaviour. An unknown value is rejected at
+config load instead of silently falling back to `bearer`.
+
 ### `models`
 
 ```yaml
