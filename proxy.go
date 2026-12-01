@@ -991,14 +991,20 @@ func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEnd
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	// The Authorization header SHAPE is provider-specific. Every
+	// OpenAI-compatible gateway takes `Bearer <key>`, but the Kilo Code gateway
+	// answers that exact request with `401 INVALID_TOKEN` ("Your authentication
+	// token is invalid. Please sign in again.") and serves it with HTTP 200 when
+	// the token is sent bare. Sending `Bearer` there made a live key look dead
+	// and demoted every kilocode endpoint in every chain.
 	if isOpencodeProvider(endpoint.Provider) {
 		if apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		} else {
 			req.Header.Set("Authorization", "Bearer public")
 		}
-	} else if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+	} else if v := providerCfg.AuthHeader(apiKey); v != "" {
+		req.Header.Set("Authorization", v)
 	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
@@ -1011,11 +1017,6 @@ func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEnd
 				req.Header.Set(k, v)
 			}
 		}
-	} else if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	if stream {
-		req.Header.Set("Accept", "text/event-stream")
 	}
 
 	// OpenCode gateways (opencode.ai/zen, /zen/go) require client-attribution

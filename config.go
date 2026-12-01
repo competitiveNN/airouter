@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,24 @@ type ProviderConfig struct {
 	APIKeyEnvs []string          `yaml:"api_key_envs,omitempty"`
 	APIKeyEnv  string            `yaml:"api_key_env,omitempty"` // Deprecated: single key, kept for backward compatibility
 	Headers    map[string]string `yaml:"headers,omitempty"`
+
+	// AuthStyle selects how the API key is presented to the upstream.
+	//
+	// "bearer" (the default) sends `Authorization: Bearer <key>`, which is what
+	// every OpenAI-compatible gateway expects. "raw" sends the key alone, with
+	// no scheme prefix.
+	//
+	// The Kilo Code gateway (api.kilo.ai) is the one upstream that needs "raw".
+	// Measured live on 2026-12-01 with a valid key: the same request answers
+	// `401 {"error":{"code":"INVALID_TOKEN","message":"Your authentication token
+	// is invalid. Please sign in again."}}` with `Bearer <key>` and HTTP 200
+	// with the bare token. The key was never the problem -- only the header
+	// shape was, and the gateway reported it as if the credential had died.
+	//
+	// Left empty, the style is inferred from the provider URL (a Kilo gateway
+	// host gets "raw"). Set it explicitly to pin the behaviour for a custom
+	// domain that fronts a Kilo gateway.
+	AuthStyle string `yaml:"auth_style,omitempty"`
 
 	// Proxies is the provider-wide nested proxy configuration. It groups the
 	// proxy budget and the mandatory-routing flag under one key so the common
@@ -125,6 +144,64 @@ func isOpencodeProvider(provider string) bool {
 		}
 	}
 	return false
+}
+
+// Auth style names for ProviderConfig.AuthStyle.
+const (
+	// authStyleBearer sends `Authorization: Bearer <key>`.
+	authStyleBearer = "bearer"
+	// authStyleRaw sends `Authorization: <key>`, with no scheme prefix.
+	authStyleRaw = "raw"
+)
+
+// kiloGatewayHostSuffixes are the host suffixes whose gateway expects the bare
+// token in the Authorization header. A Kilo gateway answers a
+// `Bearer <key>` request with `401 INVALID_TOKEN` ("Your authentication token
+// is invalid. Please sign in again.") and serves the identical request with
+// the token alone, so the scheme prefix is the whole difference between a
+// working provider and one that looks like it has a dead credential.
+var kiloGatewayHostSuffixes = []string{"kilo.ai", "kilocode.ai"}
+
+// isKiloGatewayURL reports whether rawURL points at a Kilo Code gateway.
+func isKiloGatewayURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, suffix := range kiloGatewayHostSuffixes {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// authStyle returns the effective auth style for this provider: the explicit
+// setting when there is one, otherwise the style implied by the provider URL.
+func (p ProviderConfig) authStyle() string {
+	switch strings.ToLower(strings.TrimSpace(p.AuthStyle)) {
+	case authStyleRaw:
+		return authStyleRaw
+	case authStyleBearer:
+		return authStyleBearer
+	}
+	if isKiloGatewayURL(p.URL) {
+		return authStyleRaw
+	}
+	return authStyleBearer
+}
+
+// AuthHeader returns the Authorization header value for apiKey, or "" when
+// there is no key to send.
+func (p ProviderConfig) AuthHeader(apiKey string) string {
+	if apiKey == "" {
+		return ""
+	}
+	if p.authStyle() == authStyleRaw {
+		return apiKey
+	}
+	return "Bearer " + apiKey
 }
 
 // opencodeBase62 is the alphabet OpenCode mints session ids from.
@@ -1151,6 +1228,14 @@ func (c *Config) validate() error {
 		}
 		if p.Proxies.MandatoryIndex > p.NumAPIKeys() {
 			return fmt.Errorf("provider %s proxies.mandatory_index %d exceeds number of API keys (%d)", name, p.Proxies.MandatoryIndex, p.NumAPIKeys())
+		}
+		// An unknown auth style is a typo that would otherwise silently fall
+		// back to the bearer default -- which is exactly how the Kilo gateway
+		// ended up answering INVALID_TOKEN for a perfectly good key.
+		switch strings.ToLower(strings.TrimSpace(p.AuthStyle)) {
+		case "", authStyleBearer, authStyleRaw:
+		default:
+			return fmt.Errorf("provider %s auth_style %q must be %q or %q", name, p.AuthStyle, authStyleBearer, authStyleRaw)
 		}
 	}
 	for name, model := range c.Models {
