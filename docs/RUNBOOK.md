@@ -201,14 +201,22 @@ sweeper (`cleanupStaleEntries`), which also re-caps counters.
 require the same bearer token as the rest of the admin surface. The page shows,
 for a selectable window:
 
-- **Chain status** — per logical model, the configured endpoints listed in their
-  LIVE ranking (descending priority score, `rank` 1, 2, 3…), each carrying the
+- **Inflight** — first on the page: the models serving sessions right now, with
+  the live session count and cumulative lifetime per profile.
+- **Chain status** — the profiles in reading order (`smart`, `work`, `fast`,
+  `large`, then any further profile sorted by name), each listing its configured
+  endpoints in their LIVE ranking (descending priority score, `rank` 1, 2, 3…),
+  each carrying the
   score with the breakdown that produced it — intelligence (and whether it is
   known), effective t/s, `error_count` with its divisor, host penalty — so the
-  panel shows why an endpoint sits where it does, not merely that it does. All of
-  them count as eligible: priority routing parks nothing, so the panel is an
-  inventory of the chain rather than a health view. Its payload carries no
-  cooldown countdown and no circuit state. Read health from the two items below.
+  panel shows why an endpoint sits where it does, not merely that it does. Every
+  breakdown tag is coloured on a red-to-green gradient: each relative component
+  (intelligence, t/s, base) is scaled against the best value visible on THAT
+  chain, while errors and the host penalty are absolute — zero errors and a
+  healthy host are green anywhere. All chain members count as eligible: priority
+  routing parks nothing, so the panel is an inventory of the chain rather than a
+  health view. Its payload carries no cooldown countdown and no circuit state.
+  Read health from the two items below.
 - **Leaderboards** — fastest, busiest, highest failure ratio, most tokens, slowest,
   derived from the same per-endpoint attempt aggregates as the
   `airouter_endpoint_attempt_*` series. A high failure ratio is the dashboard's

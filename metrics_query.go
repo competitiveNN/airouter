@@ -182,6 +182,10 @@ type ChainEndpointStatus struct {
 // member: a recorded error only demotes its live score, so the status carries
 // the last error text, the consecutive count behind that demotion, the score
 // itself and the breakdown of the sub-values that produced it.
+//
+// The chains come back in LogicalModels order (smart, work, fast, large), then
+// any further profile sorted by name, so the card reads the same way on every
+// scrape instead of reshuffling with the map iteration order.
 func DashboardChainStatus(
 	cfg *Config,
 	status func(ep ModelEndpoint) ChainEndpointStatus,
@@ -190,7 +194,8 @@ func DashboardChainStatus(
 		return nil
 	}
 	out := make([]dashboardChainStatus, 0, len(cfg.Models))
-	for model, mc := range cfg.Models {
+	for _, model := range dashboardChainOrder(cfg) {
+		mc := cfg.Models[model]
 		cs := dashboardChainStatus{
 			Model: model,
 			Total: len(mc.Chain),
@@ -233,6 +238,30 @@ func DashboardChainStatus(
 		out = append(out, cs)
 	}
 	return out
+}
+
+// dashboardChainOrder lists the profile keys of cfg in the order the dashboard
+// renders them: the four logical profiles (smart, work, fast, large) first, then
+// any further profile in a config sorted by name. Map iteration alone would hand
+// back a different order on every scrape, so an operator reading the chains card
+// top-to-bottom would see the profiles reshuffle for no reason.
+func dashboardChainOrder(cfg *Config) []string {
+	names := make([]string, 0, len(cfg.Models))
+	seen := make(map[string]bool, len(cfg.Models))
+	for _, name := range LogicalModels {
+		if _, ok := cfg.Models[name]; ok {
+			names = append(names, name)
+			seen[name] = true
+		}
+	}
+	var extra []string
+	for name := range cfg.Models {
+		if !seen[name] {
+			extra = append(extra, name)
+		}
+	}
+	sort.Strings(extra)
+	return append(names, extra...)
 }
 
 // endpointInfoScore returns the live score published for one chain member, or

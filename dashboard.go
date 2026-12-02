@@ -5,8 +5,8 @@ package main
 // The dashboard is served at /admin/dashboard and is split into three
 // pages, all fed from a single JSON payload fetched at /admin/dashboard/data:
 //
-//   - Chains & Inflight: each logical model's configured endpoints with how
-//     many are currently eligible, and the models serving sessions right now.
+//   - Inflight & Chains: the models serving sessions right now, then each
+//     logical model's configured endpoints with how many are currently eligible.
 //   - Leaderboards: speed, volume, failure-rate and session leaders over a
 //     selectable window (1d or 7d, matching the ring retention).
 //   - Endpoint Errors & SQLite Stats: the raw endpoint-error table (the
@@ -125,7 +125,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
   </div>
 </header>
 <nav class="tabs">
-  <button id="tab-btn-1" class="active" onclick="switchTab(1)">Chains &amp; Inflight</button>
+  <button id="tab-btn-1" class="active" onclick="switchTab(1)">Inflight &amp; Chains</button>
   <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
   <button id="tab-btn-3" onclick="switchTab(3)">Endpoint Errors &amp; SQLite Stats</button>
   <button id="tab-btn-4" onclick="switchTab(4)">Routing Priorities</button>
@@ -135,14 +135,14 @@ details.tree[open]>summary{margin-bottom:.3rem}
 <!-- PAGE 1: Chains & Inflight -->
 <div id="page-1" class="page active">
   <div class="card">
-    <h2>Chains</h2>
-    <p>Each profile's fallback chain as one vertical list, ranked by live priority score (intelligence &times; tps &divide; (1 + errors), host-penalized). Every entry carries its score and the breakdown of the sub-values behind it. A recorded error only divides an endpoint's score; it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
-    <div id="chains"></div>
-  </div>
-  <div class="card">
     <h2>Inflight</h2>
     <p>Models currently serving sessions, how many sessions each is generating tokens for right now, and cumulative lifetime.</p>
     <div id="inflight"></div>
+  </div>
+  <div class="card">
+    <h2>Chains</h2>
+    <p>Each profile's fallback chain as one vertical list, ranked by live priority score (intelligence &times; tps &divide; (1 + errors), host-penalized). Every entry carries its score and the breakdown of the sub-values behind it. A recorded error only divides an endpoint's score; it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
+    <div id="chains"></div>
   </div>
 
 </div>
@@ -305,6 +305,46 @@ function scoreOf(ep){
   if(!p) return null;
   return scoreNum(p.score);
 }
+// The breakdown tags are coloured on a gradient: hue 0 (red) at the bottom of
+// a component's scale through amber to 140 (green) at the top, so a chip reads
+// good or bad at a glance instead of every tag looking alike.
+function gradHue(good){
+  return Math.round(Math.max(0,Math.min(1,good))*140);
+}
+// Chip colours for one component: a light tint behind the tag and a dark value
+// in the same hue, so the gradient never costs contrast. good is null when the
+// component has nothing to compare against (an unknown quality index), which
+// keeps the neutral chip rather than inventing a colour.
+function gradColors(good){
+  if(good===null||good===undefined) return null;
+  const h=gradHue(good);
+  return {bg:'hsl('+h+',85%,94%)', fg:'hsl('+h+',70%,32%)'};
+}
+// Scale for the relative components of one chain: each is divided by the best
+// value visible in THIS profile, so green means "strongest on this chain"
+// whatever absolute units the sub-values carry. Errors and the host penalty
+// are deliberately NOT scaled: zero errors and a healthy host are green on
+// every chain, whatever the neighbours did.
+function chainComponentScale(ch){
+  const s={intel:0,eff:0,base:0};
+  for(const ep of (ch.endpoints||[])){
+    const p=(ep&&ep.priority)||null;
+    if(!p) continue;
+    const i=scoreNum(p.intelligence);
+    if(p.known_intelligence!==false && i!==null && i>s.intel) s.intel=i;
+    const e=scoreNum(p.effective_tps);
+    if(e!==null && e>s.eff) s.eff=e;
+    const b=scoreNum(p.base);
+    if(b!==null && b>s.base) s.base=b;
+  }
+  return s;
+}
+// A component's goodness on a 0-1 scale, or null when there is nothing to
+// compare against: no such value anywhere on the chain, or no value at all.
+function relGood(v,max){
+  if(v===null||max<=0) return null;
+  return Math.max(0,Math.min(1,v/max));
+}
 // The formula the router ranked by, spelled out: intelligence × tps ÷
 // (1 + errors), multiplied by the host penalty when the host is penalized.
 function formulaText(p){
@@ -327,7 +367,7 @@ function formulaText(p){
 }
 // One chain member's breakdown: every sub-value that went into the score,
 // each labelled, plus the arithmetic that produced the total.
-function buildBreakdown(ep){
+function buildBreakdown(ep, scale){
   const wrap=el('div','breakdown');
   const p=(ep&&ep.priority)||null;
   if(!p){
@@ -342,26 +382,35 @@ function buildBreakdown(ep){
   const divisor=scoreNum(p.error_divisor);
   const host=scoreNum(p.host_penalty);
   const base=scoreNum(p.base);
-  const metric=(label,value,title)=>{
+  const sc=scale||{intel:0,eff:0,base:0};
+  const metric=(label,value,title,good)=>{
     const m=el('span','metric');
     m.title=title||'';
+    const val=el('span','mv',value);
+    const c=gradColors(good);
+    if(c){ m.style.background=c.bg; val.style.color=c.fg; }
     m.appendChild(el('span','mk',label));
-    m.appendChild(el('span','mv',value));
+    m.appendChild(val);
     wrap.appendChild(m);
   };
   metric('intelligence', known?fmtScore(intel):'unknown',
-    'Quality index recorded for the model. An endpoint without one scores zero and ranks last, but stays in the chain.');
+    'Quality index recorded for the model. An endpoint without one scores zero and ranks last, but stays in the chain.',
+    known?relGood(intel,sc.intel):null);
   metric('tps', eff===null?'—':fmtTps(eff)+(tps?' observed':' default'),
-    'Tokens per second used by the score. An endpoint that was never measured uses the default of 20.');
+    'Tokens per second used by the score. An endpoint that was never measured uses the default of 20.',
+    relGood(eff,sc.eff));
   metric('errors', String(errCount)+' → ÷'+fmtDivisor(divisor),
-    'Consecutive failures. Each one divides the score by (1 + errors); a success clears the count.');
+    'Consecutive failures. Each one divides the score by (1 + errors); a success clears the count.',
+    1/(1+errCount));
   if(host!==null && host<1){
     metric('host penalty','×'+fmtScore(host),
-      'The upstream host answered with no HTTP response at all, so every endpoint on that host is multiplied down.');
+      'The upstream host answered with no HTTP response at all, so every endpoint on that host is multiplied down.',
+      Math.max(0,Math.min(1,host)));
   }
   if(base!==null){
     metric('base',fmtScore(base),
-      'intelligence × effective tps: the score before the error divisor and the host penalty.');
+      'intelligence × effective tps: the score before the error divisor and the host penalty.',
+      relGood(base,sc.base));
   }
   wrap.appendChild(el('div','formula',formulaText(p)));
   return wrap;
@@ -373,6 +422,10 @@ function renderChains(chains, errMap){
   if(!chains || !chains.length){ c.textContent='No chains configured.'; return; }
   const errs=errMap||{};
   for(const ch of chains){
+    // Every tag on this profile's rows is coloured against this chain's own
+    // best value, so the gradient reads "strongest on this chain" — the thing
+    // an operator comparing two endpoints in one list actually wants.
+    const scale=chainComponentScale(ch);
     const row=el('div','chain');
     const head=el('div','chainhead');
     head.appendChild(el('b',null,ch.model));
@@ -421,7 +474,7 @@ function renderChains(chains, errMap){
       score.title=formulaText(ep.priority)||ep.endpoint;
       top.appendChild(score);
       entry.appendChild(top);
-      entry.appendChild(buildBreakdown(ep));
+      entry.appendChild(buildBreakdown(ep,scale));
       if(ep.last_error){
         entry.appendChild(el('div','errmsg',ep.last_error));
       }

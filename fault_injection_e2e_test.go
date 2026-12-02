@@ -2072,7 +2072,22 @@ func TestE2EResponsesNonStreamSaturationNeverDemotesTheEndpoint(t *testing.T) {
 	// so the walk's next endpoint can be served.
 	proxy.upstreamSlots <- struct{}{}
 	go func() {
-		time.Sleep(500 * time.Millisecond)
+		// Release on the saturation EVENT, not on a wall-clock guess. The
+		// fixed 500ms sleep this replaces raced the fallback attempt's own
+		// slot wait (250ms + jitter, started after the first wait expired):
+		// on a loaded machine -- the gate runs this stage beside five
+		// others -- the timer could land after the second wait expired, so
+		// a healthy gateway read as "did not fall back". The saturated
+		// counter is incremented by acquireUpstream the moment the first
+		// attempt gives up, which is exactly the instant the slot may go
+		// free; polling it costs one atomic per 2ms and no timing budget.
+		deadline := time.Now().Add(10 * time.Second)
+		for g.metrics.upstreamSaturatedTotal.Load() == 0 {
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 		<-proxy.upstreamSlots
 	}()
 
