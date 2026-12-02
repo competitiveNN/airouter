@@ -256,7 +256,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		} else {
 			perAttemptBase = minDuration(timeout, ceiling)
 		}
-		attemptTimeout := walk.attemptTimeout(minDuration(perAttemptBase, attemptCeiling(tokens)))
+		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
 		if attemptTimeout <= 0 {
 			g.wsSendDegraded(conn, corrID)
 			return

@@ -446,7 +446,38 @@ func (g *GatewayContext) writeDegradedCompletion(w http.ResponseWriter, sessionI
 	})
 }
 
-// providerMaxInterruption returns the interruption ceiling for the provider
+// computeAttemptBase computes the per-attempt timeout base for an upstream call,
+// enforcing the provider's max_interruption ceiling, large-context prefill overrides,
+// protocol-specific floors (Command Code), and adaptive latency.
+// The caller must still clamp with walk.attemptTimeout(minDuration(base, attemptCeiling(tokens))).
+func (g *GatewayContext) computeAttemptBase(ep ModelEndpoint, timeout time.Duration, tokens int) time.Duration {
+	ceiling := g.providerMaxInterruption(ep.Provider)
+	if tokens >= largeContextTokens && ceiling < timeout {
+		ceiling = timeout
+	}
+	perAttemptBase := timeout
+	if g.proxy.effectiveProtocol(&ep) == protocolCommandCode {
+		if ceiling > perAttemptBase {
+			perAttemptBase = ceiling
+		}
+	} else {
+		perAttemptBase = minDuration(timeout, ceiling)
+	}
+	if avgLat := g.router.AvgLatency(ep); avgLat > 0 {
+		adaptive := avgLat * 2
+		if adaptive > perAttemptBase {
+			perAttemptBase = adaptive
+		}
+		// For non-CommandCode providers, adaptive timeout must not exceed
+		// the provider's max_interruption ceiling: an explicit config knob
+		// must win over an observed-latency heuristic.
+		if g.proxy.effectiveProtocol(&ep) != protocolCommandCode && perAttemptBase > ceiling {
+			perAttemptBase = ceiling
+		}
+	}
+	return perAttemptBase
+}
+
 // behind the named endpoint, read from the live config and clamped to the
 // global maxSessionInterruption.
 //
@@ -1516,8 +1547,13 @@ func newBudgetState(start time.Time, timeout time.Duration) *budgetState {
 	return &budgetState{start: start, budget: fallbackBudget(timeout), lastProgress: start}
 }
 
-// next records that another attempt is about to be made.
-func (b *budgetState) next() { b.attempts++ }
+// next records that another attempt is about to be made. It resets the
+// interruption clock so each fallback model gets its own full max_interruption
+// window rather than inheriting whatever is left from previous models.
+func (b *budgetState) next() {
+	b.attempts++
+	b.lastProgress = time.Now()
+}
 
 // markProgress records that output reached the client, which starts a new
 // interruption window. The fallback loops call it from the streaming write
@@ -1886,22 +1922,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		// the ceiling and what the fallback walk has left, so a provider
 		// configured for a short window (a local endpoint that answers in
 		// milliseconds) does not hold a client open for 30s on a single attempt.
-		perAttemptBase := timeout
-		if g.proxy.effectiveProtocol(ep) == protocolCommandCode && g.providerMaxInterruption(ep.Provider) > perAttemptBase {
-			perAttemptBase = g.providerMaxInterruption(ep.Provider)
-		}
-		// Adaptive timeout: if we have recent latency samples for this endpoint,
-		// adjust the per-attempt base timeout to be at least 2x the recent
-		// average latency (with a floor of the configured base). This prevents
-		// slow endpoints from being cut off prematurely and fast endpoints from
-		// holding the client open unnecessarily.
-		if avgLat := g.router.AvgLatency(*ep); avgLat > 0 {
-			adaptive := avgLat * 2
-			if adaptive > perAttemptBase {
-				perAttemptBase = adaptive
-			}
-		}
-		attemptTimeout := walk.attemptTimeout(minDuration(perAttemptBase, attemptCeiling(tokens)))
+		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
 		if attemptTimeout <= 0 {
 			log.Printf("[debug] session=%s model=%s -> fallback budget exhausted before attempt %d in %v (budget %v)", sessionID, req.Model, walk.attempts+1, walk.elapsed().Round(time.Millisecond), walk.budget)
 			g.writeDegradedCompletion(w, sessionID)
@@ -1911,7 +1932,6 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		reqCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		start := time.Now()
 		log.Printf("[debug] session=%s model=%s -> request -> %s/%s (timeout=%v, ~%d tokens)", sessionID, req.Model, ep.Provider, ep.Model, attemptTimeout, tokens)
-		// attemptStart times this single upstream call, distinct from the
 		// request-level `start` above. Shadowing it would silently turn every
 		// time.Since(start) below into a per-attempt measurement, which is how
 		// the request-level latency metric would stop meaning request latency.
@@ -2466,17 +2486,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 		if tokens >= largeContextTokens && ceiling < timeout {
 			ceiling = timeout
 		}
-		perAttemptBase := timeout
-		if g.proxy.effectiveProtocol(ep) == protocolCommandCode && ceiling > perAttemptBase {
-			perAttemptBase = ceiling
-		}
-		if avgLat := g.router.AvgLatency(*ep); avgLat > 0 {
-			adaptive := avgLat * 2
-			if adaptive > perAttemptBase {
-				perAttemptBase = adaptive
-			}
-		}
-		attemptTimeout := walk.attemptTimeout(minDuration(perAttemptBase, attemptCeiling(tokens)))
+		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
 		if attemptTimeout <= 0 {
 			log.Printf("[debug] session=%s model=%s -> stream fallback budget exhausted before attempt %d in %v (budget %v)", sessionID, req.Model, walk.attempts+1, walk.elapsed().Round(time.Millisecond), walk.budget)
 			if accumulatedContent == "" {

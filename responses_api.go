@@ -213,19 +213,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		// milliseconds) does not hold a client open for a full 30s attempt.
 		// Command Code prefill is slower than the size-derived estimate;
 		// floor the per-attempt budget at max_interruption (see api.go).
-		perAttemptBase := timeout
-		ceiling := g.providerMaxInterruption(ep.Provider)
-		if tokens >= largeContextTokens && ceiling < timeout {
-			ceiling = timeout
-		}
-		if g.proxy.effectiveProtocol(ep) == protocolCommandCode {
-			if ceiling > perAttemptBase {
-				perAttemptBase = ceiling
-			}
-		} else {
-			perAttemptBase = minDuration(timeout, ceiling)
-		}
-		attemptTimeout := walk.attemptTimeout(minDuration(perAttemptBase, attemptCeiling(tokens)))
+		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
 		if attemptTimeout <= 0 {
 			log.Printf("[debug] session=%s model=%s -> responses fallback budget exhausted before attempt %d in %v (budget %v)", sessionID, req.Model, walk.attempts+1, walk.elapsed().Round(time.Millisecond), walk.budget)
 			g.writeDegradedCompletion(w, sessionID)
@@ -565,7 +553,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		}
 		var attemptReasoning strings.Builder
 		for proxyTry := 0; proxyTry < maxProxyTries; proxyTry++ {
-			proxyTimeout := walk.attemptTimeout(minDuration(perAttemptBase, attemptCeiling(tokens)))
+			proxyTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
 			if proxyTimeout <= 0 {
 				err = context.DeadlineExceeded
 				break

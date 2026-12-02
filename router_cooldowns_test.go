@@ -1039,12 +1039,15 @@ func TestBudgetStateAllowsFirstAttempt(t *testing.T) {
 		t.Error("a request must be allowed one attempt even with no time left")
 	}
 	walk.next()
-	if !walk.exhaustedNow() {
-		t.Error("after one attempt against an already-spent budget, the walk must stop")
+	// With per-model max_interruption reset, moving to a new model gives that
+	// model its own fresh interruption window, so exhaustedNow must not report
+	// exhausted just because a previous model already spent the global budget.
+	if walk.exhaustedNow() {
+		t.Error("new model after fallback gets its own max_interruption window")
 	}
 	// exhaustedNow must be idempotent so callers can call it in a loop.
-	if !walk.exhaustedNow() || !walk.exhaustedNow() {
-		t.Error("exhaustedNow must keep reporting exhausted once it is")
+	if walk.exhaustedNow() {
+		t.Error("exhaustedNow must be idempotent when not exhausted")
 	}
 	if walk.attempts != 1 {
 		t.Errorf("attempts = %d, want 1", walk.attempts)
@@ -1251,6 +1254,12 @@ func TestCooldownDBCloseCheckpointsWAL(t *testing.T) {
 // Code's max_interruption (30s) used to equal the whole 30s budget, so a
 // timeout left zero room for a fallback and the request 503'd after a single
 // attempt (measured 2026-11-04).
+//
+// max_interruption is now per-model: every fallback model gets its own fresh
+// interruption window instead of inheriting whatever time is left from
+// previous models. The first attempt is still capped at two thirds of the
+// budget to reserve room for a fallback, but subsequent models get their own
+// full per-model window.
 func TestFirstAttemptCannotSpendTheWholeBudget(t *testing.T) {
 	walk := newBudgetState(time.Now(), 25*time.Second) // budget 60s
 	walk.next()
@@ -1258,11 +1267,12 @@ func TestFirstAttemptCannotSpendTheWholeBudget(t *testing.T) {
 		t.Fatalf("first attempt timeout = %v, want 40s (two thirds of the 60s budget)", got)
 	}
 
-	// After the first attempt burns its cap, the fallback gets what is left.
-	walk.lastProgress = time.Now().Add(-40 * time.Second)
+	// After falling back to a new model, that model gets its own full
+	// per-model max_interruption window — it is not starved by the time the
+	// previous model spent.
 	walk.next()
-	if got := walk.attemptTimeout(60 * time.Second); got > 20*time.Second {
-		t.Fatalf("fallback timeout = %v, want at most the remaining 10s", got)
+	if got := walk.attemptTimeout(60 * time.Second); got.Round(time.Second) != 60*time.Second {
+		t.Fatalf("fallback timeout = %v, want full per-model max_interruption window 60s", got)
 	}
 
 	// A small request's own timeout is below the cap and stays untouched.
