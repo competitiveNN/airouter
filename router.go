@@ -94,6 +94,25 @@ type CooldownEntry struct {
 	StatusCode int       `json:"status_code"`
 	ErrorCount int       `json:"error_count"`
 	LastError  string    `json:"last_error"`
+	// ErrorEvents records each failed attempt with its wall-clock timestamp so
+	// the error's contribution to the priority score can decay as it ages.
+	ErrorEvents []errorEvent `json:"error_events,omitempty"`
+}
+
+// cooldownEqual compares two CooldownEntry values without comparing the
+// ErrorEvents slice directly (which is not comparable with == in Go). It
+// checks the scalar fields; ErrorEvents is compared by length and timestamp
+// equality.
+func cooldownEqual(a, b CooldownEntry) bool {
+	if a.Expiry != b.Expiry || a.StatusCode != b.StatusCode || a.ErrorCount != b.ErrorCount || a.LastError != b.LastError || len(a.ErrorEvents) != len(b.ErrorEvents) {
+		return false
+	}
+	for i := range a.ErrorEvents {
+		if a.ErrorEvents[i].Timestamp != b.ErrorEvents[i].Timestamp {
+			return false
+		}
+	}
+	return true
 }
 
 // sessionEntry is the router's record of one sticky session.
@@ -219,8 +238,9 @@ type Router struct {
 	// actually asking for.
 	learnedProtocol map[string]protocol
 
-	tps       map[string]float64
-	latencies map[string][]time.Duration // recent latencies per endpoint
+	tps        map[string]float64
+	tpsSamples map[string][]tpsSample
+	latencies  map[string][]time.Duration // recent latencies per endpoint
 	// hostCooldowns is the host-wide error penalty (provider URL), not an
 	// endpoint. hostPenaltyLocked divides every endpoint on that host down by
 	// its count, so an upstream that answers nothing at all demotes its whole
@@ -274,6 +294,7 @@ func NewRouter(cfg *Config, cooldownPath string) *Router {
 		learnedProtocol:     make(map[string]protocol),
 		sessionRetryBudget:  make(map[string]int),
 		tps:                 make(map[string]float64),
+		tpsSamples:          make(map[string][]tpsSample),
 		latencies:           make(map[string][]time.Duration),
 		hostCooldowns:       make(map[string]CooldownEntry),
 		cooldownPath:        cooldownPath,
@@ -585,7 +606,7 @@ func (r *Router) saveCooldowns() {
 		upsertPriorities: make(map[string]float64),
 	}
 	for k, v := range currentCooldowns {
-		if old, ok := previousCooldowns[k]; !ok || old != v {
+		if old, ok := previousCooldowns[k]; !ok || !cooldownEqual(old, v) {
 			diff.upsertCooldowns[k] = v
 		}
 	}
@@ -634,7 +655,23 @@ func (r *Router) savePriorities() {
 func (r *Router) RecordTPS(ep ModelEndpoint, tps float64) {
 	r.mu.Lock()
 	key := ep.Key()
-	r.tps[key] = (r.tps[key] * 0.8) + (tps * 0.2)
+	r.tpsSamples[key] = append(r.tpsSamples[key], tpsSample{Timestamp: time.Now(), Value: tps})
+	// Prune samples outside the 24h window and compute the rolling average.
+	now := time.Now()
+	cutoff := now.Add(-errorDecayWindow)
+	var valid []tpsSample
+	var sum float64
+	for _, s := range r.tpsSamples[key] {
+		if s.Timestamp.Before(cutoff) {
+			continue
+		}
+		valid = append(valid, s)
+		sum += s.Value
+	}
+	r.tpsSamples[key] = valid
+	if len(valid) > 0 {
+		r.tps[key] = sum / float64(len(valid))
+	}
 	r.mu.Unlock()
 }
 
@@ -789,65 +826,12 @@ func (r *Router) SessionRetryBudgetExhausted(sessionID string) bool {
 	return r.sessionRetryBudget[sessionID] >= DefaultSessionRetryBudget
 }
 
-// MigrateSessionOnBudgetExhaustion switches a session that has exhausted its
-// retry budget to an alternate chain/subgroup known to work. It reuses the
-// existing cross-chain failover pattern (substituteChains, chainOrderLocked,
-// bindSessionLocked) to move the session durablely off the dead chain.
+// MigrateSessionOnBudgetExhaustion is a no-op: cross-chain session migration is
+// disabled. The client request should never be switched to a different profile;
+// a session keeps retrying models in its own chain until it succeeds or the
+// fallback budget is exhausted, at which point a degraded response is returned.
 func (r *Router) MigrateSessionOnBudgetExhaustion(sessionID string, logicalModel string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	se, known := r.sessions[sessionID]
-	if !known {
-		return false
-	}
-	cfg := r.config.Load()
-
-	currentChain := se.chain
-	if currentChain == "" {
-		currentChain = logicalModel
-	}
-
-	// Find the next candidate chain from substituteChains, skipping the
-	// current chain and the logical model to force a durable switch.
-	candidate := ""
-	for _, name := range substituteChains {
-		if name == currentChain || name == logicalModel {
-			continue
-		}
-		if mc, ok := cfg.Models[name]; ok && len(mc.Chain) > 0 {
-			candidate = name
-			break
-		}
-	}
-	// If no candidate found skipping logicalModel, allow switching to any
-	// substitute chain different from current.
-	if candidate == "" {
-		for _, name := range substituteChains {
-			if name == currentChain {
-				continue
-			}
-			if mc, ok := cfg.Models[name]; ok && len(mc.Chain) > 0 {
-				candidate = name
-				break
-			}
-		}
-	}
-	if candidate == "" {
-		return false
-	}
-
-	// Update session to point to the new chain and clear the sticky endpoint
-	// so the next SelectEndpoint rebinds to a working model in the new chain.
-	se.chain = candidate
-	se.model = logicalModel
-	se.lastUsed = time.Now()
-	se.ep = ModelEndpoint{}
-	r.sessions[sessionID] = se
-	r.persistSessionLocked(sessionID, se)
-	// Reset retry budget so the session gets a fresh allowance on the new chain.
-	delete(r.sessionRetryBudget, sessionID)
-	return true
+	return false
 }
 
 // Why this exists separately from IsAvailable: the dashboard's chain-status
@@ -1260,18 +1244,16 @@ func normalizeUpstreamURL(raw string) string {
 	return strings.ToLower(u)
 }
 
-// ContextCapacity reports whether any endpoint this request could be routed to
-// can hold promptTokens tokens, and the largest context window among those
-// chains (0 when nothing advertises one).
-//
-// The chain set is the one SelectEndpointForTokens would consult -- the
-// requested chain plus the substitutes -- because the router fails a session
-// over to a substitute chain when the requested one runs dry. Checking only the
-// requested chain would reject a request the gateway could in fact serve.
+// ContextCapacity reports whether any endpoint in the requested chain can hold
+// promptTokens tokens, and the largest context window among them (0 when
+// nothing advertises one). The client request is never switched to a different
+// profile, so only the requested chain is consulted: if no endpoint in it can
+// hold the prompt, the request is rejected up front rather than served by a
+// substitute chain with a larger window.
 //
 // Health is deliberately NOT part of the answer. This asks whether the request
-// is possible on this gateway at all; a low-ranked endpoint is not a reason to
-// answer 400, because the walk still reaches it.
+// is possible on the requested chain at all; a low-ranked endpoint is not a
+// reason to answer 400, because the walk still reaches it.
 func (r *Router) ContextCapacity(logicalModel string, promptTokens int) (fits bool, largest int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1295,45 +1277,21 @@ func (r *Router) ContextCapacity(logicalModel string, promptTokens int) (fits bo
 }
 
 // chainOrderLocked returns the ordered chains a selection for logicalModel
-// should consult. The requested chain always leads — it is the client's
-// explicit choice — followed by substituteChains in order.
+// should consult. It always returns exactly one chain: the one the client
+// requested. The client request is never switched to a different profile — a
+// smart session keeps retrying models in the smart chain until the fallback
+// budget is exhausted, at which point the request degrades to a 200 rather
+// than being served by work/fast/large.
 //
-// A session that failed over onto another chain keeps serving from that chain
-// FIRST, so the swap is durable rather than being re-derived on every request
-// (which would re-enter the dead chain every turn). The condition guards
-// against the case where the client asks for a different model: `model` is
-// the model the session was last requested under, so a mismatch means a new
-// request target, and the requested chain wins instead of the stale substitute.
+// There is intentionally no cross-chain failover: a session is bound to the
+// chain the client asked for, and that chain is the only one consulted.
 //
 // The caller must hold r.mu.
 func (r *Router) chainOrderLocked(cfg *Config, logicalModel string, se sessionEntry, known bool) []string {
-	chains := make([]string, 0, len(substituteChains)+2)
-	add := func(name string) {
-		if name == "" {
-			return
-		}
-		if _, ok := cfg.Models[name]; !ok {
-			return
-		}
-		for _, existing := range chains {
-			if existing == name {
-				return
-			}
-		}
-		chains = append(chains, name)
+	if _, ok := cfg.Models[logicalModel]; !ok {
+		return nil
 	}
-
-	// A known session bound to a substitute chain keeps serving from it, so
-	// the swap survives into the next request instead of re-entering the dead
-	// chain on every turn.
-	if known && se.chain != "" && se.chain != logicalModel && se.model == logicalModel {
-		add(se.chain)
-	}
-	add(logicalModel)
-	for _, name := range substituteChains {
-		add(name)
-	}
-	return chains
+	return []string{logicalModel}
 }
 
 // bindSessionLocked points the session at ep, which lives in chain, keeping
@@ -1759,9 +1717,11 @@ func (r *Router) GetAllSessions() map[string]ModelEndpoint {
 	return result
 }
 
-// ServingChain returns the chain name a session is currently bound to —
-// the chain actually serving its traffic after any cross-chain failover —
-// falling back to the logical model for legacy session entries.
+// ServingChain returns the logical model (profile) a session is bound to —
+// the profile the client requested — not the substitute chain the session may
+// have been migrated to after cross-chain failover. The inflight panel must
+// show the originally requested profile so an operator never sees an
+// impossible pairing like "smart" serving work-chain endpoints.
 func (r *Router) ServingChain(sessionID string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1769,10 +1729,7 @@ func (r *Router) ServingChain(sessionID string) string {
 	if !ok {
 		return ""
 	}
-	if se.chain == "" {
-		return se.model
-	}
-	return se.chain
+	return se.model
 }
 
 func (r *Router) GetAllCooldowns() map[string]CooldownEntry {
@@ -1866,7 +1823,15 @@ func (r *Router) GetAllEndpointState() []EndpointErrorState {
 			ErrorCount: cd.ErrorCount,
 			StatusCode: cd.StatusCode,
 			LastError:  cd.LastError,
-			Score:      endpointPriorityScore(eps[key], cd.ErrorCount, r.tps[key], hostPenalty),
+			Score: func() float64 {
+				now := time.Now()
+				errCount := len(cd.ErrorEvents)
+				effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
+				if effectiveTPS <= 0 {
+					effectiveTPS = r.tps[key]
+				}
+				return endpointPriorityScore(eps[key], errCount, effectiveTPS, hostPenalty)
+			}(),
 		})
 	}
 	return out
