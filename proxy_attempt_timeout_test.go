@@ -253,3 +253,43 @@ func TestStreamAttemptTimeoutIsNotRaisedToMaxInterruption(t *testing.T) {
 		t.Fatalf("a 300ms attempt budget ran for %v: max_interruption (2s) was applied as a floor and undid the fallback budget", elapsed)
 	}
 }
+
+// TestComputeAttemptBaseParityAndAdaptiveCeiling tests that computeAttemptBase
+// correctly enforces max_interruption across all surfaces and caps adaptive timeout
+// at max_interruption for non-CommandCode providers.
+func TestComputeAttemptBaseParityAndAdaptiveCeiling(t *testing.T) {
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"fast-prov": {URL: "http://127.0.0.1:1", MaxInterruption: 3 * time.Second},
+			"cc-prov":   {URL: "http://127.0.0.1:2", MaxInterruption: 10 * time.Second},
+		},
+	}
+	router := NewRouter(cfg, "")
+	proxy := NewProxy(cfg)
+	gw := NewGatewayContext(router, proxy, cfg, "", "test-key")
+
+	epFast := ModelEndpoint{Provider: "fast-prov", Model: "m", Protocol: "chat"}
+	epCC := ModelEndpoint{Provider: "cc-prov", Model: "m", Protocol: "commandcode"}
+
+	// 1. max_interruption is respected as ceiling for normal provider (3s vs requested 20s timeout)
+	base := gw.computeAttemptBase(epFast, 20*time.Second, 10)
+	if base != 3*time.Second {
+		t.Errorf("fast provider base = %v, want max_interruption 3s", base)
+	}
+
+	// 2. Command Code provider can exceed perAttemptBase up to max_interruption (or floor)
+	baseCC := gw.computeAttemptBase(epCC, 2*time.Second, 10)
+	if baseCC < 10*time.Second {
+		t.Errorf("cc provider base = %v, want at least max_interruption 10s", baseCC)
+	}
+
+	// 3. Adaptive latency (2x avg) raises base but is capped at max_interruption for chat providers
+	router.RecordSuccess(&epFast)
+	router.RecordLatency(epFast, 4*time.Second)
+	router.RecordLatency(epFast, 4*time.Second)
+
+	baseAdaptive := gw.computeAttemptBase(epFast, 20*time.Second, 10)
+	if baseAdaptive != 3*time.Second {
+		t.Errorf("adaptive fast provider base = %v, want capped at max_interruption 3s", baseAdaptive)
+	}
+}

@@ -231,12 +231,12 @@ def main() -> int:
             )
 
     # providers[].max_interruption shortens that provider's interruption
-    # window but can never widen it past maxSessionInterruption (30s), the
+    # window but can never widen it past maxSessionInterruption (60s), the
     # hard client contract. Values are Go durations ("10s", "5m", ...).
     import re as _re
 
     _DUR = _re.compile(r"^(\d+)(\.\d+)?(ns|us|µs|ms|s|m|h)$")
-    MAX_INTER_SECONDS = 30.0
+    MAX_INTER_SECONDS = 60.0
 
 
     def _dur_seconds(v):

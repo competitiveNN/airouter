@@ -55,7 +55,7 @@ providers:
   #
   #   max_interruption: <duration>   Maximum time this provider's endpoint may
   #                leave a client without new output during a fallback walk.
-  #                0 or omitted uses the global 30s ceiling. Cannot exceed 30s.
+  #                0 or omitted uses the global 60s ceiling. Cannot exceed 60s.
   #
   #   proxies:   Nested provider-wide proxy configuration:
   #     mandatory_index: <N>   Index (1-based) in the api_key_envs list at
