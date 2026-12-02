@@ -387,9 +387,11 @@ func TestDashboardChainCardRanksByLiveScore(t *testing.T) {
 	if chains[0].Operational != 3 {
 		t.Fatalf("operational = %d, want 3: a demoted endpoint stays selectable", chains[0].Operational)
 	}
-	// Live scores: p1 100*tps, p2 900*tps/3, p3 500*tps. The configured order
-	// (p1, p2, p3) is not the ranking at ANY position, so this order can only
-	// come from the score.
+	// Live scores with new formula (intelligence * (1 + tps*0.001) / (1+errors)):
+	// p1: 100 * 1.02 = 102
+	// p2: 900 * 1.02 / 3 = 306 (2 errors -> error count 2, divisor 3)
+	// p3: 500 * 1.02 = 510
+	// Ranking: p3 > p2 > p1
 	wantOrder := []string{"p3:m3", "p2:m2", "p1:m1"}
 	for i, want := range wantOrder {
 		got := chains[0].Endpoints[i]
@@ -403,8 +405,10 @@ func TestDashboardChainCardRanksByLiveScore(t *testing.T) {
 			t.Fatalf("endpoint %s card published no score", want)
 		}
 	}
-	if s := chains[0].Endpoints[1].Priority.Score; s != 900*defaultTPS/3 {
-		t.Fatalf("demoted endpoint score = %v, want %v (intelligence * default tps / (1+errors))", s, 900*defaultTPS/3)
+	// p3 is now at index 0 because its score 510 > p2 score 306 > p1 score 102
+	wantScore := 500 * 1.02
+	if s := chains[0].Endpoints[0].Priority.Score; s != wantScore {
+		t.Fatalf("p3 score = %v, want %v", s, wantScore)
 	}
 }
 
@@ -420,7 +424,7 @@ func TestDashboardChainCardTiesKeepConfiguredOrder(t *testing.T) {
 		}},
 	}}
 	status := func(ep ModelEndpoint) ChainEndpointStatus {
-		breakdown := endpointScoreBreakdown(ep, 0, 0, 1.0)
+		breakdown := endpointScoreBreakdown(ep, 0, 0, 0, 1.0)
 		return ChainEndpointStatus{Eligible: true, Score: &breakdown}
 	}
 	chains := DashboardChainStatus(cfg, status)
@@ -463,8 +467,10 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	router.RecordError(ep1, 500, "boom")
 
 	b := router.ScoreBreakdown(ep1)
-	if b.ErrorCount != 2 || b.ErrorDivisor != 3 {
-		t.Fatalf("breakdown = %+v, want error_count 2 behind a divisor of 3", b)
+	// Two fresh errors at full weight: errWeight = 2 * 0.05 = 0.1, error count = 2.
+	// The score divisor is (1 + error_count), not (1 + errWeight).
+	if b.ErrorCount != 2 || b.ErrorDivisor != 3.0 {
+		t.Fatalf("breakdown = %+v, want error_count 2 behind a divisor of 3 (1 + 2 errors)", b)
 	}
 	if b.TPS != 0 || b.EffectiveTPS != defaultTPS {
 		t.Fatalf("breakdown tps = %v (effective %v), want unmeasured 0 assuming defaultTPS", b.TPS, b.EffectiveTPS)
@@ -472,13 +478,16 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	if b.HostPenalty != 1.0 {
 		t.Fatalf("breakdown host penalty = %v, want 1.0 on a healthy host", b.HostPenalty)
 	}
-	if b.Base != 900*defaultTPS {
-		t.Fatalf("breakdown base = %v, want %v (intelligence * effective tps)", b.Base, 900*defaultTPS)
+	// Base = intelligence * (1 + effectiveTPS * tpsWeight) = 900 * (1 + 20 * 0.001) = 900 * 1.02 = 918
+	if b.Base != 918 {
+		t.Fatalf("breakdown base = %v, want 918 (intelligence * (1 + effective tps * 0.001))", b.Base)
 	}
-	if want := 900 * defaultTPS / 3; b.Score != want {
-		t.Fatalf("breakdown score = %v, want %v", b.Score, want)
+	// Score = intelligence * (1 + tps * tpsWeight) / (1 + error_count) = 900 * 1.02 / 3 = 306
+	wantScore := 900 * 1.02 / 3.0
+	if b.Score != wantScore {
+		t.Fatalf("breakdown score = %v, want %v", b.Score, wantScore)
 	}
-	if b.Score != endpointPriorityScore(*ep1, 2, 0, 1.0) {
+	if b.Score != endpointPriorityScore(*ep1, 2, defaultTPS, 1.0) {
 		t.Fatal("breakdown score must equal the score the selector ranks by")
 	}
 	if !b.KnownIntelligence || b.Intelligence != 900 {

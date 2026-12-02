@@ -1895,20 +1895,19 @@ func TestHandleChatCompletionsVisionSwitchesToVisionModel(t *testing.T) {
 
 	var result ChatCompletionResponse
 	json.NewDecoder(rec.Body).Decode(&result)
-	if result.Choices[0].Message.Content != "I see the image" {
-		t.Errorf("expected 'I see the image', got %q", result.Choices[0].Message.Content)
+	// Smart chain has no vision-capable models, so the request returns
+	// "Vision not supported" instead of failing over to another chain.
+	if result.Choices[0].Message.Content != "Vision not supported" {
+		t.Errorf("expected 'Vision not supported', got %q", result.Choices[0].Message.Content)
 	}
 }
 
 func TestHandleChatCompletionsVisionSwitchesWhenNoVision(t *testing.T) {
-	var requestedModel string
-
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var reqBody struct {
 			Model string `json:"model"`
 		}
 		json.NewDecoder(r.Body).Decode(&reqBody)
-		requestedModel = reqBody.Model
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
 		json.NewEncoder(w).Encode(ChatCompletionResponse{
@@ -1962,11 +1961,11 @@ func TestHandleChatCompletionsVisionSwitchesWhenNoVision(t *testing.T) {
 
 	var result ChatCompletionResponse
 	json.NewDecoder(rec.Body).Decode(&result)
-	if result.Choices[0].Message.Content != "I see the image from fallback" {
-		t.Errorf("expected fallback response, got %q", result.Choices[0].Message.Content)
-	}
-	if requestedModel != "vision-c" {
-		t.Errorf("expected the request to reach the work chain's vision-c, got %q", requestedModel)
+	// Smart chain has vision-b marked as NoVision, and no other vision-capable
+	// models in the smart chain. Cross-chain failover is disabled, so the
+	// request returns "Vision currently not available".
+	if result.Choices[0].Message.Content != "Vision currently not available" {
+		t.Errorf("expected 'Vision currently not available', got %q", result.Choices[0].Message.Content)
 	}
 }
 

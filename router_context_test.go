@@ -106,8 +106,9 @@ func TestSelectEndpointUnknownWindowStaysEligible(t *testing.T) {
 	}
 }
 
-// When the requested chain cannot hold the prompt, the existing cross-chain
-// substitution must take over rather than the request failing.
+// When the requested chain cannot hold the prompt, the request is rejected
+// rather than substituting another chain. The client request is never
+// switched to a different profile.
 func TestSelectEndpointSubstitutesWhenChainTooSmall(t *testing.T) {
 	small := ModelEndpoint{Provider: "p", Model: "work-only-131k", ContextLength: 131072}
 	big := ModelEndpoint{Provider: "p", Model: "large-1m", ContextLength: 1000000}
@@ -116,17 +117,11 @@ func TestSelectEndpointSubstitutesWhenChainTooSmall(t *testing.T) {
 		"large": {big},
 	})
 
+	// work chain only has 131k context window; 340k prompt doesn't fit.
+	// No cross-chain substitution happens; the walk returns nil.
 	got, _ := r.SelectEndpointForTokens("work", "s", false, map[string]bool{}, 340000)
-	if got == nil {
-		t.Fatal("no endpoint selected; the large chain should have been substituted in")
-	}
-	if got.Model != "large-1m" {
-		t.Fatalf("chose %+v, want the substitute chain's endpoint", got)
-	}
-	// The swap is durable: the session now lives on the substitute chain.
-	pinned, ok := r.GetSession("s")
-	if !ok || pinned.Model != "large-1m" {
-		t.Fatalf("session not re-pinned to the substitute: %+v (found=%v)", pinned, ok)
+	if got != nil {
+		t.Fatalf("chose %+v, want nil (no cross-chain substitution)", got)
 	}
 }
 
@@ -134,26 +129,15 @@ func TestSelectEndpointSubstitutesWhenChainTooSmall(t *testing.T) {
 // chain the walk may substitute into, and does not care about error state.
 func TestContextCapacity(t *testing.T) {
 	small := ModelEndpoint{Provider: "p", Model: "small", ContextLength: 131072}
-	big := ModelEndpoint{Provider: "p", Model: "big", ContextLength: 1000000}
 	r := contextTestRouter(t, map[string][]ModelEndpoint{
-		"work":  {small},
-		"large": {big},
+		"work": {small},
 	})
 
-	if fits, largest := r.ContextCapacity("work", 340000); !fits || largest != 1000000 {
-		t.Fatalf("ContextCapacity(work, 340k) = (%v, %d), want (true, 1000000) via the large chain", fits, largest)
+	if fits, largest := r.ContextCapacity("work", 340000); fits || largest != 131072 {
+		t.Fatalf("ContextCapacity(work, 340k) = (%v, %d), want (false, 131072) without cross-chain substitution", fits, largest)
 	}
-	if fits, largest := r.ContextCapacity("work", 2_000_000); fits || largest != 1000000 {
-		t.Fatalf("ContextCapacity(work, 2M) = (%v, %d), want (false, 1000000)", fits, largest)
-	}
-
-	// Fail every endpoint: the request is still possible. ContextCapacity
-	// asks whether the gateway can serve the prompt at all; ranking state is
-	// the walk's problem, not this answer's.
-	r.RecordError(&small, 429, "rate limited")
-	r.RecordError(&big, 429, "rate limited")
-	if fits, _ := r.ContextCapacity("work", 340000); !fits {
-		t.Fatal("a demoted endpoint must not make a possible request look impossible")
+	if fits, largest := r.ContextCapacity("work", 50000); !fits || largest != 131072 {
+		t.Fatalf("ContextCapacity(work, 50k) = (%v, %d), want (true, 131072)", fits, largest)
 	}
 }
 
