@@ -285,6 +285,12 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 				}
 				g.skipSameHostOnTransportFailure(ep, err, tried)
 			}
+			if isTimeoutFailure(err) {
+				if walk.increaseTimeoutMultiplier(timeout) {
+					log.Printf("[debug] session=%s model=%s -> ws timeout on %s/%s, increasing timeout multiplier to %.2f for subsequent attempts",
+						sessionID, req.Model, ep.Provider, ep.Model, walk.timeoutMultiplier)
+				}
+			}
 			continue
 		}
 

@@ -1539,12 +1539,16 @@ type budgetState struct {
 	// therefore still allowed a full failover budget for the RESUME, while the
 	// time it spent producing output is not counted as interruption.
 	lastProgress time.Time
+	// timeoutMultiplier scales the per-attempt timeout on consecutive timeout
+	// errors (1.0 baseline, up to 2.0 max). It lets a session retry a timing-
+	// sensitive endpoint with more time instead of failing over immediately.
+	timeoutMultiplier float64
 }
 
 // newBudgetState starts a budget for one request's fallback walk. timeout is
 // the per-attempt timeout; the budget is scaled from it by fallbackBudget.
 func newBudgetState(start time.Time, timeout time.Duration) *budgetState {
-	return &budgetState{start: start, budget: fallbackBudget(timeout), lastProgress: start}
+	return &budgetState{start: start, budget: fallbackBudget(timeout), lastProgress: start, timeoutMultiplier: 1.0}
 }
 
 // next records that another attempt is about to be made. It resets the
@@ -1589,6 +1593,25 @@ func (b *budgetState) remaining() time.Duration {
 	return b.budget - b.elapsedSinceProgress()
 }
 
+// increaseTimeoutMultiplier raises the per-attempt timeout multiplier for
+// consecutive timeout errors (1.0 -> 1.25 -> 1.5 -> 1.75 -> 2.0 max). It also
+// recalculates the fallback budget from the scaled timeout so the increased
+// per-attempt allowance isn't clamped by a stale budget. Returns false when
+// already at the maximum.
+func (b *budgetState) increaseTimeoutMultiplier(baseTimeout time.Duration) bool {
+	if b.timeoutMultiplier >= 2.0 {
+		return false
+	}
+	b.timeoutMultiplier += 0.25
+	if b.timeoutMultiplier > 2.0 {
+		b.timeoutMultiplier = 2.0
+	}
+	if scaled := fallbackBudget(time.Duration(float64(baseTimeout) * b.timeoutMultiplier)); scaled > b.budget {
+		b.budget = scaled
+	}
+	return true
+}
+
 // attemptTimeout returns the timeout ONE upstream attempt may use. It is the
 // smaller of the request's size-derived allowance and the interruption budget
 // that is left, so a first long attempt does not let a second long attempt run
@@ -1600,6 +1623,9 @@ func (b *budgetState) attemptTimeout(preferred time.Duration) time.Duration {
 	if preferred <= 0 {
 		return 0
 	}
+	// Scale preferred by the timeout multiplier for progressive timeout
+	// retries (baseline 1.0, up to 2.0 on consecutive timeout errors).
+	preferred = time.Duration(float64(preferred) * b.timeoutMultiplier)
 	remaining := b.remaining()
 	if remaining <= 0 {
 		return 0
@@ -2017,6 +2043,15 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 				writeAPIError(w, 499, "Client disconnected", "server_error", "client_disconnected")
 				g.recordRequest(req.Model, 499, time.Since(start))
 				return
+			}
+			// Progressive timeout increase: on a timeout error, increase the
+			// per-attempt timeout multiplier (up to 2x baseline) for subsequent
+			// fallback attempts.
+			if isTimeoutFailure(lastErr) {
+				if walk.increaseTimeoutMultiplier(timeout) {
+					log.Printf("[debug] session=%s model=%s -> timeout on %s/%s, increasing timeout multiplier to %.2f for subsequent attempts",
+						sessionID, req.Model, ep.Provider, ep.Model, walk.timeoutMultiplier)
+				}
 			}
 			tried[ep.Key()] = true
 			g.recordFallback(ep, lastErr, 0, lastErr.Error(), usedProxy)
@@ -2634,6 +2669,13 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 				sessionID, req.Model, ep.Provider, ep.Model, flip)
 			g.router.LearnProtocol(ep, flip)
 			continue
+		}
+
+		if isTimeoutFailure(err) {
+			if walk.increaseTimeoutMultiplier(timeout) {
+				log.Printf("[debug] session=%s model=%s -> stream timeout on %s/%s, increasing timeout multiplier to %.2f for subsequent attempts",
+					sessionID, req.Model, ep.Provider, ep.Model, walk.timeoutMultiplier)
+			}
 		}
 
 		// Mark this endpoint as tried in THIS request's local fallback set so

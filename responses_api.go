@@ -286,6 +286,12 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 				// either (same rule as the chat path in api.go).
 				g.router.RecordErrorFromError(ep, lastErr)
 			}
+			if isTimeoutFailure(lastErr) {
+				if walk.increaseTimeoutMultiplier(timeout) {
+					log.Printf("[debug] session=%s model=%s -> responses timeout on %s/%s, increasing timeout multiplier to %.2f for subsequent attempts",
+						sessionID, req.Model, ep.Provider, ep.Model, walk.timeoutMultiplier)
+				}
+			}
 			if !isSaturated {
 				g.skipSameHostOnTransportFailure(ep, lastErr, tried)
 			}
@@ -598,6 +604,12 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 			}
 			if !isSaturated {
 				g.skipSameHostOnTransportFailure(ep, err, tried)
+			}
+			if isTimeoutFailure(err) {
+				if walk.increaseTimeoutMultiplier(timeout) {
+					log.Printf("[debug] session=%s model=%s -> responses stream timeout on %s/%s, increasing timeout multiplier to %.2f for subsequent attempts",
+						sessionID, req.Model, ep.Provider, ep.Model, walk.timeoutMultiplier)
+				}
 			}
 			g.recordEndpointError()
 
