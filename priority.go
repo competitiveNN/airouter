@@ -25,8 +25,8 @@ const (
 	minTopK     = 1
 	maxTopK     = 16
 
-	// maxErrorCount caps the error counter so an endpoint can be demoted
-	// but never deleted from the ranking.
+	// maxErrorCount caps the number of error events retained per endpoint
+	// so an endpoint can be demoted but never deleted from the ranking.
 	maxErrorCount = 100
 
 	// defaultTPS is the throughput assumed for an endpoint that has never
@@ -41,13 +41,68 @@ const (
 	// host that never answered. Each new failure refreshes the expiry, so a host
 	// that stays dark stays demoted; a success clears it immediately anyway.
 	hostPenaltyTTL = 10 * time.Minute
+
+	// Component weights for the priority score.
+	//
+	//	score = intelligence * intelligenceWeight * (1 + tps * tpsWeight)
+	//	            / (1 + effectiveErrorWeight) * hostPenalty
+	//
+	intelligenceWeight = 1.0
+	tpsWeight          = 0.001 // per token per second; 100 tps adds 0.1
+
+	// Error decay: each error starts at errorWeightInitial and decays
+	// linearly to errorWeightFloor over errorDecayWindow. Older errors hold
+	// less weight; events beyond the window are pruned.
+	errorWeightInitial = 0.05
+	errorWeightFloor   = 0.01
+	errorDecayWindow   = 24 * time.Hour
 )
 
+// errorEvent records one failed attempt with its wall-clock timestamp so the
+// error's contribution to the priority score can decay as it ages.
+type errorEvent struct {
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// tpsSample records one throughput measurement with its wall-clock timestamp
+// so the TPS component of the priority score can be computed as a 24h rolling
+// average.
+type tpsSample struct {
+	Timestamp time.Time
+	Value     float64
+}
+
+// effectiveErrorWeight returns the sum of decayed weights for all error
+// events within the 24h rolling window. An error's weight starts at
+// errorWeightInitial and decays linearly to errorWeightFloor over
+// errorDecayWindow; events older than the window contribute nothing.
+func effectiveErrorWeight(events []errorEvent, now time.Time) float64 {
+	var total float64
+	cutoff := now.Add(-errorDecayWindow)
+	for _, ev := range events {
+		if ev.Timestamp.Before(cutoff) {
+			continue // pruned by the rolling window
+		}
+		age := now.Sub(ev.Timestamp)
+		ratio := age.Seconds() / errorDecayWindow.Seconds()
+		if ratio >= 1.0 {
+			continue // at or beyond the window edge
+		}
+		weight := errorWeightInitial - ratio*(errorWeightInitial-errorWeightFloor)
+		if weight < errorWeightFloor {
+			weight = errorWeightFloor
+		}
+		total += weight
+	}
+	return total
+}
+
 // endpointPriorityScore is the live routing score for one endpoint.
-// Intelligence and TPS raise it; consecutive failures divide it down. A zero
-// intelligence (nil field) scores zero and ranks last, which keeps
-// quality-ranked models ahead of unknowns while still leaving the endpoint in
-// the chain as a fallback.
+// Intelligence raises the score linearly (weight 1.0); observed TPS nudges it
+// higher (weight 0.001 per tps); consecutive error count pulls it lower via
+// the (1 + errors) divisor. A zero intelligence (nil field) scores zero and
+// ranks last, which keeps quality-ranked models ahead of unknowns while still
+// leaving the endpoint in the chain as a fallback.
 func endpointPriorityScore(ep ModelEndpoint, errCount int, tps float64, hostPenalty float64) float64 {
 	intelligence := 0.0
 	if ep.Intelligence != nil {
@@ -57,7 +112,7 @@ func endpointPriorityScore(ep ModelEndpoint, errCount int, tps float64, hostPena
 	if effectiveTPS <= 0 {
 		effectiveTPS = defaultTPS
 	}
-	score := intelligence * effectiveTPS / (1.0 + float64(errCount))
+	score := intelligence * intelligenceWeight * (1.0 + effectiveTPS*tpsWeight) / (1.0 + float64(errCount))
 	if hostPenalty > 0 && hostPenalty < 1 {
 		score *= hostPenalty
 	}
@@ -67,8 +122,9 @@ func endpointPriorityScore(ep ModelEndpoint, errCount int, tps float64, hostPena
 // EndpointScoreBreakdown is an endpoint's live priority score together with
 // every sub-value that produced it. The dashboard renders the breakdown so an
 // operator can see WHICH factor demoted an endpoint, not merely that it sank:
-// a model with no intelligence scores zero, a failing endpoint is divided by
-// (1 + errors), and a dark upstream host multiplies the whole thing down.
+// a model with no intelligence scores zero, failing endpoints are divided by
+// (1 + effective error weight), and a dark upstream host multiplies the whole
+// thing down.
 type EndpointScoreBreakdown struct {
 	// Score is the final routing score the selector ranks by.
 	Score float64 `json:"score"`
@@ -82,23 +138,27 @@ type EndpointScoreBreakdown struct {
 	// defaultTPS for an unmeasured endpoint.
 	TPS          float64 `json:"tps"`
 	EffectiveTPS float64 `json:"effective_tps"`
-	// ErrorCount is the consecutive failure count; ErrorDivisor is
-	// (1 + ErrorCount), the factor the score is divided by.
+	// ErrorWeight is the sum of decayed weights of error events within the
+	// 24h rolling window. Each event starts at 0.05 and decays to 0.01 over
+	// 24h. ErrorCount is the number of events in the window; ErrorDivisor
+	// is (1 + ErrorWeight), the factor the score is divided by.
+	ErrorWeight  float64 `json:"error_weight"`
 	ErrorCount   int     `json:"error_count"`
 	ErrorDivisor float64 `json:"error_divisor"`
 	// HostPenalty is the multiplier applied while the endpoint's upstream
 	// host is penalized (1 when the host is healthy).
 	HostPenalty float64 `json:"host_penalty"`
-	// Base is Intelligence * EffectiveTPS: the score before the error
-	// divisor and the host penalty.
+	// Base is Intelligence * (1 + EffectiveTPS * tpsWeight): the score
+	// before the error divisor and the host penalty.
 	Base float64 `json:"base"`
 }
 
 // endpointScoreBreakdown computes the breakdown of one endpoint's live score.
 // It is the single source of the score's inputs, so the dashboard's numbers
 // and the selector's ranking can never drift apart.
-func endpointScoreBreakdown(ep ModelEndpoint, errCount int, tps float64, hostPenalty float64) EndpointScoreBreakdown {
+func endpointScoreBreakdown(ep ModelEndpoint, errWeight float64, errCount int, tps float64, hostPenalty float64) EndpointScoreBreakdown {
 	b := EndpointScoreBreakdown{
+		ErrorWeight: errWeight,
 		ErrorCount:  errCount,
 		TPS:         tps,
 		HostPenalty: hostPenalty,
@@ -112,7 +172,7 @@ func endpointScoreBreakdown(ep ModelEndpoint, errCount int, tps float64, hostPen
 		b.EffectiveTPS = defaultTPS
 	}
 	b.ErrorDivisor = 1.0 + float64(errCount)
-	b.Base = b.Intelligence * b.EffectiveTPS
+	b.Base = b.Intelligence * intelligenceWeight * (1.0 + b.EffectiveTPS*tpsWeight)
 	b.Score = endpointPriorityScore(ep, errCount, tps, hostPenalty)
 	return b
 }
@@ -121,22 +181,47 @@ func endpointScoreBreakdown(ep ModelEndpoint, errCount int, tps float64, hostPen
 // stable, so endpoints with equal scores keep their configured order and the
 // retry walk stays deterministic. Callers hold r.mu.
 func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
+	now := time.Now()
 	scores := make(map[string]float64, len(endpoints))
 	for i := range endpoints {
 		key := endpoints[i].Key()
 		var errCount int
 		if cd, ok := r.cooldowns[key]; ok {
-			errCount = cd.ErrorCount
+			errCount = len(cd.ErrorEvents)
+		}
+		effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
+		if effectiveTPS <= 0 {
+			effectiveTPS = r.tps[key]
 		}
 		hostPenalty := 1.0
 		if hk := r.hostKeyForProviderLocked(endpoints[i].Provider); hk != "" {
 			hostPenalty = r.hostPenaltyLocked(hk)
 		}
-		scores[key] = endpointPriorityScore(endpoints[i], errCount, r.tps[key], hostPenalty)
+		scores[key] = endpointPriorityScore(endpoints[i], errCount, effectiveTPS, hostPenalty)
 	}
 	sort.SliceStable(endpoints, func(i, j int) bool {
 		return scores[endpoints[i].Key()] > scores[endpoints[j].Key()]
 	})
+}
+
+// effectiveTPSFromSamples returns the 24h rolling average of TPS samples, or
+// 0 when there are no samples in the window. The caller falls back to
+// defaultTPS when this returns 0.
+func effectiveTPSFromSamples(samples []tpsSample, now time.Time) float64 {
+	cutoff := now.Add(-errorDecayWindow)
+	var sum float64
+	var count int
+	for _, s := range samples {
+		if s.Timestamp.Before(cutoff) {
+			continue
+		}
+		sum += s.Value
+		count++
+	}
+	if count == 0 {
+		return 0
+	}
+	return sum / float64(count)
 }
 
 // pickTopKJitteredLocked returns one endpoint from the top k of an already
@@ -173,9 +258,10 @@ func pickTopKJitteredLocked(endpoints []ModelEndpoint, logicalModel, sessionID s
 }
 
 // RecordError demotes an endpoint in the priority ranking after a failed
-// attempt. The error counter is the only feedback signal: there is no expiry
-// and no circuit state, so the endpoint stays selectable (at a lower rank)
-// and a single success restores it.
+// attempt. The error event is recorded with a timestamp so its contribution
+// to the score decays over the 24h rolling window. There is no circuit
+// state, so the endpoint stays selectable (at a lower rank) and a single
+// success restores it.
 //
 // statusCode and errMsg are retained for persistence and the admin views; they
 // do not gate routing. Vision refusals are also remembered separately via
@@ -190,12 +276,15 @@ func (r *Router) RecordError(ep *ModelEndpoint, statusCode int, errMsg string) {
 	if !ok {
 		cd = CooldownEntry{}
 	}
-	cd.ErrorCount++
-	if cd.ErrorCount > maxErrorCount {
-		cd.ErrorCount = maxErrorCount
+	cd.ErrorEvents = append(cd.ErrorEvents, errorEvent{Timestamp: time.Now()})
+	if len(cd.ErrorEvents) > maxErrorCount {
+		// Keep the window bounded: drop the oldest events first.
+		cd.ErrorEvents = cd.ErrorEvents[len(cd.ErrorEvents)-maxErrorCount:]
 	}
+	cd.ErrorCount = len(cd.ErrorEvents)
 	cd.StatusCode = statusCode
 	cd.LastError = truncateErr(errMsg, 200)
+	cd.Expiry = time.Now().Add(hostPenaltyTTL)
 	r.cooldowns[key] = cd
 	r.mu.Unlock()
 
@@ -277,8 +366,8 @@ func (r *Router) ErrorCount(ep *ModelEndpoint) int {
 }
 
 // PriorityScore is the live routing score for an endpoint as the selector
-// computes it (intelligence * tps / (1+errors), host-penalized). Exposed for
-// the admin state endpoint and tests.
+// computes it (intelligence * (1 + tps * 0.001) / (1 + error count), host-penalized).
+// Exposed for the admin state endpoint and tests.
 func (r *Router) PriorityScore(ep *ModelEndpoint) float64 {
 	if ep == nil {
 		return 0
@@ -286,20 +375,25 @@ func (r *Router) PriorityScore(ep *ModelEndpoint) float64 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	key := ep.Key()
+	now := time.Now()
 	var errCount int
 	if cd, ok := r.cooldowns[key]; ok {
-		errCount = cd.ErrorCount
+		errCount = len(cd.ErrorEvents)
+	}
+	effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
+	if effectiveTPS <= 0 {
+		effectiveTPS = r.tps[key]
 	}
 	hostPenalty := 1.0
 	if hk := r.hostKeyForProviderLocked(ep.Provider); hk != "" {
 		hostPenalty = r.hostPenaltyLocked(hk)
 	}
-	return endpointPriorityScore(*ep, errCount, r.tps[key], hostPenalty)
+	return endpointPriorityScore(*ep, errCount, effectiveTPS, hostPenalty)
 }
 
 // ScoreBreakdown reports the live priority score of an endpoint together with
 // every sub-value behind it. It reads the same state the selector ranks by
-// (error count, observed t/s, host penalty) under one lock, so the dashboard's
+// (error events, observed t/s, host penalty) under one lock, so the dashboard's
 // breakdown is the ranking's arithmetic, not a second opinion about it.
 func (r *Router) ScoreBreakdown(ep *ModelEndpoint) EndpointScoreBreakdown {
 	if ep == nil {
@@ -308,10 +402,20 @@ func (r *Router) ScoreBreakdown(ep *ModelEndpoint) EndpointScoreBreakdown {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	key := ep.Key()
-	errCount := r.cooldowns[key].ErrorCount
+	now := time.Now()
+	var errWeight float64
+	var errCount int
+	if cd, ok := r.cooldowns[key]; ok {
+		errWeight = effectiveErrorWeight(cd.ErrorEvents, now)
+		errCount = len(cd.ErrorEvents)
+	}
+	effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
+	if effectiveTPS <= 0 {
+		effectiveTPS = r.tps[key]
+	}
 	hostPenalty := 1.0
 	if hk := r.hostKeyForProviderLocked(ep.Provider); hk != "" {
 		hostPenalty = r.hostPenaltyLocked(hk)
 	}
-	return endpointScoreBreakdown(*ep, errCount, r.tps[key], hostPenalty)
+	return endpointScoreBreakdown(*ep, errWeight, errCount, effectiveTPS, hostPenalty)
 }

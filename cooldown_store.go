@@ -94,11 +94,12 @@ const cooldownStorePragmas = "" +
 
 const cooldownStoreSchema = `
 CREATE TABLE IF NOT EXISTS cooldowns (
-	key         TEXT PRIMARY KEY,
-	expiry      INTEGER NOT NULL,
+	key        TEXT PRIMARY KEY,
+	expiry     INTEGER NOT NULL,
 	status_code INTEGER NOT NULL,
 	error_count INTEGER NOT NULL,
-	last_error  TEXT NOT NULL
+	last_error  TEXT NOT NULL,
+	error_events TEXT NOT NULL DEFAULT '[]'
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS circuits (
@@ -217,6 +218,15 @@ func openCooldownStore(path string) (*cooldownStore, error) {
 	if _, err := db.Exec(cooldownStoreSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("initialize state database %s: %w", path, err)
+	}
+	// Existing databases created before the error_events column need the
+	// column added. SQLite returns "duplicate column name" if it already
+	// exists, which is harmless.
+	if _, err := db.Exec(`ALTER TABLE cooldowns ADD COLUMN error_events TEXT NOT NULL DEFAULT '[]'`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			db.Close()
+			return nil, fmt.Errorf("migrate cooldowns table %s: %w", path, err)
+		}
 	}
 
 	s := &cooldownStore{db: db, path: path}
@@ -348,7 +358,15 @@ func parseLegacyCooldownState(data []byte) (map[string]CooldownEntry, map[string
 	active := func(loaded map[string]CooldownEntry) map[string]CooldownEntry {
 		out := make(map[string]CooldownEntry, len(loaded))
 		for k, v := range loaded {
-			if v.Expiry.After(now) {
+			if v.Expiry.After(now) || v.ErrorCount > 0 {
+				// Synthesize ErrorEvents from ErrorCount for legacy entries
+				// that have a count but no event history (pre-SQLite format).
+				if v.ErrorCount > 0 && len(v.ErrorEvents) == 0 {
+					v.ErrorEvents = make([]errorEvent, v.ErrorCount)
+					for i := range v.ErrorEvents {
+						v.ErrorEvents[i].Timestamp = v.Expiry
+					}
+				}
 				out[k] = v
 			}
 		}
@@ -422,13 +440,17 @@ func (s *cooldownStore) importLegacy(cds map[string]CooldownEntry, cbs map[strin
 	// INSERT OR IGNORE: if a row already exists, it is newer than the legacy
 	// snapshot and must win. This makes the migration safe to retry.
 	cdStmt, err := tx.Prepare(`INSERT OR IGNORE INTO cooldowns
-		(key, expiry, status_code, error_count, last_error) VALUES (?, ?, ?, ?, ?)`)
+		(key, expiry, status_code, error_count, last_error, error_events) VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer cdStmt.Close()
 	for k, v := range cds {
-		if _, err := cdStmt.Exec(k, unixNano(v.Expiry), v.StatusCode, v.ErrorCount, v.LastError); err != nil {
+		eventsJSON, err := json.Marshal(v.ErrorEvents)
+		if err != nil {
+			return err
+		}
+		if _, err := cdStmt.Exec(k, unixNano(v.Expiry), v.StatusCode, v.ErrorCount, v.LastError, string(eventsJSON)); err != nil {
 			return err
 		}
 	}
@@ -486,28 +508,36 @@ func (s *cooldownStore) loadCooldowns(now time.Time) (map[string]CooldownEntry, 
 		return nil, nil, err
 	}
 
-	rows, err := tx.Query(`SELECT key, expiry, status_code, error_count, last_error FROM cooldowns`)
+	rows, err := tx.Query(`SELECT key, expiry, status_code, error_count, last_error, error_events FROM cooldowns`)
 	if err != nil {
 		return nil, nil, err
 	}
 	cooldowns := make(map[string]CooldownEntry)
 	for rows.Next() {
 		var (
-			key       string
-			expiry    int64
-			status    int
-			errCount  int
-			lastError string
+			key         string
+			expiry      int64
+			status      int
+			errCount    int
+			lastError   string
+			errorEvents string
 		)
-		if err := rows.Scan(&key, &expiry, &status, &errCount, &lastError); err != nil {
+		if err := rows.Scan(&key, &expiry, &status, &errCount, &lastError, &errorEvents); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
+		var events []errorEvent
+		if errorEvents != "" && errorEvents != "[]" {
+			if err := json.Unmarshal([]byte(errorEvents), &events); err != nil {
+				log.Printf("[warn] ignoring malformed error_events for %s: %v", key, err)
+			}
+		}
 		cooldowns[key] = CooldownEntry{
-			Expiry:     timeFromUnixNano(expiry),
-			StatusCode: status,
-			ErrorCount: errCount,
-			LastError:  lastError,
+			Expiry:      timeFromUnixNano(expiry),
+			StatusCode:  status,
+			ErrorCount:  errCount,
+			LastError:   lastError,
+			ErrorEvents: events,
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -670,17 +700,23 @@ func (s *cooldownStore) apply(d cooldownDiff, now time.Time) error {
 
 	if len(d.upsertCooldowns) > 0 {
 		stmt, err := tx.Prepare(`INSERT INTO cooldowns
-			(key, expiry, status_code, error_count, last_error) VALUES (?, ?, ?, ?, ?)
+			(key, expiry, status_code, error_count, last_error, error_events) VALUES (?, ?, ?, ?, ?, ?)
 			ON CONFLICT(key) DO UPDATE SET
 				expiry = excluded.expiry,
 				status_code = excluded.status_code,
 				error_count = excluded.error_count,
-				last_error = excluded.last_error`)
+				last_error = excluded.last_error,
+				error_events = excluded.error_events`)
 		if err != nil {
 			return err
 		}
 		for k, v := range d.upsertCooldowns {
-			if _, err := stmt.Exec(k, unixNano(v.Expiry), v.StatusCode, v.ErrorCount, v.LastError); err != nil {
+			eventsJSON, err := json.Marshal(v.ErrorEvents)
+			if err != nil {
+				stmt.Close()
+				return err
+			}
+			if _, err := stmt.Exec(k, unixNano(v.Expiry), v.StatusCode, v.ErrorCount, v.LastError, string(eventsJSON)); err != nil {
 				stmt.Close()
 				return err
 			}

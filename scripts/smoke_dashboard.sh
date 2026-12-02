@@ -493,7 +493,9 @@ for e in c["endpoints"]:
                   file=sys.stderr)
             sys.exit(1)
     intel = p["intelligence"] if p["known_intelligence"] else 0.0
-    want = intel * p["effective_tps"] / p["error_divisor"]
+    # Score formula: intelligence * (1 + effective_tps * tpsWeight) / (1 + error_count)
+    # where tpsWeight = 0.001 per token/second.
+    want = intel * (1.0 + p["effective_tps"] * 0.001) / p["error_divisor"]
     if 0 < p["host_penalty"] < 1:
         want *= p["host_penalty"]
     if abs(want - p["score"]) > 1e-6:
