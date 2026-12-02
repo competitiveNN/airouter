@@ -973,6 +973,31 @@ global.fetch = async () => resp;
     if (Math.abs(n) >= 100) return n.toFixed(1);
     return n.toFixed(2);
   };
+  // Profile reading order: the four logical models in the order an operator
+  // expects them (smart, work, fast, large), then any further profile sorted
+  // by name. Go's map iteration is randomized, so a payload that lost this
+  // ordering reshuffles the card from one refresh to the next -- pin the
+  // rendered order here rather than in a browser.
+  const LOGICAL = ['smart', 'work', 'fast', 'large'];
+  const wantOrder = chains.map(c => c.model).sort((a, b) => {
+    const ka = LOGICAL.indexOf(a), kb = LOGICAL.indexOf(b);
+    if (ka === -1 || kb === -1) {
+      if (ka !== kb) return ka === -1 ? 1 : -1;
+    } else if (ka !== kb) {
+      return ka - kb;
+    }
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  const renderedModels = store['chains'].children.map(c => {
+    const h = c.children.find(x => x.className === 'chainhead') || { children: [] };
+    const b = h.children.find(x => (x.tagName || '') === 'B');
+    return b ? b.textContent : '';
+  });
+  if (JSON.stringify(renderedModels) !== JSON.stringify(wantOrder)) {
+    console.error('rendered profile order ' + JSON.stringify(renderedModels)
+      + ', want the logical order ' + JSON.stringify(wantOrder));
+    process.exit(1);
+  }
   for (const chain of chains) {
     const row = store['chains'].children.find(c => {
       const h = c.children.find(x => x.className === 'chainhead');
@@ -1037,6 +1062,75 @@ global.fetch = async () => resp;
       if (!formula || (!arithmetic && !unknown)) {
         console.error('breakdown carries no formula: ' + bdText);
         process.exit(1);
+      }
+      // Every breakdown chip is coloured on a red-to-green gradient derived
+      // from the component's goodness: the relative components
+      // (intelligence, tps, base) against the best value on THIS chain, the
+      // errors and host penalty on absolute scales. A revert to plain tags,
+      // a value colour that disagrees with its chip, or an
+      // "unknown intelligence" chip that got colour anyway fails here.
+      const metrics = Array.from(bd.children).filter(c => c.className === 'metric');
+      if (!metrics.length) {
+        console.error('breakdown has no metric chips');
+        process.exit(1);
+      }
+      const bgHueOf = /^hsl\((\d+),85%,94%\)$/;
+      // The best known value per relative component over this chain, from
+      // the same payload the card ranks by.
+      const mx = { i: 0, e: 0, b: 0 };
+      for (const q of eps) {
+        const p = q.priority;
+        if (!p) continue;
+        if (p.known_intelligence !== false && p.intelligence > mx.i) mx.i = p.intelligence;
+        if (p.effective_tps != null && p.effective_tps > mx.e) mx.e = p.effective_tps;
+        if (p.base != null && p.base > mx.b) mx.b = p.base;
+      }
+      const pr = ep.priority;
+      const expectHue = key => {
+        if (!pr) return null;
+        if (key === 'intelligence') {
+          if (pr.known_intelligence === false || mx.i <= 0) return null;
+          return Math.round(Math.max(0, Math.min(1, pr.intelligence / mx.i)) * 140);
+        }
+        if (key === 'tps') {
+          if (pr.effective_tps == null || mx.e <= 0) return null;
+          return Math.round(Math.max(0, Math.min(1, pr.effective_tps / mx.e)) * 140);
+        }
+        if (key === 'errors') return Math.round(Math.min(1, 1 / (1 + (pr.error_count || 0))) * 140);
+        if (key === 'host penalty') return Math.round(Math.max(0, Math.min(1, pr.host_penalty || 1)) * 140);
+        if (key === 'base') {
+          if (pr.base == null || mx.b <= 0) return null;
+          return Math.round(Math.max(0, Math.min(1, pr.base / mx.b)) * 140);
+        }
+        return null;
+      };
+      for (const m of metrics) {
+        const key = m.children[0] ? m.children[0].textContent : '';
+        const wantHue = expectHue(key);
+        const fg = m.children.find(c => c.className === 'mv');
+        const bgHue = bgHueOf.exec(m.style.background || '');
+        const fgHue = /^hsl\((\d+),70%,32%\)$/.exec(fg ? (fg.style.color || '') : '');
+        if (wantHue === null) {
+          if (bgHue || fgHue) {
+            console.error('chip ' + key + ' has nothing to compare against but is coloured');
+            process.exit(1);
+          }
+          continue;
+        }
+        if (!bgHue) {
+          console.error('chip ' + key + ' lost its gradient colour: ' + JSON.stringify(m.style));
+          process.exit(1);
+        }
+        if (!fgHue || Number(fgHue[1]) !== Number(bgHue[1])) {
+          console.error('chip ' + key + ' value colour ' + (fg ? fg.style.color : 'none')
+            + ' does not share the chip hue ' + m.style.background);
+          process.exit(1);
+        }
+        if (Number(bgHue[1]) !== wantHue) {
+          console.error('chip ' + key + ' hue ' + bgHue[1] + ', want ' + wantHue
+            + ' -- the gradient must be red-to-green on the component goodness');
+          process.exit(1);
+        }
       }
     }
   }

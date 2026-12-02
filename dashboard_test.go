@@ -211,6 +211,34 @@ func TestDashboardChainStatusCountsEligible(t *testing.T) {
 	}
 }
 
+// TestDashboardChainStatusOrdersProfilesPinsReadingOrder pins the profile order
+// the chains card renders: smart, work, fast, large — the operator's mental
+// model — rather than the map iteration order, which reshuffles the card on
+// every scrape. A config carrying a further profile (the gateway tolerates
+// systemone) must still be deterministic, so it follows the four sorted.
+func TestDashboardChainStatusOrdersProfilesPinsReadingOrder(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{
+		"large":     {Chain: []ModelEndpoint{{Provider: "p", Model: "m1"}}},
+		"work":      {Chain: []ModelEndpoint{{Provider: "p", Model: "m2"}}},
+		"fast":      {Chain: []ModelEndpoint{{Provider: "p", Model: "m3"}}},
+		"smart":     {Chain: []ModelEndpoint{{Provider: "p", Model: "m4"}}},
+		"systemone": {Chain: []ModelEndpoint{{Provider: "p", Model: "m5"}}},
+	}}
+	want := []string{"smart", "work", "fast", "large", "systemone"}
+	// Run it several times: a single pass can pass by luck on a four-entry map.
+	for i := 0; i < 20; i++ {
+		chains := DashboardChainStatus(cfg, nil)
+		if len(chains) != len(want) {
+			t.Fatalf("run %d: got %d chains, want %d", i, len(chains), len(want))
+		}
+		for j, w := range want {
+			if chains[j].Model != w {
+				t.Fatalf("run %d: chain[%d] = %s, want %s -- the card must not reshuffle with map order", i, j, chains[j].Model, w)
+			}
+		}
+	}
+}
+
 // TestDashboardChainCardCarriesTheErrorCount pins the field the priority
 // migration promised and then dropped: the chain card must publish the
 // consecutive error count behind a demotion, not only the last error text.
