@@ -609,7 +609,7 @@ func main() {
 		Addr:              ":" + *port,
 		Handler:           recoveryMiddleware(mux),
 		ReadTimeout:       30 * time.Second,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: minContextTimeout,
 		WriteTimeout:      15 * time.Minute,
 		IdleTimeout:       120 * time.Second,
 	}

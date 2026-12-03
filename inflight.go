@@ -120,9 +120,8 @@ func (t *inflightTracker) UpdateEndpoint(sessionID, endpoint string) {
 }
 
 // UpdateServingModel re-keys a live session under the model (logical
-// profile) that is actually serving it right now. A cross-chain failover
-// keeps the client-requested logical model on the session entry but moves
-// it onto a substitute chain; without this the inflight panel would show
+// profile) that is actually serving it right now. The session entry keeps the
+// client-requested logical model; without this the inflight panel would show
 // an impossible pair like `smart` + gemini-flash-lite-latest.
 func (t *inflightTracker) UpdateServingModel(sessionID, model string) {
 	if t == nil || sessionID == "" || model == "" {

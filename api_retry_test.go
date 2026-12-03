@@ -12,8 +12,12 @@ import "testing"
 // That defect is indistinguishable from a slow provider in a chain with a
 // single fallback, but it is unambiguous to this classification.
 //
-// 400/401/403/404 are deliberately non-retryable: the request is unacceptable
-// or the endpoint is misconfigured, so re-sending it elsewhere buys nothing.
+// 400/404 are deliberately non-retryable: the request is unacceptable or the
+// endpoint is misconfigured, so re-sending it elsewhere buys nothing.
+//
+// 401/403 are retryable: the API KEY is what failed, so the provider's other
+// keys for the same model and the rest of the profile's chain must get their
+// turn before the client is told anything.
 func TestIsRetryableForChainClassifies5xxRetryable(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -27,9 +31,9 @@ func TestIsRetryableForChainClassifies5xxRetryable(t *testing.T) {
 		{"502 bad gateway", 502, "", true},
 		{"503 service unavailable", 503, "", true},
 		{"599 upper 5xx boundary", 599, "", true},
+		{"401 unauthorized rotates to the next key", 401, "", true},
+		{"403 forbidden rotates to the next key", 403, "", true},
 		{"400 bad request", 400, "", false},
-		{"401 unauthorized", 401, "", false},
-		{"403 forbidden", 403, "", false},
 		{"404 not found", 404, "", false},
 	}
 	for _, c := range cases {

@@ -121,9 +121,9 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 	// Wall-clock budget for this request's fallback walk. Shared policy with
 	// the chat loops: this path was the one that shipped unbounded for a
 	// while, so it must use the same bound rather than its own copy.
-	walk := newBudgetState(start, timeout)
-
 	chainLen := g.router.ChainLength(req.Model)
+	walk := newBudgetState(start, timeout, chainLen)
+
 	maxAttempts := chainLen*3 + 1
 	if maxAttempts <= 1 {
 		maxAttempts = 1
@@ -132,21 +132,6 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 
 	// The session is inflight for the lifetime of the request, mirroring
 	// handleCompletion: the deferred untrack covers every exit path.
-	if g.router.SessionRetryBudgetExhausted(sessionID) {
-		if g.router.MigrateSessionOnBudgetExhaustion(sessionID, req.Model) {
-			g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; migrated to alternate chain", sessionID, req.Model)
-		} else {
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; returning 200 degraded", sessionID, req.Model)
-			if g.metrics != nil {
-				g.metrics.SessionRetryBudgetExhausted()
-			}
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
-		}
-	}
-	g.router.IncrementSessionRetry(sessionID)
 	servingModel := g.router.ServingChain(sessionID)
 	if servingModel == "" {
 		servingModel = req.Model
@@ -173,33 +158,64 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			return
 		}
 		if walk.exhaustedNow() {
-			log.Printf("[debug] session=%s model=%s -> responses fallback budget exhausted after %d attempts in %v (budget %v)", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget)
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			log.Printf("[debug] session=%s model=%s -> responses fallback pass spent its budget after %d attempts in %v (budget %v); cycling the %s chain again", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget, req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.writeCycleExhausted(w, sessionID, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 		if walk.attempts >= maxAttempts {
-			log.Printf("[debug] session=%s model=%s -> fallback attempt limit (%d) reached in %v; returning 200 degraded", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond))
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			log.Printf("[debug] session=%s model=%s -> fallback attempt limit (%d) reached in %v; cycling the %s chain again", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond), req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.writeCycleExhausted(w, sessionID, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 		walk.next()
 
 		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
 		if ep == nil {
-			// No endpoint to route to (an empty chain). Nothing is time-parked,
-			// so there is nothing to wait out; the attempt and wall-clock
-			// guards above already bounded this walk.
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			if chainLen == 0 {
+				// A genuinely empty chain: nothing to cycle.
+				log.Printf("[debug] session=%s model=%s -> empty chain; returning 200 degraded", sessionID, req.Model)
+				g.writeDegradedCompletion(w, sessionID)
+				g.recordRequest(req.Model, 200, time.Since(start))
+				return
+			}
+			// One full pass of the chain failed: cycle it again rather than
+			// degrade.
+			log.Printf("[debug] session=%s model=%s -> full pass of the %s chain failed after %d attempts in %v; cycling the chain again", sessionID, req.Model, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.writeCycleExhausted(w, sessionID, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 
 		// Refresh which endpoint is generating for this session before
 		// the upstream call, so a mid-request fallback shows the
 		// correct endpoint in the dashboard's inflight panel. Re-key under the
-		// serving chain so cross-chain failover is reflected correctly.
+		// serving chain so the fallback is reflected correctly.
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
 		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
@@ -215,7 +231,9 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		// floor the per-attempt budget at max_interruption (see api.go).
 		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
 		if attemptTimeout <= 0 {
-			log.Printf("[debug] session=%s model=%s -> responses fallback budget exhausted before attempt %d in %v (budget %v)", sessionID, req.Model, walk.attempts+1, walk.elapsed().Round(time.Millisecond), walk.budget)
+			// Only a non-positive computed base reaches this: the interruption
+			// window is refreshed on every rollover, so a spent budget cycles.
+			log.Printf("[debug] session=%s model=%s -> non-positive attempt timeout for %s/%s in %v; returning 200 degraded", sessionID, req.Model, ep.Provider, ep.Model, walk.elapsed().Round(time.Millisecond))
 			g.writeDegradedCompletion(w, sessionID)
 			g.recordRequest(req.Model, 200, time.Since(start))
 			return
@@ -440,9 +458,9 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	// Wall-clock budget for this request's fallback walk. Shared policy with
 	// the chat loops: this path was the one that shipped unbounded for a
 	// while, so it must use the same bound rather than its own copy.
-	walk := newBudgetState(start, timeout)
-
 	chainLen := g.router.ChainLength(req.Model)
+	walk := newBudgetState(start, timeout, chainLen)
+
 	maxAttempts := chainLen*3 + 1
 	if maxAttempts <= 1 {
 		maxAttempts = 1
@@ -452,21 +470,6 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 
 	// The session is inflight for the lifetime of the request, mirroring
 	// the chat streaming path. The deferred untrack covers every exit,
-	if g.router.SessionRetryBudgetExhausted(sessionID) {
-		if g.router.MigrateSessionOnBudgetExhaustion(sessionID, req.Model) {
-			g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; migrated to alternate chain", sessionID, req.Model)
-		} else {
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; returning 200 degraded", sessionID, req.Model)
-			if g.metrics != nil {
-				g.metrics.SessionRetryBudgetExhausted()
-			}
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
-		}
-	}
-	g.router.IncrementSessionRetry(sessionID)
 	servingModel := g.router.ServingChain(sessionID)
 	if servingModel == "" {
 		servingModel = req.Model
@@ -481,19 +484,40 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 
 	for {
 		if ctx.Err() != nil {
+			// The client is gone: nothing can be delivered, so stop. The
+			// termination contract is honoured by the deferred writer, not
+			// by a degraded answer the caller would have to retry.
 			if cause := context.Cause(ctx); cause != nil {
 				log.Printf("[debug] session=%s model=%s -> responses stream cancelled: %v", sessionID, req.Model, cause)
 			}
 			g.recordRequest(req.Model, 499, time.Since(start))
-			if walk.exhaustedNow() {
-				log.Printf("[debug] session=%s model=%s -> responses stream fallback budget exhausted after %d attempts in %v (budget %v)", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget)
-				writeDegradedResponsesSSE(w, flusher, req.Model)
-				g.recordRequest(req.Model, 200, time.Since(start))
+			return
+		}
+		if walk.exhaustedNow() {
+			log.Printf("[debug] session=%s model=%s -> responses stream pass spent its budget after %d attempts in %v (budget %v); cycling the %s chain again", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget, req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				writeCycleExhaustedResponsesSSE(w, flusher, req.Model, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
 				return
 			}
-			if walk.attempts >= maxAttempts {
-				writeDegradedResponsesSSE(w, flusher, req.Model)
-				g.recordRequest(req.Model, 200, time.Since(start))
+		}
+		if walk.attempts >= maxAttempts {
+			log.Printf("[debug] session=%s model=%s -> responses stream attempt limit (%d) reached in %v; cycling the %s chain again", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond), req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				writeCycleExhaustedResponsesSSE(w, flusher, req.Model, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
 				return
 			}
 		}
@@ -501,12 +525,26 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 
 		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(retryBody), tried, tokens)
 		if ep == nil {
-			// No endpoint to route to (an empty chain). Nothing is time-parked,
-			// so there is nothing to wait out; the attempt and wall-clock
-			// guards above already bounded this walk.
-			writeDegradedResponsesSSE(w, flusher, req.Model)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			if chainLen == 0 {
+				// A genuinely empty chain: nothing to cycle.
+				writeDegradedResponsesSSE(w, flusher, req.Model)
+				g.recordRequest(req.Model, 200, time.Since(start))
+				return
+			}
+			// One full pass of the chain failed: cycle it again rather than
+			// terminate the stream with a degraded answer.
+			log.Printf("[debug] session=%s model=%s -> full pass of the %s chain failed after %d attempts in %v; cycling the chain again", sessionID, req.Model, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				writeCycleExhaustedResponsesSSE(w, flusher, req.Model, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 
 		// The Responses event surface is written directly to the client, so
@@ -516,7 +554,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		// we can fall back cleanly.
 		// Refresh which endpoint is generating for this session before
 		// the attempt, mirroring the completion path. Re-key under the
-		// serving chain so cross-chain failover is reflected correctly.
+		// serving chain so the fallback is reflected correctly.
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
 		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 

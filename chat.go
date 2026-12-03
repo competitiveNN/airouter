@@ -90,7 +90,7 @@ var chatHTTPClient = &http.Client{
 		MaxIdleConns:          1000,
 		MaxIdleConnsPerHost:   200,
 		MaxConnsPerHost:       500,
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		DialContext:           (&net.Dialer{Timeout: minContextTimeout}).DialContext,
 		ResponseHeaderTimeout: 300 * time.Second,
 	},
 }
@@ -251,7 +251,7 @@ func (g *GatewayContext) HandleWebChatModels(w http.ResponseWriter, r *http.Requ
 
 	resp, err := chatHTTPClient.Do(upstream)
 	if err != nil {
-		writeAPIError(w, 502, "Upstream request failed: "+err.Error(), "server_error", "upstream_error")
+		writeAPIError(w, 502, "Upstream request failed: "+upstreamFailureMessage(err), "server_error", "upstream_error")
 		return
 	}
 	defer resp.Body.Close()
@@ -358,7 +358,7 @@ func (g *GatewayContext) handleChatProxy(w http.ResponseWriter, r *http.Request,
 	t0 := time.Now()
 	resp, err := chatHTTPClient.Do(upstream)
 	if err != nil {
-		writeAPIError(w, 502, "Upstream request failed: "+err.Error(), "server_error", "upstream_error")
+		writeAPIError(w, 502, "Upstream request failed: "+upstreamFailureMessage(err), "server_error", "upstream_error")
 		return
 	}
 	defer resp.Body.Close()

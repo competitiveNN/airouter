@@ -23,17 +23,30 @@ invisible to the client, so:
   first chunk, the gateway rewinds and resumes on the next endpoint, so
   the client receives one coherent stream.
 - **The fallback walk is bounded.** Attempts are capped
-  (`chainLen*3 + 1`) *and* a wall-clock budget (12s for small requests,
-  20s mid-size, more for large) bounds elapsed time, because a hanging
-  attempt costs far more than a fast 429.
-- **The fallback walk is bounded twice** — see below. When no endpoint
-  can serve the request within that budget, the gateway **never returns a
-  5xx to the client**: it emits a normal 200 response (or a completed SSE
-  stream, or a WebSocket `completed` event) with an empty content body
-  (degraded). A client that only surfaces errors never sees one; the empty
-  response signals degradation. Between retryable attempts the walk may
-  pause for a short jittered backoff (250 ms, doubled on a 429) that is
-  clamped to the budget actually left, so nothing can spin forever.
+  (`chainLen*3 + 1`) *and* a wall-clock budget (60s for a normal request,
+  more for a large context) bounds elapsed time, because a hanging
+  attempt costs far more than a fast 429. The same bound applies to the
+  cumulative dead time: the walk stops once the client has been waiting
+  two interruption windows without a token.
+- **The gateway's own deadlines are never shorter than 30s.** A slow-but-healthy
+  provider is never killed early by a default the gateway picked, and the
+  client never sees a raw "context deadline exceeded": a timeout is reported
+  as "upstream request timed out". An explicit provider ceiling
+  (`max_interruption`, a provider's own `timeout`) is honored exactly as
+  configured — it ends one attempt internally and the walk falls back.
+- **The fallback walk is bounded twice** — see below. Between retryable
+  attempts the walk may pause for a short jittered backoff (250 ms,
+  doubled on a 429) that is clamped to the budget actually left, so
+  nothing can spin forever. When one chain pass ends with nothing, the
+  walk starts another pass of the same chain, up to two interruption
+  windows, and stops there: the surface answers a **visible failure**
+  (503 + `Retry-After: 5` + `X-Airouter-Degraded: cycle-exhausted`, an
+  OpenAI-shaped error body; a stream gets an SSE `error` event then the
+  one `[DONE]`, Responses gets `response.failed`, WebSocket gets an
+  `error` frame). An empty 200 is invisible — it looks like success to a
+  client, which then retries forever. A session that already produced
+  content earlier keeps serving its stale response with
+  `X-Airouter-Degraded: stale` instead.
 
 ## API surface
 
@@ -449,7 +462,7 @@ JSON entry per endpoint with its error count, status code and last error.
 | `main.go` | Bootstrap, flag parsing, route table, config watcher |
 | `api.go` | Chat Completions surface, admin, health, metrics |
 | `responses*.go` | The Responses API surface (`/v1/responses`, streaming, WebSocket) and the translation layer from the Chat Completions request shape |
-| `router.go` | Chain construction, session stickiness, endpoint error state, cross-chain failover |
+| `router.go` | Chain construction, session stickiness, endpoint error state |
 | `priority.go` | The priority score, chain ranking and top-K jitter |
 | `proxy.go` | Upstream request/stream handling, SSE framing, mid-stream failover, OpenCode attribution |
 | `metrics.go` | Metric registry, cardinality bounding, exposition |

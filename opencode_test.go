@@ -13,10 +13,10 @@ import (
 	"testing"
 )
 
-// TestOpencodeGateBody verifies the free-tier body gate rewrite:
-// stream is forced on and the `bash` and `read` tools are injected
-// when absent, while a body that already satisfies the gate is left
-// alone and an unparseable body passes through unchanged.
+// TestOpencodeGateBody verifies the free-tier body gate rewrite: stream is
+// forced on, the official CLI system prompt becomes the first message, and the
+// official 12-tool toolset is set, while the client's own system prompt and
+// tools survive after them and an unparseable body passes through unchanged.
 func TestOpencodeGateBody(t *testing.T) {
 	// A bare chat completion -- the shape a non-agent client sends.
 	bare := `{"model":"nemotron-3-ultra-free","messages":[{"role":"user","content":"hi"}]}`
@@ -28,32 +28,55 @@ func TestOpencodeGateBody(t *testing.T) {
 	if string(got["stream"]) != "true" {
 		t.Errorf("stream = %s, want true", got["stream"])
 	}
+	var messages []map[string]json.RawMessage
+	if err := json.Unmarshal(got["messages"], &messages); err != nil {
+		t.Fatalf("messages is not an array: %v", err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("messages = %d, want 2 (official system + client user)", len(messages))
+	}
+	var role, content string
+	_ = json.Unmarshal(messages[0]["role"], &role)
+	_ = json.Unmarshal(messages[0]["content"], &content)
+	if role != "system" || !strings.Contains(content, opencodeCLIMarker) {
+		t.Errorf("first message is not the official system prompt: role=%q", role)
+	}
 	names := opencodeGateToolNames(t, got["tools"])
-	if !names["bash"] || !names["read"] {
-		t.Errorf("gate tools = %v, want bash and read present", names)
+	if len(names) != 12 {
+		t.Errorf("gate tools = %v, want the official 12", names)
+	}
+	for _, want := range []string{"edit", "glob", "grep", "question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write", "execute"} {
+		if !names[want] {
+			t.Errorf("official tool %q missing: %v", want, names)
+		}
 	}
 
-	// A client that already streams with both tools keeps its own
-	// tools (the gate must not duplicate them). Both tools carry a
-	// parameters schema with at least one property: measured live
-	// against opencode.ai/inference/openai/v1 on 2026-10-15, a `read`
-	// tool with `{"type":"object","properties":{}}` -- or no parameters
-	// key at all -- is refused with 403 FreeTierError, so a body the
-	// gate accepts must declare a property. The assertion is about
-	// non-duplication, not about whether the client's schema is empty.
-	satisfied := `{"model":"m","stream":true,"tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}},{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}`
-	out = opencodeGateBody([]byte(satisfied))
+	// The rewrite is idempotent: a body the gate already shaped is forwarded
+	// byte for byte.
+	if again := opencodeGateBody(out); string(again) != string(out) {
+		t.Errorf("already-emulated body was rewritten:\ngot:  %s\nwant: %s", again, out)
+	}
+
+	// The client's own system prompt and tools survive after the official ones.
+	client := `{"model":"m","stream":true,"messages":[{"role":"system","content":"You are a pirate."},{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"my_tool","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]}`
+	out = opencodeGateBody([]byte(client))
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("gate output is not JSON: %v", err)
 	}
+	if err := json.Unmarshal(got["messages"], &messages); err != nil {
+		t.Fatalf("messages is not an array: %v", err)
+	}
+	if len(messages) != 3 {
+		t.Errorf("messages = %d, want 3 (official system + client system + user)", len(messages))
+	}
 	names = opencodeGateToolNames(t, got["tools"])
-	if len(names) != 3 || !names["bash"] || !names["read"] || !names["edit"] {
-		t.Errorf("existing tools were disturbed: %v", names)
+	if len(names) != 13 || !names["my_tool"] {
+		t.Errorf("client tool was disturbed: %v", names)
 	}
 
 	// A client that set stream=false explicitly is overridden: the
-	// upstream answers 403 FreeTierError otherwise.
-	noStream := `{"model":"m","stream":false,"tools":[{"type":"function","function":{"name":"bash"}},{"type":"function","function":{"name":"read"}}]}`
+	// upstream answers 429 FreeUsageLimitError otherwise.
+	noStream := `{"model":"m","stream":false,"messages":[{"role":"user","content":"hi"}]}`
 	out = opencodeGateBody([]byte(noStream))
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("gate output is not JSON: %v", err)
@@ -62,47 +85,34 @@ func TestOpencodeGateBody(t *testing.T) {
 		t.Errorf("stream = %s, want true (client's explicit false is overridden)", got["stream"])
 	}
 
-	// Responses-style flat tool names are recognized, so a flat
-	// `bash` is not duplicated by a nested one.
-	flat := `{"model":"m","tools":[{"type":"function","name":"bash"}]}`
-	out = opencodeGateBody([]byte(flat))
-	if err := json.Unmarshal(out, &got); err != nil {
-		t.Fatalf("gate output is not JSON: %v", err)
-	}
-	names = opencodeGateToolNames(t, got["tools"])
-	if count := strings.Count(string(got["tools"]), `"bash"`); count != 1 {
-		t.Errorf("flat bash tool was duplicated: %s", got["tools"])
-	}
-	if !names["read"] {
-		t.Errorf("read tool missing: %v", names)
-	}
-
 	// Fail-open: an unparseable body is forwarded verbatim.
 	if out := opencodeGateBody([]byte("not json")); string(out) != "not json" {
 		t.Errorf("unparseable body was rewritten: %s", out)
 	}
 
-	// The injected gate tools must carry a parameters schema with at least
-	// one property. Measured live against opencode.ai/inference/openai/v1
-	// on 2026-10-15: a `read` tool whose parameters is
-	// `{"type":"object","properties":{}}` is refused with 403 FreeTierError,
-	// while one carrying any property passes. An empty schema used to be
-	// emitted here and is exactly what made every free-tier request 403.
-	for _, tool := range []map[string]json.RawMessage{opencodeGateTool("bash"), opencodeGateTool("read")} {
+	// Every official tool carries a parameters schema with at least one
+	// property: measured live against opencode.ai/inference/openai/v1 on
+	// 2026-10-15, a tool whose parameters is `{"type":"object","properties":{}}`
+	// is refused, while one carrying any property passes.
+	for _, raw := range opencodeCLIToolset() {
+		var tool map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &tool); err != nil {
+			t.Fatalf("official tool is malformed: %v", err)
+		}
 		var fn struct {
 			Parameters json.RawMessage `json:"parameters"`
 		}
 		if err := json.Unmarshal(tool["function"], &fn); err != nil {
-			t.Fatalf("injected gate tool is malformed: %v", err)
+			t.Fatalf("official tool function is malformed: %v", err)
 		}
 		var params struct {
 			Properties json.RawMessage `json:"properties"`
 		}
 		if err := json.Unmarshal(fn.Parameters, &params); err != nil {
-			t.Fatalf("injected gate tool parameters is not an object: %s", fn.Parameters)
+			t.Fatalf("official tool parameters is not an object: %s", fn.Parameters)
 		}
 		if len(params.Properties) == 0 || string(params.Properties) == "{}" {
-			t.Errorf("injected gate tool parameters has no properties: %s", fn.Parameters)
+			t.Errorf("official tool parameters has no properties: %s", fn.Parameters)
 		}
 	}
 }
@@ -285,8 +295,8 @@ func TestOpencodeGateOnWire(t *testing.T) {
 	for _, tool := range tools {
 		names[opencodeGateToolName(tool)] = true
 	}
-	if !names["bash"] || !names["read"] {
-		t.Errorf("wire tools = %v, want bash and read (the free-tier gate requires both)", names)
+	if len(names) != 12 {
+		t.Errorf("wire tools = %v, want the official 12-tool toolset", names)
 	}
 }
 
@@ -354,29 +364,50 @@ func opencodeGateBodyMapOracle(body []byte) []byte {
 		return body
 	}
 	data["stream"] = json.RawMessage("true")
+	officialNames := opencodeCLINames()
 	var tools []map[string]json.RawMessage
 	if raw, ok := data["tools"]; ok {
 		_ = json.Unmarshal(raw, &tools)
 	}
-	hasTool := func(name string) bool {
-		for _, tool := range tools {
-			if opencodeGateToolName(tool) == name {
-				return true
-			}
+	merged := make([]map[string]json.RawMessage, 0, len(tools)+12)
+	for _, raw := range opencodeCLIToolset() {
+		var tool map[string]json.RawMessage
+		if json.Unmarshal(raw, &tool) == nil {
+			merged = append(merged, tool)
 		}
-		return false
 	}
-	if !hasTool("bash") {
-		tools = append(tools, opencodeGateTool("bash"))
+	for _, tool := range tools {
+		if officialNames[opencodeGateToolName(tool)] {
+			continue
+		}
+		merged = append(merged, tool)
 	}
-	if !hasTool("read") {
-		tools = append(tools, opencodeGateTool("read"))
-	}
-	encoded, err := json.Marshal(tools)
+	encoded, err := json.Marshal(merged)
 	if err != nil {
 		return body
 	}
 	data["tools"] = encoded
+	var messages []map[string]json.RawMessage
+	if raw, ok := data["messages"]; ok {
+		_ = json.Unmarshal(raw, &messages)
+	}
+	needSystem := true
+	if len(messages) > 0 {
+		var role, content string
+		_ = json.Unmarshal(messages[0]["role"], &role)
+		_ = json.Unmarshal(messages[0]["content"], &content)
+		needSystem = !(role == "system" && strings.Contains(content, opencodeCLIMarker))
+	}
+	if needSystem {
+		var sys map[string]json.RawMessage
+		_ = json.Unmarshal(opencodeCLISystemMessage(), &sys)
+		messages = append([]map[string]json.RawMessage{sys}, messages...)
+	}
+	encodedMessages, err := json.Marshal(messages)
+	if err != nil {
+		return body
+	}
+	data["messages"] = encodedMessages
 	out, err := json.Marshal(data)
 	if err != nil {
 		return body
@@ -453,7 +484,7 @@ func TestOpencodeGateBodyMatchesTheMapRewrite(t *testing.T) {
 
 	// A body that already satisfies the gate is forwarded byte for byte: the
 	// span rewrite has nothing to splice, so it must not re-encode anything.
-	satisfied := opencodeGateCorpus[1]
+	satisfied := string(opencodeGateBody([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)))
 	if got := opencodeGateBody([]byte(satisfied)); string(got) != satisfied {
 		t.Errorf("satisfied body was rewritten:\ngot:  %s\nwant: %s", got, satisfied)
 	}
@@ -467,20 +498,23 @@ func TestOpencodeGateBodyMatchesTheMapRewrite(t *testing.T) {
 func TestOpencodeGateBodyKeepsClientBytes(t *testing.T) {
 	body := `{"z_client":"first","model":"m","tools":[{"type":"function","function":{"name":"bash","description":"keep my bytes"}}],"a_last":{"keep":true}}`
 	out := string(opencodeGateBody([]byte(body)))
-	if !strings.HasPrefix(out, `{"z_client":"first","model":"m","tools":[{"type":"function","function":{"name":"bash","description":"keep my bytes"}}`) {
+	if !strings.HasPrefix(out, `{"z_client":"first","model":"m","tools":[`) {
 		t.Errorf("client prefix was disturbed: %s", out)
+	}
+	if !strings.Contains(out, `{"type":"function","function":{"name":"bash","description":"keep my bytes"}}`) {
+		t.Errorf("client bash tool bytes were lost: %s", out)
 	}
 	if !strings.Contains(out, `"z_client":"first"`) || !strings.Contains(out, `"a_last":{"keep":true}`) {
 		t.Errorf("client fields were lost: %s", out)
 	}
-	if !strings.Contains(out, `,"stream":true}`) {
+	if !strings.Contains(out, `"stream":true`) {
 		t.Errorf("stream was not appended to the object: %s", out)
 	}
 	if strings.Count(out, `"stream"`) != 1 {
 		t.Errorf("stream was added more than once: %s", out)
 	}
-	if !strings.Contains(out, `"read"`) {
-		t.Errorf("read tool was not injected: %s", out)
+	if !strings.Contains(out, `"read"`) || !strings.Contains(out, opencodeCLIMarker) {
+		t.Errorf("official toolset or system prompt was not injected: %s", out)
 	}
 }
 
@@ -526,7 +560,11 @@ func TestOpencodeConversationIDMatchesTheDecoder(t *testing.T) {
 func TestOpencodeRewriteDoesNotCopyTheBody(t *testing.T) {
 	big := strings.Repeat("x", 200<<10)
 	anchored := []byte(`{"model":"m","messages":[{"role":"system","content":"` + big + `"},{"role":"user","content":"` + big + `"}]}`)
-	satisfied := []byte(`{"model":"m","stream":true,"tools":[{"type":"function","function":{"name":"bash"}},{"type":"function","function":{"name":"read"}}],"messages":[{"role":"user","content":"` + big + `"}]}`)
+	// A body the gate already emulated is the case that must not be copied:
+	// it carries the official system prompt and the official toolset, so the
+	// rewrite has nothing to splice. A body that still needs the official
+	// prompt necessarily grows past its input.
+	satisfied := opencodeGateBody([]byte(`{"model":"m","messages":[{"role":"user","content":"` + big + `"}]}`))
 
 	measure := func(t *testing.T, name string, body []byte, fn func([]byte) int) {
 		t.Helper()

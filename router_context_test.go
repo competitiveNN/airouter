@@ -118,10 +118,10 @@ func TestSelectEndpointSubstitutesWhenChainTooSmall(t *testing.T) {
 	})
 
 	// work chain only has 131k context window; 340k prompt doesn't fit.
-	// No cross-chain substitution happens; the walk returns nil.
+	// The walk never leaves the requested chain; it returns nil.
 	got, _ := r.SelectEndpointForTokens("work", "s", false, map[string]bool{}, 340000)
 	if got != nil {
-		t.Fatalf("chose %+v, want nil (no cross-chain substitution)", got)
+		t.Fatalf("chose %+v, want nil (the walk stays inside the requested chain)", got)
 	}
 }
 
@@ -134,7 +134,7 @@ func TestContextCapacity(t *testing.T) {
 	})
 
 	if fits, largest := r.ContextCapacity("work", 340000); fits || largest != 131072 {
-		t.Fatalf("ContextCapacity(work, 340k) = (%v, %d), want (false, 131072) without cross-chain substitution", fits, largest)
+		t.Fatalf("ContextCapacity(work, 340k) = (%v, %d), want (false, 131072) for the requested chain alone", fits, largest)
 	}
 	if fits, largest := r.ContextCapacity("work", 50000); !fits || largest != 131072 {
 		t.Fatalf("ContextCapacity(work, 50k) = (%v, %d), want (true, 131072)", fits, largest)

@@ -94,6 +94,42 @@ const proxyCooldown = 30 * time.Second
 // a provider may shorten the window, never lengthen it past this.
 const maxSessionInterruption = 60 * time.Second
 
+// minContextTimeout is the floor on every deadline the GATEWAY derives by
+// itself.
+//
+// A deadline shorter than this kills a healthy-but-slow provider and the
+// failure surfaces as the upstream's "context deadline exceeded" instead of a
+// fallback. 30s is the window the gateway already promises its clients
+// (maxSessionInterruption), so no attempt the gateway sizes itself may be cut
+// off before it.
+//
+// The floor applies to the DEADLINE, not to the client's patience: the walk's
+// wall-clock budget is scaled to fit (see fallbackBudget), and a request that
+// runs out of budget is answered with a degraded completion rather than a
+// deadline error.
+//
+// It does NOT override an OPERATOR's explicit ceiling: a provider's
+// max_interruption and a provider's own timeout are honored exactly as
+// configured. They are deliberate "fail over faster" decisions, and the
+// deadline they produce is internal -- it ends one attempt, the walk falls
+// back, and no client ever sees it.
+//
+// The one deliberate exception is the stream idle watchdog
+// (Proxy.SetStreamIdleTimeout): it is a liveness detector for a stream that
+// stopped producing tokens, not a deadline the client observes, and it never
+// reports a context deadline.
+const minContextTimeout = 30 * time.Second
+
+// floorTimeout raises a duration to the minimum context timeout. A
+// non-positive duration is returned unchanged: it means "no timeout" or "no
+// budget left", and that distinction belongs to the caller, not to the floor.
+func floorTimeout(d time.Duration) time.Duration {
+	if d <= 0 || d >= minContextTimeout {
+		return d
+	}
+	return minContextTimeout
+}
+
 type ChatCompletionRequest struct {
 	Model            string                  `json:"model"`
 	Messages         []ChatCompletionMessage `json:"messages"`
@@ -410,6 +446,62 @@ func (g *GatewayContext) lastStaleResponse(sessionID string) ([]byte, bool) {
 	return append([]byte(nil), c.body...), true
 }
 
+// cycleExhaustedRetryAfter is the backoff hint sent with a cycle-exhausted
+// answer. It is short on purpose: the walk has already spent a full cycling
+// window proving the chain is dark, so the client should come back soon rather
+// than treat the profile as gone.
+const cycleExhaustedRetryAfter = 5 * time.Second
+
+// cycleExhaustedMessage explains, in one line, why a walk that cycled its whole
+// chain is being answered with a failure instead of being held open.
+func cycleExhaustedMessage(elapsed time.Duration) string {
+	return fmt.Sprintf("no model in the requested profile answered within %s; the gateway stopped cycling and this request was not served", elapsed.Round(time.Second))
+}
+
+// writeCycleExhausted answers a walk that spent every cycling window it is
+// allowed. It is deliberately NOT the empty-200 degraded completion: that answer
+// is invisible -- a client handed a successful-looking empty message retries the
+// same body forever, which is the client-side loop the cycling policy exists to
+// prevent. A visible failure lets the client back off and come back to a chain
+// that has had time to recover. A stale session response is still served when
+// one exists: stale content beats a failure every time.
+func (g *GatewayContext) writeCycleExhausted(w http.ResponseWriter, sessionID string, elapsed time.Duration) {
+	if body, ok := g.lastStaleResponse(sessionID); ok {
+		if g.metrics != nil {
+			g.metrics.DegradedFallback("stale")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Airouter-Degraded", "stale")
+		w.WriteHeader(200)
+		_, _ = w.Write(body)
+		return
+	}
+	if g.metrics != nil {
+		g.metrics.DegradedFallback("cycle-exhausted")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Airouter-Degraded", "cycle-exhausted")
+	w.Header().Set("Retry-After", "5")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(ErrorResponse{
+		Error: ErrorDetail{
+			Message: cycleExhaustedMessage(elapsed),
+			Type:    "service_unavailable_error",
+			Code:    "503",
+		},
+	})
+}
+
+// writeCycleExhaustedSSE terminates a streaming walk that spent every cycling
+// window with an explicit SSE error event followed by the single [DONE]
+// sentinel, so a client listening to a silent stream is told why it ended
+// instead of parsing an empty success.
+func writeCycleExhaustedSSE(w http.ResponseWriter, flusher http.Flusher, elapsed time.Duration) {
+	writeSSEError(w, flusher, cycleExhaustedMessage(elapsed))
+	fmt.Fprint(w, "data: [DONE]\n\n")
+	flusher.Flush()
+}
+
 // writeDegradedCompletion serves a degraded 200 response when the entire
 // fallback chain is exhausted. If a recent successful response is cached for
 // the session (stale-while-revalidate), it is served stale with an
@@ -444,6 +536,23 @@ func (g *GatewayContext) writeDegradedCompletion(w http.ResponseWriter, sessionI
 			},
 		},
 	})
+}
+
+// upstreamFailureMessage renders an upstream failure for a client.
+//
+// A context deadline must never reach the client verbatim: "context deadline
+// exceeded" reads as "the gateway gave up on you", and it is the exact text
+// the 30s minimum exists to stop producing. A timeout is reported as a
+// timeout; every other failure keeps its own message, which is what an
+// operator needs to debug it.
+func upstreamFailureMessage(err error) string {
+	if err == nil {
+		return "upstream request failed"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || isTimeoutFailure(err) {
+		return "upstream request timed out"
+	}
+	return err.Error()
 }
 
 // computeAttemptBase computes the per-attempt timeout base for an upstream call,
@@ -1427,15 +1536,19 @@ func attemptCeiling(tokens int) time.Duration {
 }
 
 // requestTimeout returns a timeout that scales with the request context size:
-// 5s for up to 1000 tokens, plus 1s for each additional 10000 tokens (ceil
+// 30s for up to 1000 tokens, plus 1s for each additional 10000 tokens (ceil
 // division), capped at maxRequestAttemptTimeout.
+//
+// The base is minContextTimeout, not a few seconds: an attempt that is cut
+// off before the window the gateway promised its client is what surfaces
+// "context deadline exceeded" upstream instead of a clean fallback.
 //
 // The cap is part of the timeout calculation, not a separate transport limit:
 // a larger prompt still gets a larger allowance up to the cap, but no single
-// attempt may consume the complete 30s interruption budget. The fallback
-// walk clamps each later attempt to the budget that is actually left.
+// attempt may consume the complete interruption budget. The fallback walk
+// clamps each later attempt to the budget that is actually left.
 func requestTimeout(tokens int) time.Duration {
-	const base = 5 * time.Second
+	const base = minContextTimeout
 	if tokens <= 1000 {
 		return base
 	}
@@ -1451,35 +1564,58 @@ func requestTimeout(tokens int) time.Duration {
 // walking its chain, independent of how many endpoints the chain contains.
 //
 // The per-attempt loop is bounded by maxAttempts = chainLen*3+1, which for the
-// shipped config is 82 (smart), 145 (work), 115 (large). Combined with a 5s
-// per-attempt timeout for a small request, that is a theoretical 7 minutes of
-// retrying before a client sees anything. Measured on 2026-09-29: a 4-token
-// `smart` request whose providers were all timing out took 62.6s, walking 20+
-// endpoints at 5s apiece. The client just sees a hung request.
+// shipped config is 82 (smart), 145 (work), 115 (large). Combined with the
+// 30s per-attempt floor, that is a theoretical 41 minutes of retrying before a
+// client sees anything. Measured on 2026-09-29: a 4-token `smart` request
+// whose providers were all timing out took 62.6s, walking 20+ endpoints at 5s
+// apiece. The client just sees a hung request.
 //
 // A recorded error only demotes an endpoint's rank, so nothing is skipped:
 // every request can walk all of them. That is exactly why this bound exists,
 // and it is most visible right after a restart, when the error state is empty.
 //
-// Attempts are also skipped entirely once this budget is spent, so the
-// fallback still degrades gracefully; it just stops grinding.
+// The bound is enforced against the DEAD time the client spends waiting (see
+// budgetState.spent), not against the whole request: output that reached the
+// client ends the interruption, so a long generation is never charged here.
 const maxFallbackWallClock = maxSessionInterruption
+
+// cycleWallClock is the ceiling on how long a request may keep CYCLING its
+// chain. It is half the chain's endpoint count at the per-attempt floor every
+// endpoint is allowed (minContextTimeout, 30s): a 10-endpoint chain gets
+// 5 x 30s = 150s.
+//
+// A flat ceiling was the defect: with the shipped `smart` chain (25 endpoints
+// once every provider API key is expanded) a 60s cap stopped the walk after two
+// attempts and called a live chain dead, while 24 endpoints it never reached
+// were still healthy. The ceiling has to scale with the number of models that
+// can answer, or a long chain is never actually walked.
+//
+// It is never smaller than maxFallbackWallClock, so a short chain keeps the
+// previous behaviour, and an unknown chain length (0) falls back to it.
+func cycleWallClock(chainLen int) time.Duration {
+	if chainLen <= 0 {
+		return maxFallbackWallClock
+	}
+	d := time.Duration(chainLen/2) * minContextTimeout
+	if d < maxFallbackWallClock {
+		d = maxFallbackWallClock
+	}
+	return d
+}
 
 // fallbackBudget returns the wall-clock ceiling for one request's fallback
 // walk, scaled to the size of the request.
 //
-// The 45s ceiling above is the worst case, appropriate for a large-context
-// request where each attempt legitimately gets a 17s+ per-attempt timeout. A
-// small request is different: requestTimeout() gives it only 5s per attempt, so
-// walking a long chain is 5s of *dead time* per endpoint. That is the case that
-// was measured at 62.6s (4-token `smart` request, 20+ nvidia endpoints) and
-// then 22.9s after the flat bound was added. For a small request 22.9s is still
-// a user staring at a spinner, and it buys very little: the endpoints that
-// matter for a short prompt are near the head of the chain.
+// Every attempt the gateway sizes itself now lasts at least
+// minContextTimeout, so the budget has to be able to hold two of them for a
+// fallback to exist at all: a budget of 12s could not even hold ONE 30s
+// attempt, let alone the second one a transient failure needs. The old size
+// tiers (12s for a small request, 20s for a mid-size one) are therefore gone
+// — they were scaled to a 5s per-attempt timeout that no longer exists.
 //
-// So scale the budget to what the request can actually justify. A small
-// request gets a short one, and because the per-attempt timeout is also small,
-// the walk still covers many endpoints — just not dozens.
+// What is left is the flat maxFallbackWallClock (60s) for every normal
+// request: exactly two 30s attempts, and the fast successes that usually come
+// back in well under a second.
 //
 // The budget always allows at least two full attempts where that fits inside
 // the ceiling, so a single transient failure never ends a request. It is
@@ -1500,14 +1636,6 @@ func fallbackBudget(timeout time.Duration) time.Duration {
 		return budget
 	}
 	budget := maxFallbackWallClock
-	switch {
-	case timeout <= 5*time.Second:
-		// Small request: 12s buys ~2 attempts at 5s plus the fast successes
-		// that usually come back in well under a second.
-		budget = 12 * time.Second
-	case timeout <= 8*time.Second:
-		budget = 20 * time.Second
-	}
 	if min := 2 * timeout; budget < min && min <= maxFallbackWallClock {
 		budget = min
 	}
@@ -1528,10 +1656,18 @@ func fallbackBudget(timeout time.Duration) time.Duration {
 // It also owns the attempt counter, so `attempts` and the budget check can
 // never disagree about how many attempts have been made.
 type budgetState struct {
-	start     time.Time
-	budget    time.Duration
-	attempts  int
-	exhausted bool
+	start    time.Time
+	budget   time.Duration
+	attempts int
+	// chainLen is the number of endpoints in the walk's chain, keys
+	// expanded. It sizes the cycling ceiling (see cycleWallClock): a chain
+	// is only as long as the number of models that can answer, so the walk
+	// may keep cycling it for half that many 30s attempts.
+	chainLen int
+	// passes counts how many times the chain has been cycled. A pass that
+	// reaches maxAttempts or spends the interruption budget is rolled over,
+	// not answered with a degraded completion.
+	passes int
 	// lastProgress starts at the request start and moves forward every time
 	// output reaches the client. Before the first output it is the start of
 	// the interruption; after the first output it is the start of the current
@@ -1539,6 +1675,13 @@ type budgetState struct {
 	// therefore still allowed a full failover budget for the RESUME, while the
 	// time it spent producing output is not counted as interruption.
 	lastProgress time.Time
+	// interruptedSince is when the current CLIENT-VISIBLE interruption began.
+	// Unlike lastProgress it is NOT reset by next(): a fallback that keeps
+	// failing is one long interruption, and it is what the walk's cumulative
+	// dead-time ceiling is measured against. Output that reached the client
+	// ends the interruption (markProgress), so a long generation is never
+	// charged against that ceiling.
+	interruptedSince time.Time
 	// timeoutMultiplier scales the per-attempt timeout on consecutive timeout
 	// errors (1.0 baseline, up to 2.0 max). It lets a session retry a timing-
 	// sensitive endpoint with more time instead of failing over immediately.
@@ -1547,8 +1690,18 @@ type budgetState struct {
 
 // newBudgetState starts a budget for one request's fallback walk. timeout is
 // the per-attempt timeout; the budget is scaled from it by fallbackBudget.
-func newBudgetState(start time.Time, timeout time.Duration) *budgetState {
-	return &budgetState{start: start, budget: fallbackBudget(timeout), lastProgress: start, timeoutMultiplier: 1.0}
+// chainLen is the number of endpoints in the chain being walked (keys
+// expanded), which sizes the cycling ceiling; 0 means "unknown" and keeps the
+// flat fallback wall clock.
+func newBudgetState(start time.Time, timeout time.Duration, chainLen int) *budgetState {
+	return &budgetState{
+		start:             start,
+		budget:            fallbackBudget(timeout),
+		chainLen:          chainLen,
+		lastProgress:      start,
+		interruptedSince:  start,
+		timeoutMultiplier: 1.0,
+	}
 }
 
 // next records that another attempt is about to be made. It resets the
@@ -1562,16 +1715,170 @@ func (b *budgetState) next() {
 // markProgress records that output reached the client, which starts a new
 // interruption window. The fallback loops call it from the streaming write
 // path, so a long generation is not charged against the resume budget.
-func (b *budgetState) markProgress() { b.lastProgress = time.Now() }
+func (b *budgetState) markProgress() {
+	now := time.Now()
+	b.lastProgress = now
+	b.interruptedSince = now
+}
 
-// exhausted reports whether the walk should stop. The first attempt is always
-// allowed, so a request is never failed before it has been tried once.
+// exhaustedNow reports whether the current interruption window is spent. It
+// does not end the walk: the caller rolls the chain over and keeps trying,
+// because a degraded completion makes a retrying client loop forever. The
+// first attempt is always allowed, so a request is never stopped before it
+// has been tried once.
 func (b *budgetState) exhaustedNow() bool {
-	if b.attempts > 0 && b.elapsedSinceProgress() > b.budget {
-		b.exhausted = true
+	return b.attempts > 0 && b.elapsedSinceProgress() > b.budget
+}
+
+// rollover grants the walk another pass of the chain: a fresh attempt counter
+// and a fresh interruption window. One pass failing is never a reason to answer
+// a degraded completion -- that answer is invisible to a retrying client, which
+// loops forever -- so the walk keeps cycling the profile's models until one of
+// them answers or the client goes away.
+func (b *budgetState) rollover() {
+	b.attempts = 0
+	b.passes++
+	b.lastProgress = time.Now()
+}
+
+// maxCycleWindows is how many interruption windows a walk may spend cycling a
+// chain that never answers before the gateway stops cycling and answers the
+// client. Two windows is what a transient outage needs to clear; without any
+// ceiling a permanently dead chain holds the request -- and its goroutine, its
+// sockets and the client -- open forever, which the gateway's bounded-loop
+// invariant forbids.
+const maxCycleWindows = 2
+
+// cycleLimit is the total time this request may spend walking and cycling its
+// chain, measured from the request start. It is the LARGER of two bounds:
+//
+//   - two interruption windows (maxCycleWindows), which is what a transient
+//     outage needs to clear, and
+//   - the chain's own cycling ceiling (cycleWallClock): half its endpoints at
+//     the 30s per-attempt floor each one is allowed.
+//
+// The second bound is the one that keeps a long chain walkable. A flat 60s cap
+// stopped the walk after two attempts and called a 25-endpoint `smart` chain
+// dead with 23 endpoints it never reached still healthy.
+func (b *budgetState) cycleLimit() time.Duration {
+	limit := time.Duration(maxCycleWindows) * b.budget
+	if floor := cycleWallClock(b.chainLen); limit < floor {
+		limit = floor
+	}
+	return limit
+}
+
+// capped reports whether the walk has spent every interruption window it is
+// allowed. A capped walk must be answered, not cycled again: the alternative is
+// a request that never ends.
+func (b *budgetState) capped() bool {
+	return b.attempts > 0 && b.elapsed() > b.cycleLimit()
+}
+
+// spent reports whether the walk has burned its cumulative dead-time
+// allowance: the time the client has spent WITHOUT output since the last
+// thing that reached it (or since the request started, when nothing has).
+//
+// This is the bound that keeps a chain of dead upstreams from holding a
+// client open for maxAttempts x the 30s per-attempt floor (41 minutes for
+// `smart`). Unlike capped() it is not reset by a chain rollover: a client
+// that has been waiting two minutes without a token has been waiting two
+// minutes, however many times the walk went around the chain.
+//
+// Output that reached the client ends the interruption (markProgress), so a
+// long generation is never charged against it.
+func (b *budgetState) spent() bool {
+	return b.attempts > 0 && time.Since(b.interruptedSince) > b.deadTimeLimit()
+}
+
+// deadTimeLimit is how long this request may spend without producing output
+// before the walk has to answer the client. It is two interruption windows:
+// enough for a fallback to happen after a full-length attempt, and no more.
+//
+// A large-context request scales with its own budget (its attempts are
+// legitimately minutes long), so the limit is never shorter than the cycle
+// limit the walk already uses.
+func (b *budgetState) deadTimeLimit() time.Duration {
+	limit := 2 * b.budget
+	if limit < b.cycleLimit() {
+		limit = b.cycleLimit()
+	}
+	return limit
+}
+
+// cyclePause is how long the walk waits before starting another pass of a
+// chain whose every endpoint just failed. It doubles per pass and caps below
+// 3s, so a dead chain is re-probed at a sane rate -- and every provider API
+// key of every model keeps getting its turn -- without the walk going quiet.
+func (b *budgetState) cyclePause() time.Duration {
+	const base = 250 * time.Millisecond
+	const ceiling = 2 * time.Second
+	d := base
+	for i := 1; i < b.passes && d < ceiling; i++ {
+		d *= 2
+	}
+	if d > ceiling {
+		d = ceiling
+	}
+	return d
+}
+
+// cycleChain grants the walk another pass of the chain: every ranked endpoint
+// becomes eligible again, the interruption window is refreshed and the walk
+// pauses before the next pass. It reports false when the client disconnected
+// during the pause OR when the walk has spent every window it is allowed, in
+// which case the caller must return.
+func cycleChain(ctx context.Context, walk *budgetState, tried map[string]bool, protocolFlips map[string]bool) bool {
+	if walk.capped() {
+		return false
+	}
+	clear(tried)
+	if protocolFlips != nil {
+		clear(protocolFlips)
+	}
+	walk.rollover()
+	return sleepCtx(ctx, walk.cyclePause())
+}
+
+// walkCycle is how a fallback loop continues once its walk will not cycle
+// again. clientGone writes nothing; cycleDenied is answered on the surface that
+// owns the loop, so no request is held open forever.
+type walkCycle int
+
+const (
+	cycleAgain walkCycle = iota
+	cycleDenied
+	clientGone
+)
+
+// cycleOrAnswer grants the walk another pass of the chain and reports how the
+// walk continues: cycleAgain keeps walking, clientGone means the client
+// disconnected during the pause, cycleDenied means the walk spent every
+// interruption window it is allowed and the caller must answer.
+func (g *GatewayContext) cycleOrAnswer(ctx context.Context, walk *budgetState, tried map[string]bool, protocolFlips map[string]bool) walkCycle {
+	if cycleChain(ctx, walk, tried, protocolFlips) {
+		return cycleAgain
+	}
+	if ctx.Err() != nil {
+		return clientGone
+	}
+	log.Printf("[debug] the walk spent every interruption window it is allowed after %d attempts in %v; answering the client instead of holding the request open", walk.attempts, walk.elapsed().Round(time.Millisecond))
+	return cycleDenied
+}
+
+// sleepCtx waits d or until ctx is done, reporting whether the wait ran out.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
 		return true
 	}
-	return false
 }
 
 // elapsed is the wall-clock time spent so far, for logging.
@@ -1617,10 +1924,28 @@ func (b *budgetState) increaseTimeoutMultiplier(baseTimeout time.Duration) bool 
 // that is left, so a first long attempt does not let a second long attempt run
 // and put a double-length interruption in front of a client.
 //
+// The floor lives in the DEFAULT budget, not here: requestTimeout (the
+// gateway's own per-attempt allowance) is never shorter than
+// minContextTimeout, so an attempt the gateway sizes itself is always at least
+// 30s. A provider's explicit ceiling (max_interruption, the provider's own
+// timeout) is honored as configured: an operator who asks for a 5s failover
+// gets one, and the deadline stays INTERNAL -- it ends an attempt, the walk
+// falls back, and the client never sees a deadline text.
+//
+// The attempt is clamped to what is left of the interruption window, so a
+// later attempt may be shorter than the floor when the window is nearly
+// spent: the client is already waiting, and the alternative is a deadline
+// that is guaranteed to fire.
+//
 // A non-positive result means there is no budget left; the caller must give up
 // now rather than start an attempt whose promised bound is already spent.
 func (b *budgetState) attemptTimeout(preferred time.Duration) time.Duration {
 	if preferred <= 0 {
+		return 0
+	}
+	// The walk has burned its cumulative dead-time allowance. Another attempt
+	// would only hold the client open longer.
+	if b.spent() {
 		return 0
 	}
 	// Scale preferred by the timeout multiplier for progressive timeout
@@ -1651,9 +1976,11 @@ func (b *budgetState) attemptTimeout(preferred time.Duration) time.Duration {
 // isRetryableForChain classifies whether a failed upstream attempt warrants
 // retrying on the next chain entry. 429/5xx/timeouts and protocol/quota
 // refusals are (the refusal is endpoint-specific and the other endpoint may
-// still answer). 400/401/403/404 are not: the request is unacceptable or the
-// endpoint is misconfigured, so an immediate retry of the next entry is fair
-// at most once before surfacing.
+// still answer). 401/403 are too: the API KEY is what failed, and the
+// provider's other keys for the same model -- and the rest of the profile's
+// chain -- all deserve their turn before the client is told anything.
+// 400/404 are not: the request itself is unacceptable, so every endpoint
+// rejects it identically and advancing once before surfacing is fair.
 func isRetryableForChain(statusCode int, body string) bool {
 	if statusCode == 0 {
 		return true
@@ -1662,6 +1989,11 @@ func isRetryableForChain(statusCode int, body string) bool {
 		return true
 	}
 	if statusCode >= 500 && statusCode <= 599 {
+		return true
+	}
+	// An auth refusal is a key fault, not a request fault: rotate to the
+	// provider's next API key and the next model in the profile.
+	if statusCode == 401 || statusCode == 403 {
 		return true
 	}
 	if isProtocolUnsupported(statusCode, body) {
@@ -1806,10 +2138,10 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	start := time.Now()
 	ctx := r.Context()
 	timeout := requestAttemptTimeout(tokens)
+	chainLen := g.router.ChainLength(req.Model)
 	// Wall-clock budget for this request's fallback walk. Shared by all four
 	// fallback loops so none can ship without the bound.
-	walk := newBudgetState(start, timeout)
-	chainLen := g.router.ChainLength(req.Model)
+	walk := newBudgetState(start, timeout, chainLen)
 	maxAttempts := chainLen*3 + 1
 	if maxAttempts <= 1 {
 		maxAttempts = 1
@@ -1830,28 +2162,8 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	// right now, and a request walking its fallback chain is
 	// still being served by its model. The deferred untrack
 	// covers every exit path below — success, upstream error,
-	// client disconnect, budget exhaustion — so a session can
+	// client disconnect — so a session can
 	// never linger in the inflight set after its request is
-	if g.router.SessionRetryBudgetExhausted(sessionID) {
-		if g.router.MigrateSessionOnBudgetExhaustion(sessionID, req.Model) {
-			// Session switched to an alternate chain; retry budget reset inside migration.
-			// Re-key the inflight tracker under the chain actually serving the session,
-			// so the dashboard groups it under the correct logical profile instead of
-			// the client-requested one (which would show impossible pairs like
-			// smart + gemini-flash-lite-latest).
-			g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; migrated to alternate chain", sessionID, req.Model)
-		} else {
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; returning 200 degraded", sessionID, req.Model)
-			if g.metrics != nil {
-				g.metrics.SessionRetryBudgetExhausted()
-			}
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
-		}
-	}
-	g.router.IncrementSessionRetry(sessionID)
 	servingModel := g.router.ServingChain(sessionID)
 	if servingModel == "" {
 		servingModel = req.Model
@@ -1868,14 +2180,24 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			g.recordRequest(req.Model, 499, time.Since(start))
 			return
 		}
-		// Wall-clock guard: stop grinding through the chain once this request
-		// has spent its whole fallback budget, so a client never waits
-		// minutes on a chain of failing providers.
+		// Wall-clock guard: once this pass of the chain has spent its whole
+		// fallback budget, cycle the chain again instead of degrading. A
+		// degraded 200 makes a retrying client loop forever; the request
+		// keeps walking its own profile's models until one of them answers
+		// or the client goes away.
 		if walk.exhaustedNow() {
-			log.Printf("[debug] session=%s model=%s -> fallback budget exhausted after %d attempts in %v (budget %v)", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget)
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			log.Printf("[debug] session=%s model=%s -> fallback pass spent its budget after %d attempts in %v (budget %v); cycling the %s chain again", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget, req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, protocolFlips) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.writeCycleExhausted(w, sessionID, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 		if walk.attempts >= maxAttempts {
 			if requestHasVision(body) {
@@ -1895,10 +2217,21 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 					return
 				}
 			}
-			log.Printf("[debug] session=%s model=%s -> fallback attempt limit (%d) reached in %v; returning 200 degraded", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond))
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			// Every endpoint has been tried once this pass. Cycle the chain
+			// rather than degrade: the client asked for this profile and the
+			// gateway keeps trying its models until one answers.
+			log.Printf("[debug] session=%s model=%s -> fallback attempt limit (%d) reached in %v; cycling the %s chain again", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond), req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, protocolFlips) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.writeCycleExhausted(w, sessionID, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 		if walk.attempts > 0 && g.metrics != nil {
 			g.metrics.FallbackChainTransition(time.Since(iterationStart))
@@ -1925,13 +2258,29 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 					return
 				}
 			}
-			// No endpoint to route to (an empty chain). Priority routing
-			// never parks a chain member, so there is nothing to wait out;
-			// the attempt and wall-clock guards above already bounded the walk.
-			log.Printf("[debug] session=%s model=%s -> no usable endpoint after %d attempts in %v (budget %v); returning 200 degraded", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget)
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			if chainLen == 0 {
+				// A genuinely empty chain: there is nothing to cycle and
+				// nothing to wait out, so this is the only degraded answer left.
+				log.Printf("[debug] session=%s model=%s -> empty chain; returning 200 degraded", sessionID, req.Model)
+				g.writeDegradedCompletion(w, sessionID)
+				g.recordRequest(req.Model, 200, time.Since(start))
+				return
+			}
+			// One full pass of the chain failed: every member had its turn.
+			// Cycle the chain again -- including every provider API key of
+			// every model -- instead of degrading.
+			log.Printf("[debug] session=%s model=%s -> full pass of the %s chain failed after %d attempts in %v; cycling the chain again", sessionID, req.Model, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+			switch g.cycleOrAnswer(ctx, walk, tried, protocolFlips) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.writeCycleExhausted(w, sessionID, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 
 		// Which upstream endpoint is generating for this
@@ -1939,7 +2288,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		// session to the next endpoint in the chain, and the
 		// dashboard should show where it is being served now,
 		// not where it started. Re-key under the serving chain so
-		// cross-chain failover never appears as an impossible model/endpoint pair.
+		// a fallback never appears as an impossible model/endpoint pair.
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
 		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
@@ -1950,7 +2299,10 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		// milliseconds) does not hold a client open for 30s on a single attempt.
 		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
 		if attemptTimeout <= 0 {
-			log.Printf("[debug] session=%s model=%s -> fallback budget exhausted before attempt %d in %v (budget %v)", sessionID, req.Model, walk.attempts+1, walk.elapsed().Round(time.Millisecond), walk.budget)
+			// Only an endpoint whose computed base timeout is not positive
+			// reaches this: the interruption window is refreshed on every
+			// chain rollover, so "no budget left" always cycles instead.
+			log.Printf("[debug] session=%s model=%s -> non-positive attempt timeout for %s/%s in %v; returning 200 degraded", sessionID, req.Model, ep.Provider, ep.Model, walk.elapsed().Round(time.Millisecond))
 			g.writeDegradedCompletion(w, sessionID)
 			g.recordRequest(req.Model, 200, time.Since(start))
 			return
@@ -2124,8 +2476,9 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			g.recordFallback(ep, nil, resp.StatusCode, string(respBody), usedProxy)
 			g.router.RecordError(ep, resp.StatusCode, string(respBody))
 			g.recordEndpointError()
-			// retry_scope: 400/401/403/404 (except protocol/quota refusals)
-			// advance the chain at most once, then surface the upstream error.
+			// retry_scope: 400/404 (except protocol refusals) advance the
+			// chain at most once, then surface the upstream error. 401/403
+			// rotate to the provider's other API keys instead.
 			if !isProtocolUnsupported(resp.StatusCode, string(respBody)) &&
 				!isQuotaRefusal(resp.StatusCode, string(respBody)) &&
 				!isRetryableForChain(resp.StatusCode, string(respBody)) {
@@ -2344,8 +2697,8 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	w = idleKeepaliveResponseWriter{ResponseWriter: w, keepalive: keepalive}
 
 	// Wall-clock budget for this request's fallback walk, shared policy.
-	walk := newBudgetState(start, timeout)
 	chainLen := g.router.ChainLength(req.Model)
+	walk := newBudgetState(start, timeout, chainLen)
 	maxAttempts := chainLen*3 + 1
 	if maxAttempts <= 1 {
 		maxAttempts = 1
@@ -2360,7 +2713,6 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	// request. Without it, an endpoint that refuses both shapes would bounce
 	// between them forever inside the fallback budget.
 	protocolFlips := map[string]bool{}
-	_ = protocolFlips
 
 	// doneSent tracks whether we've already written the [DONE] sentinel to
 	// the client. We must always send it before returning so the client
@@ -2382,21 +2734,6 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	// see the matching comment in handleCompletion. The deferred
 	// untrack covers every exit path, including the mid-stream
 	// failure path that replays partial output and falls back.
-	if g.router.SessionRetryBudgetExhausted(sessionID) {
-		if g.router.MigrateSessionOnBudgetExhaustion(sessionID, req.Model) {
-			g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; migrated to alternate chain", sessionID, req.Model)
-		} else {
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; returning 200 degraded", sessionID, req.Model)
-			if g.metrics != nil {
-				g.metrics.SessionRetryBudgetExhausted()
-			}
-			g.writeDegradedCompletion(w, sessionID)
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
-		}
-	}
-	g.router.IncrementSessionRetry(sessionID)
 	servingModel := g.router.ServingChain(sessionID)
 	if servingModel == "" {
 		servingModel = req.Model
@@ -2416,19 +2753,27 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 
 	for {
 		iterationStart := time.Now()
-		// Wall-clock guard, mirroring the non-streaming path: a streaming
-		// request walking a long failing chain must not hold the client open
-		// for minutes. accumulatedContent is non-empty once we have replayed
-		// anything to the client, in which case writing a fresh error into the
-		// stream body would corrupt an already-started response — so just
-		// finish the stream cleanly instead.
+		// Wall-clock guard, mirroring the non-streaming path: once this pass of
+		// the chain has spent its interruption budget, cycle the chain again.
+		// The stream is never terminated with a degraded answer -- a client
+		// that receives one retries forever. Keepalive comments keep the
+		// connection alive while the walk grinds.
 		if walk.exhaustedNow() {
-			log.Printf("[debug] session=%s model=%s -> stream fallback budget exhausted after %d attempts in %v (budget %v)", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget)
-			if accumulatedContent == "" {
-				writeDegradedSSE(w, flusher, "")
+			log.Printf("[debug] session=%s model=%s -> stream fallback pass spent its budget after %d attempts in %v (budget %v); cycling the %s chain again", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget, req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, protocolFlips) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				if !doneSent {
+					writeCycleExhaustedSSE(w, flusher, walk.elapsed())
+					doneSent = true
+				}
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
 			}
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
 		}
 		if ctx.Err() != nil {
 			// Context cancelled (client disconnect or timeout). Log the cause
@@ -2452,11 +2797,21 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 					return
 				}
 			}
-			log.Printf("[debug] session=%s model=%s -> fallback attempt limit (%d) reached in %v; returning 200 degraded", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond))
-			writeDegradedSSE(w, flusher, "")
-			// sendDone fires via defer
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			log.Printf("[debug] session=%s model=%s -> fallback attempt limit (%d) reached in %v; cycling the %s chain again", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond), req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, protocolFlips) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				if !doneSent {
+					writeCycleExhaustedSSE(w, flusher, walk.elapsed())
+					doneSent = true
+				}
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 		if walk.attempts > 0 && g.metrics != nil {
 			g.metrics.FallbackChainTransition(time.Since(iterationStart))
@@ -2482,19 +2837,36 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 					return
 				}
 			}
-			// No endpoint to route to (an empty chain). Nothing is time-parked,
-			// so there is nothing to wait out; the attempt and wall-clock
-			// guards above already bounded this walk.
-			log.Printf("[debug] session=%s model=%s -> no usable endpoint after %d attempts in %v (budget %v); returning 200 degraded", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget)
-			writeDegradedSSE(w, flusher, "")
-			g.recordRequest(req.Model, 200, time.Since(start))
-			return
+			if chainLen == 0 {
+				// A genuinely empty chain: nothing to cycle.
+				log.Printf("[debug] session=%s model=%s -> empty chain; returning 200 degraded", sessionID, req.Model)
+				writeDegradedSSE(w, flusher, "")
+				g.recordRequest(req.Model, 200, time.Since(start))
+				return
+			}
+			// One full pass of the chain failed: cycle it again rather than
+			// terminate the stream with a degraded answer.
+			log.Printf("[debug] session=%s model=%s -> full pass of the %s chain failed after %d attempts in %v; cycling the chain again", sessionID, req.Model, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+			switch g.cycleOrAnswer(ctx, walk, tried, protocolFlips) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				if !doneSent {
+					writeCycleExhaustedSSE(w, flusher, walk.elapsed())
+					doneSent = true
+				}
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			default:
+				g.recordRequest(req.Model, 499, time.Since(start))
+				return
+			}
 		}
 
 		// See the matching comment in handleCompletion: refresh
 		// which endpoint is generating for this session before
 		// the upstream call that may fall back mid-stream. Re-key under the
-		// serving chain so cross-chain failover is reflected in the dashboard.
+		// serving chain so the fallback is reflected in the dashboard.
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
 		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
@@ -2523,7 +2895,10 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 		}
 		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
 		if attemptTimeout <= 0 {
-			log.Printf("[debug] session=%s model=%s -> stream fallback budget exhausted before attempt %d in %v (budget %v)", sessionID, req.Model, walk.attempts+1, walk.elapsed().Round(time.Millisecond), walk.budget)
+			// Same policy as the completion path: a non-positive base cannot
+			// be retried into something positive, and the interruption window
+			// is refreshed on every rollover.
+			log.Printf("[debug] session=%s model=%s -> non-positive stream attempt timeout for %s/%s in %v; returning 200 degraded", sessionID, req.Model, ep.Provider, ep.Model, walk.elapsed().Round(time.Millisecond))
 			if accumulatedContent == "" {
 				writeDegradedSSE(w, flusher, "")
 			}

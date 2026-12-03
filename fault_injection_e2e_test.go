@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -178,10 +179,37 @@ func TestE2EDialRefusedNeverReturns500(t *testing.T) {
 	}
 }
 
-// TestE2DAllDeadNeverReturns500 -- every upstream is unreachable; the gateway's
-// own surfaced terminals (503/502/429-era) are acceptable, but never a raw 500 or
-// panic-derived 500.
-func TestE2DAllDeadNeverReturns500(t *testing.T) {
+// waitForDemotions polls the router's endpoint state until every endpoint it
+// knows about carries at least want consecutive failures. A dead chain gives
+// each member one failure per pass, so a count past one proves the endpoint was
+// re-probed after failing instead of the walk stopping there.
+func waitForDemotions(t *testing.T, gw *GatewayContext, want int, limit time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		minCount := -1
+		for _, st := range gw.router.GetAllEndpointState() {
+			if minCount < 0 || st.ErrorCount < minCount {
+				minCount = st.ErrorCount
+			}
+		}
+		if minCount >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("endpoints never accumulated %d consecutive failures (min=%d)", want, minCount)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestAllDeadChainKeepsCyclingUntilTheClientGoes -- every upstream is
+// unreachable, so no attempt can ever succeed. The gateway must not answer 500
+// and must not panic, but it also must not answer a degraded 200: that degraded
+// answer is exactly what makes a retrying client loop forever. It keeps
+// re-probing the chain instead, and the request ends the moment the client
+// disconnects.
+func TestAllDeadChainKeepsCyclingUntilTheClientGoes(t *testing.T) {
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{
 			"d1": {URL: releasedPortUrl(t)},
@@ -196,34 +224,33 @@ func TestE2DAllDeadNeverReturns500(t *testing.T) {
 	}
 	gw := faultGateway(t, cfg)
 
+	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`))
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
 	rec := httptest.NewRecorder()
-	gw.HandleChatCompletions(rec, req)
 
+	done := make(chan struct{})
+	go func() {
+		gw.HandleChatCompletions(rec, req)
+		close(done)
+	}()
+
+	waitForDemotions(t, gw, 2, 30*time.Second)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler kept running after the client disconnected")
+	}
 	if rec.Code == http.StatusInternalServerError {
 		t.Fatalf("client saw 500 when all upstreams dead: %s", rec.Body.String())
 	}
-	// With degraded fallback, we now return 200 with empty content
-	// instead of 503/502/429/499 when all upstreams are dead.
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200 degraded response when all upstreams dead, got %d: %s", rec.Code, rec.Body.String())
+	if got := rec.Header().Get("X-Airouter-Degraded"); got != "" {
+		t.Errorf("an unrecoverable dead chain was answered as degraded (%s); the walk must keep cycling", got)
 	}
-	var resp map[string]any
-	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
-		t.Fatalf("failed to decode response: %v", err)
-	}
-	choices, ok := resp["choices"].([]any)
-	if !ok || len(choices) == 0 {
-		t.Fatalf("expected choices in response: %v", resp)
-	}
-	msg, ok := choices[0].(map[string]any)["message"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected message in choice: %v", choices[0])
-	}
-	content, ok := msg["content"].(string)
-	if !ok || content != "" {
-		t.Errorf("expected empty content in degraded response, got: %v", content)
+	if rec.Body.Len() != 0 {
+		t.Errorf("a body was written for an unfinished request: %s", rec.Body.String())
 	}
 }
 
@@ -380,10 +407,16 @@ func TestE2EResponsesSurfaceStreamingNeverReturns500(t *testing.T) {
 	}))
 	defer first.Close()
 
+	// The fallback must answer with a STREAM: a 200 carrying a non-SSE body is
+	// itself a failed attempt, so a chain whose only survivor answers that way
+	// leaves the walk with nothing to cycle and holds the client forever.
 	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"2","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"world"},"finish_reason":"stop"}]}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":null}]}\n\n"))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer second.Close()
 
@@ -408,6 +441,9 @@ func TestE2EResponsesSurfaceStreamingNeverReturns500(t *testing.T) {
 
 	if rec.Code == http.StatusInternalServerError {
 		t.Fatalf("Responses streaming surface saw 500: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "world") {
+		t.Errorf("mid-stream drop did not fail over to the healthy endpoint: %s", rec.Body.String())
 	}
 }
 
@@ -648,8 +684,10 @@ func TestE2EHostOutageSkipsSiblingKeysWithinTheBudget(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "world") || !strings.Contains(rec.Body.String(), "[DONE]") {
 		t.Fatalf("healthy provider was never reached: %s", rec.Body.String())
 	}
-	// Three sequential stalls would be 15s; the skip makes this one attempt.
-	if elapsed > 10*time.Second {
+	// Three sequential stalls would be three full 30s attempts; the skip
+	// makes this one attempt, so the request costs the one minimum-length
+	// attempt and not three of them.
+	if elapsed > 35*time.Second {
 		t.Fatalf("request took %v: sibling keys on the dead host were walked instead of skipped",
 			elapsed.Round(time.Millisecond))
 	}
@@ -1643,9 +1681,10 @@ func TestE2EStreamingChunkResetAndTimeout(t *testing.T) {
 }
 
 // TestE2EHTTP2GoAwayAndCascadeFailure simulates an upstream that returns HTTP/2 GOAWAY / RST_STREAM
-// or cascading timeout errors across all models in the fallback chain, verifying that the gateway
-// successfully serves a stale-while-revalidate cached response or degraded 200 message with telemetry
-// without ever bubbling up a 503 error.
+// or cascading timeout errors across all models in the fallback chain. Every
+// member of the chain refuses, so the gateway must not bubble up a 503 error
+// and must not hand back a degraded 200 that would make a retrying client loop
+// forever: it keeps cycling the chain and stops when the client goes away.
 func TestE2EHTTP2GoAwayAndCascadeFailure(t *testing.T) {
 	// All upstreams in chain return 504 Gateway Timeout / HTTP/2 errors
 	srvTimeout := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1672,57 +1711,45 @@ func TestE2EHTTP2GoAwayAndCascadeFailure(t *testing.T) {
 	t.Setenv("K", "key")
 	gw := faultGateway(t, cfg)
 
-	// Populate SWR cache for the session first by making a successful request
-	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"cached","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"stale cached answer"}}]}`))
-	}))
-	defer okSrv.Close()
-
-	cfgOk := &Config{
-		Models: map[string]ModelConfig{
-			"smart": {Chain: []ModelEndpoint{{Provider: "okp", Model: "okm"}}},
-		},
-		Providers: map[string]ProviderConfig{
-			"okp": {URL: okSrv.URL, APIKeyEnv: "K"},
-		},
-	}
-	gwOk := faultGateway(t, cfgOk)
-	reqOk := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"cache me"}]}`))
-	recOk := httptest.NewRecorder()
-	gwOk.HandleChatCompletions(recOk, reqOk)
-
-	// Now execute request against exhausted failing chain with same session/body or fallback
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"cache me"}]}`))
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
 	rec := httptest.NewRecorder()
-	gw.HandleChatCompletions(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected degraded status 200 on cascade failure, got %d (body: %s)", rec.Code, rec.Body.String())
+	done := make(chan struct{})
+	go func() {
+		gw.HandleChatCompletions(rec, req)
+		close(done)
+	}()
+
+	// Both 504ing endpoints must be re-probed after their first refusal.
+	waitForDemotions(t, gw, 2, 30*time.Second)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler kept running after the client disconnected")
 	}
-	bodyStr := rec.Body.String()
-	if strings.Contains(bodyStr, "unavailable") || strings.Contains(bodyStr, "busy") {
+
+	if rec.Code == http.StatusServiceUnavailable {
+		t.Fatalf("cascade failure surfaced a 503: %s", rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Airouter-Degraded"); got != "" {
+		t.Errorf("a refusing chain was answered as degraded (%s); the walk must keep cycling", got)
+	}
+	if bodyStr := rec.Body.String(); strings.Contains(bodyStr, "unavailable") || strings.Contains(bodyStr, "busy") {
 		t.Fatalf("synthetic degraded message should be removed, got body: %s", bodyStr)
 	}
-	// Expect empty degraded content (stale cache not shared across gateway instances)
-	var resp map[string]any
-	if err := json.Unmarshal([]byte(bodyStr), &resp); err == nil {
-		if choices, ok := resp["choices"].([]any); ok && len(choices) > 0 {
-			if msg, ok := choices[0].(map[string]any)["message"].(map[string]any); ok {
-				if c, _ := msg["content"].(string); c != "" {
-					t.Fatalf("expected empty degraded content, got: %s", c)
-				}
-			}
-		}
-	}
-
 }
 
 // TestE2EResponsesNonStreamingNeverReturns503 verifies that the /v1/responses
 // non-streaming path degrades gracefully (HTTP 200) when all providers fail,
 // rather than surfacing a 503 to the client.
 func TestE2EResponsesNonStreamingNeverReturns503(t *testing.T) {
+	var attempts int32
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attempts, 1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer bad.Close()
@@ -1742,25 +1769,43 @@ func TestE2EResponsesNonStreamingNeverReturns503(t *testing.T) {
 	router := NewRouter(cfg, "")
 	t.Cleanup(router.Close)
 	g := NewGatewayContext(router, proxy, cfg, "", testGatewayKey, false)
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/responses", g.HandleResponses)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
 
-	req, _ := http.NewRequest("POST", srv.URL+"/v1/responses",
-		strings.NewReader(`{"model":"smart","input":"hi"}`))
-	req.Header.Set("Content-Type", "application/json")
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"smart","input":"hi"}`)).WithContext(ctx)
 	req.Header.Set("Authorization", "Bearer "+testGatewayKey)
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatalf("post: %v", err)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		g.HandleResponses(rec, req)
+		close(done)
+	}()
+
+	// A chain that only ever answers 500 is cycled, not abandoned and not
+	// answered with a degraded 200, so the request ends when the client leaves.
+	// Several attempts proves the walk came back for another pass.
+	deadline := time.Now().Add(30 * time.Second)
+	for atomic.LoadInt32(&attempts) < 3 {
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("the walk gave up after %d attempts on a dead chain", atomic.LoadInt32(&attempts))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusServiceUnavailable {
-		t.Fatalf("client saw 503 on responses path: %s", readAllString(t, resp))
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler kept running after the client disconnected")
 	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("unexpected status %d: %s", resp.StatusCode, readAllString(t, resp))
+	if rec.Code == http.StatusServiceUnavailable {
+		t.Fatalf("client saw 503 on responses path: %s", rec.Body.String())
+	}
+	if rec.Code >= 500 {
+		t.Fatalf("client saw %d on a dead responses chain: %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -1842,7 +1887,9 @@ func TestE2EResponsesMidStreamResetNoOutputNeverReturns503(t *testing.T) {
 }
 
 // TestE2ECommandCodeAllDeadNeverReturns503 tests commandcode protocol endpoints
-// when all are dead, in both streaming and non-streaming modes.
+// when all are dead, in both streaming and non-streaming modes. The client
+// disconnects mid-walk, and the gateway must have kept cycling the chain
+// rather than serve a 503 or a degraded completion.
 func TestE2ECommandCodeAllDeadNeverReturns503(t *testing.T) {
 	dead := releasedPortUrl(t)
 	cfg := &Config{
@@ -1866,24 +1913,47 @@ func TestE2ECommandCodeAllDeadNeverReturns503(t *testing.T) {
 	defer srv.Close()
 
 	for _, stream := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
 		bodyPayload, _ := json.Marshal(map[string]any{
 			"model":  "smart",
 			"prompt": "hi",
 			"stream": stream,
 		})
-		req, _ := http.NewRequest("POST", srv.URL+"/chat/completions", bytes.NewReader(bodyPayload))
+		req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/chat/completions", bytes.NewReader(bodyPayload))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+testGatewayKey)
-		resp, err := srv.Client().Do(req)
-		if err != nil {
-			t.Fatalf("stream=%v: post: %v", stream, err)
+
+		type served struct {
+			resp *http.Response
+			err  error
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusServiceUnavailable {
-			t.Fatalf("stream=%v: expected no 503, got status %d", stream, resp.StatusCode)
-		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("stream=%v: expected status 200, got %d", stream, resp.StatusCode)
+		done := make(chan served, 1)
+		go func() {
+			resp, err := srv.Client().Do(req)
+			done <- served{resp, err}
+		}()
+
+		// One endpoint, so two failures means a whole second pass of the chain:
+		// the commandcode endpoint is re-probed instead of the walk giving up.
+		waitForDemotions(t, g, 2, 30*time.Second)
+		cancel()
+
+		select {
+		case s := <-done:
+			if s.err != nil {
+				// The client hung up before the server answered: the only
+				// acceptable outcome for a chain with nothing behind it.
+				break
+			}
+			defer s.resp.Body.Close()
+			if s.resp.StatusCode == http.StatusServiceUnavailable {
+				t.Fatalf("stream=%v: expected no 503, got status %d", stream, s.resp.StatusCode)
+			}
+			if s.resp.StatusCode != http.StatusOK {
+				t.Fatalf("stream=%v: expected status 200, got %d", stream, s.resp.StatusCode)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("stream=%v: the server kept a dead connection open after the client left", stream)
 		}
 	}
 }

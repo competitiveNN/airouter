@@ -131,7 +131,7 @@ func TestImprovementWebSocketFaultInjectionNo500(t *testing.T) {
 				}},
 			},
 		}
-		_, srv := wsFaultGateway(t, cfg)
+		gw, srv := wsFaultGateway(t, cfg)
 		conn := wsDial(t, srv)
 
 		msg, _ := json.Marshal(map[string]any{
@@ -146,10 +146,10 @@ func TestImprovementWebSocketFaultInjectionNo500(t *testing.T) {
 			t.Fatalf("write: %v", err)
 		}
 
-		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-		var sawError bool
-		var sawDone bool
-		var sawDegraded bool
+		// The chain has nothing behind it, so the turn must stay open and keep
+		// cycling instead of terminating with a degraded answer: a degraded
+		// completed event is exactly what makes a client retry forever.
+		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		for i := 0; i < 20; i++ {
 			_, data, err := conn.ReadMessage()
 			if err != nil {
@@ -160,32 +160,48 @@ func TestImprovementWebSocketFaultInjectionNo500(t *testing.T) {
 				continue
 			}
 			if ev, _ := frame["event"].(string); ev == "error" {
-				sawError = true
+				t.Fatalf("all-dead websocket turn reported an error: %s", data)
 			}
 			if ev, _ := frame["event"].(string); ev == "response.completed" {
-				sawDone = true
+				t.Fatalf("all-dead websocket turn terminated with a degraded completed event; the walk must keep cycling: %s", data)
 			}
 			if ev, _ := frame["event"].(string); ev == "response.output_text.delta" {
 				if dMap, ok := frame["data"].(map[string]any); ok {
-					deltaStr, _ := dMap["delta"].(string)
-					if deltaStr == "" {
-						sawDegraded = true
-					}
-					// Ensure synthetic message is not present
-					if strings.Contains(deltaStr, "unavailable") || strings.Contains(deltaStr, "busy") {
+					if deltaStr, _ := dMap["delta"].(string); strings.Contains(deltaStr, "unavailable") || strings.Contains(deltaStr, "busy") {
 						t.Fatalf("synthetic degraded message present in websocket delta: %s", deltaStr)
 					}
 				}
 			}
-			if done, _ := frame["done"].(bool); done && sawDone {
+		}
+
+		// Still cycling: the dead endpoint is re-probed rather than dropped.
+		dead := &ModelEndpoint{Provider: "dead", Model: "m-dead"}
+		before := gw.router.ErrorCount(dead)
+		if before < 2 {
+			t.Fatalf("the all-dead turn stopped after %d attempts instead of cycling the chain", before)
+		}
+
+		// The client going away is the only way out of a chain that never
+		// answers. A window longer than the longest backoff (2s) must show no
+		// further attempt: the walk exits on the next pause.
+		conn.Close()
+		stableAt, stableFor := -1, time.Time{}
+		settled := false
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+			n := gw.router.ErrorCount(dead)
+			if n != stableAt {
+				stableAt, stableFor = n, time.Now()
+			} else if time.Since(stableFor) > 3*time.Second {
+				settled = true
 				break
 			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		if sawError {
-			t.Fatalf("websocket turn reported an error instead of degraded content")
+		if !settled {
+			t.Fatalf("the websocket turn kept cycling after the client disconnected (%d errors and rising)", stableAt)
 		}
-		if !sawDone || !sawDegraded {
-			t.Fatalf("all-dead websocket turn did not report degraded completed event (sawDone=%v, sawDegraded=%v)", sawDone, sawDegraded)
+		if stableAt > before+1 {
+			t.Fatalf("the turn ran %d more passes after the client disconnected", stableAt-before)
 		}
 	})
 }

@@ -81,21 +81,45 @@ def opencode_id_problem(kind: str, value: str) -> str | None:
                 f"refuses counters >= {KSUID_COUNTER_MAX}")
     return None
 
-# The gate also inspects the body: `stream` must be true and `tools` must carry
-# BOTH of these names. Measured: `bash`+`read` -> 200, while a single `bash`,
-# `read`+`edit`+`glob`, two arbitrary names, an empty array, or stream=false all
-# returned 403.
+# The gate also inspects the body. Measured live 2026-12-03 against
+# opencode.ai/inference/openai/v1 (big-pickle, attribution headers present):
+#
+#   * stream must be true;
+#   * the first message must be the official CLI agent system prompt; and
+#   * `tools` must be the official CLI toolset.
+#
+# The official prompt alone answers 429 FreeUsageLimitError, the official
+# toolset alone answers 429, and the pair answers 200. A generic system
+# prompt of any length answers 429, so the gate matches the prompt CONTENT.
+# The client's own system prompt and tools may follow the official ones.
 #
 # Off by default: the routing check drives bare chat completions through
 # airouter, which is a legitimate shape for a non-free request. Turn it on with
 # --require-gate-body to prove a client satisfies the full contract.
-GATE_TOOLS = ("bash", "read")
+GATE_TOOLS = (
+    "edit", "glob", "grep", "question", "read", "shell", "skill",
+    "subagent", "webfetch", "websearch", "write", "execute",
+)
+# The marker the official agent prompt carries (packages/core: the agent
+# system prompt starts with this sentence).
+GATE_SYSTEM_MARKER = "You are an AI agent running in OpenCode"
 
 
 def _gate_body_problem(req: dict) -> str | None:
     """Return why this body would be rejected by the free-tier gate."""
     if not req.get("stream"):
         return "stream is not true"
+    messages = req.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return "body has no messages array"
+    first = messages[0]
+    if not isinstance(first, dict):
+        return "first message is not an object"
+    content = first.get("content")
+    if first.get("role") != "system" or not isinstance(content, str) \
+            or GATE_SYSTEM_MARKER not in content:
+        return (f"first message is not the official system prompt "
+                f"(role={first.get('role')!r})")
     tools = req.get("tools")
     if not isinstance(tools, list):
         return "body has no tools array"
@@ -153,6 +177,19 @@ def free_tier_error(message: str) -> bytes:
             "type": "error",
             "error": {
                 "type": "FreeTierError",
+                "message": message,
+            },
+        }
+    ).encode()
+
+
+def usage_limit_error(message: str) -> bytes:
+    """The body opencode.ai returns when the free-tier gate refuses a request."""
+    return json.dumps(
+        {
+            "type": "error",
+            "error": {
+                "type": "FreeUsageLimitError",
                 "message": message,
             },
         }
@@ -246,10 +283,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.require_gate_body:
             problem = _gate_body_problem(req)
             if problem:
-                body = free_tier_error(
-                    "OpenCode's free tier can only be used from within OpenCode"
+                body = usage_limit_error(
+                    "Free usage limit reached. Free models work in OpenCode "
+                    "(https://opencode.ai)"
                 )
-                self.send_response(403)
+                self.send_response(429)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -381,8 +419,9 @@ def main() -> int:
     ap.add_argument(
         "--require-gate-body",
         action="store_true",
-        help="also enforce the body half of the free-tier gate (stream=true and "
-             "both bash+read in tools), as opencode.ai does since 2026-10",
+        help="also enforce the body half of the free-tier gate (stream=true, "
+             "the official system prompt and the official toolset), as "
+             "opencode.ai does since 2026-12-03",
     )
     ap.add_argument(
         "--empty-first",

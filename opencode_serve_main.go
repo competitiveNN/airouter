@@ -47,7 +47,7 @@ func main() {
 		Addr:              *hostname + ":" + *port,
 		Handler:           handler,
 		ReadTimeout:       30 * time.Second,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: minContextTimeout,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       60 * time.Second,
 	}

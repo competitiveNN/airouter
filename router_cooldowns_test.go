@@ -340,32 +340,35 @@ func TestFallbackWallClockBoundIsSane(t *testing.T) {
 	}
 }
 
-// TestFallbackBudgetScalesWithRequestSize: a small request gets a much shorter
-// budget than a large one, because its per-attempt timeout is also short, so
-// the walk is nearly all dead time. Measured 2026-09-29: a 4-token `smart`
-// request took 62.6s before the bound and 22.9s with a flat 45s ceiling —
-// still a user staring at a spinner.
+// TestFallbackBudgetScalesWithRequestSize: the budget follows the request's
+// own size, but never below two minimum-length attempts.
+//
+// The old size tiers (12s for a small request, 20s for a mid-size one) are
+// gone: they were scaled to a 5s per-attempt timeout that no longer exists.
+// Every attempt now lasts at least minContextTimeout, so a budget shorter
+// than two of them is not a budget at all. What is left is the flat
+// maxFallbackWallClock for a normal request and the size-derived budget for a
+// large context, whose prefill legitimately takes minutes.
 func TestFallbackBudgetScalesWithRequestSize(t *testing.T) {
-	small := fallbackBudget(requestTimeout(4))      // 5s  per attempt -> 12s
-	medium := fallbackBudget(requestTimeout(25000)) // 7s  per attempt -> 20s
-	large := fallbackBudget(requestTimeout(200000)) // 25s per attempt -> 30s (ceiling)
+	small := fallbackBudget(requestAttemptTimeout(4))      // 30s per attempt -> 60s
+	medium := fallbackBudget(requestAttemptTimeout(25000)) // 33s per attempt -> 60s
+	large := fallbackBudget(requestAttemptTimeout(200000)) // 90s per attempt -> 190s
 
-	if small != 12*time.Second {
-		t.Errorf("small-request budget = %v, want 12s", small)
+	if small != maxFallbackWallClock {
+		t.Errorf("small-request budget = %v, want the hard ceiling %v", small, maxFallbackWallClock)
 	}
-	if small >= medium {
-		t.Errorf("small-request budget %v should be shorter than medium %v", small, medium)
+	if small != medium {
+		t.Errorf("medium-request budget %v should match the small-request budget %v: both are one 30s attempt's worth of interruption window", medium, small)
 	}
-	if medium >= large {
-		t.Errorf("medium-request budget %v should be shorter than large %v", medium, large)
+	if large <= small {
+		t.Errorf("large-request budget %v should be longer than the small-request budget %v", large, small)
 	}
-	// The small-request budget exists specifically to cap a spinner at a
-	// tolerable length; a flat 30s is what we are trying to avoid here.
-	if small > 15*time.Second {
-		t.Errorf("small-request budget %v is too long; it defeats the purpose", small)
-	}
-	if large != maxFallbackWallClock {
-		t.Errorf("large-request budget %v, want the hard ceiling %v", large, maxFallbackWallClock)
+	// Every budget must hold TWO minimum-length attempts, so a transient
+	// failure still leaves room for a fallback.
+	for name, budget := range map[string]time.Duration{"small": small, "medium": medium, "large": large} {
+		if budget < 2*minContextTimeout {
+			t.Errorf("%s-request budget %v cannot hold two %v attempts", name, budget, minContextTimeout)
+		}
 	}
 }
 
@@ -1034,7 +1037,7 @@ func TestAllFallbackLoopsAreBudgetBounded(t *testing.T) {
 // without the gateway ever trying anything.
 func TestBudgetStateAllowsFirstAttempt(t *testing.T) {
 	// A start far in the past, so the budget is already spent.
-	walk := newBudgetState(time.Now().Add(-time.Hour), time.Second)
+	walk := newBudgetState(time.Now().Add(-time.Hour), time.Second, 0)
 	if walk.exhaustedNow() {
 		t.Error("a request must be allowed one attempt even with no time left")
 	}
@@ -1060,7 +1063,7 @@ func TestBudgetStateAllowsFirstAttempt(t *testing.T) {
 func TestBudgetStateScaledByRequestSize(t *testing.T) {
 	for _, tokens := range []int{0, 4, 25_000, 200_000} {
 		timeout := requestTimeout(tokens)
-		walk := newBudgetState(time.Now(), timeout)
+		walk := newBudgetState(time.Now(), timeout, 0)
 		if walk.budget != fallbackBudget(timeout) {
 			t.Errorf("tokens=%d: budgetState budget %v != fallbackBudget %v",
 				tokens, walk.budget, fallbackBudget(timeout))
@@ -1089,17 +1092,34 @@ func TestRequestTimeoutIsCappedByTheInterruptionBudget(t *testing.T) {
 
 // TestBudgetAttemptTimeoutUsesTheRemainingInterruption proves that a failed
 // first attempt cannot spend the same full timeout again. The production case
-// is an 18s first attempt followed by an 18s second attempt: without this
-// clamp the client would be silent for 36s.
+// is a 30s first attempt followed by a 30s second attempt: without this clamp
+// the client would be silent for 60s.
+//
+// The 30s floor is NOT applied here: it lives in the gateway's own default
+// attempt budget (requestTimeout), so an attempt the gateway sizes itself is
+// always at least 30s. A provider's explicit ceiling (max_interruption) is
+// honored as configured, and what is left of the window clamps whatever the
+// attempt was sized at.
 func TestBudgetAttemptTimeoutUsesTheRemainingInterruption(t *testing.T) {
-	walk := newBudgetState(time.Now(), 18*time.Second)
+	walk := newBudgetState(time.Now(), 18*time.Second, 0)
 	if walk.budget != maxSessionInterruption {
 		t.Fatalf("budget = %v, want %v", walk.budget, maxSessionInterruption)
 	}
+	// The first attempt may not spend the whole window: a third of it is
+	// reserved for a fallback.
+	fresh := newBudgetState(time.Now(), 18*time.Second, 0)
+	if got := fresh.attemptTimeout(60 * time.Second); got != 40*time.Second {
+		t.Fatalf("first attempt timeout = %v, want 40s (two thirds of the 60s budget)", got)
+	}
+	// An explicit provider ceiling is honored as configured.
 	walk.lastProgress = time.Now().Add(-20 * time.Second)
-	got := walk.attemptTimeout(18 * time.Second)
-	if got > 18*time.Second || got <= 0 {
-		t.Fatalf("attempt timeout = %v, want the ~18s left (capped by attempt) in the 60s budget", got)
+	if got := walk.attemptTimeout(18 * time.Second); got != 18*time.Second {
+		t.Fatalf("attempt timeout = %v, want the requested 18s", got)
+	}
+	// What is left of the window clamps the attempt.
+	walk.lastProgress = time.Now().Add(-31 * time.Second)
+	if got := walk.attemptTimeout(45 * time.Second); got.Round(time.Second) != 29*time.Second {
+		t.Fatalf("attempt timeout with 29s left = %v, want 29s", got)
 	}
 	walk.lastProgress = time.Now().Add(-61 * time.Second)
 	if got := walk.attemptTimeout(18 * time.Second); got != 0 {
@@ -1112,7 +1132,7 @@ func TestBudgetAttemptTimeoutUsesTheRemainingInterruption(t *testing.T) {
 // generation may legitimately run for minutes; what must stay bounded is the
 // silence after it breaks.
 func TestBudgetProgressStartsAFreshInterruptionWindow(t *testing.T) {
-	walk := newBudgetState(time.Now(), 18*time.Second)
+	walk := newBudgetState(time.Now(), 18*time.Second, 0)
 	walk.next()
 	walk.lastProgress = time.Now().Add(-time.Minute)
 	if !walk.exhaustedNow() {
@@ -1249,6 +1269,103 @@ func TestCooldownDBCloseCheckpointsWAL(t *testing.T) {
 	}
 }
 
+// TestLegacyErrorCountRowStillDemotesAfterReload covers a row written before
+// the error_events column existed (or before the router recorded events): the
+// database carries a durable error count with an empty history.
+//
+// rankEndpointsLocked divides the score by (1 + len(ErrorEvents)), so a count
+// with no events demoted NOTHING: 23 of the 38 rows in the live cooldowns.db
+// looked exactly like that (counts up to 100, error_events '[]'), and every one
+// of those endpoints scored at full base — the ranking ignored its failures
+// and a restart silently restored it to the head of the chain. The dashboard
+// then painted "err 100" next to a score whose divisor was 1.
+//
+// The count is durable ranking state, so the load path must rebuild the event
+// history behind it. The events are seeded at the row's expiry (the last
+// failure the row remembers), so the demotion is real from the first selection
+// and one success clears it.
+func TestLegacyErrorCountRowStillDemotesAfterReload(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, defaultCooldownDBName)
+	ep := &ModelEndpoint{Provider: "test", Model: "m1"}
+
+	// Write the row the way a pre-event build did: a count and no history.
+	store, err := openCooldownStore(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.apply(cooldownDiff{
+		upsertCooldowns: map[string]CooldownEntry{
+			ep.Key(): {Expiry: time.Now().Add(time.Hour), StatusCode: 500, ErrorCount: 8, LastError: "boom"},
+		},
+	}, time.Now()); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	store.close()
+
+	reopened, err := openCooldownStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.close()
+	cds, _, err := reopened.loadCooldowns(time.Now())
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	cd := cds[ep.Key()]
+	if cd.ErrorCount != 8 {
+		t.Fatalf("ErrorCount = %d, want the durable 8", cd.ErrorCount)
+	}
+	if len(cd.ErrorEvents) != 8 {
+		t.Fatalf("len(ErrorEvents) = %d, want 8: the durable count must demote the endpoint", len(cd.ErrorEvents))
+	}
+}
+
+// TestDurableErrorCountSurvivesRestartAsDemotion is the router-level half: a
+// gateway restarted on a legacy row must rank the endpoint by its durable
+// failures, not at full score. Without the synthesized events the endpoint
+// came back clean and every new session was pinned to it again.
+func TestDurableErrorCountSurvivesRestartAsDemotion(t *testing.T) {
+	cfg := loadCooldownsTestConfig(t)
+	cfg.Preferences = &Preferences{TopKJitter: intPtr(1)}
+	cfg.Models["smart"] = ModelConfig{Chain: []ModelEndpoint{
+		{Provider: "test", Model: "m1", Intelligence: floatPtr(100)},
+		{Provider: "test", Model: "m2", Intelligence: floatPtr(100)},
+	}}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, defaultCooldownDBName)
+	ep := &ModelEndpoint{Provider: "test", Model: "m1"}
+
+	store, err := openCooldownStore(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := store.apply(cooldownDiff{
+		upsertCooldowns: map[string]CooldownEntry{
+			ep.Key(): {Expiry: time.Now().Add(time.Hour), StatusCode: 500, ErrorCount: 9, LastError: "boom"},
+		},
+	}, time.Now()); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	store.close()
+
+	router := NewRouter(cfg, dbPath)
+	defer router.Close()
+
+	clean := 100.0 * (1.0 + defaultTPS*tpsWeight)
+	if got := router.PriorityScore(ep); got >= clean/2 {
+		t.Fatalf("PriorityScore = %v, want the durable count to divide it below %v (len(ErrorEvents) demotion)", got, clean/2)
+	}
+	// Still routed to: demotion only ever changes the rank.
+	pick, _ := router.SelectEndpoint("smart", "restart-session", false, nil)
+	if pick == nil {
+		t.Fatal("a demoted endpoint must stay selectable")
+	}
+	if pick.Equal(*ep) {
+		t.Error("9 durable failures must not outrank the clean sibling")
+	}
+}
+
 // TestFirstAttemptCannotSpendTheWholeBudget pins the reservation that keeps one
 // slow attempt from turning every other provider into dead weight. Command
 // Code's max_interruption (30s) used to equal the whole 30s budget, so a
@@ -1261,7 +1378,7 @@ func TestCooldownDBCloseCheckpointsWAL(t *testing.T) {
 // budget to reserve room for a fallback, but subsequent models get their own
 // full per-model window.
 func TestFirstAttemptCannotSpendTheWholeBudget(t *testing.T) {
-	walk := newBudgetState(time.Now(), 25*time.Second) // budget 60s
+	walk := newBudgetState(time.Now(), 25*time.Second, 0) // budget 60s
 	walk.next()
 	if got := walk.attemptTimeout(60 * time.Second); got != 40*time.Second {
 		t.Fatalf("first attempt timeout = %v, want 40s (two thirds of the 60s budget)", got)
@@ -1275,11 +1392,11 @@ func TestFirstAttemptCannotSpendTheWholeBudget(t *testing.T) {
 		t.Fatalf("fallback timeout = %v, want full per-model max_interruption window 60s", got)
 	}
 
-	// A small request's own timeout is below the cap and stays untouched.
-	small := newBudgetState(time.Now(), 5*time.Second)
-	small.next()
-	if got := small.attemptTimeout(5 * time.Second); got != 5*time.Second {
-		t.Fatalf("small-request timeout = %v, want 5s", got)
+	// The floor lives in the gateway's own default attempt budget, not in the
+	// walk: requestTimeout never returns less than minContextTimeout, so an
+	// attempt the gateway sizes itself is always at least 30s long.
+	if got := requestTimeout(4); got < minContextTimeout {
+		t.Fatalf("small-request timeout = %v, want at least the %v floor", got, minContextTimeout)
 	}
 }
 
@@ -1297,7 +1414,7 @@ func TestLargeContextAttemptAndBudget(t *testing.T) {
 	if got, want := fallbackBudget(requestAttemptTimeout(350_000)), 4*time.Minute+10*time.Second; got != want {
 		t.Fatalf("350k-token walk budget = %v, want %v", got, want)
 	}
-	walk := newBudgetState(time.Now(), requestAttemptTimeout(350_000))
+	walk := newBudgetState(time.Now(), requestAttemptTimeout(350_000), 0)
 	walk.next()
 	if got := walk.attemptTimeout(2 * time.Minute); got != 2*time.Minute {
 		t.Fatalf("first large-context attempt = %v, want the full 2m", got)

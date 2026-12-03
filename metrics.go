@@ -67,13 +67,12 @@ type Metrics struct {
 	// fallbacksByReason categorizes each fallback by why the chain advanced.
 	// Operators use this to answer "which endpoints are failing and WHY"
 	// without log grepping. Bounded like the other single-label maps.
-	fallbacksByReason                map[labelKey]*atomic.Int64
-	endpointErrors                   atomic.Int64
-	degradedFallbacksTotal           atomic.Int64
-	degradedFallbacksByType          map[labelKey]*atomic.Int64
-	sessionRetryBudgetExhaustedTotal atomic.Int64
-	latencySumNS                     atomic.Int64
-	latencyCount                     atomic.Int64
+	fallbacksByReason       map[labelKey]*atomic.Int64
+	endpointErrors          atomic.Int64
+	degradedFallbacksTotal  atomic.Int64
+	degradedFallbacksByType map[labelKey]*atomic.Int64
+	latencySumNS            atomic.Int64
+	latencyCount            atomic.Int64
 	// latencyBuckets[i] is the count of requests whose latency fell at or
 	// below the boundary defined by latencyBoundaries[i]. The last bucket
 	// (+Inf) catches everything above the largest finite boundary.
@@ -515,13 +514,6 @@ func (m *Metrics) DegradedFallback(degradedType string) {
 		}
 	}
 	m.degradedFallbacksByType[key].Add(1)
-}
-
-func (m *Metrics) SessionRetryBudgetExhausted() {
-	if m == nil {
-		return
-	}
-	m.sessionRetryBudgetExhaustedTotal.Add(1)
 }
 
 // TransportDrop records that the client disconnected mid-request and the
@@ -1185,10 +1177,6 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, "# HELP airouter_degraded_fallbacks_total Number of degraded responses served on fallback chain exhaustion")
 	fmt.Fprintln(w, "# TYPE airouter_degraded_fallbacks_total counter")
 	fmt.Fprintf(w, "airouter_degraded_fallbacks_total %d\n", m.degradedFallbacksTotal.Load())
-
-	fmt.Fprintln(w, "# HELP airouter_session_retry_budget_exhausted_total Number of requests degraded due to session retry budget exhaustion")
-	fmt.Fprintln(w, "# TYPE airouter_session_retry_budget_exhausted_total counter")
-	fmt.Fprintf(w, "airouter_session_retry_budget_exhausted_total %d\n", m.sessionRetryBudgetExhaustedTotal.Load())
 
 	fmt.Fprintln(w, "# HELP airouter_degraded_fallbacks_total_by_type Number of degraded responses served by type (stale vs unavailable)")
 	fmt.Fprintln(w, "# TYPE airouter_degraded_fallbacks_total_by_type counter")

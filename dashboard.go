@@ -437,10 +437,16 @@ function renderChains(chains, errMap){
     // row, in the order the router ranks them (descending live score).
     const list=el('div','chainlist');
     // Nothing is time-parked, so the only thing needing an operator's eye is
-    // the endpoint with the highest consecutive error count.
-    // The card carries its own count now; the error table stays the fallback
-    // for a payload served by an older build.
-    const ecnt=e=>(errs[e.endpoint]||{}).error_count||e.error_count||0;
+    // the endpoint with the highest error count. The card's OWN count leads:
+    // it is the breakdown's number, the same one the selector divides the
+    // score by, so a tag can never disagree with the score beside it. The
+    // error table is the fallback for a payload served by an older build.
+    const ecnt=e=>{
+      const p=e.priority||{};
+      if(typeof p.error_count==='number') return p.error_count;
+      const t=errs[e.endpoint]||{};
+      return t.error_count||e.error_count||0;
+    };
     const sorted=(ch.endpoints||[]).slice().sort((a,b)=>{
       const sa=scoreOf(a), sb=scoreOf(b);
       if(sa!==null && sb!==null && sa!==sb) return sb-sa;
@@ -542,6 +548,17 @@ function renderInflight(inflight){
 
 let speedPage=0, volumePage=0, failuresPage=0, sessionsPage=0;
 const pageSize=10;
+// A leaderboard row's endpoint key is "<provider>:<model>" (or
+// "<provider>:<model>:<keyIndex>"). The column shows the model alone: with a
+// fixed page width the provider prefix is what pushes the interesting part of
+// the slug out of view. Splitting on the FIRST colon only, so a model name that
+// itself carries a colon (":free", ":key-2") survives. The full key, provider
+// included, stays on the cell's popup (the title tooltip).
+function boardEndpointLabel(ep){
+  if(typeof ep!=='string') return '';
+  const i=ep.indexOf(':');
+  return i<0 ? ep : ep.slice(i+1);
+}
 function renderBoard(id, rows, cols){
   const tbody=document.getElementById(id);
   tbody.innerHTML='';
@@ -570,7 +587,7 @@ function renderBoard(id, rows, cols){
     const tr=document.createElement('tr');
     const td0=document.createElement('td');
     td0.className='clamp';
-    td0.textContent=r.endpoint;
+    td0.textContent=boardEndpointLabel(r.endpoint);
     td0.title=r.endpoint;
     tr.appendChild(td0);
     for(const [getter, formatter] of cols){
