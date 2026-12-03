@@ -102,17 +102,68 @@ make commandcode-proxy
    demotes it by +1 on its error count; the loop re-ranks and walks on. A success
    (`RecordSuccess`) deletes the count and restores full rank.
 5. Nothing is ever time-parked: `SelectEndpoint*` always returns a zero wait, so
-   the walk is bounded only by `maxAttempts` and the wall-clock budget.
+   the walk is bounded only by `maxAttempts` and the interruption budget of the
+   current pass.
 
-The walk is bounded twice, by `budgetState`:
+Each pass of the chain is bounded twice, by `budgetState`:
 
-- `maxAttempts = chainLen*3 + 1` bounds the total iterations.
-- A **wall-clock budget** bounds elapsed time, because attempts alone is not a
+- `maxAttempts = chainLen*3 + 1` bounds the iterations of one pass.
+- An **interruption budget** bounds elapsed time, because attempts alone is not a
   bound — an attempt that hangs until its per-attempt timeout costs far more
-  than a fast 429. The budget is `fallbackBudget(timeout)`: 12s for small
-  requests, 20s for mid-size, and `maxFallbackWallClock` otherwise, floored at
-  twice the per-attempt timeout. The first attempt is always allowed, so a
-  request is never failed before it has been tried once.
+  than a fast 429. The budget is `fallbackBudget(timeout)`:
+  `maxFallbackWallClock` (60s) for a normal request and `2*timeout+10s` for a
+  large context, floored at twice the per-attempt timeout. The first attempt is
+  always allowed, so a request is never failed before it has been tried once.
+- Every attempt the gateway sizes itself lasts at least `minContextTimeout`
+  (30s), so the attempt cap alone is a terrible bound (82 attempts x 30s = 41
+  minutes for `smart`). The walk therefore also has a **cumulative dead-time
+  ceiling** (`budgetState.spent`): the time the client spends without output,
+  measured from the last token that reached it. Output ends the interruption,
+  so a long generation is never charged against it. When the ceiling is
+  reached the request is answered (degraded) instead of being held open.
+  An explicit provider ceiling (`max_interruption`, a provider's own
+  `timeout`) is honored as configured — it shortens ONE attempt, and that
+  attempt's deadline is never shown to the client.
+
+A pass that spends either bound does NOT end the request. It CYCLES
+(`budgetState.rollover` / `cycleChain`): a fresh attempt counter, a fresh
+interruption window, every chain member eligible again — and a pause of
+`cyclePause` (250ms, doubling per pass, ceiling 2s, so always under 3s) before
+it starts. The client asked for a profile; the gateway keeps cycling that
+profile's models, every provider API key included, until one answers or the
+client disconnects.
+
+Cycling is bounded. `budgetState.cycleLimit` is the larger of two interruption
+windows (`maxCycleWindows = 2`) and `cycleWallClock(chainLen)` — half the chain's
+endpoints at the 30s per-attempt floor each one is allowed (a 10-endpoint chain
+gets 5 x 30s = 150s), never below 60s. The chain-derived half is what keeps a
+long chain walkable: a flat 60s cap stopped the 25-endpoint `smart` chain after
+two attempts with 23 healthy endpoints it never reached. When the ceiling is
+reached the walk stops cycling and the surface answers a **visible failure**
+rather than re-probing a permanently dead chain forever — an unbounded cycle
+would hold the request, its goroutine and its sockets open indefinitely. Two
+windows is what a transient outage needs to clear; a chain still dead after that
+is answered, not held.
+
+> Why not answer a degraded 200 when the budget runs out? Because the degraded
+> answer is invisible to the client, which simply retries — and the session id is
+> derived from the request body, so every retry lands on the same exhausted
+> session and gets the same empty completion. A degraded 200 on an exhausted
+> chain is a client-side infinite loop. So the capped walk answers `503` with
+> `Retry-After: 5` (a stream gets an SSE `error` event then `[DONE]`, the
+> Responses stream a `response.failed`, the WebSocket an `error` frame): the
+> client can see it was not served and back off. Measured 2026-12-03, a capped
+> walk answers in ~62s instead of holding a dead chain for 121.8s.
+
+The answers that remain are the ones with nothing to cycle, plus the capped
+walk:
+
+| Exit | Trigger | Response |
+| --- | --- | --- |
+| Empty chain | the profile has no configured endpoints | 200 degraded (`X-Airouter-Degraded`) |
+| Vision impossible | no vision-capable model left in the chain | 200 with `Vision not supported` / `Vision currently not available` |
+| Client gone away | the request context is cancelled | nothing is written (a stream still gets its terminating sentinel) |
+| Cycle ceiling spent | the walk used every cycling window it is allowed (`cycleLimit`) | `503` + `Retry-After: 5` and an OpenAI-shaped error body (`X-Airouter-Degraded: cycle-exhausted`); a stream gets an SSE `error` event then `[DONE]`, the Responses stream `response.failed`, the WebSocket an `error` frame. A stale session response, when one exists, is served 200 instead — stale beats a failure. |
 
 All five fallback loops (chat completion, chat stream, Responses, Responses
 stream, Responses WebSocket turn) share this policy, and
@@ -262,9 +313,10 @@ The `airouter_endpoint_attempt_*` series are the ones to read when deciding
 whether a fallback chain needs reordering: `fallbacks_total` says an endpoint
 misbehaved, but only the attempt series say whether it is worth reaching at
 all. A high attempt count with a high failure ratio means the endpoint is
-reached and broken (demote it); attempts piling into the 12s+ buckets mean the
-chain pays a real timeout for it on every request (reorder or shorten the
-budget). `airouter_sse_comments_routed_out` should normally be non-zero — it
+reached and broken (demote it); attempts piling into the 30s+ buckets mean the
+chain pays a real timeout for it on every request (reorder it, or shorten the
+provider's own budget where the provider allows it — the gateway's own floor
+is 30s). `airouter_sse_comments_routed_out` should normally be non-zero — it
 counts `: keepalive` lines stripped before they could be misread as events.
 
 All four request surfaces (chat completions, responses, responses-stream, and
@@ -496,14 +548,19 @@ balancers.
 
 ## Common failure modes
 
-- **All models are currently unavailable (degraded content, not a 503):**
-  every endpoint in the chain was tried and failed within the request's budget
-  (`maxAttempts = chainLen*3 + 1`, plus the wall-clock budget). The gateway does
-  **not** return a 503 — the client gets a normal `200` (or a completed SSE
-  stream, or a WebSocket `completed` event) whose content body is empty
-  (degraded). The empty response is the signal to investigate the chain, not a
-  generic success. Nothing is waited out: there is no expiry to wait for, so the
-  next request starts from the current ranking immediately.
+- **A request hangs instead of answering:** on a chain with nothing behind it
+  that is the intended behavior, not a stall. Every model of the requested
+  profile has failed, so the gateway keeps cycling the chain — one attempt per
+  endpoint per pass, every provider API key included, with a 250ms→2s pause
+  between passes — until one answers or the client disconnects. The alternative
+  (a degraded 200 on an exhausted chain) is invisible to the client, which
+  retries the same body forever against the same exhausted session. Cycling is
+  bounded by `cycleLimit` (two interruption windows, or half the chain at the 30s
+  per-attempt floor, whichever is larger): past that ceiling the request is
+  answered, not held open.
+
+  Diagnose with the live ranking and the per-endpoint error counts, then clear
+  the demotions that sank the chain:
 
   ```sh
   # one endpoint — drop its error count, back to full rank
@@ -552,12 +609,20 @@ report degraded output.
 rate(airouter_degraded_fallbacks_total[5m]) > 0.1
 ```
 
-A degraded fallback means *every* endpoint in the chain failed within the
-request's attempt budget and wall-clock budget, and the gateway emitted an
-empty degraded response as a clean 200. This is the primary signal that a
-logical model's capacity is saturated. A burst is expected during upstream
-incidents; a sustained rate means the chain is undersized or that every
-endpoint in it is genuinely failing.
+A degraded fallback is emitted only for an exit with nothing left to cycle: an
+empty chain, a vision request the chain cannot satisfy, a per-attempt timeout
+that could not be granted (the walk's window no longer holds the 30s minimum,
+so no legal attempt was left), a stale response served in place of a failure,
+or a walk that spent every cycling window it is allowed (`cycleLimit`: two
+interruption windows, or half the chain at the 30s per-attempt floor, whichever
+is larger — that one is labelled `cycle-exhausted`). It no longer fires for an
+exhausted chain — that case
+cycles instead (see "A request hangs instead of answering" above), because a
+degraded 200 is invisible to a client that retries. A sustained rate therefore
+means the profile has no configured endpoints at all, that every vision-capable
+endpoint has been marked non-vision, or that a chain has been dead past the
+cycle ceiling for longer than the alert window. Investigate as a
+capacity/config problem, not as transient upstream noise.
 
 **Runbook:**
 1. `GET /v1/airouter/state` — the error count and last error per endpoint.
@@ -596,31 +661,28 @@ because a provider's capacity is fully consumed.
    `max_concurrency` under the provider) or add another key/endpoint.
 3. If the provider is a free tier with a hard quota, consider lowering
    `max_interruption` so the gateway fails over faster instead of queueing.
+   The value is honored exactly as configured: it ends one attempt, the
+   walk moves to the next model, and the client never sees the deadline.
 
-### Session retry budget exhausted
+### Requests held open on a dead chain
 
-**Metric:** `airouter_session_retry_budget_exhausted_total` (counter, unlabelled)
+The per-session retry budget is gone: it degraded a session after N requests and
+the degraded completion made the client retry forever. What replaced it is
+visible in the walk itself, not in a dedicated counter.
 
-**Alert:** any increase (rate > 0 over 1m)
-
-```promql
-rate(airouter_session_retry_budget_exhausted_total[1m]) > 0
-```
-
-A session's fallback walk hit the attempt cap (`chainLen*3+1`) or the
-wall-clock budget (12s–60s+ depending on context size). The session was
-forced to degrade even though some endpoints might have been willing to
-serve. This means the budget is too tight for the chain depth or the
-upstream latency variance.
+**Signal:** a client that never receives a first token while
+`airouter_failovers_total_by_reason{reason}` keeps climbing, plus
+`airouter_endpoint_errors_total` rising in steps.
 
 **Runbook:**
-1. Compare `airouter_fallback_chain_length` (gauge, per model) with the
-   budget formula: the budget should allow at least `chainLen` full
-   attempts. If `chainLen > 5`, consider increasing the budget multiplier
-   in `requestAttemptTimeout` (api.go) or reducing the chain.
-2. Check the `airouter_endpoint_attempt_duration_seconds{endpoint}` quantiles
-   for the chain's endpoints — high p99 latency relative to the per-attempt
-   timeout causes budget exhaustion.
+1. `GET /v1/airouter/state` — which endpoints are demoted and why. A chain
+   whose every member is demoted is cycling with no working model behind it.
+2. Verify the upstreams directly before touching gateway state; a demotion is
+   cleared by the next success on that endpoint.
+3. If one provider is refusing every key (401/403 across its keys), fix the
+   credentials — the walk already rotates through that provider's keys.
+4. `DELETE /admin/cooldowns` re-ranks the chain but does not fix a dead
+   upstream.
 
 ### Fallback chain length (capacity planning)
 

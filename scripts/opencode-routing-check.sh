@@ -170,9 +170,10 @@ set +a
 # a run went the way it did.
 # ---------------------------------------------------------------------------
 upstream_status() {
-  # Mirrors the free-tier gate exactly: stream=true plus a tools array holding
-  # both `bash` and `read`. A body without them is answered 403 regardless of
-  # the headers, which would make this preflight blame the wrong layer.
+  # Mirrors the free-tier gate exactly: stream=true, the official agent system
+  # prompt as the first message, and the official toolset (see PREFLIGHT_BODY
+  # below). A body without them is answered 429 regardless of the headers,
+  # which would make this preflight blame the wrong layer.
   #
   # The URL and the model both come out of the fixture, so the hermetic
   # selftest -- whose fixture points at fake-opencode-upstream.py on loopback
@@ -316,24 +317,26 @@ if [[ -z "$PROVIDER_URL" || "$PROVIDER_URL" == *,* ]]; then
   echo "  is willing to answer; several or none means the fixture is wrong." >&2
   exit 1
 fi
-PREFLIGHT_BODY="$(python3 - "$EXPECTED_MODEL" <<'PREFLIGHT_PY'
+PREFLIGHT_BODY="$(python3 - "$EXPECTED_MODEL" "$REPO_DIR/opencode_cli.go" <<'PREFLIGHT_PY'
 import json, sys
+model, src_path = sys.argv[1], sys.argv[2]
+src = open(src_path).read()
+def const(name):
+    head = "const %s = " % name
+    i = src.index(head) + len(head)
+    return json.JSONDecoder().raw_decode(src, i)[0]
+# The preflight mirrors the gateway's emulation exactly: the official agent
+# system prompt and the official toolset, read out of the same constants the
+# gateway sends (config.go opencodeGateBody). A bare body is answered 429
+# FreeUsageLimitError regardless of the headers, which would make this
+# preflight blame the provider for a shape the gateway never sends.
 print(json.dumps({
-    "model": sys.argv[1],
-    "messages": [{"role": "user", "content": "preflight"}],
+    "model": model,
+    "messages": [{"role": "system", "content": const("opencodeCLISystemPrompt")},
+                 {"role": "user", "content": "preflight"}],
     "stream": True,
     "max_tokens": 8,
-    "tools": [
-        {"type": "function", "function": {"name": "bash",
-         "parameters": {"type": "object",
-                        "properties": {"command": {"type": "string"},
-                                       "description": {"type": "string"}},
-                        "required": ["command"]}}},
-        {"type": "function", "function": {"name": "read",
-         "parameters": {"type": "object",
-                        "properties": {"filePath": {"type": "string"}},
-                        "required": ["filePath"]}}},
-    ],
+    "tools": json.loads(const("opencodeCLIToolsJSON")),
 }))
 PREFLIGHT_PY
 )"
@@ -428,9 +431,10 @@ curl -fsS -m 5 "http://127.0.0.1:$PORT/health" >/dev/null \
 #
 # Bounded retries, because a real provider on a real network is occasionally
 # slower than the gateway's per-request budget. Observed live on 2026-09-30: a
-# `context deadline exceeded` on a 5s/~17-token budget, which the router then
-# recorded as a 30s cooldown. That is not a routing fault, and a gate stage that
-# goes red on it is a stage people learn to re-run and ignore.
+# `context deadline exceeded` on a 5s/~17-token budget (the gateway's own
+# per-attempt floor is 30s now), which the router then recorded as a 30s
+# cooldown. That is not a routing fault, and a gate stage that goes red on it
+# is a stage people learn to re-run and ignore.
 #
 # What is retried is an UPSTREAM/TRANSPORT failure OR a 200 that carries no
 # usable content, never a routing verdict. A 503 `all_models_unavailable`

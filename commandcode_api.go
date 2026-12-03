@@ -413,8 +413,13 @@ func (s *CommandCodeShim) HandleChatCompletions(w http.ResponseWriter, r *http.R
 		return
 	}
 	tokens := estimateTokensFromBody(body)
-	timeout := commandCodeAttemptTimeout(tokens)
+	// The gateway's own Command Code attempt budget carries the 30s floor: a
+	// prefill that is cut off earlier is what poisons the provider with an
+	// error count and fails every subsequent request.
+	timeout := floorTimeout(commandCodeAttemptTimeout(tokens))
 	providerCfg := s.gateway.config.Load().Providers[eps[0].Provider]
+	// The provider's own settings may only RAISE the attempt budget here.
+	// They are explicit operator ceilings, honored as configured.
 	if providerCfg.Timeout > 0 && providerCfg.Timeout > timeout {
 		timeout = providerCfg.Timeout
 	}
@@ -535,7 +540,7 @@ func (s *CommandCodeShim) stream(w http.ResponseWriter, r *http.Request, body []
 			log.Printf("[commandcode] session=%s model=%s provider=%s: attempt failed after a keepalive: %v",
 				sessionID, model, ep.Provider, err)
 			s.penalize(&ep, err, 0, sessionID)
-			writeSSEError(w, flusher, fmt.Sprintf("Command Code upstream failed: %v", err))
+			writeSSEError(w, flusher, fmt.Sprintf("Command Code upstream failed: %s", upstreamFailureMessage(err)))
 			doneSent = true
 			return
 		}
@@ -546,7 +551,7 @@ func (s *CommandCodeShim) stream(w http.ResponseWriter, r *http.Request, body []
 
 	status, msg, errType, code := http.StatusBadGateway, "All Command Code providers failed", "server_error", "upstream_unavailable"
 	if lastErr != nil {
-		msg = fmt.Sprintf("All Command Code providers failed: %v", lastErr)
+		msg = fmt.Sprintf("All Command Code providers failed: %s", upstreamFailureMessage(lastErr))
 	}
 	doneSent = true
 	writeAPIError(w, status, msg, errType, code)

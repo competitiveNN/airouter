@@ -679,10 +679,9 @@ func TestRouterSelectEndpointSkipsFailedEndpoint(t *testing.T) {
 
 // TestRouterSelectEndpointWhenEveryChainFailed asserts the exhausted-chain
 // result: no endpoint and — unlike the old cooldown gate — a zero wait, because
-// nothing is ever time-parked. The scope is EVERY chain: a session whose own
-// chain has run dry fails over to another one (see substituteChains), so
-// "nothing anywhere, after trying everything" is the only condition that
-// yields no endpoint.
+// nothing is ever time-parked. The scope is EVERY chain: a selection only ever
+// consults the requested chain, so "nothing anywhere, after trying everything"
+// is the only condition that yields no endpoint.
 func TestRouterSelectEndpointWhenEveryChainFailed(t *testing.T) {
 	cfg := loadTestConfig(t)
 	router := NewRouter(cfg, "")
@@ -3881,74 +3880,123 @@ func TestRecordSuccessClearsCooldown(t *testing.T) {
 	}
 }
 
-// TestNoInfiniteLoopWhenAllCooledAndTried verifies that the request
-// handler terminates quickly when all endpoints are cooled down.
-// Previously, SelectEndpoint returned the first endpoint (ignoring
-// cooldowns) when all were cooled, and the handler looped forever
-// hammering the same cooled model. The fix makes SelectEndpoint
-// return nil + wait so the handler sleeps and eventually bounds
-// out via maxAttempts, returning a degraded 200 response.
-func TestNoInfiniteLoopWhenAllCooledAndTried(t *testing.T) {
-	// Backend that always returns 429 to simulate a fully rate-limited chain.
+// waitForAttempts polls an attempt-stamp slice until it holds n entries,
+// reporting false if the deadline passes first. The stamps are written by the
+// upstream handler under mu, so the poll is a plain guarded read.
+func waitForAttempts(mu *sync.Mutex, stamps *[]time.Time, n int, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for {
+		mu.Lock()
+		got := len(*stamps)
+		mu.Unlock()
+		if got >= n {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestAllDeadChainCyclesInsteadOfDegrading is the contract that replaced the
+// session retry budget: a chain whose every endpoint answers 429 is not a
+// reason to hand the client a degraded 200. That degraded answer is exactly
+// what makes a retrying client loop forever, so the gateway keeps cycling the
+// chain -- re-probing every endpoint, and therefore every provider API key --
+// and the request ends only when the client goes away.
+func TestAllDeadChainCyclesInsteadOfDegrading(t *testing.T) {
+	var mu sync.Mutex
+	var stamps []time.Time
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stamps = append(stamps, time.Now())
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(429)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": map[string]string{"message": "rate limited"},
-		})
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
 	}))
 	defer backend.Close()
 
 	cfg := &Config{
 		Providers: map[string]ProviderConfig{
-			"test": {URL: backend.URL},
+			"b": {URL: backend.URL},
 		},
 		Models: map[string]ModelConfig{
 			"smart": {Chain: []ModelEndpoint{
-				{Provider: "test", Model: "a"},
-				{Provider: "test", Model: "b"},
+				{Provider: "b", Model: "m1"},
+				{Provider: "b", Model: "m2"},
 			}},
 		},
 	}
 	router := NewRouter(cfg, "")
+	defer router.Close()
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
 
-	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
 	rec := httptest.NewRecorder()
 
-	// The handler must terminate within a reasonable time. Previously this
-	// would loop forever (or until the test timeout). We use a goroutine +
-	// timer to detect the infinite loop.
 	done := make(chan struct{})
 	go func() {
 		gateway.HandleChatCompletions(rec, req)
 		close(done)
 	}()
 
+	// Four attempts on a two-endpoint chain means a SECOND full pass: the walk
+	// came back to an endpoint it had already failed on instead of stopping.
+	if !waitForAttempts(&mu, &stamps, 4, 20*time.Second) {
+		cancel()
+		<-done
+		t.Fatalf("the walk stopped after one pass: %d attempts for a 2-endpoint chain", len(stamps))
+	}
+	mu.Lock()
+	pause := stamps[2].Sub(stamps[1])
+	mu.Unlock()
+	// The re-probe of a dead chain must stay under 3s so every provider API key
+	// of every model gets its turn again quickly.
+	if pause > 3*time.Second {
+		t.Errorf("cycle pause between passes = %v, want < 3s", pause.Round(time.Millisecond))
+	}
+
+	cancel()
 	select {
 	case <-done:
-		// Handler returned. It should be a 200 degraded response (all models unavailable).
-		if rec.Code != 200 {
-			t.Errorf("expected status 200 degraded, got %d: %s", rec.Code, rec.Body.String())
-		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("handler did not terminate within 5s — infinite loop detected")
+		t.Fatal("the handler kept running after the client disconnected")
+	}
+	// A request that never finished must not be answered with a degraded
+	// completion, degraded or not.
+	if got := rec.Header().Get("X-Airouter-Degraded"); got != "" {
+		t.Errorf("degraded completion written for an unfinished request: %s", got)
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("a body was written for an unfinished request: %s", rec.Body.String())
 	}
 }
 
-// TestHandleChatCompletions_FailsFastAfterAllEndpointsTried pins the
-// one-attempt-per-model policy at the handler level: when every
-// endpoint in the chain has failed, the request returns a degraded 200
-// response immediately instead of waiting for a cooldown and cycling back.
-func TestHandleChatCompletions_FailsFastAfterAllEndpointsTried(t *testing.T) {
+// TestDeadChainThenRecoveryAnswersTheClient proves the cycle has a purpose: the
+// pass after a failed one is a real attempt, not a formality. The chain is dead
+// for the first pass and healthy for the second, so the client must get the
+// healthy answer without ever retrying on its own.
+func TestDeadChainThenRecoveryAnswersTheClient(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		dead := hits <= 2 // the whole first pass of the 2-endpoint chain
+		mu.Unlock()
+		if dead {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(429)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": map[string]string{"message": "rate limited"},
-		})
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}]}`))
 	}))
 	defer backend.Close()
 
@@ -3964,43 +4012,43 @@ func TestHandleChatCompletions_FailsFastAfterAllEndpointsTried(t *testing.T) {
 		},
 	}
 	router := NewRouter(cfg, "")
+	defer router.Close()
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	// Every endpoint 429s and nothing is time-parked, so the only bound is
-	// the attempt budget: this is the exact shape of a real rate-limited
-	// chain against a small-request budget.
 
-	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`))
 	rec := httptest.NewRecorder()
-
-	started := time.Now()
 	gateway.HandleChatCompletions(rec, req)
-	elapsed := time.Since(started)
 
-	if rec.Code != 200 {
-		t.Fatalf("expected 200 degraded once every endpoint is tried once, got %d (body: %s)",
-			rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want the recovered 200: %s", rec.Code, rec.Body.String())
 	}
-	// With one-attempt-per-model, the handler fails fast: there is no
-	// cycle-back wait, only the attempts and the wall-clock budget.
-	if elapsed > 5*time.Second {
-		t.Errorf("the request took %v, expected a fast fail once every endpoint is tried",
-			elapsed.Round(time.Millisecond))
+	if !strings.Contains(rec.Body.String(), "recovered") {
+		t.Fatalf("the healthy second pass never reached the client: %s", rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Airouter-Degraded"); got != "" {
+		t.Errorf("a recoverable dead chain was answered as degraded (%s)", got)
 	}
 }
 
-// failFastTestCase is the shared setup behind the three fail-fast tests
-// below. The chat path, the chat streaming path and both Responses paths each
-// have their own fail-fast behavior, and each has to be proven to fail fast
-// when all endpoints have been tried once.
-func failFastTestCase(t *testing.T, url, body string, wantInBody string) {
+// cycleTestCase drives one of the four fallback surfaces through a chain whose
+// every endpoint answers 429. The surface must keep cycling the chain -- one
+// attempt per endpoint per pass, every provider API key included -- instead of
+// answering a degraded completion, and it must stop the moment the client
+// disconnects.
+func cycleTestCase(t *testing.T, url, body string) {
 	t.Helper()
 
+	var mu sync.Mutex
+	var stamps []time.Time
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stamps = append(stamps, time.Now())
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(429)
-		fmt.Fprint(w, `{"error":{"message":"rate limited"}}`)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
 	}))
 	defer backend.Close()
 
@@ -4016,73 +4064,82 @@ func failFastTestCase(t *testing.T, url, body string, wantInBody string) {
 		},
 	}
 	router := NewRouter(cfg, "")
+	defer router.Close()
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	// Every endpoint 429s and nothing is time-parked, so the only bound is
-	// the attempt budget itself.
 
-	req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(body)).WithContext(ctx)
 	rec := httptest.NewRecorder()
 
-	started := time.Now()
-	if url == "/v1/responses" {
-		gateway.HandleResponses(rec, req)
-	} else {
-		gateway.HandleChatCompletions(rec, req)
+	done := make(chan struct{})
+	go func() {
+		if url == "/v1/responses" {
+			gateway.HandleResponses(rec, req)
+		} else {
+			gateway.HandleChatCompletions(rec, req)
+		}
+		close(done)
+	}()
+
+	if !waitForAttempts(&mu, &stamps, 4, 20*time.Second) {
+		cancel()
+		<-done
+		t.Fatalf("%s stopped after one pass of a 2-endpoint chain (%d attempts)", url, len(stamps))
 	}
-	elapsed := time.Since(started)
+	mu.Lock()
+	pause := stamps[2].Sub(stamps[1])
+	mu.Unlock()
+	if pause > 3*time.Second {
+		t.Errorf("%s cycle pause between passes = %v, want < 3s", url, pause.Round(time.Millisecond))
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s kept running after the client disconnected", url)
+	}
 
 	out := rec.Body.String()
-	// With degraded fallback, we now return 200 with empty content
-	// instead of 503/502/429/499 when all upstreams are dead.
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 degraded, got %d: %s", rec.Code, out)
+	if got := rec.Header().Get("X-Airouter-Degraded"); got != "" {
+		t.Errorf("%s wrote a degraded completion: %s (%s)", url, got, out)
 	}
-	// Check that synthetic degraded message is removed and content is empty
 	if strings.Contains(out, "unavailable") || strings.Contains(out, "busy") {
-		t.Fatalf("synthetic degraded message should be removed; response body:\n%s", out)
+		t.Errorf("%s synthetic degraded message reached the client: %s", url, out)
 	}
-	if strings.Contains(body, `"stream":true`) && url == "/v1/responses" {
-		if !strings.Contains(out, `event: response.completed`) {
-			t.Fatalf("expected response.completed event in responses stream degraded output:\n%s", out)
+	if strings.Contains(out, `"content":""`) {
+		t.Errorf("%s degraded empty content reached the client: %s", url, out)
+	}
+	// A streaming surface must still terminate the socket it is leaving.
+	if url != "/v1/responses" && strings.Contains(body, `"stream":true`) {
+		if !strings.Contains(out, "[DONE]") {
+			t.Errorf("%s did not terminate its stream after the client disconnected: %s", url, out)
 		}
-	} else {
-		if !strings.Contains(out, `"content":""`) {
-			t.Fatalf("expected empty content in degraded response body:\n%s", out)
-		}
-	}
-	// With one-attempt-per-model, the handler fails fast: there is no
-	// cycle-back wait, only the attempts and the wall-clock budget.
-	if elapsed > 5*time.Second {
-		t.Errorf("the request took %v, expected a fast fail once every endpoint is tried",
-			elapsed.Round(time.Millisecond))
 	}
 }
 
-// TestHandleChatCompletionsStreaming_FailsFastAfterAllEndpointsTried is the
-// streaming twin: with one-attempt-per-model, the stream terminates with
-// an error event instead of waiting for a cooldown and cycling back.
-func TestHandleChatCompletionsStreaming_FailsFastAfterAllEndpointsTired(t *testing.T) {
-	failFastTestCase(t, "/v1/chat/completions",
-		`{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`,
-		"")
+// TestHandleChatCompletionsStreaming_CyclesAfterAllEndpointsTried is the
+// streaming twin of TestAllDeadChainCyclesInsteadOfDegrading: the chat stream
+// path never terminates a walk with a degraded answer.
+func TestHandleChatCompletionsStreaming_CyclesAfterAllEndpointsTried(t *testing.T) {
+	cycleTestCase(t, "/v1/chat/completions",
+		`{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`)
 }
 
-// TestHandleResponses_FailsFastAfterAllEndpointsTired pins the fail-fast
-// behavior on the non-streaming Responses loop. This path shipped unbounded once -- see the
-// budgetState comment -- so it gets its own pin.
-func TestHandleResponses_FailsFastAfterAllEndpointsTired(t *testing.T) {
-	failFastTestCase(t, "/v1/responses",
-		`{"model":"smart","input":"hi"}`,
-		"")
+// TestHandleResponses_CyclesAfterAllEndpointsTried pins the cycle contract on
+// the Responses completion path.
+func TestHandleResponses_CyclesAfterAllEndpointsTried(t *testing.T) {
+	cycleTestCase(t, "/v1/responses",
+		`{"model":"smart","input":"hi"}`)
 }
 
-// TestHandleResponsesStreaming_FailsFastAfterAllEndpointsTired pins the
-// fail-fast behavior on the streaming Responses loop, the fourth and last waiter.
-func TestHandleResponsesStreaming_FailsFastAfterAllEndpointsTired(t *testing.T) {
-	failFastTestCase(t, "/v1/responses",
-		`{"model":"smart","input":"hi","stream":true}`,
-		"")
+// TestHandleResponsesStreaming_CyclesAfterAllEndpointsTried pins the cycle
+// contract on the streaming Responses path, the fourth and last fallback
+// surface.
+func TestHandleResponsesStreaming_CyclesAfterAllEndpointsTried(t *testing.T) {
+	cycleTestCase(t, "/v1/responses",
+		`{"model":"smart","input":"hi","stream":true}`)
 }
 
 // TestConcurrentStreamingSameSession verifies that multiple concurrent streaming

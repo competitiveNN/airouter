@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -78,11 +79,20 @@ func (g *GatewayContext) HandleResponsesWebSocket(w http.ResponseWriter, r *http
 		return conn.SetReadDeadline(time.Now().Add(wsTurnTimeout))
 	})
 
-	// Start a ping loop so an otherwise idle socket is detected as dead
-	// rather than leaking a goroutine and a file descriptor forever.
+	// The upgraded socket is hijacked out of net/http, so r.Context() is NOT
+	// cancelled when the client hangs up: nothing reads the connection while a
+	// turn runs, which is exactly how a turn on an all-dead chain cycles
+	// forever. A failed ping is the only signal that the peer is gone, so the
+	// watcher doubles as the idle-socket leak guard.
+	socketDead := make(chan struct{})
+	var deadOnce sync.Once
+	markSocketDead := func() { deadOnce.Do(func() { close(socketDead) }) }
 	stopPing := make(chan struct{})
 	defer close(stopPing)
-	go wsPingLoop(conn, stopPing)
+	go wsPingLoop(conn, stopPing, markSocketDead)
+	// Carry the signal on the request context so serveResponsesWSTurn can end
+	// its walk when the peer leaves.
+	r = r.WithContext(context.WithValue(r.Context(), wsSocketDeadKey{}, socketDead))
 
 	for {
 		msgType, data, err := conn.ReadMessage()
@@ -124,6 +134,7 @@ func (g *GatewayContext) HandleResponsesWebSocket(w http.ResponseWriter, r *http
 // serveResponsesWSTurn runs one response.create message to completion,
 // emitting every Responses event back on the socket.
 func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Request, corrID string, raw json.RawMessage) {
+	socketDead := connDeadContext(r)
 	var req responsesRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		g.wsSendError(conn, corrID, "Invalid JSON", "invalid_request_error", "bad_json")
@@ -156,8 +167,12 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 
 	// A WebSocket turn is always streamed: the socket is a persistent
 	// transport and the client expects incremental events.
+	//
+	// socketDead is a context cancelled when the peer hangs up: the hijacked
+	// socket leaves r.Context() alive, so a turn on a chain that never answers
+	// would otherwise keep cycling with nobody left to answer it.
 	turnStart := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), wsTurnTimeout)
+	ctx, cancel := context.WithTimeout(socketDead, wsTurnTimeout)
 	defer cancel()
 
 	// Wall-clock budget for this turn's fallback walk, using the same policy as
@@ -169,30 +184,16 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	// bounds each upstream attempt, so a stalled provider cannot hold the
 	// socket for longer than the turn's own budget allows.
 	timeout := requestAttemptTimeout(estimateTokens(chatReq))
-	walk := newBudgetState(turnStart, timeout)
+	chainLen := g.router.ChainLength(req.Model)
+	walk := newBudgetState(turnStart, timeout, chainLen)
 	tokens := estimateTokens(chatReq)
 
-	chainLen := g.router.ChainLength(req.Model)
 	maxAttempts := chainLen*3 + 1
 	if maxAttempts <= 1 {
 		maxAttempts = 1
 	}
 	tried := map[string]bool{}
 
-	if g.router.SessionRetryBudgetExhausted(sessionID) {
-		if g.router.MigrateSessionOnBudgetExhaustion(sessionID, req.Model) {
-			g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; migrated to alternate chain", sessionID, req.Model)
-		} else {
-			log.Printf("[debug] session=%s model=%s -> session retry budget exhausted; returning degraded", sessionID, req.Model)
-			if g.metrics != nil {
-				g.metrics.SessionRetryBudgetExhausted()
-			}
-			g.wsSendDegraded(conn, corrID)
-			return
-		}
-	}
-	g.router.IncrementSessionRetry(sessionID)
 	servingModel := g.router.ServingChain(sessionID)
 	if servingModel == "" {
 		servingModel = req.Model
@@ -212,23 +213,53 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			return
 		}
 		if walk.exhaustedNow() {
-			log.Printf("[debug] session=%s model=%s -> ws turn fallback budget exhausted after %d attempts in %v (budget %v)", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget)
-			g.wsSendDegraded(conn, corrID)
-			return
+			log.Printf("[debug] session=%s model=%s -> ws turn pass spent its budget after %d attempts in %v (budget %v); cycling the %s chain again", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget, req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.wsSendCycleExhausted(conn, corrID, walk.elapsed())
+				return
+			default:
+				g.wsSendError(conn, corrID, "Request cancelled", "server_error", "cancelled")
+				return
+			}
 		}
 		if walk.attempts >= maxAttempts {
-			g.wsSendDegraded(conn, corrID)
-			return
+			log.Printf("[debug] session=%s model=%s -> ws turn attempt limit (%d) reached in %v; cycling the %s chain again", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond), req.Model)
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.wsSendCycleExhausted(conn, corrID, walk.elapsed())
+				return
+			default:
+				g.wsSendError(conn, corrID, "Request cancelled", "server_error", "cancelled")
+				return
+			}
 		}
 		walk.next()
 
 		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
 		if ep == nil {
-			// No endpoint to route to (an empty chain). Nothing is time-parked,
-			// so there is nothing to wait out; the attempt and wall-clock
-			// guards above already bounded this walk.
-			g.wsSendDegraded(conn, corrID)
-			return
+			if chainLen == 0 {
+				// A genuinely empty chain: nothing to cycle.
+				g.wsSendDegraded(conn, corrID)
+				return
+			}
+			// One full pass of the chain failed: cycle it again rather than
+			// send a degraded turn.
+			log.Printf("[debug] session=%s model=%s -> full pass of the %s chain failed after %d attempts in %v; cycling the chain again", sessionID, req.Model, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
+			case cycleAgain:
+				continue
+			case cycleDenied:
+				g.wsSendCycleExhausted(conn, corrID, walk.elapsed())
+				return
+			default:
+				g.wsSendError(conn, corrID, "Request cancelled", "server_error", "cancelled")
+				return
+			}
 		}
 
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
@@ -373,6 +404,14 @@ func (g *GatewayContext) wsSendError(conn *websocket.Conn, corrID, message, errT
 	_ = conn.WriteMessage(websocket.TextMessage, blob)
 }
 
+// wsSendCycleExhausted tells a WebSocket client that the turn's walk spent every
+// cycling window it is allowed. The degraded frame would read as an empty
+// successful turn, which is the invisible failure the cycling policy exists to
+// prevent; an error event lets the client back off instead.
+func (g *GatewayContext) wsSendCycleExhausted(conn *websocket.Conn, corrID string, elapsed time.Duration) {
+	g.wsSendError(conn, corrID, cycleExhaustedMessage(elapsed), "service_unavailable_error", "503")
+}
+
 // wsSendDegraded sends a degraded response over WebSocket when the fallback
 // chain is exhausted. It emits a text delta with the degraded message followed
 // by a completed event, mirroring the degraded SSE path on the HTTP surface.
@@ -479,15 +518,44 @@ func (g *GatewayContext) wsSendDegraded(conn *websocket.Conn, corrID string) {
 
 // wsPingLoop sends periodic pings so a dead peer is detected and the
 // connection's resources are released.
-func wsPingLoop(conn *websocket.Conn, stop <-chan struct{}) {
-	ticker := time.NewTicker(30 * time.Second)
+// wsSocketDeadKey marks a request context that carries the socket-death channel
+// of an upgraded WebSocket connection.
+type wsSocketDeadKey struct{}
+
+// connDeadContext returns a request context that is also cancelled when the
+// client hangs up on its socket. net/http cannot see that on a hijacked
+// connection, so the ping loop reports it.
+func connDeadContext(r *http.Request) context.Context {
+	dead, ok := r.Context().Value(wsSocketDeadKey{}).(chan struct{})
+	if !ok {
+		return r.Context()
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	go func() {
+		select {
+		case <-dead:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx
+}
+
+// wsPingLoop keeps an otherwise idle socket detectably dead rather than leaking
+// a goroutine and a file descriptor forever, and reports a socket the client
+// has hung up on so the running turn stops cycling its chain.
+func wsPingLoop(conn *websocket.Conn, stop <-chan struct{}, dead func()) {
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
-			_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second))
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
+				dead()
+				return
+			}
 		}
 	}
 }

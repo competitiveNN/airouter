@@ -113,6 +113,13 @@ type ProviderConfig struct {
 // the named provider, clamped to the global maxSessionInterruption. The
 // returned value is always positive: a missing or zero config value falls
 // back to the global default.
+//
+// The ceiling is honored exactly as configured, INCLUDING a value below
+// minContextTimeout: it is an explicit operator decision to fail over
+// faster ("this provider answers in milliseconds, do not wait on it"), and
+// silently raising it would make the config a lie. The deadline it produces
+// is internal -- it ends one attempt, the walk falls back, and no client ever
+// sees it (see upstreamFailureMessage).
 func ProviderMaxInterruption(cfg *Config, provider string) time.Duration {
 	if cfg != nil {
 		if p, ok := cfg.Providers[provider]; ok && p.MaxInterruption > 0 {
@@ -472,35 +479,42 @@ func opencodeRequestHeaders() map[string]string {
 // opencodeGateBody rewrites a Chat Completions request body into the
 // shape the OpenCode free-tier gate admits.
 //
-// Measured live 2026-10-11 against opencode.ai/zen/v1
-// (nemotron-3-ultra-free, attribution headers present, every other
-// condition held): the gate admits a request only when BOTH hold --
+// Measured live 2026-12-03 against opencode.ai/inference/openai/v1
+// (big-pickle, attribution headers present, every other condition
+// held): the gate admits a request only when the body carries the
+// official CLI's agent system prompt AND its full coding toolset --
 //
-//	`stream` is true, AND
-//	`tools` is an array whose tool names include `bash` AND `read`
+//	stream is true, AND
+//	the first message is the official agent system prompt, AND
+//	`tools` is the official 12-tool array (edit, glob, grep, question,
+//	read, shell, skill, subagent, webfetch, websearch, write, execute)
 //
-// Every other combination answered 403 FreeTierError: stream false or
-// absent, no tools at all, a single `bash`, `bash` without `read`, and
-// two arbitrary tool names. The official CLI satisfies the gate without
-// trying -- it always streams and carries its full coding toolset -- so
-// the gate is invisible to CLI traffic and only bites a bare
-// chat-completion client (curl, a simple UI), which would be 403'd even
-// with perfect attribution headers. The gateway therefore rewrites the
-// body here: force stream on, and append the two gate tools when the
-// client did not send them.
+// Every other combination answered 429 FreeUsageLimitError: the
+// official prompt alone, the official toolset alone, a generic system
+// prompt of any length, and a bare chat completion. The gate matches
+// the prompt CONTENT, not its size: a 1600-character prefix of the
+// official title prompt passes while 2000 characters of generic text
+// do not. The official CLI satisfies the gate without trying -- it
+// always streams and carries its full prompt and toolset -- so the
+// gate is invisible to CLI traffic and only bites a bare
+// chat-completion client (curl, a simple UI). The gateway therefore
+// rewrites the body here: force stream on, prefix the official system
+// prompt, and set the official toolset, keeping the client's own
+// system prompt and tools after them (verified live: an extra system
+// message and an extra tool still answer 200).
 //
 // The non-streaming path aggregates the resulting SSE stream back into
 // the Chat Completions object the client asked for (see
 // opencodeAggregateStream), so the client never observes the rewrite.
 //
 // The rewrite is fail-open: a body that does not parse is forwarded
-// unchanged, and a client that already streams with both tools sees its
-// body untouched apart from the redundant `stream` re-assertion.
+// unchanged.
 func opencodeGateBody(body []byte) []byte {
-	// The rewrite is done on byte spans: the body is scanned once and the two
-	// members the gate cares about are spliced, so every other byte the client
-	// sent is forwarded as it arrived. Decoding into a map and re-encoding was
-	// the largest single per-request cost on the OpenCode path.
+	// The rewrite is done on byte spans: the body is scanned once and the
+	// members the gate cares about are spliced, so every other byte the
+	// client sent is forwarded as it arrived. Decoding into a map and
+	// re-encoding was the largest single per-request cost on the OpenCode
+	// path.
 	obj, ok := scanJSONObject(body)
 	if !ok {
 		return body
@@ -509,66 +523,76 @@ func opencodeGateBody(body []byte) []byte {
 	streamSpan, hasStream := findJSONMember(obj, "stream")
 	streamOn := hasStream && bytes.Equal(jsonLiteralValue(body, streamSpan, hasStream), []byte("true"))
 
+	officialNames := opencodeCLINames()
+	official := opencodeCLIToolsBytes
+
 	toolsSpan, hasTools := findJSONMember(obj, "tools")
 	var elems []jsonSpan
 	toolsIsArray := false
 	if hasTools {
 		elems, toolsIsArray = jsonArrayElements(body, toolsSpan)
 	}
-	var haveBash, haveRead bool
-	for _, elem := range elems {
-		switch jsonToolName(body, elem) {
-		case "bash":
-			haveBash = true
-		case "read":
-			haveRead = true
-		}
+
+	messagesSpan, hasMessages := findJSONMember(obj, "messages")
+	var msgElems []jsonSpan
+	messagesIsArray := false
+	if hasMessages {
+		msgElems, messagesIsArray = jsonArrayElements(body, messagesSpan)
 	}
-	if streamOn && haveBash && haveRead {
+	officialSystem := opencodeCLISystemMessage()
+	needSystem := true
+	if messagesIsArray && len(msgElems) > 0 {
+		needSystem = !opencodeMessageIsOfficial(body[msgElems[0].Start:msgElems[0].End])
+	}
+
+	if streamOn && !needSystem && hasTools && toolsIsArray && len(elems) == 12 && !hasClientTools(body, elems, officialNames) {
 		return body
 	}
 
 	var edits []jsonEdit
 	// The gate is a hard upstream requirement, not a preference: a
 	// client that explicitly set stream=false is overridden, because
-	// the upstream answers 403 FreeTierError otherwise.
+	// the upstream answers 429 FreeUsageLimitError otherwise.
 	if !streamOn && hasStream {
 		edits = append(edits, jsonEdit{Start: streamSpan.Start, End: streamSpan.End, Replacement: []byte("true")})
 	}
 
-	var add [][]byte
-	for _, gate := range []struct {
-		name string
-		have bool
-	}{{"bash", haveBash}, {"read", haveRead}} {
-		if gate.have {
-			continue
+	// The official toolset first, then the client's own tools under any
+	// other name. The official array is spliced in verbatim; client tools
+	// keep their exact bytes.
+	var toolsValue []byte
+	if hasTools && toolsIsArray {
+		toolsValue = append(toolsValue, official[:len(official)-1]...)
+		for _, elem := range elems {
+			if officialNames[jsonToolName(body, elem)] {
+				continue
+			}
+			toolsValue = append(toolsValue, ',')
+			toolsValue = append(toolsValue, body[elem.Start:elem.End]...)
 		}
-		raw, err := json.Marshal(opencodeGateTool(gate.name))
-		if err != nil {
-			return body
-		}
-		add = append(add, raw)
+		toolsValue = append(toolsValue, ']')
+		edits = append(edits, jsonEdit{Start: toolsSpan.Start, End: toolsSpan.End, Replacement: toolsValue})
+	} else if hasTools {
+		edits = append(edits, jsonEdit{Start: toolsSpan.Start, End: toolsSpan.End, Replacement: official})
 	}
-	if len(add) > 0 {
+
+	// The official system prompt is the first message; the client's own
+	// messages follow it untouched.
+	if needSystem {
 		switch {
-		case toolsIsArray:
-			at, sep, ok := jsonArrayInsertion(body, toolsSpan, elems)
-			if !ok {
+		case messagesIsArray:
+			if messagesSpan.Start < 0 || messagesSpan.Start >= len(body) || body[messagesSpan.Start] != '[' {
 				return body
 			}
-			var repl []byte
-			for i, raw := range add {
-				if i > 0 || sep == "," {
-					repl = append(repl, ',')
-				}
-				repl = append(repl, raw...)
+			at := messagesSpan.Start + 1
+			repl := append([]byte{}, officialSystem...)
+			if len(msgElems) > 0 {
+				repl = append(repl, ',')
 			}
 			edits = append(edits, jsonEdit{Start: at, End: at, Replacement: repl})
-		case hasTools:
-			// Not an array (null, an object): the gate needs one, so the value
-			// is replaced wholesale.
-			edits = append(edits, jsonEdit{Start: toolsSpan.Start, End: toolsSpan.End, Replacement: encodeJSONArray(add)})
+		case hasMessages:
+			edits = append(edits, jsonEdit{Start: messagesSpan.Start, End: messagesSpan.End,
+				Replacement: append(append([]byte("["), officialSystem...), ']')})
 		}
 	}
 
@@ -579,8 +603,11 @@ func opencodeGateBody(body []byte) []byte {
 	if !hasStream {
 		inserted = append(inserted, []byte(`"stream":true`))
 	}
-	if len(add) > 0 && !hasTools {
-		inserted = append(inserted, append([]byte(`"tools":`), encodeJSONArray(add)...))
+	if !hasTools {
+		inserted = append(inserted, append([]byte(`"tools":`), official...))
+	}
+	if !hasMessages {
+		inserted = append(inserted, append(append([]byte(`"messages":[`), officialSystem...), ']'))
 	}
 	if len(inserted) > 0 {
 		at, sep := jsonObjectInsertion(body, obj)
@@ -595,6 +622,17 @@ func opencodeGateBody(body []byte) []byte {
 	}
 
 	return applyJSONEdits(body, edits)
+}
+
+// hasClientTools reports whether any of elems is a tool the official CLI does
+// not send, so an already-emulated body is left alone.
+func hasClientTools(body []byte, elems []jsonSpan, official map[string]bool) bool {
+	for _, elem := range elems {
+		if !official[jsonToolName(body, elem)] {
+			return true
+		}
+	}
+	return false
 }
 
 func opencodeGateToolName(tool map[string]json.RawMessage) string {
@@ -858,7 +896,7 @@ type ModelEndpoint struct {
 	// The router uses this to decide which endpoints are equally good
 	// enough to be treated as interchangeable for a new session's first pick
 	// (see Router.selectInitialEndpoint), and to sort endpoints by
-	// intelligence descending within a chain so cross-chain failover always
+	// intelligence descending within a chain so the fallback walk always
 	// prioritizes smarter models by capability ranking.
 	Intelligence *float64 `yaml:"intelligence,omitempty" json:"intelligence,omitempty"`
 

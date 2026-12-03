@@ -831,6 +831,48 @@ func TestDashboardChainCardRendersTheScoreBreakdown(t *testing.T) {
 	}
 }
 
+// TestDashboardLeaderboardHidesTheProvider pins the leaderboard column's label
+// rule: the cell shows the model alone and the popup (the title tooltip) keeps
+// the full "<provider>:<model>" key. A leaderboard column is narrow — the four
+// boards sit two-up in a grid — and the provider prefix is what pushes the
+// identifying half of the slug out of view. Splitting on the FIRST colon only,
+// so a model name that itself carries one (the ":free" suffixed OpenRouter ids)
+// is not truncated into a provider-less fragment.
+func TestDashboardLeaderboardHidesTheProvider(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{}}
+	g := dashboardTestGateway(t, cfg)
+	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	g.HandleAdminDashboard(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	body := w.Body.String()
+	start := strings.Index(body, "function boardEndpointLabel(")
+	if start < 0 {
+		t.Fatal("dashboard page has no boardEndpointLabel — the leaderboard label helper is gone")
+	}
+	end := strings.Index(body[start:], "\nlet cooldownSelection")
+	if end < 0 {
+		t.Fatalf("the leaderboard helpers are not followed by the cooldown renderer — the slice boundary moved")
+	}
+	board := body[start : start+end]
+	// The cell must not print r.endpoint verbatim: that is the full key with
+	// the provider still in it.
+	if !contains(board, "boardEndpointLabel(r.endpoint)") {
+		t.Error("renderBoard must label its endpoint cell through boardEndpointLabel — the provider prefix is still in the column")
+	}
+	// The popup keeps the whole key: without it an operator reading a chain
+	// can no longer tell nvidia:m from google:m apart.
+	if !contains(board, "td0.title=r.endpoint") {
+		t.Error("renderBoard must keep the full endpoint key on the cell's popup (td0.title)")
+	}
+	if !contains(board, "indexOf(':')") {
+		t.Error("boardEndpointLabel must split on the first colon so a model name carrying one survives")
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (func() bool {
 		for i := 0; i+len(sub) <= len(s); i++ {
@@ -1315,6 +1357,46 @@ func TestDashboardPageReadsTheFieldsThePayloadEmits(t *testing.T) {
 	}
 	if contains(html, "r.percentiles") {
 		t.Error("dashboard page still reads the stale r.percentiles accessor; the payload emits latency_percentiles")
+	}
+}
+
+// TestDashboardChainTagCountsTheSelectorNotTheErrorTable pins which number the
+// "err N" tag prints. The chain card publishes error_count inside the score
+// breakdown, and that is the number the selector divides the score by — so the
+// tag must read it. The error table (d.errors) reports the router's retained
+// count, which for a row loaded without its event history was a display-only
+// number the ranking ignored: the tag printed "err 100" beside a score whose
+// divisor was 1, describing a demotion that did not exist.
+//
+// AGENTS.md: the card's numbers are the selector's arithmetic, never a second
+// opinion about it. The error table stays as the fallback for an older payload.
+func TestDashboardChainTagCountsTheSelectorNotTheErrorTable(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{}}
+	g := dashboardTestGateway(t, cfg)
+	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	g.HandleAdminDashboard(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	body := w.Body.String()
+	start := strings.Index(body, "function renderChains(")
+	if start < 0 {
+		t.Fatal("dashboard page has no renderChains")
+	}
+	end := strings.Index(body[start:], "\nfunction ")
+	if end < 0 {
+		end = len(body) - start
+	}
+	render := body[start : start+end]
+	// The breakdown's count leads. Reading the error table first is what put
+	// a second opinion on the card.
+	if !strings.Contains(render, "const p=e.priority") {
+		t.Error("renderChains does not read the card's own breakdown count first -- the err tag can disagree with the score")
+	}
+	if strings.Contains(render, "(errs[e.endpoint]||{}).error_count||e.error_count") {
+		t.Error("renderChains still takes the tag count from the error table before the card's own count")
 	}
 }
 

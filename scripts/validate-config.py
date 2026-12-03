@@ -232,7 +232,10 @@ def main() -> int:
 
     # providers[].max_interruption shortens that provider's interruption
     # window but can never widen it past maxSessionInterruption (60s), the
-    # hard client contract. Values are Go durations ("10s", "5m", ...).
+    # hard client contract. A value BELOW the 30s floor is NOT an error: the
+    # value is an explicit operator ceiling ("give up on this provider
+    # quickly"), it ends ONE attempt, and that attempt's deadline is never
+    # shown to the client. Values are Go durations ("10s", "5m", ...).
     import re as _re
 
     _DUR = _re.compile(r"^(\d+)(\.\d+)?(ns|us|µs|ms|s|m|h)$")

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,14 +34,35 @@ func responsesGatewayWith(t *testing.T, handler http.HandlerFunc, tune func(*Gat
 	t.Helper()
 	backend := httptest.NewServer(handler)
 	t.Cleanup(backend.Close)
+	return responsesGatewayOver(t, backend, map[string]ProviderConfig{
+		"openai": {URL: backend.URL, APIKeyEnv: "TEST_KEY"},
+	}, tune, chain...)
+}
+
+// responsesGatewayOver is responsesGatewayWith for a caller that needs its own
+// provider settings -- a short max_interruption to keep a stalled chain's
+// per-attempt timeouts cheap, for instance. An empty URL means "this backend".
+func responsesGatewayOver(t *testing.T, backend *httptest.Server, provs map[string]ProviderConfig, tune func(*GatewayContext), chain ...ModelEndpoint) *httptest.Server {
+	t.Helper()
+	if len(provs) == 0 {
+		provs = map[string]ProviderConfig{"openai": {}}
+	}
+	copied := make(map[string]ProviderConfig, len(provs))
+	for name, p := range provs {
+		if p.URL == "" {
+			p.URL = backend.URL
+		}
+		if p.APIKeyEnv == "" {
+			p.APIKeyEnv = "TEST_KEY"
+		}
+		copied[name] = p
+	}
 
 	cfg := &Config{
 		// k=1 is strictly best-first: a new session starts on the head of the
 		// chain, so a multi-endpoint chain is walked in configured order.
 		Preferences: &Preferences{TopKJitter: intPtr(1)},
-		Providers: map[string]ProviderConfig{
-			"openai": {URL: backend.URL, APIKeyEnv: "TEST_KEY"},
-		},
+		Providers:   copied,
 		Models: map[string]ModelConfig{
 			"smart": {Chain: chain},
 		},
@@ -623,18 +645,30 @@ func TestResponsesStream_TerminationContract(t *testing.T) {
 // TestResponsesStream_UpstreamErrorMidStreamFailsOver covers the case where
 // the upstream emits an SSE error after partial content. The attempt must
 // abort so the gateway falls back, rather than finalizing a contentless but
-// successful-looking response.completed that hides the upstream error.
+// successful-looking response.completed that hides the upstream error. The
+// re-probe on the next pass answers the turn for real, so the client sees one
+// clean terminal event instead of an error event or a degraded one.
 func TestResponsesStream_UpstreamErrorMidStreamFailsOver(t *testing.T) {
-	// The chain has one endpoint: once it is tried the selector has nothing
-	// left, and the gateway degrades immediately. There is no backoff to wait
-	// out, so the whole walk is fast.
+	var mu sync.Mutex
+	calls := 0
 	srv := responsesGatewayWith(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
 		flusher := w.(http.Flusher)
-		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		if n == 1 {
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+			flusher.Flush()
+			fmt.Fprint(w, `data: {"error":{"message":"upstream died","type":"server_error"}}`+"\n\n")
+			flusher.Flush()
+			return
+		}
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"Hello"}}]}`+"\n\n")
 		flusher.Flush()
-		fmt.Fprint(w, `data: {"error":{"message":"upstream died","type":"server_error"}}`+"\n\n")
+		fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n")
 		flusher.Flush()
 	}, nil,
 		ModelEndpoint{Provider: "openai", Model: "gpt-4"})
@@ -649,102 +683,133 @@ func TestResponsesStream_UpstreamErrorMidStreamFailsOver(t *testing.T) {
 	defer resp.Body.Close()
 	body := readAllString(t, resp)
 
-	// The gateway must NOT surface a 503 error to the client.
-	// When all upstreams fail, it must degrade gracefully (HTTP 200) with
-	// a degraded content delta instead of a 503 error event.
+	// The gateway must NOT surface a 503 error to the client, and the aborted
+	// first attempt must not be finalized as an empty success either.
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected HTTP 200 degraded, got %d: %s", resp.StatusCode, body)
+		t.Fatalf("expected HTTP 200, got %d: %s", resp.StatusCode, body)
 	}
 	// Should NOT contain a 503 error event
 	if strings.Contains(body, "service_unavailable_error") || strings.Contains(body, `"code":"503"`) {
 		t.Errorf("client saw 503 error event; body:\n%s", body)
 	}
+	if strings.Contains(body, "server_error") || strings.Contains(body, "upstream died") {
+		t.Errorf("the upstream's error event leaked to the client; body:\n%s", body)
+	}
+	// The first attempt's partial delta must not be replayed on top of the
+	// second pass's own text.
+	if strings.Contains(body, "partial") {
+		t.Errorf("partial content from the aborted attempt was replayed; body:\n%s", body)
+	}
 	// Should contain response.completed terminal sentinel
 	if !strings.Contains(body, evResponseCompleted) {
-		t.Errorf("expected %s in degraded responses stream; body:\n%s", evResponseCompleted, body)
+		t.Errorf("expected %s in recovered responses stream; body:\n%s", evResponseCompleted, body)
+	}
+	if !strings.Contains(body, "Hello") {
+		t.Errorf("the re-probe's answer never reached the client; body:\n%s", body)
+	}
+	completed := 0
+	for _, e := range sseEventNames(body) {
+		if e == evResponseCompleted {
+			completed++
+		}
+	}
+	if completed != 1 {
+		t.Errorf("want exactly 1 %s, got %d", evResponseCompleted, completed)
 	}
 }
 
-// TestResponsesNonStreaming_FallbackRespectsWallClockBudget verifies the
-// Responses completion path honours the same wall-clock budget as the chat
-// path.
-//
-// Both loops are bounded by maxAttempts = chainLen*3+1, which for the shipped
-// config is 82 (smart) / 145 (work). Without a wall-clock guard, a chain of
-// slow-failing providers can hold the client open for minutes. This path
-// previously had no such guard; it was added to match handleCompletion.
-//
-// To exercise the guard the endpoints must fail by TIMING OUT, not by
-// returning an error: a fast error makes the loop move straight to the next
-// endpoint, and once all are in `tried` SelectEndpoint returns the exhausted
-// chain rather than burning wall-clock. A per-attempt timeout is what
-// actually consumes the budget.
-func TestResponsesNonStreaming_FallbackRespectsWallClockBudget(t *testing.T) {
+// TestResponsesNonStreaming_StalledChainAdvancesUnderBudget proves the
+// Responses walk still bounds ONE attempt when every endpoint stalls: no
+// single attempt may hold the client longer than its per-attempt timeout, and
+// the walk must advance to the next endpoint rather than sit on one silence.
+// A chain that never answers is then re-probed, and the client can leave it.
+func TestResponsesNonStreaming_StalledChainAdvancesUnderBudget(t *testing.T) {
 	release := make(chan struct{})
+	var mu sync.Mutex
+	var stamps []time.Time
 
-	// A chain of endpoints that each stall well past the small-request
-	// per-attempt timeout, so every attempt burns real wall-clock.
-	srv := responsesGatewayWith(t, func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stamps = append(stamps, time.Now())
+		mu.Unlock()
 		select {
 		case <-r.Context().Done():
 			// The gateway's per-attempt deadline fired; return without a body.
 		case <-release:
 			// The test finished; stop stalling so Close() can return.
 		case <-time.After(30 * time.Second):
-			w.WriteHeader(200)
-			fmt.Fprint(w, `{"choices":[{"message":{"content":"too late"}}]}`)
 		}
+	}))
+	t.Cleanup(backend.Close)
+	t.Cleanup(func() { close(release) })
+
+	// A 1s interruption window keeps each stalled attempt to a second, so one
+	// pass of the chain costs seconds rather than minutes.
+	srv := responsesGatewayOver(t, backend, map[string]ProviderConfig{
+		"openai": {URL: backend.URL, APIKeyEnv: "TEST_KEY", MaxInterruption: 1 * time.Second},
 	}, nil,
 		ModelEndpoint{Provider: "openai", Model: "a"},
 		ModelEndpoint{Provider: "openai", Model: "b"},
 		ModelEndpoint{Provider: "openai", Model: "c"},
-		ModelEndpoint{Provider: "openai", Model: "d"},
-		ModelEndpoint{Provider: "openai", Model: "e"},
-		ModelEndpoint{Provider: "openai", Model: "f"},
-		ModelEndpoint{Provider: "openai", Model: "g"},
-		ModelEndpoint{Provider: "openai", Model: "h"},
 	)
-	// Registered after the helper so LIFO cleanup order runs this BEFORE the
-	// backend's Close(), which would otherwise block for the full stall.
-	t.Cleanup(func() { close(release) })
 
-	req, _ := http.NewRequest("POST", srv.URL+"/v1/responses", strings.NewReader(`{"model":"smart","input":"hi"}`))
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/responses",
+		strings.NewReader(`{"model":"smart","input":"hi"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+testGatewayKey)
 
-	began := time.Now()
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatalf("post: %v", err)
+	type served struct {
+		resp *http.Response
+		err  error
 	}
-	defer resp.Body.Close()
-	body := readAllString(t, resp)
-	elapsed := time.Since(began)
+	done := make(chan served, 1)
+	go func() {
+		resp, err := srv.Client().Do(req)
+		done <- served{resp, err}
+	}()
 
-	if resp.StatusCode != 200 {
-		t.Errorf("expected 200 degraded once the chain is exhausted, got %d (body: %s)", resp.StatusCode, body)
+	// Four attempts on a three-endpoint chain means a second pass: the walk
+	// came back to an endpoint it had already stalled on.
+	if !waitForAttempts(&mu, &stamps, 4, 30*time.Second) {
+		cancel()
+		<-done
+		t.Fatalf("the walk stopped after one pass: %d attempts for a 3-endpoint chain", len(stamps))
 	}
-	// fallbackBudget for a small request is 12s; the hard ceiling is 45s.
-	// Eight endpoints x 5s per attempt is 40s unbounded, so without the guard
-	// this lands far above the budget. Allow scheduling slack.
-	if elapsed > 25*time.Second {
-		t.Errorf("fallback walk took %v, well past the wall-clock budget; the "+
-			"Responses path is not bounded the way the chat path is",
-			elapsed.Round(time.Millisecond))
+	mu.Lock()
+	attempts := append([]time.Time(nil), stamps...)
+	mu.Unlock()
+	for i := 1; i < len(attempts); i++ {
+		if gap := attempts[i].Sub(attempts[i-1]); gap > 3*time.Second {
+			t.Errorf("attempt %d was held for %v past its 1s bound", i+1, gap.Round(time.Millisecond))
+		}
 	}
-	t.Logf("exhausted the chain in %v", elapsed.Round(time.Millisecond))
+
+	cancel()
+	select {
+	case s := <-done:
+		if s.err == nil {
+			defer s.resp.Body.Close()
+			if s.resp.StatusCode == http.StatusServiceUnavailable {
+				t.Errorf("a stalled chain surfaced a 503: %d", s.resp.StatusCode)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server kept a stalled connection open after the client left")
+	}
 }
 
-// TestResponsesNonStreaming_FailsFastAfterAllEndpointsTried pins the
-// one-attempt-per-model policy on the Responses completion path: when
-// every endpoint fails, the request returns a degraded 200 response
-// immediately instead of cycling back.
-func TestResponsesNonStreaming_FailsFastAfterAllEndpointsTried(t *testing.T) {
+// TestResponsesNonStreaming_CyclesAfterAllEndpointsTried pins the cycle
+// contract on the Responses completion path: a chain whose every endpoint
+// answers 429 is re-probed, one attempt per endpoint per pass, and the request
+// ends when the client disconnects instead of degrading into a 200 that makes
+// a retrying client loop forever.
+func TestResponsesNonStreaming_CyclesAfterAllEndpointsTried(t *testing.T) {
 	var mu sync.Mutex
-	hits := 0
+	var stamps []time.Time
 	srv := responsesGatewayWith(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		hits++
+		stamps = append(stamps, time.Now())
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(429)
@@ -754,23 +819,53 @@ func TestResponsesNonStreaming_FailsFastAfterAllEndpointsTried(t *testing.T) {
 		ModelEndpoint{Provider: "openai", Model: "m2"},
 	)
 
-	began := time.Now()
-	resp := postResponses(t, srv, `{"model":"smart","input":"hi"}`)
-	defer resp.Body.Close()
-	body := readAllString(t, resp)
-	elapsed := time.Since(began)
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/responses",
+		strings.NewReader(`{"model":"smart","input":"hi"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testGatewayKey)
 
-	if resp.StatusCode != 200 {
-		t.Fatalf("expected 200 degraded after all endpoints tried once, got %d after %v (body: %s)",
-			resp.StatusCode, elapsed.Round(time.Millisecond), body)
+	type served struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan served, 1)
+	go func() {
+		resp, err := srv.Client().Do(req)
+		done <- served{resp, err}
+	}()
+
+	// Four attempts on a two-endpoint chain means a SECOND full pass: the walk
+	// came back to an endpoint it had already failed on.
+	if !waitForAttempts(&mu, &stamps, 4, 20*time.Second) {
+		cancel()
+		<-done
+		t.Fatalf("the walk stopped after one pass: %d attempts for a 2-endpoint chain", len(stamps))
 	}
 	mu.Lock()
-	n := hits
+	pause := stamps[2].Sub(stamps[1])
 	mu.Unlock()
-	if n != 2 {
-		t.Errorf("expected 2 backend hits (one per endpoint), got %d", n)
+	if pause > 3*time.Second {
+		t.Errorf("cycle pause between passes = %v, want < 3s", pause.Round(time.Millisecond))
 	}
-	if elapsed > 100*time.Millisecond {
-		t.Errorf("expected fast fail (<100ms), took %v", elapsed.Round(time.Millisecond))
+
+	cancel()
+	select {
+	case s := <-done:
+		if s.err == nil {
+			defer s.resp.Body.Close()
+			body := readAllString(t, s.resp)
+			if s.resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", s.resp.StatusCode, body)
+			}
+			if strings.Contains(body, "unavailable") || strings.Contains(body, "busy") {
+				t.Errorf("degraded message reached the client: %s", body)
+			}
+			if got := s.resp.Header.Get("X-Airouter-Degraded"); got != "" {
+				t.Errorf("degraded completion header reached the client: %s", got)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server kept a refused connection open after the client left")
 	}
 }

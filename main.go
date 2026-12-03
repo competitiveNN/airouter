@@ -112,7 +112,7 @@ func main() {
 		Addr:              ":" + *port,
 		Handler:           recoveryMiddleware(mux),
 		ReadTimeout:       30 * time.Second,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: minContextTimeout,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -125,6 +125,9 @@ func main() {
 		<-sigCh
 		log.Println("Shutting down...")
 		cancel()
+		// The shutdown deadline is the daemon's own lifecycle budget, not an
+		// upstream deadline: it decides how long the process takes to stop,
+		// and it is never observed by a client as a deadline error.
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()
 		server.Shutdown(shutdownCtx)

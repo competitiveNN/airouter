@@ -345,6 +345,25 @@ func (s *cooldownStore) migrateLegacy(renamedPath string) error {
 	return nil
 }
 
+// synthesizeErrorEvents rebuilds the event history behind a durable error
+// count for a row written before the error_events column existed (or before
+// the router recorded events at all).
+//
+// The count is the durable ranking state: rankEndpointsLocked divides the score
+// by (1 + len(ErrorEvents)), so a count with no events demotes NOTHING and a
+// restart silently restores a failing model to full rank. The events are
+// seeded at the row's expiry — the last failure the row remembers — so the
+// demotion is real from the first selection and a single success clears it.
+func synthesizeErrorEvents(cd *CooldownEntry) {
+	if cd.ErrorCount <= 0 || len(cd.ErrorEvents) > 0 {
+		return
+	}
+	cd.ErrorEvents = make([]errorEvent, cd.ErrorCount)
+	for i := range cd.ErrorEvents {
+		cd.ErrorEvents[i].Timestamp = cd.Expiry
+	}
+}
+
 // parseLegacyCooldownState accepts both historical shapes:
 //
 //	{"cooldowns":{...},"circuits":{...}}
@@ -359,14 +378,7 @@ func parseLegacyCooldownState(data []byte) (map[string]CooldownEntry, map[string
 		out := make(map[string]CooldownEntry, len(loaded))
 		for k, v := range loaded {
 			if v.Expiry.After(now) || v.ErrorCount > 0 {
-				// Synthesize ErrorEvents from ErrorCount for legacy entries
-				// that have a count but no event history (pre-SQLite format).
-				if v.ErrorCount > 0 && len(v.ErrorEvents) == 0 {
-					v.ErrorEvents = make([]errorEvent, v.ErrorCount)
-					for i := range v.ErrorEvents {
-						v.ErrorEvents[i].Timestamp = v.Expiry
-					}
-				}
+				synthesizeErrorEvents(&v)
 				out[k] = v
 			}
 		}
@@ -527,18 +539,24 @@ func (s *cooldownStore) loadCooldowns(now time.Time) (map[string]CooldownEntry, 
 			return nil, nil, err
 		}
 		var events []errorEvent
-		if errorEvents != "" && errorEvents != "[]" {
+		if errorEvents != "" && errorEvents != "[]" && errorEvents != "null" {
 			if err := json.Unmarshal([]byte(errorEvents), &events); err != nil {
 				log.Printf("[warn] ignoring malformed error_events for %s: %v", key, err)
 			}
 		}
-		cooldowns[key] = CooldownEntry{
+		entry := CooldownEntry{
 			Expiry:      timeFromUnixNano(expiry),
 			StatusCode:  status,
 			ErrorCount:  errCount,
 			LastError:   lastError,
 			ErrorEvents: events,
 		}
+		// A row from before the error_events column (or before the router
+		// recorded events) carries a durable count with no history: rebuild it
+		// so the count keeps demoting the endpoint instead of becoming a
+		// display-only number the ranking ignores.
+		synthesizeErrorEvents(&entry)
+		cooldowns[key] = entry
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()

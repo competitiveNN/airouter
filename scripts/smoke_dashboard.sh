@@ -1220,6 +1220,36 @@ global.fetch = async () => resp;
     console.error('speed row has ' + cells.length + ' cells, want >= 5');
     process.exit(1);
   }
+  // A leaderboard cell names the MODEL, not "<provider>:<model>": four
+  // boards sit two-up in a grid, and the provider prefix is what pushes
+  // the identifying half of the slug out of the clamped cell. The full
+  // key stays on the cell's popup (the title tooltip), so an operator
+  // comparing two providers' listing of one model can still tell them
+  // apart. The label is the key's tail past its FIRST colon, so a model
+  // name that carries one itself -- the ":free"-suffixed ids, and a
+  // multi-key provider's ":2" -- survives intact.
+  for (const boardId of ['speed', 'volume', 'failures']) {
+    for (const row of (store[boardId] || { children: [] }).children) {
+      const c = row.children && row.children[0];
+      if (!c) continue;
+      const title = c.title || '';
+      const label = c.textContent;
+      if (label === 'No data.') continue;
+      const first = title.indexOf(':');
+      if (first < 0) {
+        console.error(boardId + ' row popup ' + JSON.stringify(title)
+          + ' is not a "<provider>:<model>" key');
+        process.exit(1);
+      }
+      if (label !== title.slice(first + 1)) {
+        console.error(boardId + ' row label ' + JSON.stringify(label)
+          + ' is not the model half of the key ' + JSON.stringify(title)
+          + '; want ' + JSON.stringify(title.slice(first + 1))
+          + ' on the cell and the full key on the popup');
+        process.exit(1);
+      }
+    }
+  }
   // The cooldowns card is a checkbox list over a table: each row carries a
   // checkbox and the model key, and the actions bar is visible only when
   // there is something to clear. A card that rendered nothing or whose

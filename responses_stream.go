@@ -570,6 +570,28 @@ func accumulateResponsesToolCall(tcs *[]streamToolCall, idx int, id, typ, name, 
 // sequence: output_text.delta (empty) -> output_text.done -> content_part.done ->
 // output_item.done -> response.completed, so the client receives a valid
 // terminal event instead of hanging or seeing a chat-shaped chunk.
+// writeCycleExhaustedResponsesSSE terminates a Responses stream whose walk spent
+// every cycling window it is allowed. response.failed is the terminal event: a
+// response.completed would tell the client it was served an empty response,
+// which is the invisible failure the cycling policy exists to prevent.
+func writeCycleExhaustedResponsesSSE(w http.ResponseWriter, flusher http.Flusher, logicalModel string, elapsed time.Duration) {
+	respID := responseIDPrefix + newCorrelationID("")
+	blob, _ := json.Marshal(map[string]any{
+		"type": evResponseFailed,
+		"response": map[string]any{
+			"id":         respID,
+			"object":     "response",
+			"created_at": time.Now().Unix(),
+			"status":     "failed",
+			"model":      logicalModel,
+			"output":     []item{},
+			"error":      &respError{Code: "503", Message: cycleExhaustedMessage(elapsed), Type: "service_unavailable_error"},
+		},
+	})
+	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evResponseFailed, blob)
+	flusher.Flush()
+}
+
 func writeDegradedResponsesSSE(w http.ResponseWriter, flusher http.Flusher, logicalModel string) {
 	respID := responseIDPrefix + newCorrelationID("")
 	msgID := newCorrelationID("msg")

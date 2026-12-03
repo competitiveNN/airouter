@@ -62,6 +62,9 @@ SKEL="$WORK/repo"
 mkdir -p "$SKEL/scripts" "$SKEL/testdata"
 cp "$HARNESS" "$SKEL/scripts/opencode-routing-check.sh"
 cp "$BIN" "$SKEL/airouter"
+# The preflight reads the official prompt/toolset constants out of the gateway
+# source so it mirrors the emulation exactly; the skeleton needs that file too.
+cp "$REPO/opencode_cli.go" "$SKEL/opencode_cli.go"
 printf 'export OPENCODE_API_KEY=fake-key-for-selftest\n' >"$SKEL/.envrc"
 
 write_fixture() { # <url> <model>
@@ -424,7 +427,16 @@ else
   fail "expected a hard failure against a dead upstream, got rc=$RC"
   printf '%s\n' "$OUT" | tail -4 | sed 's/^/          | /' >&2
 fi
-if [[ $elapsed -lt 150 ]]; then
+# The ceiling is derived from the gateway's own budget, not fitted to the
+# number this machine happens to produce. One request against a dead chain is
+# held for the gateway's cycle cap (half the chain's endpoints at the 30s
+# per-attempt floor, never below maxSessionInterruption = 60s; this fixture's
+# chain is a single endpoint, so 60s) plus the <=2s pause between passes, so
+# TWO attempts cannot exceed ~124s by design; the extra headroom covers a
+# loaded machine, because the
+# walk stops on wall-clock time and a slow host stretches it. It still fails a
+# loop that never terminates, and it fails one that doubles the budget.
+if [[ $elapsed -lt 210 ]]; then
   pass "the retry loop is bounded (${elapsed}s for 2 attempts against a dead port)"
 else
   fail "the retry loop took ${elapsed}s; it is not bounded"

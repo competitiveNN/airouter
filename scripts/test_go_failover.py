@@ -78,8 +78,8 @@ def test_E2EDialRefusedNeverReturns500():
     _run("TestE2EDialRefusedNeverReturns500")
 
 
-def test_E2DAllDeadNeverReturns500():
-    _run("TestE2DAllDeadNeverReturns500")
+def test_AllDeadChainKeepsCyclingUntilTheClientGoes():
+    _run("TestAllDeadChainKeepsCyclingUntilTheClientGoes")
 
 
 def test_E2EConcurrentDeterministicFaultSequence():

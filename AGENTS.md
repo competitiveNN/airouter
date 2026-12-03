@@ -44,9 +44,8 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   counter — so concurrent same-session requests agree while distinct sessions
   spread across the elite tier instead of piling onto depth 0. Applies only to
   the first pick of a brand-new session on the requested chain; pinned sessions
-  stay sticky, retries walk the ranked chain in order, and jitter never applies
-  to a substitute chain. An explicit `top_k_jitter: 1` makes the first pick
-  strictly best-first and deterministic.
+  stay sticky, and retries walk the ranked chain in order. An explicit
+  `top_k_jitter: 1` makes the first pick strictly best-first and deterministic.
 - `intelligence:` is a real parsed field on `ModelEndpoint` (not just a comment),
   emitted by `regenerate_config.py`, and it is the first factor of the priority
   score — a missing score drops an endpoint out of the elite tier (rule 11 in
@@ -67,28 +66,104 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   a shared per-session tried set let one request's failures block another
   concurrent request's fallback choices (see TestConcurrentStreamingSameSession).
   `SelectEndpoint` excludes the request's tried keys; when a chain has no
-  untouched endpoint left it returns `nil` with a zero wait and the caller either
-  migrates the session to a substitute chain or degrades to a 200 — it never
-  parks the request. `RecordSuccess` deletes the endpoint's error count and
+  untouched endpoint left it returns `nil` with a zero wait and the caller
+  CYCLES the chain (`cycleChain`) — every member, and therefore every provider
+  API key, becomes eligible again. It never parks the request and it never
+  answers a degraded completion for a non-empty chain. `RecordSuccess` deletes the endpoint's error count and
   restores its rank (tried itself is request-local and discarded with the
   request).
 - Selection never blocks and never waits: `SelectEndpoint` /
   `SelectEndpointForTokens` return `(*ModelEndpoint, 0)` and the second value is
   ALWAYS zero. There is no `minCooldownWait`, and no chain member is ever
-  time-parked — the retry loop is bounded by `maxAttempts` and the shared
-  wall-clock budget, never by a sleep.
-- Retry budget: `maxAttempts = chainLen*3 + 1` (floored at 1). All four fallback
+  time-parked — the retry loop is bounded by `maxAttempts` and the interruption
+  budget of the current pass, never by a sleep that waits out state.
+- Retry budget: `maxAttempts = chainLen*3 + 1` (floored at 1). All five fallback
   loops (chat non-stream, chat stream, Responses non-stream, Responses stream)
-  and the WebSocket turn loop are bounded by `maxAttempts` AND a shared
-  wall-clock budget: `fallbackBudget(timeout)` gives 12s for a small request, 20s
-  for a mid-size one, and otherwise `maxFallbackWallClock` (which is
-  `maxSessionInterruption`, 60s), never below twice the per-attempt timeout. A
-  retryable attempt may pause for a short jittered backoff (250ms base, doubled
-  on a 429) that is itself clamped to the budget that is left. Per-attempt
-  timeout uses `firstByteReader` (time-to-first-token guard only); the parent
-  context stays alive for the rest of generation.
-- On retry-budget exhaustion, migrate the session to the substitute chain instead 
-  of failing.
+  and the WebSocket turn loop gate on `maxAttempts` and on the interruption
+  budget of the current pass: `fallbackBudget(timeout)` gives
+  `maxFallbackWallClock` (which is `maxSessionInterruption`, 60s) for a normal
+  request and `2*timeout+10s` for a large context, never below twice the
+  per-attempt timeout and never below twice `minContextTimeout`.
+  Per-attempt timeout uses `firstByteReader` (time-to-first-token guard only);
+  the parent context stays alive for the rest of generation.
+- EVERY deadline the GATEWAY derives by itself is at least
+  `minContextTimeout` (30s). A deadline shorter than that kills a
+  healthy-but-slow provider and the client sees "context deadline exceeded"
+  instead of a fallback. The floor covers `requestTimeout` (base 30s, and
+  the size-derived budget above it), `fallbackBudget` (never below twice
+  the per-attempt timeout, so it always holds two minimum-length attempts),
+  the Command Code attempt budget, the transport's own phases (`NewProxy`
+  dial/TLS, the chat proxy's dialer), the server's `ReadHeaderTimeout` and
+  the DNS probe. The one deliberate exception is the stream idle watchdog
+  (`Proxy.SetStreamIdleTimeout`): it is a liveness detector for a stream that
+  stopped producing tokens, never a client-visible deadline.
+- The floor does NOT rewrite an OPERATOR's explicit ceiling: a provider's
+  `max_interruption` (`ProviderMaxInterruption`) and a provider's own
+  `timeout` are honored exactly as configured, including a value below 30s.
+  They are explicit "fail over faster" decisions, and the deadline they
+  produce is INTERNAL: it ends one attempt, the walk falls back, and no
+  client ever sees it. The same is true of `applyAttemptTimeouts`: it
+  applies the attempt budget it is handed, because the budget already
+  carries the floor.
+- A raw "context deadline exceeded" NEVER reaches a client: every surface
+  that renders an upstream failure goes through `upstreamFailureMessage`,
+  which reports a timeout as "upstream request timed out".
+- The 30s floor makes `maxAttempts` alone a terrible bound (82 attempts x
+  30s = 41 minutes for `smart`), so the walk also has a CUMULATIVE dead-time
+  ceiling: `budgetState.spent` measures the time the client has spent
+  without output (output that reached the client ends the interruption, so a
+  long generation is never charged) and stops the walk at
+  `budgetState.deadTimeLimit` (two interruption windows).
+- A spent pass CYCLES rather than fails or degrades (`budgetState.rollover`,
+  `cycleChain`): a fresh attempt counter, a fresh interruption window, every
+  chain member eligible again, and a pause of `cyclePause` (250ms doubling per
+  pass, `cyclePauseCeiling` 2s, so always < 3s) before the next pass. The
+  gateway keeps cycling the client's requested profile until one of its models
+  answers or the client disconnects. A degraded 200 on an exhausted chain is
+  the defect this replaces: it is invisible to the client, which retries the
+  same body forever, and the session id is derived from the body so every one
+  of those retries hits the same exhausted state.
+- Cycling is BOUNDED, not infinite: `budgetState.cycleLimit` is the total time a
+  walk may spend cycling. It is the LARGER of `maxCycleWindows = 2` interruption
+  windows and `cycleWallClock(chainLen)` — half the chain's endpoints at the 30s
+  per-attempt floor each one is allowed (a 10-endpoint chain gets 5 x 30s =
+  150s), never below `maxFallbackWallClock` = 60s. The chain-derived half is
+  what keeps a long chain walkable: a flat 60s cap stopped the 25-endpoint
+  `smart` chain after two attempts with 23 healthy endpoints it never reached.
+  `budgetState.capped` reads it and `cycleOrAnswer` returns `cycleDenied` so
+  the surface answers instead of re-probing a permanently dead chain forever;
+  `clientGone` returns when the client left during the pause. Two windows is
+  what a transient outage needs; without a ceiling an unbounded cycle holds the
+  request, its goroutine and its sockets open, which the bounded-loop
+  invariant forbids and the `opencode-routing-selftest` 150s check enforces.
+- The capped answer is a VISIBLE FAILURE, not the empty-200 degraded
+  completion: `writeCycleExhausted` (503 + `Retry-After` + OpenAI-shaped error
+  body, `X-Airouter-Degraded: cycle-exhausted`, metric label
+  `cycle-exhausted`), `writeCycleExhaustedSSE` (SSE `error` event then the one
+  `[DONE]`), `writeCycleExhaustedResponsesSSE` (`response.failed`) and
+  `wsSendCycleExhausted` (WS `error` frame). An empty 200 is invisible: the
+  client retries the same body forever, and the session id is derived from the
+  body so every retry lands on the same exhausted walk. A stale session
+  response, when one exists, is still served 200. Measured 2026-12-03: the
+  capped walk answers in ~62s where an unbounded one held a dead chain for
+  121.8s (and the harness's own 120s client timeout cut it off at exactly that
+  shape — two 121s attempts = 243s, the unbounded loop the ceiling stops).
+- The ONLY degraded answers left are the ones with nothing to cycle: an empty
+  chain, a vision request the chain cannot satisfy (`Vision not supported` /
+  `Vision currently not available`), and a non-positive per-attempt timeout
+  (which only an endpoint with a non-positive computed base can produce). The
+  client's disconnect is the fourth exit and writes nothing.
+- API keys rotate inside a pass. 401/403 are retryable (`isRetryableForChain`),
+  so a key that has been refused advances to the same model's next key on the
+  same provider, and a pass of the chain covers every key of every model.
+  Retry scope is unchanged for everything else: 400/404 (except protocol and
+  quota refusals) advance the chain at most once and then answer a short
+  assistant message rather than forwarding the client's error.
+- On a WebSocket, a hijacked socket is invisible to net/http: `r.Context()` is
+  NOT cancelled when the client hangs up, so `wsPingLoop` reports the dead
+  socket and `connDeadContext` folds it into the turn's context. Without that,
+  a turn cycling a chain that never answers probes upstreams forever with
+  nobody left to answer.
 - Vision requests: if the chain has no vision-capable model → reply HTTP 200 with
   assistant message "Vision not supported" (streaming variant emits a single SSE
   chunk + [DONE]). If vision-capable models exist but every one is marked by
@@ -405,7 +480,20 @@ member stays selectable at a lower rank and no request waits for state to expire
   slight delay. The client must never see an error.
 - No duplicated or truncated SSE output: exactly one terminating sentinel, last; 
   no leading sentinel; comments not leaked.
-- No infinite loops: all fallback loops bounded by maxAttempts + wall clock.
+- No unbounded fallback loops: every loop is bounded by `maxAttempts` per pass
+  and by the interruption budget per attempt, and a pass that finds no working
+  model ends the request when the client has gone away — never by handing the
+  client a degraded completion it would have to retry past.
+- No degenerate answer for a living chain: a non-empty chain on the requested
+  profile is cycled until it answers or the cycle ceiling
+  (`budgetState.cycleLimit`: two interruption windows or half the chain at the
+  30s per-attempt floor, whichever is larger) is reached. A "retry budget
+  exhausted" completion is a defect. The capped walk is the one permitted
+  terminal answer, and it is a VISIBLE failure (`writeCycleExhausted` 503 / SSE
+  `error` / `response.failed` / WS `error`), never an empty 200 the client has
+  to retry past.
+- No dead goroutine on a WebSocket turn: the hijacked socket's death must cancel
+  the turn's context.
 - No parked endpoints: nothing may be time-based out of rotation, so no request
   may be delayed or failed waiting for a cooldown or a breaker probe that no
   longer exists.

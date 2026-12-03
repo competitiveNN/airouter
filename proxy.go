@@ -666,15 +666,18 @@ func NewProxy(cfg *Config) *Proxy {
 				// flaky provider cannot hang forever inside http.Client.Do.
 				// The response body (the actual generation) is guarded
 				// separately by firstByteReader / idleTimeoutReader.
+				// Both phases honour minContextTimeout: a dial or handshake
+				// cut off earlier than the floor is what surfaces "context
+				// deadline exceeded" instead of a clean fallback.
 				DialContext: (&net.Dialer{
-					Timeout:   10 * time.Second,
+					Timeout:   minContextTimeout,
 					KeepAlive: 30 * time.Second,
 					// Happy Eyeballs (RFC 8305): enable dual-stack IPv4/IPv6
 					// with a short fallback delay so IPv6-only or IPv4-only
 					// upstreams don't hang on the first attempt.
 					FallbackDelay: 300 * time.Millisecond,
 				}).DialContext,
-				TLSHandshakeTimeout:   10 * time.Second,
+				TLSHandshakeTimeout:   minContextTimeout,
 				ResponseHeaderTimeout: maxRequestAttemptTimeout,
 				// ExpectContinueTimeout: 1s prevents 417 Expectation Failed
 				// on upstreams that don't support 100-continue.
@@ -1282,6 +1285,11 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 	}
 	cancel := func() {}
 	if providerCfg.Timeout > 0 {
+		// The provider's own timeout is applied as a NESTED context and is
+		// honored exactly as configured: it is the operator's explicit
+		// per-provider ceiling. The gateway's own default attempt budget is
+		// already at least minContextTimeout long (requestTimeout), so a
+		// provider that configures nothing gets the floor.
 		timeoutCtx, c := context.WithTimeout(ctx, providerCfg.Timeout)
 		ctx = timeoutCtx
 		cancel = c
@@ -1598,6 +1606,13 @@ func applyAttemptTimeouts(tr *http.Transport, timeout time.Duration) {
 	if tr == nil || timeout <= 0 {
 		return
 	}
+	// The transport phases are bounded by the attempt budget EXACTLY as the
+	// caller computed it. The floor lives in the budget itself (requestTimeout
+	// and the fallback walk), so an attempt the gateway sizes itself is always
+	// at least minContextTimeout long -- and a caller that deliberately asks
+	// for a shorter window (a provider's own max_interruption ceiling, a
+	// direct-retry probe) gets it, instead of a transport that silently
+	// ignores the budget it was handed.
 	tr.ResponseHeaderTimeout = timeout
 	tr.TLSHandshakeTimeout = timeout
 	base := tr.DialContext
@@ -1676,8 +1691,15 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 	// budget, the nvidia2 provider's configured `timeout: 20s` raised the
 	// attempt to 20s, the upstream stayed silent, and the client got a 503 with
 	// a healthy model still untried in the chain.
-	if providerCfg.Timeout > 0 && (timeout <= 0 || providerCfg.Timeout < timeout) {
-		timeout = providerCfg.Timeout
+	//
+	// The provider's own ceiling is honored exactly as configured: it is the
+	// operator's explicit per-provider timeout, and the caller already
+	// clamped the attempt to the fallback budget it was given.
+	if providerCfg.Timeout > 0 {
+		providerTimeout := providerCfg.Timeout
+		if timeout <= 0 || providerTimeout < timeout {
+			timeout = providerTimeout
+		}
 	}
 	// Deliberately no `max_interruption` floor here. Callers that need one
 	// apply it BEFORE the fallback walk clamps the attempt to the budget that
