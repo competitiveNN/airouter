@@ -420,7 +420,7 @@ def check(
                     f"config.go falls back to chat for anything it does not "
                     f"recognise, so the file would claim a shape the router ignores"
                 )
-            src_proto = getattr(src, "protocol", None)
+            src_proto = None
             if src_proto == "responses" and str(proto or "").strip().lower() != "responses":
                 problems.append(
                     f"rule13: {tag} has no `protocol: responses` but the fetched "

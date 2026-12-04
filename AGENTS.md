@@ -82,8 +82,11 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   and the WebSocket turn loop gate on `maxAttempts` and on the interruption
   budget of the current pass: `fallbackBudget(timeout)` gives
   `maxFallbackWallClock` (which is `maxSessionInterruption`, 60s) for a normal
-  request and `2*timeout+10s` for a large context, never below twice the
-  per-attempt timeout and never below twice `minContextTimeout`.
+  request and `2*timeout+10s` for a large context, never below twice
+  `minContextTimeout` — the window always holds two MINIMUM-length attempts.
+  A size-derived attempt above the floor (a prompt over 1000 tokens, up to
+  35s) takes more than half that window, so the second attempt gets what is
+  left; the window is capped at `maxFallbackWallClock` on purpose.
   Per-attempt timeout uses `firstByteReader` (time-to-first-token guard only);
   the parent context stays alive for the rest of generation.
 - EVERY deadline the GATEWAY derives by itself is at least
@@ -91,7 +94,7 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   healthy-but-slow provider and the client sees "context deadline exceeded"
   instead of a fallback. The floor covers `requestTimeout` (base 30s, and
   the size-derived budget above it), `fallbackBudget` (never below twice
-  the per-attempt timeout, so it always holds two minimum-length attempts),
+  `minContextTimeout`, so it holds two minimum-length attempts),
   the Command Code attempt budget, the transport's own phases (`NewProxy`
   dial/TLS, the chat proxy's dialer), the server's `ReadHeaderTimeout` and
   the DNS probe. The one deliberate exception is the stream idle watchdog

@@ -109,7 +109,7 @@ func TestSelectEndpointUnknownWindowStaysEligible(t *testing.T) {
 // When the requested chain cannot hold the prompt, the request is rejected
 // rather than substituting another chain. The client request is never
 // switched to a different profile.
-func TestSelectEndpointSubstitutesWhenChainTooSmall(t *testing.T) {
+func TestSelectEndpointStaysInsideTheRequestedChain(t *testing.T) {
 	small := ModelEndpoint{Provider: "p", Model: "work-only-131k", ContextLength: 131072}
 	big := ModelEndpoint{Provider: "p", Model: "large-1m", ContextLength: 1000000}
 	r := contextTestRouter(t, map[string][]ModelEndpoint{

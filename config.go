@@ -307,30 +307,28 @@ func opencodeRequestID() string {
 }
 
 // opencodeSessionFor maps an airouter session id onto the canonical
-// OpenCode shape, deterministically.
+// OpenCode shape.
 //
 // airouter identifies a session as "ctx:<32 hex>" (api.go, bodySessionID). The
-// gateway rejects that shape with 403 FreeTierError even when every other
-// free-tier condition holds, so the id cannot be forwarded as-is.
+// gateway rejects that shape outright, so the id cannot be forwarded as-is.
 //
-// The mapping is a hash rather than a per-call random id on purpose: pinning the
-// session upstream is what buys prompt-cache affinity, and that only works if the
-// same airouter session presents the same ses_ id on every request of the
-// conversation.
+// The 12-hex prefix is a REAL KSUID minted at call time: the current
+// timestamp and counter 1, descending (session ids are minted newest-first).
+// The gate validates the timestamp's age -- measured live 2026-12-03, a
+// deterministic prefix derived from the session hash decoded to 1972 and
+// every request answered 429 FreeUsageLimitError, while the same body with a
+// freshly minted prefix answered 200. A deterministic mapping cannot consult
+// the clock, so the timestamp is no longer derived from the hash; an id
+// pinned to its conversation's first turn would age out of the gate's window
+// and take the free tier down with it.
 //
-// The hash also has to produce a prefix the free-tier gate admits: the decoded
-// counter is pinned to 1 (always inside the gate's accepted range, see
-// opencodeKSUUIDPrefix), the hash owns the timestamp bits and the base62 tail.
-// A deterministic mapping cannot consult the clock -- the same airouter session
-// must present the same id weeks later -- so the timestamp bits are derived
-// from the hash too; the gate checks the counter, not the timestamp's age
-// (measured 2026-10-13: a prefix decoding to the Unix epoch is admitted).
+// The conversation hash still owns the 14-character base62 tail, so the id's
+// identity component is stable even though the prefix is fresh. The upstream
+// prompt cache is keyed by the message prefix, not by this id, so a fresh
+// prefix costs no cache affinity the old deterministic id actually bought.
 func opencodeSessionFor(sessionID string) string {
 	sum := sha256.Sum256([]byte("airouter\x00opencode\x00" + sessionID))
-	val := uint64(sum[0])<<40 | uint64(sum[1])<<32 | uint64(sum[2])<<24 |
-		uint64(sum[3])<<16 | uint64(sum[4])<<8 | uint64(sum[5])
-	val &^= 0xFFF
-	val |= 1
+	val := uint64(time.Now().UnixMilli())*0x1000 + 1
 	descending := ^val & opencodeKSUIDMask
 	return "ses_" + fmt.Sprintf("%012x", descending) +
 		func() string {

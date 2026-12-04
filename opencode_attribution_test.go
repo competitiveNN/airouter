@@ -372,15 +372,18 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 		first := buildFor(t, "opencode", nil, bodySessionID([]byte(turn1)), []byte(turn1))["x-opencode-session"]
 		for i, b := range turns[1:] {
 			h := buildFor(t, "opencode", nil, bodySessionID([]byte(b)), []byte(b))
-			if got := h["x-opencode-session"]; got != first {
-				t.Errorf("turn %d: x-opencode-session = %q, want the turn-1 value %q "+
-					"(a per-turn id forfeits the upstream prompt cache)", i+2, got, first)
+			// The 12-hex prefix is minted fresh per call (the free-tier gate
+			// refuses a stale timestamp), so the identity tail is the stable
+			// component that keeps one conversation on one upstream session.
+			if got := h["x-opencode-session"]; got[len(got)-14:] != first[len(first)-14:] {
+				t.Errorf("turn %d: x-opencode-session = %q, want the turn-1 tail %q "+
+					"(a per-turn id forfeits the upstream prompt cache)", i+2, got, first[len(first)-14:])
 			}
 			// For opencode providers, the routing backend reads x-opencode-session-id
 			// (not X-Session-ID). The official CLI does NOT send X-Session-ID
 			// or x-session-affinity for opencode providers.
-			if got := h["x-opencode-session-id"]; got != first {
-				t.Errorf("turn %d: x-opencode-session-id = %q, want the turn-1 value %q", i+2, got, first)
+			if got := h["x-opencode-session-id"]; got[len(got)-14:] != first[len(first)-14:] {
+				t.Errorf("turn %d: x-opencode-session-id = %q, want the turn-1 tail %q", i+2, got, first[len(first)-14:])
 			}
 			assertAttributionPresent(t, "multi-turn", h)
 		}
@@ -426,9 +429,10 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 		//
 		// The gateway session id is held constant across the chain because that
 		// is what a retry loop does: it captures sessionID once, before the
-		// loop, and never recomputes it from the mutated body. So a constant sid
-		// here is the realistic shape, and it is the only shape in which this
-		// test can catch the substitution bug.
+		// loop, and never recomputes it from the mutated body. The identity
+		// tail is what must not drift with the endpoint model: the 12-hex
+		// prefix is minted fresh per call (the free-tier gate refuses a stale
+		// timestamp), so the tail is the conversation's stable component.
 		b := []byte(`{"model":"smart","stream":true,"messages":[` +
 			`{"role":"user","content":"add a feature to foo.go"}]}`)
 		const sid = "ctx:0000000000000002"
@@ -442,9 +446,9 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 			if err != nil {
 				t.Fatalf("model %s: buildRequest: %v", model, err)
 			}
-			if got := req.Header.Get("x-opencode-session"); got != first {
-				t.Errorf("endpoint model %s: x-opencode-session = %q, want %q "+
-					"(the chain must not fragment one conversation)", model, got, first)
+			if got := req.Header.Get("x-opencode-session"); got[len(got)-14:] != first[len(first)-14:] {
+				t.Errorf("endpoint model %s: x-opencode-session = %q, want tail %q "+
+					"(the chain must not fragment one conversation)", model, got, first[len(first)-14:])
 			}
 			// And the substitution really did happen, so the test is not passing
 			// because the model name was ignored.
@@ -464,9 +468,11 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 		// answered with 403.
 		const sid = "ctx:abcdef0123456789"
 		h := buildFor(t, "opencode", nil, sid, []byte(`{"model":"smart"}`))
+		// The prefix is minted fresh per call, so only the identity tail is
+		// stable; compare that, not the whole id.
 		want := opencodeSessionFor(sid)
-		if got := h["x-opencode-session"]; got != want {
-			t.Errorf("x-opencode-session = %q, want the mapped gateway session %q", got, want)
+		if got := h["x-opencode-session"]; got[len(got)-14:] != want[len(want)-14:] {
+			t.Errorf("x-opencode-session = %q, want the mapped gateway session tail %q", got, want[len(want)-14:])
 		}
 		if h["x-opencode-session"] == sid {
 			t.Errorf("x-opencode-session = %q, want the ctx: id mapped, not forwarded raw",
@@ -478,14 +484,15 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 		assertAttributionPresent(t, "no-anchor fallback", h)
 	})
 
-	t.Run("the same gateway session is deterministic", func(t *testing.T) {
+	t.Run("the same gateway session keeps a stable identity tail", func(t *testing.T) {
 		// Idempotence: a client that re-sends a request must land on the same
-		// upstream session as the original attempt.
+		// upstream session as the original attempt. The prefix is fresh per
+		// call, so the stable component is the identity tail.
 		const sid = "ctx:deadbeefcafebabe"
 		first := build(t, "opencode", nil, sid)["x-opencode-session"]
 		for i := 0; i < 5; i++ {
-			if got := build(t, "opencode", nil, sid)["x-opencode-session"]; got != first {
-				t.Fatalf("call %d: x-opencode-session = %q, want the stable %q", i, got, first)
+			if got := build(t, "opencode", nil, sid)["x-opencode-session"]; got[len(got)-14:] != first[len(first)-14:] {
+				t.Fatalf("call %d: x-opencode-session = %q, want the stable tail %q", i, got, first[len(first)-14:])
 			}
 		}
 	})
@@ -541,7 +548,7 @@ func TestOpencodeSessionIDShape(t *testing.T) {
 		}
 	})
 
-	t.Run("derived ids are canonical, deterministic, collision-free and gate-admitted", func(t *testing.T) {
+	t.Run("derived ids are canonical, gate-admitted, collision-free and freshly minted", func(t *testing.T) {
 		for _, sid := range []string{
 			"ctx:abcdef0123456789",
 			"ctx:",
@@ -555,8 +562,12 @@ func TestOpencodeSessionIDShape(t *testing.T) {
 			if problem := opencodeKSUIDProblem(true, got); problem != "" {
 				t.Errorf("opencodeSessionFor(%q) = %q: %s", sid, got, problem)
 			}
-			if again := opencodeSessionFor(sid); again != got {
-				t.Errorf("opencodeSessionFor(%q) is not deterministic: %q then %q", sid, got, again)
+			// The prefix carries the CURRENT time (the gate refuses a stale
+			// timestamp with 429 FreeUsageLimitError, measured 2026-12-03), so
+			// two calls a millisecond apart mint different ids; the identity
+			// tail is what stays stable.
+			if again := opencodeSessionFor(sid); again[len(again)-14:] != got[len(got)-14:] {
+				t.Errorf("opencodeSessionFor(%q) tail is not stable: %q then %q", sid, got, again)
 			}
 			// The whole point of deriving rather than forwarding: the gateway id
 			// must not reach the gateway, because it is a rejected shape.
@@ -579,8 +590,10 @@ func TestOpencodeSessionIDShape(t *testing.T) {
 // id whose prefix decodes to counter 0-60 is admitted (the request
 // reaches the model and streams), while counter 70+ answers
 // `403 FreeTierError` with every other condition satisfied. The
-// timestamp bits are NOT checked for age -- a prefix decoding to the
-// Unix epoch is admitted -- so only the counter is asserted here.
+// timestamp bits ARE checked for age: measured live 2026-12-03, a
+// prefix decoding to 1972 answers 429 FreeUsageLimitError while a
+// freshly minted one answers 200, so derived ids mint the current
+// time (see opencodeSessionFor) and only the counter is asserted here.
 //
 // The negative controls are the point: a validator that accepted any
 // 12 hex characters would have let the 2026-10-13 regression

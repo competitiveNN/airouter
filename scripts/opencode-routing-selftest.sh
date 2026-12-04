@@ -429,14 +429,22 @@ else
 fi
 # The ceiling is derived from the gateway's own budget, not fitted to the
 # number this machine happens to produce. One request against a dead chain is
-# held for the gateway's cycle cap (half the chain's endpoints at the 30s
-# per-attempt floor, never below maxSessionInterruption = 60s; this fixture's
-# chain is a single endpoint, so 60s) plus the <=2s pause between passes, so
-# TWO attempts cannot exceed ~124s by design; the extra headroom covers a
-# loaded machine, because the
-# walk stops on wall-clock time and a slow host stretches it. It still fails a
-# loop that never terminates, and it fails one that doubles the budget.
-if [[ $elapsed -lt 210 ]]; then
+# held for the gateway's CYCLE limit, which for this fixture (a chain of ONE
+# endpoint) is:
+#   fallbackBudget    = maxFallbackWallClock = 60s
+#   cycleWallClock(1) = 60s  (never below maxFallbackWallClock)
+#   cycleLimit        = maxCycleWindows(2) x 60s = 120s
+#   deadTimeLimit     = max(2 x 60s, 120s)     = 120s
+# plus the <=2s pause between passes, so ONE gateway request lasts ~122s by
+# design. The harness makes TWO of them (and its own curl is capped at 120s,
+# the same number), so ~244s by design; measured 243s on 2026-12-03.
+#
+# The ceiling is that plus a third for a loaded machine: the walk stops on
+# wall-clock time, so a slow host stretches the attempts, not the clock, but
+# the harness overhead around them is not bounded by anything. It still fails a
+# loop that never terminates, and it still fails one that doubles the budget
+# (488s > 330s).
+if [[ $elapsed -lt 330 ]]; then
   pass "the retry loop is bounded (${elapsed}s for 2 attempts against a dead port)"
 else
   fail "the retry loop took ${elapsed}s; it is not bounded"
