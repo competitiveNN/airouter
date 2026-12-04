@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-Fetch currently available free models from Kilo Code, OpenCode, Ollama Cloud, Google AI Studio, and NVIDIA NIM APIs.
+Fetch currently available free models from Kilo Code, OpenCode, Google AI Studio,
+NVIDIA NIM, and CommandCode APIs.
+
+Ollama Cloud is intentionally NOT fetched: it no longer offers a free tier, so
+there is nothing to route to. The Ollama integration has been disabled.
 
 Usage:
     python fetch-free-models.py --table
@@ -8,14 +12,9 @@ Usage:
     python fetch-free-models.py --csv --save free-models.csv
     python fetch-free-models.py --kilocode-only --table
     python fetch-free-models.py --opencode-only --json
-    python fetch-free-models.py --ollama-only --table
     python fetch-free-models.py --google-ai-studio-only --table
     python fetch-free-models.py --nvidia-nim-only --table
-
-Ollama Cloud free-tier models (hard-coded — there is no public endpoint
-that exposes the free/metered flag):
-    gemma4:31b, nemotron-3-super, nemotron-3-ultra
-Anything else returned by ollama.com/v1/models is treated as metered.
+    python fetch-free-models.py --commandcode-only --table
 """
 
 import argparse
@@ -114,7 +113,6 @@ GENAI_PRICES_CACHE_TTL_HOURS = 24
 MODELS_DEV_PROVIDER_ALIASES = {
     "kilocode": ("kilo",),
     "opencode": ("opencode", "opencode-go"),
-    "ollama-cloud": ("ollama-cloud",),
     "google-ai-studio": ("google", "google-vertex"),
     "nvidia-nim": ("nvidia",),
     "commandcode": ("commandcode",),
@@ -366,17 +364,6 @@ TIMEOUT = 30
 MAX_RETRIES = 3
 BACKOFF_BASE = 2
 
-# Authoritative free-tier list for Ollama Cloud (curated by user).  Ollama
-# does not expose this flag in /v1/models or any chat-completions header,
-# so the only reliable signal is a user-curated marklist.  Anything NOT
-# in this set is treated as METERED — we never silently route to a paid
-# model.  Update this set when Ollama adds new free tiers.
-OLLAMA_FREE_MODELS: set[str] = {
-    "gemma4:31b",
-    "nemotron-3-super",
-    "nemotron-3-ultra"
-}
-
 # Google AI Studio free model patterns (prefix match).
 # Models matching these prefixes are considered free tier.
 # Pro/Ultra models and image/video/audio generation models are NOT free.
@@ -425,38 +412,9 @@ GOOGLE_AI_STUDIO_PAID_PATTERNS: tuple[str, ...] = (
     "audio",
 )
 
-# Context-length marklists.  Ollama's /v1/models does not expose
-# context_length, OpenCode's does not either.  Populate from live lookups
-# so the ctx column is never 0 in the table.
-OLLAMA_FREE_MODELS_CTX: dict[str, int] = {
-    "gemma4:31b":       262_144,
-    "nemotron-3-super": 262_144,
-    "nemotron-3-ultra": 1_000_000,
-}
-
-# Ollama Cloud free-tier discovery.  Ollama's search page renders results via
-# htmx; fetching with an ``HX-Request`` header returns just the results
-# fragment which lists models one per <li>, each carrying the model href,
-# context window and any tier tags such as "free".
-OLLAMA_SEARCH_URL = "https://ollama.com/search?c=cloud"
-
-
-def _parse_ollama_ctx(raw: str) -> int | None:
-    """Parse an Ollama context-window string like ``1M`` or ``262k`` to int."""
-    raw = raw.strip().lower()
-    if not raw:
-        return None
-    mult = 1
-    if raw.endswith("m"):
-        mult = 1_000_000
-        raw = raw[:-1]
-    elif raw.endswith("k"):
-        mult = 1_000
-        raw = raw[:-1]
-    try:
-        return int(float(raw) * mult)
-    except ValueError:
-        return None
+# Context-length marklists.  OpenCode's /v1/models does not expose
+# context_length either.  Populate from live lookups so the ctx column is
+# never 0 in the table.
 
 # OpenCode models that are free but do NOT carry the "-free" suffix.
 # The listing exposes free-ness via its `cost` field (zero price on text
@@ -807,31 +765,6 @@ def normalize_opencode(model: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def normalize_ollama(model_id: str) -> dict[str, Any] | None:
-    """Convert curated Ollama Cloud free-tier entry to common schema."""
-    return {
-        "id": model_id,
-        "name": model_id,
-        "provider": "ollama-cloud",
-        "context_length": OLLAMA_FREE_MODELS_CTX.get(model_id, 0) or 262_144,
-        "intelligence": None,
-        "elo": None,
-        "released": None,
-        "pricing": {
-            "input": 0,
-            "output": 0,
-            "cache_read": 0,
-            "cache_write": 0,
-        },
-        "capabilities": {
-            "reasoning": False,
-            "vision": "gemma4:31b" in model_id,
-            "open_weights": False,
-        },
-        "source": "ollama-cloud",
-        "fetched_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "raw": {"id": model_id},
-    }
 
 
 def is_google_ai_studio_free(model_id: str) -> bool:
@@ -2499,78 +2432,15 @@ def fetch_commandcode() -> list[dict[str, Any]]:
     return free_models
 
 
-def fetch_ollama_free_from_search() -> list[dict[str, Any]]:
-    """Scrape Ollama Cloud free-tier models from the search page.
-
-    Ollama's search page renders results client-side via htmx; an
-    ``HX-Request`` header returns the results fragment listing models one
-    per ``<li>``, each with the model href, context window and tier tags
-    such as ``free``.  Pagination is followed while ``data-has-more`` is
-    true.
-
-    Returns a list of ``{"id": str, "context_length": int | None}`` dicts
-    for models tagged "free".
-    """
-    results: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    headers = dict(HEADERS)
-    headers.update({
-        "HX-Request": "true",
-        "HX-Target": "#searchresults",
-        "HX-Trigger": "search",
-        "Accept": "text/html, */*; q=0.1",
-    })
-    page = 1
-    while True:
-        url = f"{OLLAMA_SEARCH_URL}&page={page}" if page > 1 else OLLAMA_SEARCH_URL
-        body = _fetch_text(url, headers)
-        if body is None:
-            break
-        items = re.findall(r"<li[^>]*>.*?</li>", body, re.DOTALL)
-        for item in items:
-            name_m = re.search(r'href="/library/([^"]+)"', item)
-            name = name_m.group(1) if name_m else None
-            if not name or name in seen:
-                continue
-            has_free = ">free<" in item
-            ctx_m = re.search(r"<span >([0-9]+[kMG])</span>", item)
-            ctx = _parse_ollama_ctx(ctx_m.group(1)) if ctx_m else None
-            seen.add(name)
-            if has_free:
-                results.append({"id": name, "context_length": ctx})
-        if 'data-has-more="true"' not in body:
-            break
-        page += 1
-        if page > 20:
-            break
-    print(
-        f"Ollama: found {len(results)} free models on cloud search "
-        f"({len(seen)} total listed)",
-        file=sys.stderr,
-    )
-    return results
-
 
 def fetch_ollama() -> list[dict[str, Any]]:
-    """Return the Ollama Cloud free-tier marklist (curated + scraped)."""
-    global OLLAMA_FREE_MODELS_CTX
-    scraped = fetch_ollama_free_from_search()
-    scraped_ids = {m["id"] for m in scraped}
-    # Merge curated and scraped free models.  Curated IDs take precedence
-    # for context length; scraped context is used only when we have none.
-    merged_ids = set(OLLAMA_FREE_MODELS) | scraped_ids
-    merged_ctx = dict(OLLAMA_FREE_MODELS_CTX)
-    for m in scraped:
-        if m["context_length"] is not None and m["id"] not in merged_ctx:
-            merged_ctx[m["id"]] = m["context_length"]
-    # Expose merged ctx for normalize_ollama.
-    OLLAMA_FREE_MODELS_CTX = merged_ctx
-    print(
-        f"Ollama: emitting {len(merged_ids)} free models "
-        f"({len(OLLAMA_FREE_MODELS)} curated, {len(scraped_ids)} scraped)",
-        file=sys.stderr,
-    )
-    return [m for m in (normalize_ollama(mid) for mid in sorted(merged_ids)) if m is not None]
+    """Ollama Cloud no longer offers a free tier: return no models.
+
+    Kept as a stub so callers/tests that reference it keep working; the
+    integration itself is disabled.
+    """
+    print("Ollama: disabled — no free tier available", file=sys.stderr)
+    return []
 
 
 def resolve_google_latest_versions() -> dict[str, str]:
@@ -3476,7 +3346,7 @@ def _first_seen_grew(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Fetch free models from Kilo Code, OpenCode, Ollama Cloud, Google AI Studio, NVIDIA NIM, and CommandCode APIs"
+        description="Fetch free models from Kilo Code, OpenCode, Google AI Studio, NVIDIA NIM, and CommandCode APIs"
     )
     parser.add_argument("--json", action="store_true", help="Output as JSON")
     parser.add_argument("--csv", action="store_true", help="Output as CSV")
@@ -3484,7 +3354,6 @@ def main() -> None:
     parser.add_argument("--save", metavar="FILE", help="Save output to file instead of stdout")
     parser.add_argument("--kilocode-only", action="store_true", help="Only fetch from Kilo Code API")
     parser.add_argument("--opencode-only", action="store_true", help="Only fetch from OpenCode API")
-    parser.add_argument("--ollama-only", action="store_true", help="Only fetch from Ollama Cloud API")
     parser.add_argument("--google-ai-studio-only", action="store_true", help="Only fetch from Google AI Studio API")
     parser.add_argument("--nvidia-nim-only", action="store_true", help="Only fetch from NVIDIA NIM API")
     parser.add_argument("--commandcode-only", action="store_true", help="Only fetch from CommandCode API")
@@ -3541,10 +3410,10 @@ def main() -> None:
         args.table = True
 
     # Validate mutually exclusive flags
-    only_count = sum([args.kilocode_only, args.opencode_only, args.ollama_only, args.google_ai_studio_only, args.nvidia_nim_only, args.commandcode_only])
+    only_count = sum([args.kilocode_only, args.opencode_only, args.google_ai_studio_only, args.nvidia_nim_only, args.commandcode_only])
     if only_count > 1:
         print(
-            "Error: --kilocode-only, --opencode-only, --ollama-only, --google-ai-studio-only, --nvidia-nim-only, and --commandcode-only are mutually exclusive",
+            "Error: --kilocode-only, --opencode-only, --google-ai-studio-only, --nvidia-nim-only, and --commandcode-only are mutually exclusive",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -3558,27 +3427,23 @@ def main() -> None:
     # Fetch data
     all_models = []
 
-    if not args.opencode_only and not args.ollama_only and not args.google_ai_studio_only and not args.nvidia_nim_only and not args.commandcode_only:
+    if not args.opencode_only and not args.google_ai_studio_only and not args.nvidia_nim_only and not args.commandcode_only:
         kilo_models = fetch_kilo()
         all_models.extend(kilo_models)
 
-    if not args.kilocode_only and not args.ollama_only and not args.google_ai_studio_only and not args.nvidia_nim_only and not args.commandcode_only:
+    if not args.kilocode_only and not args.google_ai_studio_only and not args.nvidia_nim_only and not args.commandcode_only:
         opencode_models = fetch_opencode()
         all_models.extend(opencode_models)
 
-    if not args.kilocode_only and not args.opencode_only and not args.google_ai_studio_only and not args.nvidia_nim_only and not args.commandcode_only:
-        ollama_models = fetch_ollama()
-        all_models.extend(ollama_models)
-
-    if not args.kilocode_only and not args.opencode_only and not args.ollama_only:
+    if not args.kilocode_only and not args.opencode_only:
         google_models = fetch_google_ai_studio()
         all_models.extend(google_models)
 
-    if not args.kilocode_only and not args.opencode_only and not args.ollama_only and not args.google_ai_studio_only:
+    if not args.kilocode_only and not args.opencode_only and not args.google_ai_studio_only:
         nvidia_models = fetch_nvidia_nim()
         all_models.extend(nvidia_models)
 
-    if not args.kilocode_only and not args.opencode_only and not args.ollama_only and not args.google_ai_studio_only and not args.nvidia_nim_only:
+    if not args.kilocode_only and not args.opencode_only and not args.google_ai_studio_only and not args.nvidia_nim_only:
         commandcode_models = fetch_commandcode()
         all_models.extend(commandcode_models)
 
