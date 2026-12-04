@@ -341,7 +341,7 @@ file. `scripts/sync-models.sh` (the timer's unit) runs:
 
 1. **Fetch** — `fetch-free-models.py --json --probe-auto` pulls the free
    model listings from every provider (NVIDIA NIM, Kilocode, OpenCode,
-   Ollama Cloud, Google AI Studio, CommandCode), enriches each candidate
+   Google AI Studio, CommandCode), enriches each candidate
    with an intelligence score (Artificial Analysis index, or a normalized
    arena.ai code-leaderboard ELO when AA has none), and **proves every
    candidate with a real 1-token completion** — a listing is not evidence
