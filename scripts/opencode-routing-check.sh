@@ -318,13 +318,21 @@ if [[ -z "$PROVIDER_URL" || "$PROVIDER_URL" == *,* ]]; then
   exit 1
 fi
 PREFLIGHT_BODY="$(python3 - "$EXPECTED_MODEL" "$REPO_DIR/opencode_cli.go" <<'PREFLIGHT_PY'
-import json, sys
+import json, sys, datetime
 model, src_path = sys.argv[1], sys.argv[2]
 src = open(src_path).read()
 def const(name):
     head = "const %s = " % name
     i = src.index(head) + len(head)
     return json.JSONDecoder().raw_decode(src, i)[0]
+# The gateway renders the prompt with today's date and a stable working
+# directory (opencodeCLISystemMessage); the gate wants a current date and an
+# existing directory, so the preflight applies the same substitution.
+prompt = const("opencodeCLISystemPrompt")
+prompt = prompt.replace("Today's date: Thu Dec 03 2026",
+                        "Today's date: " + datetime.date.today().strftime("%a %b %d %Y"))
+prompt = prompt.replace("Working directory: /var/home/fra/dev/oc-capture",
+                        "Working directory: /tmp")
 # The preflight mirrors the gateway's emulation exactly: the official agent
 # system prompt and the official toolset, read out of the same constants the
 # gateway sends (config.go opencodeGateBody). A bare body is answered 429
@@ -332,7 +340,7 @@ def const(name):
 # preflight blame the provider for a shape the gateway never sends.
 print(json.dumps({
     "model": model,
-    "messages": [{"role": "system", "content": const("opencodeCLISystemPrompt")},
+    "messages": [{"role": "system", "content": prompt},
                  {"role": "user", "content": "preflight"}],
     "stream": True,
     "max_tokens": 8,

@@ -13,7 +13,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"sync"
+	"time"
 )
 
 // opencodeCLIMarker identifies the official agent prompt in an already-emulated body.
@@ -34,8 +36,13 @@ var (
 	opencodeCLIToolsBytes []byte
 	opencodeCLINamesOnce  sync.Once
 	opencodeCLINamesCache map[string]bool
-	opencodeCLISystemOnce sync.Once
-	opencodeCLISystemMsg  []byte
+	// The official prompt carries the generation date and working directory.
+	// The gate wants a CURRENT date (measured live 2026-12-04: the same
+	// prompt with the previous day's date answers 429), so the message is
+	// rebuilt when the day changes and cached in between.
+	opencodeCLISystemMu  sync.Mutex
+	opencodeCLISystemMsg []byte
+	opencodeCLISystemDay string
 )
 
 func opencodeCLIToolset() []json.RawMessage {
@@ -65,16 +72,27 @@ func opencodeCLINames() map[string]bool {
 	return opencodeCLINamesCache
 }
 
-// opencodeCLISystemMessage renders the official agent prompt as a system message.
+// opencodeCLISystemMessage renders the official agent prompt as a system
+// message, with today's date and a stable working directory substituted in.
 func opencodeCLISystemMessage() []byte {
-	opencodeCLISystemOnce.Do(func() {
-		msg, _ := json.Marshal(struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		}{"system", opencodeCLISystemPrompt})
-		opencodeCLISystemMsg = msg
-	})
-	return opencodeCLISystemMsg
+	day := time.Now().Format("Mon Jan 02 2006")
+	opencodeCLISystemMu.Lock()
+	defer opencodeCLISystemMu.Unlock()
+	if opencodeCLISystemMsg != nil && opencodeCLISystemDay == day {
+		return opencodeCLISystemMsg
+	}
+	prompt := strings.Replace(opencodeCLISystemPrompt,
+		"Today's date: Thu Dec 03 2026", "Today's date: "+day, 1)
+	prompt = strings.Replace(prompt,
+		"Working directory: /var/home/fra/dev/oc-capture",
+		"Working directory: /tmp", 1)
+	msg, _ := json.Marshal(struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}{"system", prompt})
+	opencodeCLISystemMsg = msg
+	opencodeCLISystemDay = day
+	return msg
 }
 
 // opencodeMessageIsOfficial reports whether raw is a system message carrying the
