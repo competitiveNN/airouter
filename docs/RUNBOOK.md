@@ -112,8 +112,11 @@ Each pass of the chain is bounded twice, by `budgetState`:
   bound — an attempt that hangs until its per-attempt timeout costs far more
   than a fast 429. The budget is `fallbackBudget(timeout)`:
   `maxFallbackWallClock` (60s) for a normal request and `2*timeout+10s` for a
-  large context, floored at twice the per-attempt timeout. The first attempt is
-  always allowed, so a request is never failed before it has been tried once.
+  large context, never below twice `minContextTimeout` — the window always holds
+  two minimum-length attempts. A size-derived attempt above the floor (a prompt
+  over 1000 tokens, up to 35s) takes more than half that window, so the second
+  attempt gets what is left. The first attempt is always allowed, so a request
+  is never failed before it has been tried once.
 - Every attempt the gateway sizes itself lasts at least `minContextTimeout`
   (30s), so the attempt cap alone is a terrible bound (82 attempts x 30s = 41
   minutes for `smart`). The walk therefore also has a **cumulative dead-time

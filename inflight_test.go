@@ -351,13 +351,13 @@ func TestDashboardPageReadsTheErrorFieldsThePayloadEmits(t *testing.T) {
 	}
 }
 
-// TestInflightTrackerUpdateServingModelRekeysOnCrossChainFailover pins the
-// bug where a session served by an endpoint outside its requested logical
-// model (e.g. smart) stayed grouped under the requested model in the
-// dashboard inflight panel. That produced impossible rows like
+// TestInflightTrackerUpdateServingModelRekeysOnEndpointChange pins the bug
+// where a session served by an endpoint outside its requested logical model
+// (e.g. smart) stayed grouped under the requested model in the dashboard
+// inflight panel. That produced impossible rows like
 // "smart / gemini:gemini-flash-lite-latest" when gemini-flash-lite-latest
 // only exists in the large chain.
-func TestInflightTrackerUpdateServingModelRekeysOnCrossChainFailover(t *testing.T) {
+func TestInflightTrackerUpdateServingModelRekeysOnEndpointChange(t *testing.T) {
 	tr := newInflightTracker()
 	defer tr.Stop()
 

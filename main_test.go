@@ -1196,12 +1196,13 @@ func TestOpencodeHeadersInjected(t *testing.T) {
 	// the raw gateway id: measured live on 2026-10-01, any other session shape is
 	// answered 403 FreeTierError even when every other free-tier condition holds.
 	// The value is anchored on the conversation (the body) rather than on the
-	// per-request gateway session, so it survives across the turns of one
-	// conversation; opencodeConversationID maps that anchor onto the canonical
-	// ses_ form deterministically, which is what preserves prompt-cache affinity.
-	if want := opencodeSessionFor(opencodeConversationID([]byte(body))); gotSession != want {
-		t.Errorf("x-opencode-session = %q, want %q (the canonical conversation-anchored mapping)",
-			gotSession, want)
+	// per-request gateway session; opencodeConversationID maps that anchor onto
+	// the canonical ses_ form. The 12-hex prefix is minted fresh per call (the
+	// free-tier gate refuses a stale timestamp), so the conversation's stable
+	// component is the 14-character identity tail.
+	if want := opencodeSessionFor(opencodeConversationID([]byte(body))); gotSession[len(gotSession)-14:] != want[len(want)-14:] {
+		t.Errorf("x-opencode-session = %q, want tail %q (the canonical conversation-anchored mapping)",
+			gotSession, want[len(want)-14:])
 	}
 	if gotRequest == "" {
 		t.Error("expected x-opencode-request header")
