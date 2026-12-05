@@ -281,7 +281,7 @@ jobs:
       - name: check nomenclature (no airrouter misspelling)
         run: |
           if git ls-files -z ':!:.github/workflows/' ':!:metrics_cardinality_test.go' \
-             | xargs -0 grep -l -i 'airouter' 2>/dev/null; then
+             | xargs -0 grep -l -i 'airrouter' 2>/dev/null; then
             echo "::error::found 'airrouter' misspelling in tracked files — must be 'airouter'"
             exit 1
           fi
