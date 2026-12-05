@@ -32,7 +32,10 @@ cd "$REPO" || exit 2
 
 VERBOSE=0
 KEEP=0
-for arg in "$@"; do
+# Consume the positional list from the front. The earlier `for arg in "$@"`
+# form tested `$1` and shifted inside the loop, which worked only because both
+# happened to advance in lockstep; `arg` was never read.
+while [ "$#" -gt 0 ]; do
   case "$1" in
     --verbose|-v) VERBOSE=1 ;;
     --keep) KEEP=1 ;;
@@ -42,6 +45,7 @@ for arg in "$@"; do
 done
 
 WORK="$(mktemp -d)"
+# shellcheck disable=SC2329
 cleanup() {
   [ -n "${DAEMON_PID:-}" ] && kill "$DAEMON_PID" 2>/dev/null
   [ -n "${UPSTREAM_PID:-}" ] && kill "$UPSTREAM_PID" 2>/dev/null
