@@ -113,8 +113,13 @@ func main() {
 		Handler:           recoveryMiddleware(mux),
 		ReadTimeout:       30 * time.Second,
 		ReadHeaderTimeout: minContextTimeout,
-		WriteTimeout:      5 * time.Minute,
-		IdleTimeout:       60 * time.Second,
+		// WriteTimeout must never cut off a cycling walk before the cycle
+		// ceiling stops it: cycleWallClock(smart) is ~7.5 min for the full
+		// chain, so 5 min killed dead-chain walks mid-flight. The cycle
+		// ceiling (budgetState.cycleLimit) and the client disconnect are the
+		// real bounds; this is just a backstop above them.
+		WriteTimeout: 30 * time.Minute,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	defer cancel()
