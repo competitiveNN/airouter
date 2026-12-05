@@ -374,6 +374,7 @@ GOOGLE_AI_STUDIO_FREE_PREFIXES: tuple[str, ...] = (
     # Flash experimental/preview - keep *-latest only (filtered in fetch function)
     # NOTE: gemini-flash-latest is blacklisted (see GOOGLE_AI_STUDIO_FREE_MODELS)
     "gemini-flash-lite-latest",
+    "gemini-4-hydrogen",
 )
 
 # *-latest aliases are opaque to the AA index and must never be matched by
@@ -466,6 +467,7 @@ def opencode_is_free_candidate(model: dict[str, Any]) -> bool:
 
 GOOGLE_AI_STUDIO_FREE_MODELS_CTX: dict[str, int] = {
     "gemini-flash-lite-latest":   1_048_576,
+    "gemini-4-hydrogen":          1_048_576,
     "gemma-4-31b-it":             262_144,
     "gemma-4-26b-a4b-it":         262_144,
     "gemma-4-9b-it":              262_144,
@@ -476,6 +478,7 @@ GOOGLE_AI_STUDIO_FREE_MODELS_CTX: dict[str, int] = {
 GOOGLE_AI_STUDIO_FREE_MODELS: set[str] = {
     # gemini-flash-latest is BLACKLISTED (intentionally excluded)
     "gemini-flash-lite-latest",
+    "gemini-4-hydrogen",
     "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
     "gemma-4-9b-it",
@@ -626,7 +629,7 @@ def fetch_json(
             print(f"Server error {e.code}, retrying in {wait}s... (attempt {attempt}/{MAX_RETRIES})", file=sys.stderr)
             time.sleep(wait)
             return fetch_json(url, attempt + 1)
-        print(f"HTTP {e.code}: {e.reason}", file=sys.stderr)
+        print(f"HTTP {e.code}: {e.reason} for {url}", file=sys.stderr)
         if e.code == 401:
             print("Check auth credentials", file=sys.stderr)
         elif e.code == 403:
@@ -658,7 +661,7 @@ def _fetch_text(url: str, headers: dict[str, str]) -> str | None:
                 print(f"Server error {e.code}, retrying in {wait}s... (attempt {attempt}/{MAX_RETRIES})", file=sys.stderr)
                 time.sleep(wait)
                 continue
-            print(f"HTTP {e.code}: {e.reason}", file=sys.stderr)
+            print(f"HTTP {e.code}: {e.reason} for {url}", file=sys.stderr)
             return None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             print(f"Network error fetching {url}: {e}", file=sys.stderr)
@@ -3097,8 +3100,11 @@ def find_latest_arena_code_date() -> str | None:
     back to the newest snapshot that actually published ``code.json`` keeps
     the ELO feed alive instead of silently dropping it.
 
-    Returns None if the tree cannot be read or no snapshot published a
-    ``code.json`` within ``ARENA_FALLBACK_MAX_AGE_DAYS`` days.
+    Prefer snapshots within ``ARENA_FALLBACK_MAX_AGE_DAYS`` days; if none
+    qualify (upstream has stopped publishing code.json entirely), fall back
+    to the newest snapshot that ever published one rather than dropping the
+    feed. Returns None only if the tree cannot be read or no ``code.json``
+    exists at all.
     """
     tree = fetch_json(ARENA_CODE_TREE_URL)
     if not isinstance(tree, dict):
@@ -3109,7 +3115,8 @@ def find_latest_arena_code_date() -> str | None:
         print("Arena code: unexpected tree format", file=sys.stderr)
         return None
     cutoff = datetime.now(UTC).date() - timedelta(days=ARENA_FALLBACK_MAX_AGE_DAYS)
-    dates: list[date] = []
+    recent: list[date] = []
+    all_dates: list[date] = []
     for entry in files:
         if not isinstance(entry, dict):
             continue
@@ -3123,11 +3130,14 @@ def find_latest_arena_code_date() -> str | None:
             d = date.fromisoformat(parts[1])
         except ValueError:
             continue
+        all_dates.append(d)
         if d >= cutoff:
-            dates.append(d)
-    if not dates:
-        return None
-    return max(dates).isoformat()
+            recent.append(d)
+    if recent:
+        return max(recent).isoformat()
+    if all_dates:
+        return max(all_dates).isoformat()
+    return None
 
 
 def normalize_elo_to_intelligence(elo: float) -> float:
@@ -3147,10 +3157,30 @@ def fetch_arena_code_data() -> dict[str, dict[str, Any]]:
         return cached
 
     latest = fetch_json(ARENA_CODE_LATEST_URL)
-    if not latest or not isinstance(latest, dict) or "date" not in latest:
-        print("Arena code: could not resolve latest snapshot date", file=sys.stderr)
+    latest_date = None
+    if isinstance(latest, dict) and "date" in latest and isinstance(latest["date"], str):
+        latest_date = latest["date"]
+
+    # Resolve the newest snapshot that actually published code.json, so we
+    # never issue a request for a file that does not exist (which would
+    # surface as a spurious HTTP 404 in the sync output).
+    fallback = find_latest_arena_code_date()
+
+    if latest_date is not None and latest_date == fallback:
+        chosen = latest_date
+    elif fallback is not None:
+        chosen = fallback
+        if latest_date is not None and latest_date != fallback:
+            print(
+                f"Arena code: latest snapshot ({latest_date}) lacks code.json; "
+                f"falling back to {chosen}",
+                file=sys.stderr,
+            )
+    elif latest_date is not None:
+        chosen = latest_date
+    else:
+        print("Arena code: could not resolve a snapshot with code.json", file=sys.stderr)
         return {}
-    latest_date = latest["date"]
 
     def load_for(date: str) -> dict[str, dict[str, Any]] | None:
         data = fetch_json(ARENA_CODE_DATA_URL.format(date=date))
@@ -3158,25 +3188,13 @@ def fetch_arena_code_data() -> dict[str, dict[str, Any]]:
             return data
         return None
 
-    data = load_for(latest_date)
+    data = load_for(chosen)
     if data is None:
-        # Upstream stopped publishing per-leaderboard files for recent
-        # snapshots (only _index.json). Fall back to the newest snapshot
-        # that actually shipped code.json.
-        fallback = find_latest_arena_code_date()
-        if fallback and fallback != latest_date:
-            print(
-                f"Arena code: latest snapshot ({latest_date}) lacks code.json; "
-                f"falling back to {fallback}",
-                file=sys.stderr,
-            )
-            data = load_for(fallback)
-        if data is None:
-            print(
-                f"Arena code: no data or unexpected format ({latest_date} "
-                f"{fallback if fallback else ''})", file=sys.stderr,
-            )
-            return {}
+        print(
+            f"Arena code: no data or unexpected format ({chosen})",
+            file=sys.stderr,
+        )
+        return {}
 
     result: dict[str, dict[str, Any]] = {}
     for m in data["models"]:
