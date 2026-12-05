@@ -291,26 +291,6 @@ func (g *GatewayContext) HandleAdminConfigEditor(w http.ResponseWriter, r *http.
 	serveConfigEditorPage(w, r, g)
 }
 
-func (g *GatewayContext) HandleAdminConfigPage(w http.ResponseWriter, r *http.Request) {
-	serveConfigEditorPage(w, r, g)
-}
-
-func (g *GatewayContext) HandleAdminConfigEditorPage(w http.ResponseWriter, r *http.Request) {
-	serveConfigEditorPage(w, r, g)
-}
-
-func (g *GatewayContext) HandleAdminConfigEdit(w http.ResponseWriter, r *http.Request) {
-	serveConfigEditorPage(w, r, g)
-}
-
-func (g *GatewayContext) HandleConfigEditor(w http.ResponseWriter, r *http.Request) {
-	serveConfigEditorPage(w, r, g)
-}
-
-func (g *GatewayContext) HandleConfigEditorPage(w http.ResponseWriter, r *http.Request) {
-	serveConfigEditorPage(w, r, g)
-}
-
 func serveConfigEditorPage(w http.ResponseWriter, r *http.Request, g *GatewayContext) {
 	if !g.checkAuth(r) {
 		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
