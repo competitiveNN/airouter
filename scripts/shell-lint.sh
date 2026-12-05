@@ -47,6 +47,16 @@ set -uo pipefail
 VERBOSE=0
 [ "${1:-}" = "--verbose" ] && VERBOSE=1
 
+# indent: print stdin-like argument $1 with every line prefixed by two spaces.
+# A message from the rules engine is a block, and the block has to read as
+# indented under the line that introduced it. Done in bash rather than with
+# `sed 's/^/  /'`: shellcheck's SC2001 asks for parameter expansion there, and
+# `^` is not a bash pattern, so the suggestion cannot be applied correctly.
+indent() {
+  local body="${1//$'\n'/$'\n  '}"
+  printf '  %s\n' "$body"
+}
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO" || exit 2
 
@@ -70,7 +80,7 @@ for f in $SCRIPTS; do
   status=$?
   if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
     echo "shell-lint: $f could not be checked:" >&2
-    echo "$out" | sed 's/^/  /' >&2
+    indent "$out" >&2
     exit 2
   fi
   if [ "$status" -eq 1 ]; then
@@ -110,7 +120,7 @@ if [ -n "$UNTRACKED" ]; then
     status=$?
     if [ "$status" -eq 1 ]; then
       echo "shell-lint: NOTICE $f has a parse violation but is untracked, so this is not enforced:"
-      echo "$out" | sed 's/^/  /'
+      indent "$out"
       noticed=$((noticed + 1))
     fi
   done
