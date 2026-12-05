@@ -2,10 +2,6 @@
 
 package main
 
-// A stripped-down opencode-serve equivalent: a headless HTTP server exposing
-// /global/health, /global/event (SSE), an OpenAPI 3.1 spec, with basic auth,
-// CORS, and a 20MB memory ceiling. Built with: go build -tags opencode_serve -o opencode-serve .
-
 import (
 	"context"
 	"crypto/subtle"
@@ -28,11 +24,32 @@ func main() {
 	username := flag.String("username", "opencode", "Basic auth username")
 	password := flag.String("password", "", "Basic auth password (env OPENCODE_SERVER_PASSWORD if unset)")
 	cors := flag.String("cors", "", "Additional CORS origins (comma-separated)")
+	upstream := flag.String("upstream", "", "Upstream OpenAI-compatible base URL (env OPENCODE_UPSTREAM_URL)")
+	model := flag.String("model", "", "Default model id (env OPENCODE_MODEL)")
+	maxConc := flag.String("max-concurrent", "", "Max concurrent LLM requests (default 4)")
 	flag.Parse()
 
 	if *password == "" {
 		*password = os.Getenv("OPENCODE_SERVER_PASSWORD")
 	}
+	if *username == "opencode" {
+		if v := os.Getenv("OPENCODE_SERVER_USERNAME"); v != "" {
+			*username = v
+		}
+	}
+	if *upstream == "" {
+		*upstream = os.Getenv("OPENCODE_UPSTREAM_URL")
+	}
+	if *model == "" {
+		*model = os.Getenv("OPENCODE_MODEL")
+	}
+	llmUpstream = *upstream
+	llmModel = *model
+	llmMaxConc = parseIntFlag(*maxConc, 4)
+	if env := os.Getenv("OPENCODE_MAX_CONCURRENT"); *maxConc == "" && env != "" {
+		llmMaxConc = parseIntFlag(env, 4)
+	}
+	initLLMServing()
 
 	debug.SetMemoryLimit(20 * 1024 * 1024)
 
@@ -40,6 +57,10 @@ func main() {
 	mux.HandleFunc("/global/health", handleHealth)
 	mux.HandleFunc("/global/event", handleEvent)
 	mux.HandleFunc("/doc", handleOpenAPI)
+	mux.HandleFunc("/health", handleHealthLLM)
+	mux.HandleFunc("/v1/models", handleModels)
+	mux.HandleFunc("/v1/chat/completions", handleChatCompletions)
+	mux.HandleFunc("/metrics", handleMetrics)
 	mux.HandleFunc("/", handleRoot)
 
 	handler := authMiddleware(corsMiddleware(mux, *cors), *username, *password)
@@ -121,6 +142,30 @@ func handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 					"responses": map[string]any{"200": map[string]any{"description": "event stream"}},
 				},
 			},
+			"/health": map[string]any{
+				"get": map[string]any{
+					"summary":   "LLM serving health",
+					"responses": map[string]any{"200": map[string]any{"description": "healthy"}},
+				},
+			},
+			"/v1/models": map[string]any{
+				"get": map[string]any{
+					"summary":   "List available models",
+					"responses": map[string]any{"200": map[string]any{"description": "model list"}},
+				},
+			},
+			"/v1/chat/completions": map[string]any{
+				"post": map[string]any{
+					"summary":   "OpenAI-compatible chat completions",
+					"responses": map[string]any{"200": map[string]any{"description": "completion"}},
+				},
+			},
+			"/metrics": map[string]any{
+				"get": map[string]any{
+					"summary":   "Prometheus metrics",
+					"responses": map[string]any{"200": map[string]any{"description": "metrics"}},
+				},
+			},
 		},
 	}
 	_ = json.NewEncoder(w).Encode(spec)
@@ -131,12 +176,6 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 // corsAllowedOrigin reports whether the request's Origin is in the allowlist.
-// The allowlist is a comma-separated list of exact origins. An empty list
-// disables CORS entirely; a single "*" allows any origin.
-//
-// The check is on the REQUEST's Origin, not on the configured string echoed
-// back: echoing the whole list sets an invalid header for more than one
-// origin, and echoing a wildcard would let any site read the response.
 func corsAllowedOrigin(origins map[string]bool, wildcard bool, origin string) (string, bool) {
 	if origin == "" {
 		return "", false
@@ -170,9 +209,6 @@ func corsMiddleware(next http.Handler, origins string) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// Echo the request's own Origin so the response is readable by exactly
-		// the origin that was allowed, and so caches do not serve one origin's
-		// response to another.
 		w.Header().Add("Vary", "Origin")
 		origin, ok := corsAllowedOrigin(allowed, wildcard, r.Header.Get("Origin"))
 		if ok {
