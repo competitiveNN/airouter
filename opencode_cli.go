@@ -86,6 +86,9 @@ func opencodeCLISystemMessage() []byte {
 	prompt = strings.Replace(prompt,
 		"Working directory: /var/home/fra/dev/oc-capture",
 		"Working directory: /tmp", 1)
+	prompt = strings.Replace(prompt,
+		"Is directory a git repo: yes",
+		"Is directory a git repo: no", 1)
 	msg, _ := json.Marshal(struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`

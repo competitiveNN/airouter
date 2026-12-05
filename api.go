@@ -1235,12 +1235,34 @@ func readRequestBody(r *http.Request) ([]byte, error) {
 // prompt messages. We use the heuristic of ~2 characters per token (double the
 // common ~4 chars/token estimate) to be conservative about size, since we don't
 // have a model-specific tokenizer available here. This drives request timeouts.
+// charsPerToken is the conservative byte-to-token ratio used to estimate a
+// request's size before any provider has seen it.
+//
+// It is deliberately BELOW the ~3.7-4.0 characters per token a BPE tokenizer
+// averages on prose and code, because the estimate is also used to decide
+// which endpoints are big enough to serve the request (contextFits) -- an
+// overestimate there silently removes the best-ranked endpoints from the walk.
+// Measured live 2026-12-05: a 550KB request was estimated at ~264k tokens and
+// was therefore refused for nvidia:moonshotai/kimi-k3.1-pro (262144 window) by
+// a margin of 2k tokens, while the real prompt was ~150k. The `smart` walk was
+// left with the six endpoints whose windows are 1M+, every one of which was
+// answering 429 free-tier refusals, so the priority ranking never got a say and
+// the client timed out.
+//
+// 3 is above the worst realistic case (symbol-dense JSON, ~3.0) and still
+// ~25% above typical prose, so a prompt is only ever under-estimated when the
+// upstream is genuinely near its limit -- where a 400 is the right answer and
+// the walk advances the chain.
+const charsPerToken = 3
+
+// estimateTokens estimates the size of a parsed request. It uses the same
+// ratio as estimateTokensFromBody so both agree on the same prompt.
 func estimateTokens(req *ChatCompletionRequest) int {
 	totalChars := 0
 	for _, m := range req.Messages {
 		totalChars += len(m.Content)
 	}
-	tokens := totalChars / 2
+	tokens := totalChars / charsPerToken
 	if tokens < 1 {
 		tokens = 1
 	}
@@ -1249,11 +1271,11 @@ func estimateTokens(req *ChatCompletionRequest) int {
 
 // estimateTokensFromBody approximates the request context size in tokens from
 // the raw request bytes. It measures the "messages" value when the body has one
-// and falls back to the whole body otherwise, then applies the same conservative
-// two-characters-per-token ratio as estimateTokens. Only bytes are measured, so
-// no message content is copied; the JSON structural overhead inside the span is
-// counted too, which can only raise the estimate -- and with it the timeout --
-// never shrink it below the text it encloses.
+// and falls back to the whole body otherwise, then applies the same
+// conservative charsPerToken ratio as estimateTokens. Only bytes are measured,
+// so no message content is copied; the JSON structural overhead inside the span
+// is counted too, which can only raise the estimate -- and with it the
+// timeout -- never shrink it below the text it encloses.
 func estimateTokensFromBody(body []byte) int {
 	chars := len(body)
 	if obj, ok := scanJSONObject(body); ok {
@@ -1261,7 +1283,7 @@ func estimateTokensFromBody(body []byte) int {
 			chars = span.End - span.Start
 		}
 	}
-	tokens := chars / 2
+	tokens := chars / charsPerToken
 	if tokens < 1 {
 		tokens = 1
 	}
@@ -2617,6 +2639,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		}
 
 		g.router.RecordSuccess(ep)
+		g.router.RebindSessionOnSuccess(sessionID, *ep, tried)
 		attemptDur := time.Since(attemptStart)
 		g.recordAttempt(ep, attemptDur, true)
 		if attemptDur > 0 {
@@ -2648,6 +2671,9 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			g.recordRequest(req.Model, 499, time.Since(start))
 			return
 		}
+		// The upstream produced the answer and the client received it: the
+		// session has output, so its model counts as inflight.
+		g.inflight.MarkOutput(sessionID)
 		g.recordLastResponse(sessionID, respBody)
 		g.recordRequest(req.Model, 200, time.Since(start))
 		return
@@ -2956,8 +2982,12 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 				// anyway, with no time to try another model.
 				MaxIdleTimeout: minDuration(ceiling, walk.remaining()),
 				OnProgress:     walk.markProgress,
-				Reasoning:      &attemptReasoning,
-				Direct:         directNext,
+				// The session counts as inflight only once the upstream has
+				// actually produced a token for it: a chain that refuses
+				// every attempt must not show its model as busy.
+				OnFirstOutput: func() { g.inflight.MarkOutput(sessionID) },
+				Reasoning:     &attemptReasoning,
+				Direct:        directNext,
 			}
 			if tokens >= largeContextTokens {
 				// Prefill can run for minutes; raise the attempt ceiling. The
@@ -2999,6 +3029,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 		}
 		if err == nil {
 			g.router.RecordSuccess(ep)
+			g.router.RebindSessionOnSuccess(sessionID, *ep, tried)
 			attemptDur := time.Since(attemptStart)
 			g.recordAttempt(ep, attemptDur, true)
 			if attemptDur > 0 && completionTokens > 0 {

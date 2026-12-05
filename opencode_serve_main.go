@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -129,19 +130,59 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "opencode-serve running on %s\n", r.Host)
 }
 
+// corsAllowedOrigin reports whether the request's Origin is in the allowlist.
+// The allowlist is a comma-separated list of exact origins. An empty list
+// disables CORS entirely; a single "*" allows any origin.
+//
+// The check is on the REQUEST's Origin, not on the configured string echoed
+// back: echoing the whole list sets an invalid header for more than one
+// origin, and echoing a wildcard would let any site read the response.
+func corsAllowedOrigin(origins map[string]bool, wildcard bool, origin string) (string, bool) {
+	if origin == "" {
+		return "", false
+	}
+	if wildcard {
+		return origin, true
+	}
+	if origins[origin] {
+		return origin, true
+	}
+	return "", false
+}
+
 func corsMiddleware(next http.Handler, origins string) http.Handler {
-	allow := origins != ""
+	allowed := map[string]bool{}
+	wildcard := false
+	for _, o := range strings.Split(origins, ",") {
+		o = strings.TrimSpace(o)
+		switch {
+		case o == "":
+			continue
+		case o == "*":
+			wildcard = true
+		default:
+			allowed[o] = true
+		}
+	}
+	allow := wildcard || len(allowed) > 0
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodOptions && allow {
-			w.Header().Set("Access-Control-Allow-Origin", origins)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.WriteHeader(http.StatusNoContent)
+		if !allow {
+			next.ServeHTTP(w, r)
 			return
 		}
-		if allow {
-			w.Header().Set("Access-Control-Allow-Origin", origins)
+		// Echo the request's own Origin so the response is readable by exactly
+		// the origin that was allowed, and so caches do not serve one origin's
+		// response to another.
+		w.Header().Add("Vary", "Origin")
+		origin, ok := corsAllowedOrigin(allowed, wildcard, r.Header.Get("Origin"))
+		if ok {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		}
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

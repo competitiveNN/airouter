@@ -3499,9 +3499,10 @@ func TestRateLimitFallthrough(t *testing.T) {
 		t.Errorf("expected fallback to gpt-4-turbo, got %s", resp1.Model)
 	}
 
-	// Second request: the session is sticky on the model it started on, so
-	// the demoted head is re-attempted once and falls through again. There is
-	// no cooldown to skip it any more — demotion only reorders the walk.
+	// Second request: the session follows the endpoint that answered the
+	// first one, so the demoted head is not probed again. The head is
+	// attempted at most once per request and never in a storm: demotion must
+	// not produce a retry loop against the same endpoint.
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	rec2 := httptest.NewRecorder()
 	gateway.HandleChatCompletions(rec2, req2)
@@ -3514,14 +3515,15 @@ func TestRateLimitFallthrough(t *testing.T) {
 		t.Errorf("expected fallback to gpt-4-turbo again, got %s", resp2.Model)
 	}
 
-	// The head is attempted once per request, never in a storm: demotion must
-	// not produce a retry loop against the same endpoint.
+	// The head is attempted once, and the session then sticks to the endpoint
+	// that answered: a demoted head must not be re-probed for every request
+	// of the same conversation.
 	mu.Lock()
 	c1 := requestCount["backend1"]
 	c2 := requestCount["backend2"]
 	mu.Unlock()
-	if c1 != 2 {
-		t.Errorf("expected backend1 to be hit once per request (2), got %d", c1)
+	if c1 != 1 {
+		t.Errorf("expected backend1 to be hit once in total (the session moved to the endpoint that answered), got %d", c1)
 	}
 	if c2 != 2 {
 		t.Errorf("expected backend2 to serve both requests, got %d", c2)

@@ -1325,6 +1325,28 @@ func (r *Router) ChainLength(logicalModel string) int {
 	return len(r.expandChainWithAPIKeys(cfg, chain.Chain))
 }
 
+// RebindSessionOnSuccess moves a session that had to leave its pinned endpoint
+// onto the endpoint that actually answered, so the next request from the same
+// conversation starts on the model that just worked instead of re-tripping the
+// one that failed.
+//
+// `tried` is the request's per-request tried set; a non-empty tried set is
+// the proof that the walk left the pinned endpoint. The rebind happens only
+// then, so a request that answers on its pinned model never fights a
+// concurrent same-session request over the sticky entry.
+func (r *Router) RebindSessionOnSuccess(sessionID string, ep ModelEndpoint, tried map[string]bool) {
+	if sessionID == "" || ep.Key() == "" || len(tried) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	se, ok := r.sessions[sessionID]
+	if !ok || se.ep.Key() == ep.Key() {
+		return
+	}
+	r.bindSessionLocked(sessionID, ep, se.model, se.chain)
+}
+
 // Config returns the current configuration snapshot. It uses atomic.Load,
 // so it satisfies TSan. Used by the dashboard to render chains.
 func (r *Router) Config() *Config {

@@ -388,6 +388,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		}
 
 		g.router.RecordSuccess(ep)
+		g.router.RebindSessionOnSuccess(sessionID, *ep, tried)
 		g.recordAttempt(ep, time.Since(attemptStart), true)
 		if chat.Usage != nil && chat.Usage.CompletionTokens > 0 {
 			g.router.RecordTPS(*ep, float64(chat.Usage.CompletionTokens)/time.Since(attemptStart).Seconds())
@@ -400,6 +401,9 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
 		w.Write(respBytes)
+		// The upstream produced the answer and the client received it: the
+		// session has output, so its model counts as inflight.
+		g.inflight.MarkOutput(sessionID)
 		fwdCancel()
 		g.recordLastResponse(sessionID, respBytes)
 		g.recordRequest(req.Model, 200, time.Since(start))
@@ -605,7 +609,12 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 			buf.Reset()
 			attempt = newResponsesStreamWriter(&buf, nopFlusher{}, req.Model)
 			// Wire progress callback so the walk budget resets on first token.
-			attempt.SetProgressCallback(walk.markProgress)
+			// The same callback marks the session as having produced output:
+			// the first text delta is the first token the model generated.
+			attempt.SetProgressCallback(func() {
+				walk.markProgress()
+				g.inflight.MarkOutput(sessionID)
+			})
 			text, toolCalls, err = g.streamResponsesAttempt(ctx, retryBody, *ep, sessionID, attempt, proxyTimeout, walk.markProgress, &attemptReasoning)
 			if err == nil {
 				break
@@ -667,6 +676,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		fmt.Fprint(w, buf.String())
 		flusher.Flush()
 		g.router.RecordSuccess(ep)
+		g.router.RebindSessionOnSuccess(sessionID, *ep, tried)
 		attemptDur := time.Since(attemptStart)
 		g.recordAttempt(ep, attemptDur, true)
 		// The speed leaderboard is driven by the ring, which needs the token

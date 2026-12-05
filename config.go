@@ -521,6 +521,13 @@ func opencodeGateBody(body []byte) []byte {
 	streamSpan, hasStream := findJSONMember(obj, "stream")
 	streamOn := hasStream && bytes.Equal(jsonLiteralValue(body, streamSpan, hasStream), []byte("true"))
 
+	// The gate also requires `stream_options: {"include_usage":true}` (the
+	// official CLI always sends it; measured live 2026-12-04: a body without
+	// it answers 429 FreeUsageLimitError even with the official prompt and
+	// toolset). Force it on, replacing a client value that lacks it.
+	streamOptsSpan, hasStreamOpts := findJSONMember(obj, "stream_options")
+	streamOptsOn := hasStreamOpts && bytes.Contains(jsonLiteralValue(body, streamOptsSpan, hasStreamOpts), []byte(`"include_usage":true`))
+
 	officialNames := opencodeCLINames()
 	official := opencodeCLIToolsBytes
 
@@ -543,7 +550,7 @@ func opencodeGateBody(body []byte) []byte {
 		needSystem = !opencodeMessageIsOfficial(body[msgElems[0].Start:msgElems[0].End])
 	}
 
-	if streamOn && !needSystem && hasTools && toolsIsArray && len(elems) == 12 && !hasClientTools(body, elems, officialNames) {
+	if streamOn && streamOptsOn && !needSystem && hasTools && toolsIsArray && len(elems) == 12 && !hasClientTools(body, elems, officialNames) {
 		return body
 	}
 
@@ -553,6 +560,9 @@ func opencodeGateBody(body []byte) []byte {
 	// the upstream answers 429 FreeUsageLimitError otherwise.
 	if !streamOn && hasStream {
 		edits = append(edits, jsonEdit{Start: streamSpan.Start, End: streamSpan.End, Replacement: []byte("true")})
+	}
+	if hasStreamOpts && !streamOptsOn {
+		edits = append(edits, jsonEdit{Start: streamOptsSpan.Start, End: streamOptsSpan.End, Replacement: []byte(`{"include_usage":true}`)})
 	}
 
 	// The official toolset first, then the client's own tools under any
@@ -600,6 +610,9 @@ func opencodeGateBody(body []byte) []byte {
 	var inserted [][]byte
 	if !hasStream {
 		inserted = append(inserted, []byte(`"stream":true`))
+	}
+	if !hasStreamOpts {
+		inserted = append(inserted, []byte(`"stream_options":{"include_usage":true}`))
 	}
 	if !hasTools {
 		inserted = append(inserted, append([]byte(`"tools":`), official...))

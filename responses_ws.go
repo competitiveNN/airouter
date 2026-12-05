@@ -294,7 +294,14 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		}
 		var buf strings.Builder
 		attempt := newResponsesStreamWriter(&buf, nopFlusher{}, req.Model)
-		attempt.SetProgressCallback(walk.markProgress)
+		// The first text delta is the first token the model produced: it
+		// resets the walk's interruption budget AND marks the session as
+		// having output, so a turn that never produces a token does not show
+		// its model as inflight.
+		attempt.SetProgressCallback(func() {
+			walk.markProgress()
+			g.inflight.MarkOutput(sessionID)
+		})
 		var attemptReasoning strings.Builder
 		_, _, err := g.streamResponsesAttempt(ctx, body, *ep, sessionID, attempt, attemptTimeout, walk.markProgress, &attemptReasoning)
 		if err != nil {
@@ -326,6 +333,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		}
 
 		g.router.RecordSuccess(ep)
+		g.router.RebindSessionOnSuccess(sessionID, *ep, tried)
 		wsEvents.writeRaw(buf.String())
 		wsEvents.done()
 		return

@@ -255,8 +255,11 @@ sweeper (`cleanupStaleEntries`), which also re-caps counters.
 require the same bearer token as the rest of the admin surface. The page shows,
 for a selectable window:
 
-- **Inflight** — first on the page: the models serving sessions right now, with
-  the live session count and cumulative lifetime per profile.
+- **Inflight** — first on the page: the models that are GENERATING TOKENS for
+  a live session right now, with the live session count and cumulative lifetime
+  per profile. A session that has produced no token is not counted: a request
+  whose whole chain refused it (quota refusals, transport errors) must not
+  park its model on the panel for the rest of the session TTL.
 - **Chain status** — the profiles in reading order (`smart`, `work`, `fast`,
   `large`, then any further profile sorted by name), each listing its configured
   endpoints in their LIVE ranking (descending priority score, `rank` 1, 2, 3…),
@@ -278,7 +281,8 @@ for a selectable window:
 - **Errors** — the endpoint error-count map behind `/admin/cooldowns`
   (`model_key` → `error_count`, `status_code`, `last_error`), with checkboxes to
   clear it; that card is the same DELETE `/admin/cooldowns` as above.
-- **Inflight** — models with live sessions and how many sessions each is serving.
+- **Inflight** — models generating tokens for live sessions and how many
+  sessions each is serving.
 - **State database** — a read-only snapshot of the persisted tables (TPS, sticky
   sessions, meta) plus the database path and on-disk size.
 

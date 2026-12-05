@@ -109,6 +109,9 @@ def _gate_body_problem(req: dict) -> str | None:
     """Return why this body would be rejected by the free-tier gate."""
     if not req.get("stream"):
         return "stream is not true"
+    opts = req.get("stream_options")
+    if not isinstance(opts, dict) or opts.get("include_usage") is not True:
+        return "stream_options.include_usage is not true"
     messages = req.get("messages")
     if not isinstance(messages, list) or not messages:
         return "body has no messages array"
