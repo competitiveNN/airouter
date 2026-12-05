@@ -105,6 +105,28 @@ make commandcode-proxy
    the walk is bounded only by `maxAttempts` and the interruption budget of the
    current pass.
 
+Two details decide whether that ranking can do its job at all:
+
+- **The context filter runs before the ranking.** `contextFits` drops an
+  endpoint whose advertised window is smaller than the prompt, and the prompt's
+  size is estimated from the request body at `charsPerToken = 3` characters per
+  token (a realistic BPE ratio, not the old 2). An over-sized estimate hides the
+  best-ranked endpoints from the walk: measured live 2026-12-05, a 550KB
+  request was estimated at ~264k tokens and was refused for
+  `nvidia:moonshotai/kimi-k3.1-pro` (262144 window) by a 2k-token margin while
+  the real prompt was ~150k, so `smart` was left with the six 1M-window models,
+  every one of them answering a free-tier 429, and the chain cycled until the
+  client gave up. At `charsPerToken = 3` the same request estimates at ~184k
+  tokens, 18 endpoints are eligible instead of 6, and the walk starts on the
+  highest-scoring endpoint, which answers. A prompt that is genuinely near a
+  window's limit gets the upstream's 400, and the walk advances.
+- **A session follows the model that answered.** `RebindSessionOnSuccess`
+  re-pins the session when a request had to leave its pinned endpoint and
+  another model answered, so the next request of that conversation starts on
+  the model that worked rather than re-tripping the one that failed. A request
+  that answers on its pinned model never re-pins, so concurrent same-session
+  requests still do not fight over the sticky entry.
+
 Each pass of the chain is bounded twice, by `budgetState`:
 
 - `maxAttempts = chainLen*3 + 1` bounds the iterations of one pass.
