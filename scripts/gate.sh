@@ -36,7 +36,6 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GATE="$REPO/scripts/gate.sh"
 P="gate:"
 LOCK="${TMPDIR:-/tmp}/airouter-gate.lock"
 # Serialises the stages that pick their OWN listening port. Not the gate: the
@@ -304,6 +303,7 @@ gate_report() {
 
 # A batch interrupted by a signal must not leave stages running: they outlive
 # this shell, keep the tree mutating, and the next run's fingerprint sees it.
+# shellcheck disable=SC2329
 gate_batch_kill() {
   trap - EXIT
   if [ -n "${GATE_BATCH_DIR:-}" ] && [ ${#GATE_BATCH_PIDS[@]} -gt 0 ]; then
