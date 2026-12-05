@@ -20,7 +20,60 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"gopkg.in/yaml.v3"
 )
+
+// grepPattern pulls the pattern out of a `grep -l -i '<word>'` invocation.
+var grepPattern = regexp.MustCompile(`grep\s+-l\s+-i\s+'([^']*)'`)
+
+// TestCINomenclatureGuardsSearchForTheMisspelling asserts that every
+// nomenclature guard in the CI workflow greps for the MISSPELLING. A guard
+// that greps for the correct spelling matches almost every tracked file, so
+// the step is permanently red, and it catches none of the typos it claims to.
+// The two guards drifted apart once: one searched for the misspelling, the
+// other for the correct word.
+func TestCINomenclatureGuardsSearchForTheMisspelling(t *testing.T) {
+	raw, err := os.ReadFile(".github/workflows/ci.yml")
+	if err != nil {
+		t.Skipf("ci.yml not readable: %v", err)
+	}
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string `yaml:"name"`
+				Run  string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		t.Fatalf("cannot parse ci.yml: %v", err)
+	}
+	guards := 0
+	for job, jd := range wf.Jobs {
+		for _, s := range jd.Steps {
+			if !strings.Contains(strings.ToLower(s.Name), "nomenclature") {
+				continue
+			}
+			guards++
+			// The PATTERN the guard greps for, not the whole run block: the
+			// error message names the correct spelling too ("must be
+			// 'airouter'"), so a substring check over the whole block flags a
+			// perfectly good guard.
+			m := grepPattern.FindStringSubmatch(s.Run)
+			if m == nil {
+				t.Errorf("job %q: nomenclature guard has no grep pattern to inspect: %q", job, s.Run)
+				continue
+			}
+			if m[1] != "airrouter" {
+				t.Errorf("job %q: nomenclature guard greps for %q, not the misspelling; a guard that searches for the correct spelling matches nearly every tracked file and is permanently red", job, m[1])
+			}
+		}
+	}
+	if guards == 0 {
+		t.Error("no nomenclature guard found in ci.yml — the check was deleted or renamed")
+	}
+}
 
 // epKey is the key the attempt maps store an endpoint under. Tests that poke at
 // the registry directly have to use it too: the keys are pre-rendered label
