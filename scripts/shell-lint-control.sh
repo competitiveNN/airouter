@@ -20,6 +20,10 @@
 #
 # Usage: scripts/shell-lint-control.sh
 # Exit 0 = every case behaved as specified. Exit 1 = at least one did not.
+# The snippets below are shell source kept literal inside single quotes, so
+# SC2016 -- "expressions don't expand in single quotes" -- describes exactly
+# the intended behaviour rather than a bug to fix.
+# shellcheck disable=SC2016
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,6 +31,7 @@ RULES="$REPO/scripts/shell_lint_rules.py"
 [ -r "$RULES" ] || { echo "shell-lint-control: cannot read $RULES" >&2; exit 2; }
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/shell-lint-control.XXXXXX") || exit 2
+# shellcheck disable=SC2329
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
@@ -76,9 +81,9 @@ expect_clean() {
 }
 
 # A snippet whose embedded single quotes must survive the heredoc.
-Q="'"
 
-echo "shell-lint control: `while`/`until` terminated by `then`"
+# The backticks below are literal markdown, not command substitution.
+echo "shell-lint control: \`while\`/\`until\` terminated by \`then\`"
 expect_flag while-then-toplevel 'then' 'i=0
 while [ "$i" -lt 3 ]; then
   i=$((i + 1))
