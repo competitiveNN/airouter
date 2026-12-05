@@ -51,6 +51,7 @@ cp "$DOC" "$ORIG_DOC" || exit 2
 
 # Restore the real document no matter how this script exits. A test harness that
 # can leave the handoff instructions broken is worse than no test harness.
+# shellcheck disable=SC2329
 restore() {
   cp "$ORIG_DOC" "$DOC" 2>/dev/null
   rm -rf "$TMPROOT"
