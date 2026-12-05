@@ -34,6 +34,7 @@ CHECK="$REPO/scripts/dist-freshness-check.sh"
 command -v git >/dev/null 2>&1 || { echo "freshness-selftest: git not found" >&2; exit 2; }
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/dist-freshness-selftest.XXXXXX") || exit 2
+# shellcheck disable=SC2329
 cleanup() {
   [ "$KEEP" -eq 1 ] && { echo "freshness-selftest: kept $TMPROOT"; return; }
   rm -rf "$TMPROOT"
