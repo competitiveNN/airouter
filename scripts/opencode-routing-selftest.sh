@@ -485,8 +485,11 @@ fi
 
 # 12. The binary the harness may build for itself must not be a hard dependency
 #    of the gate: with no ./airouter present it builds one rather than failing.
-[[ -x "$SKEL/airouter" ]] && pass "the harness runs against a real gateway binary" \
-  || fail "no gateway binary in the skeleton"
+if [[ -x "$SKEL/airouter" ]]; then
+  pass "the harness runs against a real gateway binary"
+else
+  fail "no gateway binary in the skeleton"
+fi
 
 echo ""
 if [[ $fails -ne 0 ]]; then
