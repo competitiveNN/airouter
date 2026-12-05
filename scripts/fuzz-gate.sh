@@ -170,9 +170,9 @@ for pair in "${TARGET_PAIRS[@]}"; do
   # instead of only the last three lines.
   # The exit status is taken from the assignment itself, which carries the
   # command's status, so a failing corpus cannot be masked by the `$?` that
-  # follows a bare command.
-  seed_out=$(go test -run "^${t}\$" -v ./... 2>&1)
-  if [ $? -ne 0 ]; then
+  # follows a bare command. The assignment is the condition, so nothing runs
+  # between the test and the check that could overwrite `$?`.
+  if ! seed_out=$(go test -run "^${t}\$" -v ./... 2>&1); then
     echo "$seed_out" | tail -20
     echo "::error::seed corpus failed for $t. If a crasher was found, Go has written"
     echo "::error::it to ${dir}/testdata/fuzz/${t}/ — commit it."
