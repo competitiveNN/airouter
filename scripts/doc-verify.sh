@@ -40,6 +40,7 @@ DOC="$REPO/dist/README.md"
 [ -r "$DOC" ] || { echo "$P cannot read $DOC" >&2; exit 2; }
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/doc-verify.XXXXXX") || exit 2
+# shellcheck disable=SC2329
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
@@ -93,6 +94,8 @@ done
 printf '\nFixture unpushed commits:\n' >> "$D/dist/README.md"
 g "$D" rev-list --reverse refs/remotes/origin/master..HEAD | while IFS= read -r sha; do
   gmsg=$(g "$D" log -1 --format=%s "$sha")
+  # The backticks are literal markdown, not command substitution.
+  # shellcheck disable=SC2016
   printf -- '- `%s` %s\n' "$(printf '%s' "$sha" | cut -c1-7)" "$gmsg" >> "$D/dist/README.md"
 done
 g "$D" add -A
@@ -230,7 +233,7 @@ fi
 git -C "$PR" config user.email reader@example.invalid
 git -C "$PR" config user.name reader
 if ( cd "$PR" && git am --3way "$D/dist/airouter-unpushed.patch" ) >/dev/null 2>&1; then
-  if [ "$(git -C "$PR" rev-parse HEAD^{tree})" = "$(git -C "$D" rev-parse HEAD^{tree})" ]; then
+  if [ "$(git -C "$PR" rev-parse "HEAD^{tree}")" = "$(git -C "$D" rev-parse "HEAD^{tree}")" ]; then
     ok "the documented 'git am --3way' reproduces the tree exactly"
   else
     bad "git am applied but the resulting tree differs from the working tree"
@@ -293,6 +296,10 @@ PY
 )
 MERGE_FLAGS=$(printf '%s' "$DOC_CMDS" | cut -f1)
 MERGE_REF=$(printf '%s' "$DOC_CMDS" | cut -f2)
+# MERGE_FLAGS is a LIST of git flags, taken from the document's merge command,
+# so it has to be split on whitespace. An array makes that split explicit and
+# lets the call site quote every element.
+read -r -a MERGE_FLAG_LIST <<< "$MERGE_FLAGS"
 CHECKOUT_REF=$(printf '%s' "$DOC_CMDS" | cut -f3)
 
 # The fetch refspec that CREATES the short ref the document later merges or
@@ -342,8 +349,8 @@ else
   git -C "$EX" config user.email reader@example.invalid
   git -C "$EX" config user.name reader
   ( cd "$EX" && git fetch -q "$D/dist/airouter-unpushed.bundle" "$FFSPEC" ) >/dev/null 2>&1
-  if FF_ERR=$( cd "$EX" && git merge $MERGE_FLAGS "$MERGE_REF" 2>&1 ); then
-    if [ "$(git -C "$EX" rev-parse HEAD^{tree})" = "$(git -C "$D" rev-parse HEAD^{tree})" ]; then
+  if FF_ERR=$( cd "$EX" && git merge "${MERGE_FLAG_LIST[@]}" "$MERGE_REF" 2>&1 ); then
+    if [ "$(git -C "$EX" rev-parse "HEAD^{tree}")" = "$(git -C "$D" rev-parse "HEAD^{tree}")" ]; then
       ok "the documented 'git merge $MERGE_FLAGS $MERGE_REF' fast-forwards to the exported tree"
     else
       bad "merge succeeded but the resulting tree differs from the working tree"
@@ -368,7 +375,7 @@ else
   git -C "$CO" config user.name reader
   if ( cd "$CO" && git fetch -q "$D/dist/airouter-unpushed.bundle" "$COSPEC" ) >/dev/null 2>&1; then
     if ( cd "$CO" && git checkout -q "$CHECKOUT_REF" ) >/dev/null 2>&1; then
-      if [ "$(git -C "$CO" rev-parse HEAD^{tree})" = "$(git -C "$D" rev-parse HEAD^{tree})" ]; then
+      if [ "$(git -C "$CO" rev-parse "HEAD^{tree}")" = "$(git -C "$D" rev-parse "HEAD^{tree}")" ]; then
         ok "the documented 'git checkout $CHECKOUT_REF' reproduces the tree exactly"
       else
         bad "checkout $CHECKOUT_REF succeeded but the tree differs from the working tree"
