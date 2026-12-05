@@ -210,9 +210,14 @@ jobs:
 
       # Nomenclature guard: prevent "airrouter" misspelling (must be "airouter").
       # Runs in both go and config jobs so any new occurrence is caught at PR time.
+      # The guard's own files are excluded: metrics_cardinality_test.go contains
+      # the literal it searches for, exactly as TestNomenclatureNoMisspelling
+      # excludes itself and ci.yml. Without that exclusion the guard can only
+      # ever be red, which is the same as no guard at all.
       - name: check nomenclature (no airrouter misspelling)
         run: |
-          if git ls-files -z ':!:.github/workflows/' | xargs -0 grep -l -i 'airrouter' 2>/dev/null; then
+          if git ls-files -z ':!:.github/workflows/' ':!:metrics_cardinality_test.go' \
+             | xargs -0 grep -l -i 'airrouter' 2>/dev/null; then
             echo "::error::found 'airrouter' misspelling in tracked files — must be 'airouter'"
             exit 1
           fi
@@ -269,9 +274,14 @@ jobs:
 
       # Nomenclature guard: prevent "airrouter" misspelling (must be "airouter").
       # Runs in both go and config jobs so any new occurrence is caught at PR time.
+      # The guard's own files are excluded: metrics_cardinality_test.go contains
+      # the literal it searches for, exactly as TestNomenclatureNoMisspelling
+      # excludes itself and ci.yml. Without that exclusion the guard can only
+      # ever be red, which is the same as no guard at all.
       - name: check nomenclature (no airrouter misspelling)
         run: |
-          if git ls-files -z ':!:.github/workflows/' | xargs -0 grep -l -i 'airrouter' 2>/dev/null; then
+          if git ls-files -z ':!:.github/workflows/' ':!:metrics_cardinality_test.go' \
+             | xargs -0 grep -l -i 'airouter' 2>/dev/null; then
             echo "::error::found 'airrouter' misspelling in tracked files — must be 'airouter'"
             exit 1
           fi
