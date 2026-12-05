@@ -493,8 +493,15 @@ func (s *providerServer) streamChat(w http.ResponseWriter, r *http.Request, body
 		idx := (start + i) % numKeys
 		ep := endpoint
 		ep.APIKeyIndex = idx
+		// Each attempt gets the minimum context timeout as its per-attempt
+		// deadline (DNS, dial, TLS, headers, first byte). StreamToClient
+		// applies the provider's own configured timeout as a ceiling, so a
+		// provider with a shorter configured timeout fails over faster.
+		// Passing 0 would make context.WithTimeout(ctx, 0) expire immediately,
+		// killing every attempt before the upstream can answer.
+		attemptTimeout := minContextTimeout
 		opts := StreamAttemptOptions{KeepaliveInterval: prefillKeepalive}
-		_, _, _, err := s.gateway.proxy.StreamToClient(r.Context(), tw, flusher, body, ep, 0, sessionID, opts)
+		_, _, _, err := s.gateway.proxy.StreamToClient(r.Context(), tw, flusher, body, ep, attemptTimeout, sessionID, opts)
 		if err == nil {
 			return
 		}
