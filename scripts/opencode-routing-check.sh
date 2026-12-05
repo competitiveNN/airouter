@@ -372,8 +372,12 @@ case "$PREFLIGHT_STATUS" in
     # why the preflight is a direct probe.
     STAMP=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     {
+      # Five columns, five arguments. The status appears twice on purpose: it is
+      # the result column AND the thing the provider returned. It used to be
+      # passed once, so the body landed in the status slot of the message and
+      # the parenthesised status came out empty.
       printf '%s\t%s\tpreflight\t%s\tskipped: provider returned %s (%s)\n' \
-        "$STAMP" "$EXPECTED_PROVIDER" "$PREFLIGHT_STATUS" "${PREFLIGHT_BODY:0:120}"
+        "$STAMP" "$EXPECTED_PROVIDER" "$PREFLIGHT_STATUS" "$PREFLIGHT_STATUS" "${PREFLIGHT_BODY:0:120}"
     } >>"$ROUTING_LOG" 2>/dev/null || true
     if grep -qE 'FreeUsageLimitError|FreeTierError' "$WORK/preflight.out" 2>/dev/null; then
       echo "SKIP: OpenCode answered the preflight ${PREFLIGHT_STATUS}: ${PREFLIGHT_BODY}" >&2
