@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,10 @@ func TestInflightTrackerAggregatesSessionsPerModel(t *testing.T) {
 	tr.Track("s1", "smart", "fake:smart-a")
 	tr.Track("s2", "smart", "fake:smart-b")
 	tr.Track("s3", "fast", "fake:fast-a")
+	// A session counts as inflight only once it produced output.
+	tr.MarkOutput("s1")
+	tr.MarkOutput("s2")
+	tr.MarkOutput("s3")
 
 	snap := tr.Snapshot()
 	if len(snap) != 2 {
@@ -48,6 +53,7 @@ func TestInflightTrackerCountsSessionsNotRequests(t *testing.T) {
 	// The dashboard counts sessions.
 	tr.Track("s1", "smart", "fake:smart-a")
 	tr.Track("s1", "smart", "fake:smart-a")
+	tr.MarkOutput("s1")
 	snap := tr.Snapshot()
 	if len(snap) != 1 || snap[0].Sessions != 1 {
 		t.Fatalf("snapshot = %+v, want one row with 1 session", snap)
@@ -67,6 +73,7 @@ func TestInflightTrackerCountsSessionsNotRequests(t *testing.T) {
 func TestInflightTrackerUntrackIsIdempotent(t *testing.T) {
 	tr := newInflightTracker()
 	tr.Track("s1", "smart", "e")
+	tr.MarkOutput("s1")
 	tr.Untrack("s1")
 	// The request path calls this from a defer; a second
 	// untrack for a session that is gone must be a no-op.
@@ -89,6 +96,9 @@ func TestInflightTrackerReportsCumulativeSessionLifetime(t *testing.T) {
 	tr.Track("s1", "smart", "fake:smart-a")
 	tr.Track("s2", "smart", "fake:smart-a")
 	tr.Track("s3", "fast", "fake:fast-a")
+	tr.MarkOutput("s1")
+	tr.MarkOutput("s2")
+	tr.MarkOutput("s3")
 
 	now := time.Now()
 	tr.mu.Lock()
@@ -136,6 +146,7 @@ func TestInflightTrackerReportsCumulativeSessionLifetime(t *testing.T) {
 func TestInflightTrackerUpdateEndpointFollowsFallback(t *testing.T) {
 	tr := newInflightTracker()
 	tr.Track("s1", "work", "")
+	tr.MarkOutput("s1")
 	tr.UpdateEndpoint("s1", "fake:broken-model")
 	tr.UpdateEndpoint("s1", "fake:fake-model")
 	snap := tr.Snapshot()
@@ -171,6 +182,7 @@ func TestInflightTrackerConcurrentAccess(t *testing.T) {
 			sid := "session-" + string(rune('a'+i%3))
 			for j := 0; j < 200; j++ {
 				tr.Track(sid, "smart", "fake:smart-a")
+				tr.MarkOutput(sid)
 				tr.UpdateEndpoint(sid, "fake:smart-b")
 				tr.Snapshot()
 				tr.Untrack(sid)
@@ -201,6 +213,9 @@ func TestHandleAdminDashboardDataServesInflight(t *testing.T) {
 	g.inflight.Track("session-1", "smart", "fake:smart-a")
 	g.inflight.Track("session-2", "smart", "fake:smart-a")
 	g.inflight.Track("session-3", "fast", "fake:fast-a")
+	g.inflight.MarkOutput("session-1")
+	g.inflight.MarkOutput("session-2")
+	g.inflight.MarkOutput("session-3")
 
 	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard/data?window=1d", nil)
 	req.Header.Set("Authorization", "Bearer secret")
@@ -362,6 +377,7 @@ func TestInflightTrackerUpdateServingModelRekeysOnEndpointChange(t *testing.T) {
 	defer tr.Stop()
 
 	tr.Track("s1", "smart", "gemini:gemini-flash-lite-latest")
+	tr.MarkOutput("s1")
 	tr.UpdateServingModel("s1", "large")
 
 	snap := tr.Snapshot()
@@ -385,5 +401,198 @@ func TestInflightTrackerUpdateServingModelRekeysOnEndpointChange(t *testing.T) {
 	snap = tr.Snapshot()
 	if len(snap) != 1 || snap[0].Model != "large" {
 		t.Fatalf("after no-op updates: %+v", snap)
+	}
+}
+
+// TestInflightTrackerIgnoresSessionsWithoutOutput pins the operator-visible
+// contract of the inflight panel: it lists the models that are PRODUCING
+// TOKENS for a live session, not every session that merely walked its
+// fallback chain.
+//
+// The live daemon showed the opposite: a request whose whole chain refused
+// it (429 quota refusals, transport errors) left its model on the panel for
+// the whole sessionTTL, so an operator saw "smart: 17 sessions" while none of
+// those sessions had produced a single token.
+func TestInflightTrackerIgnoresSessionsWithoutOutput(t *testing.T) {
+	tr := newInflightTracker()
+	defer tr.Stop()
+
+	tr.Track("quiet", "smart", "opencode:hy4-flash-free")
+	tr.UpdateEndpoint("quiet", "opencode:hy4-flash-free")
+
+	if snap := tr.Snapshot(); len(snap) != 0 {
+		t.Fatalf("snapshot = %+v, want empty: a session without output is not inflight", snap)
+	}
+
+	// The first token arrives: the model is now producing.
+	tr.MarkOutput("quiet")
+	snap := tr.Snapshot()
+	if len(snap) != 1 || snap[0].Model != "smart" || snap[0].Sessions != 1 {
+		t.Fatalf("snapshot = %+v, want one smart row with 1 session", snap)
+	}
+	if len(snap[0].Endpoints) != 1 || snap[0].Endpoints[0].Endpoint != "opencode:hy4-flash-free" {
+		t.Fatalf("endpoints = %+v, want the endpoint the session is on", snap[0].Endpoints)
+	}
+}
+
+// TestInflightTrackerOutputIsStickyAcrossRequests pins that the output flag
+// belongs to the SESSION, not to the request: a conversation that answered
+// once stays on the panel while its next request is still prefilling, so the
+// panel does not blink empty between the turns of one conversation.
+func TestInflightTrackerOutputIsStickyAcrossRequests(t *testing.T) {
+	tr := newInflightTracker()
+	defer tr.Stop()
+
+	tr.Track("s1", "work", "fake:work-a")
+	tr.MarkOutput("s1")
+	// The next request for the same conversation starts: it is tracked again
+	// but has not produced anything yet.
+	tr.Track("s1", "work", "fake:work-b")
+
+	snap := tr.Snapshot()
+	if len(snap) != 1 || snap[0].Sessions != 1 {
+		t.Fatalf("snapshot = %+v, want the session still counted", snap)
+	}
+	if len(snap[0].Endpoints) != 1 || snap[0].Endpoints[0].Endpoint != "fake:work-b" {
+		t.Fatalf("endpoints = %+v, want the endpoint of the current attempt", snap[0].Endpoints)
+	}
+}
+
+// TestInflightTrackerMarkOutputIsSafeOnUnknownSessions pins that the output
+// hook cannot panic or invent rows: the request path calls it from the
+// streaming hot path, and it may fire for a session that was never tracked
+// (or after the tracker was stopped).
+func TestInflightTrackerMarkOutputIsSafeOnUnknownSessions(t *testing.T) {
+	tr := newInflightTracker()
+	defer tr.Stop()
+
+	tr.MarkOutput("")
+	tr.MarkOutput("never-tracked")
+	if snap := tr.Snapshot(); len(snap) != 0 {
+		t.Fatalf("snapshot = %+v, want empty", snap)
+	}
+
+	var nilTracker *inflightTracker
+	nilTracker.MarkOutput("s1")
+}
+
+// TestChatStreamWithoutTokensIsNotInflight drives a real streaming request
+// whose upstream never produces a token (a role-only preamble and [DONE])
+// and pins that the model does NOT show up on the inflight panel.
+//
+// This is the live defect: the panel listed models whose sessions had only
+// ever failed — a 429 quota refusal or a transport error leaves the session
+// tracked, and the panel then reported the model as busy for the whole
+// sessionTTL.
+func TestChatStreamWithoutTokensIsNotInflight(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer upstream.Close()
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{"fake": {URL: upstream.URL}},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "fake", Model: "m"}}},
+		},
+	}
+	gw := faultGateway(t, cfg)
+	defer gw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	rec := httptest.NewRecorder()
+	gw.HandleChatCompletions(rec, req)
+
+	if snap := gw.inflight.Snapshot(); len(snap) != 0 {
+		t.Fatalf("inflight = %+v, want empty: the upstream produced no token", snap)
+	}
+}
+
+// TestChatStreamWithTokensIsInflight is the counterpart: a stream that
+// produces a token must show its model on the panel, with the endpoint that
+// produced it.
+func TestChatStreamWithTokensIsInflight(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"tok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer upstream.Close()
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{"fake": {URL: upstream.URL}},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "fake", Model: "m"}}},
+		},
+	}
+	gw := faultGateway(t, cfg)
+	defer gw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	rec := httptest.NewRecorder()
+	gw.HandleChatCompletions(rec, req)
+
+	snap := gw.inflight.Snapshot()
+	if len(snap) != 1 || snap[0].Model != "smart" || snap[0].Sessions != 1 {
+		t.Fatalf("inflight = %+v, want one smart row with 1 session", snap)
+	}
+	if len(snap[0].Endpoints) != 1 || snap[0].Endpoints[0].Endpoint != "fake:m" {
+		t.Fatalf("endpoints = %+v, want fake:m", snap[0].Endpoints)
+	}
+}
+
+// TestChatCompletionWithoutOutputIsNotInflight pins the non-streaming side:
+// an empty chain answers a degraded 200 without any model producing
+// anything, so no model may be reported as inflight.
+func TestChatCompletionWithoutOutputIsNotInflight(t *testing.T) {
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: nil},
+		},
+	}
+	gw := faultGateway(t, cfg)
+	defer gw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	gw.HandleChatCompletions(rec, req)
+
+	if snap := gw.inflight.Snapshot(); len(snap) != 0 {
+		t.Fatalf("inflight = %+v, want empty: nothing produced a token", snap)
+	}
+}
+
+// TestChatCompletionWithOutputIsInflight pins that a non-streaming answer
+// counts: the upstream produced the completion and the client received it.
+func TestChatCompletionWithOutputIsInflight(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{"fake": {URL: upstream.URL}},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "fake", Model: "m"}}},
+		},
+	}
+	gw := faultGateway(t, cfg)
+	defer gw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	gw.HandleChatCompletions(rec, req)
+
+	snap := gw.inflight.Snapshot()
+	if len(snap) != 1 || snap[0].Model != "smart" || snap[0].Sessions != 1 {
+		t.Fatalf("inflight = %+v, want one smart row with 1 session", snap)
 	}
 }

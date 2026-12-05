@@ -47,6 +47,7 @@ GATE_SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/fuzz-gate.
 [ -r "$GATE_SOURCE" ] || { echo "selftest: cannot read $GATE_SOURCE" >&2; exit 2; }
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-gate-selftest.XXXXXX") || exit 2
+# shellcheck disable=SC2329
 cleanup() {
   [ "$KEEP" -eq 1 ] && { echo "selftest: kept $TMPROOT"; return; }
   rm -rf "$TMPROOT"
@@ -55,7 +56,6 @@ trap cleanup EXIT
 
 PASSED=0
 FAILED=0
-CURRENT=""
 
 # A stub `go` so the self-test never runs a real fuzzer, and never depends on
 # the Go toolchain being present or on how long a real fuzz run takes. It
@@ -158,8 +158,6 @@ run_gate() {
   ( cd "$repo" && PATH="$repo:$PATH" GO_STUB_LOG="$repo/go-calls.log" \
       bash "$gate" "$@" 2>&1 )
 }
-
-begin() { CURRENT="$1"; }
 
 ok()   { PASSED=$((PASSED + 1)); printf '  ok   %s\n' "$1"; }
 bad()  { FAILED=$((FAILED + 1)); printf '  FAIL %s\n' "$1"; }

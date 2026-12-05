@@ -333,6 +333,8 @@ prompt = prompt.replace("Today's date: Thu Dec 03 2026",
                         "Today's date: " + datetime.date.today().strftime("%a %b %d %Y"))
 prompt = prompt.replace("Working directory: /var/home/fra/dev/oc-capture",
                         "Working directory: /tmp")
+prompt = prompt.replace("Is directory a git repo: yes",
+                        "Is directory a git repo: no")
 # The preflight mirrors the gateway's emulation exactly: the official agent
 # system prompt and the official toolset, read out of the same constants the
 # gateway sends (config.go opencodeGateBody). A bare body is answered 429
@@ -343,6 +345,7 @@ print(json.dumps({
     "messages": [{"role": "system", "content": prompt},
                  {"role": "user", "content": "preflight"}],
     "stream": True,
+    "stream_options": {"include_usage": True},
     "max_tokens": 8,
     "tools": json.loads(const("opencodeCLIToolsJSON")),
 }))

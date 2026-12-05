@@ -14,11 +14,19 @@ import (
 // dashboard shows sessions that exist and are being served by their sticky
 // model, not only sessions whose upstream call happens to be mid-stream at
 // the snapshot instant.
+//
+// output records that the gateway produced output for this session — the
+// first token reached the client. A session that has produced NOTHING is not
+// counted as inflight: a request that walks its whole chain and never gets a
+// token (every endpoint refusing it) must not park its model on the panel for
+// the whole sessionTTL. The live daemon showed exactly that: models listed as
+// "inflight" whose only traffic was 429 quota refusals and transport errors.
 type inflightSession struct {
 	model    string
 	endpoint string
 	since    time.Time
 	lastUsed time.Time
+	output   bool
 }
 
 // inflightTracker tracks the sessions currently alive for the dashboard,
@@ -103,6 +111,28 @@ func (t *inflightTracker) Track(sessionID, model, endpoint string) {
 	}
 }
 
+// MarkOutput records that the gateway produced output for a session: its
+// first token reached the client. Only a session that has produced output
+// counts as inflight; until then the model is not credited with work it has
+// not done. The flag is sticky for the life of the session: once a
+// conversation has answered, a later request for the same session keeps it on
+// the panel even while the new attempt is still prefilling.
+//
+// Every method on a nil tracker is a no-op.
+func (t *inflightTracker) MarkOutput(sessionID string) {
+	if t == nil || sessionID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s, ok := t.sessions[sessionID]
+	if !ok {
+		return
+	}
+	s.output = true
+	s.lastUsed = time.Now()
+}
+
 // UpdateEndpoint records which upstream endpoint is currently
 // generating for a session. A session that falls back mid-request
 // moves between endpoints, and the dashboard should show where it
@@ -170,7 +200,13 @@ func (t *inflightTracker) sweepLocked() {
 // first, with the endpoints serving them (also most sessions first), the
 // instant the oldest session started, and the cumulative lifetime of the
 // sessions: the sum, over the live sessions of that model, of how long
-// each has been alive. A model serving two conversations that started an
+// each has been alive.
+//
+// A session that never produced output is NOT part of the snapshot: the
+// panel answers "which models are producing tokens right now", so a request
+// that never got a token out of the chain must not show its model as busy.
+//
+// A model serving two conversations that started an
 // hour and two hours ago reports a three-hour cumulative lifetime even
 // though its oldest session is only two hours old; the two numbers answer
 // different questions ("when did this model's current work begin" versus
@@ -196,6 +232,9 @@ func (t *inflightTracker) Snapshot() []dashboardInflightModel {
 	}
 	byModel := make(map[string]*agg)
 	for id, s := range t.sessions {
+		if !s.output {
+			continue
+		}
 		a, ok := byModel[s.model]
 		if !ok {
 			a = &agg{endpoints: map[string]int{}}

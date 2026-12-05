@@ -31,6 +31,13 @@ go vet clean, and pass `go test -race -count=1 ./...`.
 - `/v1/models` advertises `max_context_tokens` = the SMALLEST context window in 
   the profile's chain (conservative, safe for every fallback). Field is named 
   `max_context_tokens`, not `max_tokens` (input capacity, not output ceiling).
+- The token estimate that drives context filtering and attempt sizing uses
+  `charsPerToken = 3` characters per token (`estimateTokens` /
+  `estimateTokensFromBody`): a realistic BPE ratio. A 2-chars-per-token
+  estimate over-sized a 550KB request to ~264k tokens and was refused for a
+  262144-window endpoint by a 2k-token margin, leaving the `smart` walk with
+  the six 1M-window free-tier models that were all answering 429s, so the
+  priority ranking never got a say and the client timed out.
 - When a client omits `max_tokens`, the gateway injects a default ceiling: half 
   the advertised context window, or `preferences.default_max_tokens` (nil=auto, 
   0=never, positive=absolute). Injection mutates the raw request body and happens 
@@ -58,9 +65,13 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   inject or pin a session ID (no `X-Session-ID` / query param). Mid-stream resume 
   preserves the session because `handleStream` captures `sessionID` once before the 
   retry loop.
-- A session is always routed to the same model. Sticky session is updated only on 
-  initial selection (`len(tried)==0`) so concurrent same-session requests do not 
-  stomp each other's fallback routing.
+- A session is always routed to the same model. The sticky entry is written
+  on initial selection (`len(tried)==0`) so concurrent same-session requests
+  do not stomp each other's fallback routing, and it is re-pinned when a
+  request has to leave its pinned endpoint and another model answers -- so
+  the next request from the same conversation starts on the model that
+  actually worked instead of re-tripping the one that failed. A request that
+  answers on its pinned model (or that never gets an answer) never re-pins.
 - Tried endpoints are tracked PER REQUEST only (`tried` map, local to the
   request goroutine). There is intentionally NO `triedKeys` on `sessionEntry`:
   a shared per-session tried set let one request's failures block another

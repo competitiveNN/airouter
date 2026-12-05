@@ -37,6 +37,14 @@ type StreamAttemptOptions struct {
 	// it to start a fresh interruption window and to release the attempt's
 	// connection/first-output deadline once output has started.
 	OnProgress func()
+	// OnFirstOutput, when non-nil, is called ONCE per attempt as soon as the
+	// upstream's first content-bearing event reaches the client: the point
+	// where the session has produced its first token. It is NOT called for
+	// keepalives, role-only preambles, or a stream that ends with [DONE] and
+	// no content. The gateway uses it to decide whether the model is actually
+	// producing tokens for the session, so a chain that refuses every attempt
+	// never shows up as inflight.
+	OnFirstOutput func()
 	// Direct forces this attempt to skip the proxy pool even when the provider
 	// is configured to use it. The fallback loop sets it to retry the same
 	// endpoint without the middleman after a proxy failure.
@@ -1980,7 +1988,7 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 	streamOut := io.Writer(w)
 	streamOut = &progressWriter{w: streamOut, progress: progress}
 
-	partial, toolCalls, completionTokens, sErr := p.streamSSE(streamOut, flusher, idle, endpoint.Model, opts.Reasoning)
+	partial, toolCalls, completionTokens, sErr := p.streamSSE(streamOut, flusher, idle, endpoint.Model, opts.Reasoning, opts)
 	if sErr != nil && errors.Is(context.Cause(attemptCtx), attemptTimeoutCause) {
 		sErr = fmt.Errorf("upstream attempt timed out after %v: %w", timeout, context.DeadlineExceeded)
 	}
@@ -2250,7 +2258,10 @@ func (i *idleTimeoutReader) Close() error {
 	return nil
 }
 
-func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, upstreamModel string, reasoning *strings.Builder) (string, []streamToolCall, int, error) {
+// streamSSE translates an upstream SSE stream into the client-facing SSE
+// stream. The optional options carry the per-attempt hooks; the zero value
+// keeps the historical behaviour (no first-output notification).
+func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, upstreamModel string, reasoning *strings.Builder, options ...StreamAttemptOptions) (string, []streamToolCall, int, error) {
 	var eventBuf bytes.Buffer
 	scanner := bufio.NewScanner(body)
 	buf := make([]byte, 0, 64*1024)
@@ -2266,6 +2277,22 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	tcs := []streamToolCall{}
 	released := false
 	completionTokens := 0
+	// onFirstOutput fires once, when the first content-bearing event is
+	// released to the client. That is the exact moment the session has
+	// produced its first token: before it, the upstream has only sent
+	// keepalives, role-only preambles or nothing at all.
+	var onFirstOutput func()
+	if len(options) > 0 {
+		onFirstOutput = options[0].OnFirstOutput
+	}
+	firstOutputSent := false
+	markFirstOutput := func() {
+		if firstOutputSent || onFirstOutput == nil {
+			return
+		}
+		firstOutputSent = true
+		onFirstOutput()
+	}
 	// sseComments counts the comment lines dropped by the scan loop below, so
 	// the router can expose how much upstream chatter is being filtered out of
 	// the event path. Reported to metrics after the loop, on every return path
@@ -2441,6 +2468,8 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// responses.
 		if !released && sseEventIsRelease(raw) {
 			released = true
+			// The first token of this attempt is on its way to the client.
+			markFirstOutput()
 			if err := flushBuffered(); err != nil {
 				return err
 			}

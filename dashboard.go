@@ -136,7 +136,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
 <div id="page-1" class="page active">
   <div class="card">
     <h2>Inflight</h2>
-    <p>Models currently serving sessions, how many sessions each is generating tokens for right now, and cumulative lifetime.</p>
+    <p>Models currently generating tokens for a live session, how many sessions each is serving, and cumulative lifetime. A session that has produced no token yet is not counted: a model whose whole chain refused the request is not busy.</p>
     <div id="inflight"></div>
   </div>
   <div class="card">
@@ -501,7 +501,7 @@ let sessionExpansion=new Map();
 function renderInflight(inflight){
   const c=document.getElementById('inflight');
   c.innerHTML='';
-  if(!inflight || !inflight.length){ c.textContent='No models currently serving sessions.'; return; }
+  if(!inflight || !inflight.length){ c.textContent='No models are generating tokens right now.'; return; }
   for(const m of inflight){
     const row=el('div','chain');
     const head=el('div','chainhead');

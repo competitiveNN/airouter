@@ -25,7 +25,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -471,7 +470,7 @@ func ccIsWireUUID(v string) bool {
 // pins one logical conversation to one upstream thread so prompt cache
 // survives across the gateway's own session boundaries.
 func ccDeriveSessionID(apiKey string, params map[string]any) string {
-	h := sha1.New()
+	h := sha256.New()
 	h.Write([]byte(apiKey))
 	h.Write([]byte{0})
 	if model, _ := params["model"].(string); model != "" {

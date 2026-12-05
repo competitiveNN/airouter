@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,6 +28,9 @@ func TestOpencodeGateBody(t *testing.T) {
 	}
 	if string(got["stream"]) != "true" {
 		t.Errorf("stream = %s, want true", got["stream"])
+	}
+	if !bytes.Contains(got["stream_options"], []byte(`"include_usage":true`)) {
+		t.Errorf("stream_options = %s, want include_usage true", got["stream_options"])
 	}
 	var messages []map[string]json.RawMessage
 	if err := json.Unmarshal(got["messages"], &messages); err != nil {
@@ -364,6 +368,7 @@ func opencodeGateBodyMapOracle(body []byte) []byte {
 		return body
 	}
 	data["stream"] = json.RawMessage("true")
+	data["stream_options"] = json.RawMessage(`{"include_usage":true}`)
 	officialNames := opencodeCLINames()
 	var tools []map[string]json.RawMessage
 	if raw, ok := data["tools"]; ok {

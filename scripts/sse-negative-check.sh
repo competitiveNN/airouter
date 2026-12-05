@@ -79,8 +79,8 @@ set +e
 python3 - <<'PY'
 import sys
 src = open('proxy.go').read()
-old = "			released = true\n			if err := flushBuffered(); err != nil {\n				return err\n			}\n		}"
-new = "			released = true\n		}"
+old = "			released = true\n			// The first token of this attempt is on its way to the client.\n			markFirstOutput()\n			if err := flushBuffered(); err != nil {\n				return err\n			}\n		}"
+new = "			released = true\n			// The first token of this attempt is on its way to the client.\n			markFirstOutput()\n		}"
 if old not in src:
     sys.exit(3)   # 3 = site gone, not a write failure
 open('proxy.go', 'w').write(src.replace(old, new, 1))

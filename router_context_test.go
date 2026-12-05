@@ -170,12 +170,12 @@ func TestChatRejectsOversizedContext(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(g.HandleChatCompletions))
 	t.Cleanup(srv.Close)
 
-	// 300k characters of prompt: about 150k estimated tokens, past the only
-	// window in the config (131072).
+	// 600k characters of prompt: about 200k estimated tokens (charsPerToken
+	// = 3), past the only window in the config (131072).
 	body, err := json.Marshal(map[string]any{
 		"model":    "work",
 		"stream":   true,
-		"messages": []map[string]string{{"role": "user", "content": strings.Repeat("x", 300000)}},
+		"messages": []map[string]string{{"role": "user", "content": strings.Repeat("x", 600000)}},
 	})
 	if err != nil {
 		t.Fatalf("marshal body: %v", err)
@@ -303,7 +303,7 @@ func TestResponsesRejectsOversizedContext(t *testing.T) {
 	}, nil, ModelEndpoint{Provider: "openai", Model: "m", ContextLength: 131072})
 
 	body := `{"model":"smart","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"` +
-		strings.Repeat("x", 300000) + `"}]}]}`
+		strings.Repeat("x", 600000) + `"}]}]}`
 	resp := postResponses(t, srv, body)
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(resp.Body)
@@ -319,5 +319,69 @@ func TestResponsesRejectsOversizedContext(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&upstreamCalls); n != 0 {
 		t.Fatalf("upstream was called %d times; an impossible request must not be sent", n)
+	}
+}
+
+// The estimator must not over-size a request by so much that the context filter
+// removes the best-ranked endpoints from the walk.
+//
+// Measured live 2026-12-05: a 550KB request was estimated at ~264k tokens
+// (chars/2) and was therefore refused for nvidia:moonshotai/kimi-k3.1-pro
+// (262144 window) by a margin of 2k tokens, while the real prompt was ~150k.
+// The `smart` walk was left with the six 1M-window endpoints, every one of
+// which was answering 429 free-tier refusals, so the ranking never got a say
+// and the client timed out. A realistic ratio (chars/3) keeps the same
+// endpoint eligible, which is the whole point of the filter.
+func TestEstimateTokensFromBodyKeepsRealisticModelsEligible(t *testing.T) {
+	text := strings.Repeat("The router should keep the best-ranked endpoint eligible. ", 11000)
+	body := []byte(`{"model":"smart","messages":[{"role":"user","content":"` + text + `"}]}`)
+
+	got := estimateTokensFromBody(body)
+	// chars/5 .. chars/3 is the realistic band. The old chars/2 estimator
+	// answered ~275k for this body, far above the upper bound.
+	if lo, hi := len(body)/5, len(body)/3; got < lo || got > hi {
+		t.Fatalf("estimateTokensFromBody(%d bytes) = %d, want within [%d,%d] (realistic BPE ratio)", len(body), got, lo, hi)
+	}
+	if !contextFits(&ModelEndpoint{Provider: "nvidia", Model: "kimi-k3.1-pro", ContextLength: 262144}, got) {
+		t.Fatalf("estimate %d tokens excludes a 262144-window endpoint; the walk is left with free-tier models only", got)
+	}
+
+	req := &ChatCompletionRequest{Messages: []ChatCompletionMessage{{Role: "user", Content: text}}}
+	// The body path measures the whole "messages" span, so it includes the
+	// JSON structural overhead and can only be slightly larger -- never
+	// smaller, and never by more than a rounding error.
+	parsed := estimateTokens(req)
+	if parsed > got || float64(got-parsed)/float64(parsed) > 0.01 {
+		t.Fatalf("parsed estimate %d vs body estimate %d; the body path must stay within 1%% of the parsed one", parsed, got)
+	}
+}
+
+// A request that had to leave its pinned endpoint re-pins the session onto the
+// endpoint that actually answered, so the next request does not re-trip the
+// model that just failed.
+func TestRebindSessionOnSuccessMovesTheStickySession(t *testing.T) {
+	head := ModelEndpoint{Provider: "p", Model: "head", ContextLength: 262144}
+	alt := ModelEndpoint{Provider: "p", Model: "alt", ContextLength: 262144}
+	r := contextTestRouter(t, map[string][]ModelEndpoint{"smart": {head, alt}})
+
+	if got, _ := r.SelectEndpointForTokens("smart", "sess", false, map[string]bool{}, 1000); got == nil || got.Model != "head" {
+		t.Fatalf("first pick = %+v, want the chain head", got)
+	}
+
+	// The walk had to leave the head: the session moves to the endpoint that
+	// answered, and the next request starts there instead of on the head.
+	r.RebindSessionOnSuccess("sess", alt, map[string]bool{head.Key(): true})
+	if got, ok := r.GetSession("sess"); !ok || got.Key() != alt.Key() {
+		t.Fatalf("session = %+v, want it re-pinned to alt", got)
+	}
+	if got, _ := r.SelectEndpointForTokens("smart", "sess", false, map[string]bool{}, 1000); got == nil || got.Model != "alt" {
+		t.Fatalf("next selection = %+v, want alt (the endpoint that answered)", got)
+	}
+
+	// No fallback means no rebind: a concurrent same-session request must not
+	// be dragged off the pinned endpoint by a request that never left it.
+	r.RebindSessionOnSuccess("sess", head, map[string]bool{})
+	if got, _ := r.GetSession("sess"); got.Key() != alt.Key() {
+		t.Fatalf("session = %+v, want alt unchanged when the request never fell back", got)
 	}
 }

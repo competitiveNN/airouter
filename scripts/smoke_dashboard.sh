@@ -25,13 +25,16 @@
 #
 # WHY THE FIXTURE HAS A DELIBERATELY SLOW ENDPOINT
 #
-# The inflight panel is live state: it lists the sessions being served at
-# the instant the payload is generated. Every other request in this check
-# completes before its payload is captured, so a panel fed only by
-# completed traffic would always be empty -- and a check that only ever
-# saw the empty state could not tell a working panel from a broken one.
-# The slow-model endpoint answers after 4 seconds, so a request to the
-# `large` chain is still in flight when the inflight payload is taken.
+# The inflight panel is live state: it lists the sessions that are PRODUCING
+# TOKENS at the instant the payload is generated. Every other request in this
+# check completes before its payload is captured, so a panel fed only by
+# completed traffic would always be empty -- and a check that only ever saw
+# the empty state could not tell a working panel from a broken one.
+# The slow-model endpoint prefills for 2 seconds, emits its first content
+# token, and then keeps the stream open for another 3 seconds. The inflight
+# payload is taken twice while that request runs: once BEFORE the first token
+# (the model must NOT be listed -- it has produced nothing) and once after it
+# (the model must be listed, on the endpoint that produced the token).
 #
 # Usage:
 #   scripts/smoke_dashboard.sh
@@ -197,17 +200,18 @@ class Handler(BaseHTTPRequestHandler):
             # Recovered: answer like the healthy model, streaming or not.
             model = "fake-model"
 
+        slow = False
         if model == "slow-model":
-            # A model that takes its time to answer: a request
-            # to it stays in flight for the sleep, which is the
-            # state the inflight panel reports. The delay is
-            # long enough that the payload captured below is
-            # guaranteed to be taken while the request is still
-            # being served, and short enough that the run does
-            # not wait long on it.
-            time.sleep(4)
+            # A model that takes its time to answer: it prefills for two
+            # seconds, emits its first content token, and then holds the
+            # stream open for another three. That gives the harness two
+            # payload snapshots of a request that is still in flight: one
+            # before the model produced anything (the panel must not list
+            # it) and one after the first token (the panel must list it).
+            time.sleep(2)
             # Answer like the healthy model afterwards.
             model = "fake-model"
+            slow = True
 
         if not streaming:
             # The gateway's non-streaming path parses a JSON body, so an
@@ -250,8 +254,15 @@ class Handler(BaseHTTPRequestHandler):
                  "choices": [], "usage": {"completion_tokens": 3, "total_tokens": 12}}),
             b"data: [DONE]\n\n",
         )
-        for c in chunks:
+        for c in chunks[:2] if slow else chunks:
             self.wfile.write(c)
+        self.wfile.flush()
+        if slow:
+            # Hold the stream open: the request is still in flight while
+            # the harness takes the second inflight payload.
+            time.sleep(3)
+            for c in chunks[2:]:
+                self.wfile.write(c)
         self.wfile.flush()
         self.close_connection = True
 
@@ -723,18 +734,37 @@ PY
 
 # --- the inflight panel: a session being served RIGHT NOW -------------
 # The inflight section is live state, not history: it lists the models
-# with sessions in flight at the instant the payload is generated. Every
-# request above completed before this point, so a panel fed only by
-# completed traffic can never show anything -- which is exactly why this
-# check drives one that is still running. The slow-model endpoint
-# answers after 4s, so a request to `large` is still being served when
-# the payload below is taken. Fire it in the background and capture
-# the payload while it runs.
+# that are producing tokens for a session at the instant the payload is
+# generated. Every request above completed before this point, so a panel
+# fed only by completed traffic can never show anything -- which is exactly
+# why this check drives one that is still running. The slow-model endpoint
+# prefills for 2s and then holds the stream open for another 3s, so the
+# request is still in flight for both payload snapshots below.
+#
+# The panel answers "which models are producing tokens", so a model that has
+# produced NOTHING is not on it: the first snapshot is taken while the
+# upstream is still prefilling and must NOT list `large`.
 curl -s -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"model":"large","messages":[{"role":"user","content":"slow"}],"stream":true}' \
   "$BASE/v1/chat/completions" >"$WORK/large.out" &
 LARGE_PID=$!
 sleep 1.5
+
+PRETEXT="$(curl -s -H "$AUTH" "$BASE/admin/dashboard/data?window=1d")"
+python3 - "$PRETEXT" <<'PY' || fail=1
+import json, sys
+d = json.loads(sys.argv[1])
+rows = {m["model"]: m for m in d.get("inflight", [])}
+if "large" in rows:
+    print("  FAIL the inflight panel lists 'large' while its upstream has "
+          "produced no token at all: a model that is not generating must "
+          "not be reported as inflight", file=sys.stderr)
+    sys.exit(1)
+print("  ok inflight panel omits a model that has produced no token")
+PY
+
+# The upstream has now emitted its first token and the stream is still open.
+sleep 2
 
 INFLIGHT="$(curl -s -H "$AUTH" "$BASE/admin/dashboard/data?window=1d")"
 python3 - "$INFLIGHT" <<'PY' || fail=1
@@ -744,7 +774,7 @@ rows = {m["model"]: m for m in d.get("inflight", [])}
 large = rows.get("large")
 if large is None:
     print("  FAIL the inflight panel has no 'large' row while a "
-          "large session is being served", file=sys.stderr)
+          "large session is producing tokens", file=sys.stderr)
     sys.exit(1)
 if large["sessions"] != 1:
     print(f"  FAIL large reports {large['sessions']} sessions, want 1",
