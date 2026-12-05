@@ -80,8 +80,8 @@ bad() { FAILED=$((FAILED + 1)); printf '  FAIL %s\n' "$1"; }
 tree_matches() {
   local recovered="$1" label="$2"
   local want have
-  want=$(git -C "$REPO" rev-parse HEAD^{tree})
-  have=$(git -C "$recovered" rev-parse HEAD^{tree} 2>/dev/null)
+  want=$(git -C "$REPO" rev-parse "HEAD^{tree}")
+  have=$(git -C "$recovered" rev-parse "HEAD^{tree}" 2>/dev/null)
   if [ -z "$have" ]; then
     bad "$label (no HEAD in the recovered tree)"
     return 1
@@ -162,6 +162,7 @@ elif [ -z "$BUNDLE_REF" ]; then
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/recovery-check.XXXXXX") || exit 2
+# shellcheck disable=SC2329
 cleanup() {
   if [ "$KEEP" -eq 1 ]; then
     echo "$P kept $WORK"
@@ -231,6 +232,8 @@ if ! AM_OUT=$(git -C "$D" am --3way -q "$PATCH" 2>&1); then
   if printf '%s' "$AM_OUT" | grep -qi 'patch is empty'; then
     printf '         | git am refused an EMPTY patch. At least one unpushed\n' >&2
     printf '         | commit changes no files (an --allow-empty commit, or a\n' >&2
+    # The backticks are literal markdown, not command substitution.
+    # shellcheck disable=SC2016
     printf '         | merge commit). Recover with `git am --3way --allow-empty`,\n' >&2
     printf '         | or re-export after dropping the empty commit.\n' >&2
   fi

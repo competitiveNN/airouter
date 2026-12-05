@@ -73,6 +73,7 @@ command -v git >/dev/null 2>&1 || { echo "recovery-selftest: git not found" >&2;
 command -v python3 >/dev/null 2>&1 || { echo "recovery-selftest: python3 not found" >&2; exit 2; }
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/recovery-check-selftest.XXXXXX") || exit 2
+# shellcheck disable=SC2329
 cleanup() {
   if [ "$KEEP" -eq 1 ]; then
     echo "recovery-selftest: kept $TMPROOT"
@@ -462,7 +463,8 @@ A="$TMPROOT/control-a.sh"
 # The WHOLE conditional is removed, body included. Deleting only the `if` line
 # would leave its `fi` orphaned and the neutered copy would fail to parse -- which
 # would be a red run that proves nothing about the behaviour under test.
-python3 - "$CHECK" "$A" <<'PYDEL'
+edit_status=0
+python3 - "$CHECK" "$A" <<'PYDEL' || edit_status=$?
 import re, sys
 src = open(sys.argv[1]).read()
 # BOTH staleness detectors are removed. There are two, independently: the tree
@@ -495,12 +497,13 @@ if n2 != 1:
 out = out.replace(TIPBLOCK, '# (control A: tip comparison removed)')
 open(sys.argv[2], 'w').write(out)
 PYDEL
-if [ $? -ne 0 ] || cmp -s "$CHECK" "$A"; then
+if [ "$edit_status" -ne 0 ] || cmp -s "$CHECK" "$A"; then
   printf '  skip control A: the edit did not apply, so the control would have\n' >&2
   printf '               proved nothing; fix the pattern before trusting it\n' >&2
   SKIPPED_A=1
 else
   SKIPPED_A=0
+  # shellcheck disable=SC2016
   if grep -qF '"$want" != "$have"' "$A"; then
     bad "control A applied (the tree comparison was removed)"
   else
@@ -513,9 +516,11 @@ else
   fi
   cp -r "$R9" "$CN"
   cp "$A" "$CN/scripts/recovery-check.sh"
-  bash -n "$CN/scripts/recovery-check.sh" 2>/dev/null \
-    && ok "control A applied (the neutered copy still parses)" \
-    || bad "control A: the neutered copy does not parse, so the control is void"
+  if bash -n "$CN/scripts/recovery-check.sh" 2>/dev/null; then
+    ok "control A applied (the neutered copy still parses)"
+  else
+    bad "control A: the neutered copy does not parse, so the control is void"
+  fi
   write_artifacts "$CN"
   # Same fixture state as case 2, which is a known failure with the real check.
   add_unpushed "$CN" 1
