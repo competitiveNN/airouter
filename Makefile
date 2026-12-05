@@ -20,7 +20,7 @@ build:
 commandcode-proxy:
 	$(GO) build $(GOFLAGS) -tags commandcode_proxy -o $(CC_BIN) .
 
-airrouter-proxy:
+airouter-proxy:
 	$(GO) build $(GOFLAGS) -tags airouter_proxy -o $(AIROUTER_PROXY_BIN) .
 
 opencode-serve:
