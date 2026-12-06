@@ -323,7 +323,15 @@ echo
 echo "case 7: negative control — the pre-round-9 gate fails these fixtures"
 # ---------------------------------------------------------------------------
 REPO_ROOT="$(dirname "$GATE_SOURCE")/.."
-BASE_REV=$(git -C "$REPO_ROOT" log --format=%H -- scripts/fuzz-gate.sh | sed -n '2p')
+# Reconstruct the pre-round-9 gate as the version of fuzz-gate.sh BEFORE the
+# commit that introduced the multi-package refusal. Anchoring on "the second
+# commit in history" breaks the moment fuzz-gate.sh gets any other legitimate
+# change (e.g. a lint fix), because that commit then becomes the second one.
+GUARD_REV=$(git -C "$REPO_ROOT" log --format=%H -S 'cannot use -fuzz flag with multiple packages' --reverse -- scripts/fuzz-gate.sh | sed -n '1p')
+BASE_REV=""
+if [ -n "$GUARD_REV" ]; then
+  BASE_REV=$(git -C "$REPO_ROOT" rev-parse "$GUARD_REV^" 2>/dev/null)
+fi
 OLD_GATE=""
 if [ -n "$BASE_REV" ]; then
   OLD_GATE=$(git -C "$REPO_ROOT" show "$BASE_REV:scripts/fuzz-gate.sh" 2>/dev/null)
