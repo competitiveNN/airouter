@@ -23,6 +23,7 @@
 # Usage:
 #   scripts/smoke-opencode-serve.sh
 #   scripts/smoke-opencode-serve.sh --upstream http://127.0.0.1:8080 --model smart
+#   scripts/smoke-opencode-serve.sh --config
 #   scripts/smoke-opencode-serve.sh --keep
 #
 # Exit 0 = every assertion held. Exit 1 = at least one did not. Exit 2 = the
@@ -36,9 +37,11 @@ UPSTREAM_URL=""
 MODEL="fake-model"
 EXPECT=""
 KEEP=0
+CONFIG_MODE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --upstream) UPSTREAM_URL="${2:-}"; shift 2 ;;
+    --config) CONFIG_MODE=1; shift ;;
     --model) MODEL="${2:-}"; shift 2 ;;
     --expect) EXPECT="${2:-}"; shift 2 ;;
     --keep) KEEP=1; shift ;;
@@ -46,9 +49,19 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# In provider mode the client asks for a "provider/model" id, not a bare
+# model name: the server resolves the provider straight from the id.
+if [ "$CONFIG_MODE" = "1" ] && [ "$MODEL" = "fake-model" ]; then
+  MODEL="opencode/big-pickle"
+fi
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/opencode-serve-smoke.XXXXXX")" || exit 2
 UPSTREAM_PID=""
 SERVE_PID=""
+# The fake upstream appends every request it receives here, so the opencode
+# gate (forced stream, CLI toolset, attribution headers) can be proved on
+# what the upstream actually saw.
+UPSTREAM_LOG="$WORK/upstream-requests.log"
 # shellcheck disable=SC2329
 cleanup() {
   [ -n "$SERVE_PID" ] && kill "$SERVE_PID" 2>/dev/null
@@ -118,9 +131,13 @@ if [ "$LIVE" = "0" ]; then
   # does. The content is fixed so the assertions can name it.
   cat > "$WORK/fake_upstream.py" <<'PY'
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONTENT = "PING OK"
+# Optional third argument: a file to append every received request to, so the
+# opencode free-tier gate can be proved on what the upstream actually saw.
+REQLOG = sys.argv[2] if len(sys.argv) > 2 else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -151,6 +168,19 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(length) or b"{}")
         except Exception:
             req = {}
+        if REQLOG:
+            with open(REQLOG, "a") as f:
+                f.write(json.dumps({
+                    "model": req.get("model"),
+                    "stream": req.get("stream"),
+                    "sys_len": len(json.dumps(req.get("messages") or [])),
+                    "tools": [
+                        (t.get("function") or {}).get("name")
+                        for t in (req.get("tools") or []) if isinstance(t, dict)
+                    ],
+                    "ses": self.headers.get("x-opencode-session"),
+                    "auth": bool(self.headers.get("Authorization")),
+                }) + "\n")
         model = req.get("model") or "fake-model"
         if req.get("stream"):
             self.send_response(200)
@@ -201,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", int(__import__("sys").argv[1])), Handler).serve_forever()
 PY
   UPSTREAM_PORT="$(pick_port)"
-  python3 "$WORK/fake_upstream.py" "$UPSTREAM_PORT" >"$WORK/upstream.log" 2>&1 &
+  python3 "$WORK/fake_upstream.py" "$UPSTREAM_PORT" "$UPSTREAM_LOG" >"$WORK/upstream.log" 2>&1 &
   UPSTREAM_PID=$!
   if ! wait_for_port "$UPSTREAM_PORT"; then
     echo "smoke-opencode-serve: fake upstream never came up" >&2
@@ -212,9 +242,46 @@ PY
   note "fake upstream on $UPSTREAM_URL"
 fi
 
+# In provider mode the upstream logs every request it receives, so the gate
+# (forced stream, attribution headers, injected system prompt) can be proved
+# by asserting on what the upstream actually saw.
+CONFIG_PATH="$WORK/config.yaml"
+if [ "$CONFIG_MODE" = "1" ]; then
+  : > "$UPSTREAM_LOG"
+  cat > "$CONFIG_PATH" <<YML
+providers:
+  fake:
+    url: $UPSTREAM_URL
+    api_key_envs:
+      - SMOKE_FAKE_KEY
+  opencode:
+    url: $UPSTREAM_URL
+    api_key_envs:
+      - OPENCODE_API_KEY
+      - OPENCODE_API_KEY_2
+models:
+  fast:
+    chain:
+      - provider: fake
+        model: fake-model
+  work:
+    chain:
+      - provider: opencode
+        model: big-pickle
+YML
+  MODELS_FILE="$WORK/providers.yaml"
+  note "wrote provider config $CONFIG_PATH"
+fi
+
 PORT="$(pick_port)"
-"$BIN" -port "$PORT" -hostname 127.0.0.1 -upstream "$UPSTREAM_URL" -model "$MODEL" \
-  >"$WORK/serve.log" 2>&1 &
+if [ "$CONFIG_MODE" = "1" ]; then
+  SMOKE_FAKE_KEY=abc OPENCODE_API_KEY=xyz OPENCODE_API_KEY_2=yz2 \
+    "$BIN" -port "$PORT" -hostname 127.0.0.1 -config "$CONFIG_PATH" \
+    >"$WORK/serve.log" 2>&1 &
+else
+  "$BIN" -port "$PORT" -hostname 127.0.0.1 -upstream "$UPSTREAM_URL" -model "$MODEL" \
+    >"$WORK/serve.log" 2>&1 &
+fi
 SERVE_PID=$!
 if ! wait_for_port "$PORT"; then
   echo "smoke-opencode-serve: opencode-serve never came up" >&2
@@ -289,6 +356,64 @@ elif printf '%s' "$STREAM" | grep -q 'PING'; then
   ok "the stream carries the upstream content"
 else
   bad "the stream did not carry the upstream content: $STREAM"
+fi
+
+# --- provider mode: the opencode gate, seen from the upstream ----------------
+if [ "$CONFIG_MODE" = "1" ]; then
+  if printf '%s' "$MODELS" | grep -q 'opencode/big-pickle'; then
+    ok "GET /v1/models advertises provider/model ids"
+  else
+    bad "GET /v1/models did not advertise opencode/big-pickle: $MODELS"
+  fi
+
+  # The gate rewrites the body before it leaves: stream is forced on, the CLI
+  # toolset is attached and the system prompt is injected. The upstream log
+  # is the only place where that is observable.
+  REQS="$(cat "$UPSTREAM_LOG" 2>/dev/null || true)"
+  REQ_COUNT="$(printf '%s' "$REQS" | grep -c . || true)"
+  if [ "$REQ_COUNT" -ge 2 ]; then
+    ok "the upstream saw $REQ_COUNT requests"
+  else
+    bad "the upstream saw $REQ_COUNT requests, want at least 2"
+  fi
+  if printf '%s' "$REQS" | grep -q '"stream": true'; then
+    ok "the gate forced stream=true on the upstream request"
+  else
+    bad "the gate did not force stream=true: $REQS"
+  fi
+  # The required toolset is the one the repo's own fake upstream enforces, so
+  # the assertion follows the source of truth instead of a copied list.
+  read -r -a GATE_TOOL_LIST <<< "$(grep -A4 '^GATE_TOOLS = (' scripts/fake-opencode-upstream.py | grep -o '"[a-z]*"' | tr -d '"')"
+  MISSING=""
+  for t in "${GATE_TOOL_LIST[@]}"; do
+    if ! printf '%s' "$REQS" | grep -q "\"$t\""; then
+      MISSING="$MISSING $t"
+    fi
+  done
+  if [ -z "$MISSING" ]; then
+    ok "the gate attached the official CLI toolset"
+  else
+    bad "the gate did not attach:$MISSING"
+  fi
+  if printf '%s' "$REQS" | grep -q '"ses": "ses_'; then
+    ok "the upstream saw the canonical x-opencode-session"
+  else
+    bad "the upstream did not see a canonical x-opencode-session: $REQS"
+  fi
+  if printf '%s' "$REQS" | grep -q '"auth": true'; then
+    ok "the upstream saw the provider credentials"
+  else
+    bad "the upstream did not see the provider credentials: $REQS"
+  fi
+  # The client's messages are one user turn; the gate prepends the CLI system
+  # prompt, so the upstream must see more than the client sent.
+  CLIENT_SYS_LEN="$(printf '%s' '{"role":"user","content":"ping"}' | wc -c)"
+  UPSTREAM_SYS_LEN="$(printf '%s' "$REQS" | grep -o '"sys_len": [0-9]*' | head -1 | grep -o '[0-9]*$')"
+  if [ -n "${UPSTREAM_SYS_LEN:-}" ] && [ "$UPSTREAM_SYS_LEN" -gt "$CLIENT_SYS_LEN" ]; then
+    ok "the gate injected the system prompt (sys_len $UPSTREAM_SYS_LEN > $CLIENT_SYS_LEN)"
+  else
+    bad "the gate did not inject the system prompt (sys_len ${UPSTREAM_SYS_LEN:-none} vs $CLIENT_SYS_LEN)"
+  fi
 fi
 
 # --- metrics ------------------------------------------------------------------
