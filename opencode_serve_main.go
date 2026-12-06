@@ -25,6 +25,7 @@ func main() {
 	password := flag.String("password", "", "Basic auth password (env OPENCODE_SERVER_PASSWORD if unset)")
 	cors := flag.String("cors", "", "Additional CORS origins (comma-separated)")
 	upstream := flag.String("upstream", "", "Upstream OpenAI-compatible base URL (env OPENCODE_UPSTREAM_URL)")
+	configPath := flag.String("config", "config.yaml", "Path to config.yaml (providers). If present, serves provider/model ids (e.g. opencode/big-pickle) directly.")
 	model := flag.String("model", "", "Default model id (env OPENCODE_MODEL)")
 	maxConc := flag.String("max-concurrent", "", "Max concurrent LLM requests (default 4)")
 	flag.Parse()
@@ -53,15 +54,38 @@ func main() {
 
 	debug.SetMemoryLimit(20 * 1024 * 1024)
 
+	// An explicit upstream selects the legacy single-upstream mode. Without
+	// one, a loadable provider config turns opencode-serve into a standalone
+	// LLM server that resolves "provider/model" ids (e.g.
+	// opencode/big-pickle) against the configured providers, applying the
+	// opencode free-tier gate and client-attribution headers itself.
+	var providerSrv *osProviderServer
+	if *upstream != "" {
+		log.Printf("opencode-serve: upstream %s, model %s", *upstream, *model)
+	} else if cfg, err := LoadConfig(*configPath); err == nil {
+		providerSrv = newOSProviderServer(cfg, llmMaxConc)
+		log.Printf("opencode-serve: loaded %d providers from %s", len(cfg.Providers), *configPath)
+	} else {
+		log.Printf("opencode-serve: no config (%v) and no upstream configured; --upstream required", err)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/global/health", handleHealth)
 	mux.HandleFunc("/global/event", handleEvent)
 	mux.HandleFunc("/doc", handleOpenAPI)
-	mux.HandleFunc("/health", handleHealthLLM)
-	mux.HandleFunc("/v1/models", handleModels)
-	mux.HandleFunc("/v1/chat/completions", handleChatCompletions)
-	mux.HandleFunc("/metrics", handleMetrics)
 	mux.HandleFunc("/", handleRoot)
+
+	if providerSrv != nil {
+		mux.HandleFunc("/health", providerSrv.handleHealth)
+		mux.HandleFunc("/v1/models", providerSrv.handleModels)
+		mux.HandleFunc("/v1/chat/completions", providerSrv.handleChatCompletions)
+		mux.HandleFunc("/metrics", providerSrv.handleMetrics)
+	} else {
+		mux.HandleFunc("/health", handleHealthLLM)
+		mux.HandleFunc("/v1/models", handleModels)
+		mux.HandleFunc("/v1/chat/completions", handleChatCompletions)
+		mux.HandleFunc("/metrics", handleMetrics)
+	}
 
 	handler := authMiddleware(corsMiddleware(mux, *cors), *username, *password)
 
