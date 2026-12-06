@@ -100,3 +100,4 @@ audit-notes*.md
 *_findings.md
 *_audit_report.*
 airouter-proxy
+opencode-serve
