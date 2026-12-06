@@ -18,14 +18,22 @@ import (
 )
 
 var (
-	llmUpstream string
-	llmModel    string
-	llmMaxConc  int
-	llmSem      chan struct{}
-	llmReqTotal uint64
-	llmReqErr   uint64
-	llmInflight int64
+	llmUpstream   string
+	llmModel      string
+	llmMaxConc    int
+	llmSem        chan struct{}
+	llmReqTotal   uint64
+	llmReqErr     uint64
+	llmInflight   int64
+	llmHTTPClient *http.Client
 )
+
+func llmClient() *http.Client {
+	if llmHTTPClient != nil {
+		return llmHTTPClient
+	}
+	return http.DefaultClient
+}
 
 func initLLMServing() {
 	if v := os.Getenv("OPENCODE_UPSTREAM_URL"); v != "" && llmUpstream == "" {
@@ -77,7 +85,8 @@ func handleModels(w http.ResponseWriter, r *http.Request) {
 	atomic.AddUint64(&llmReqTotal, 1)
 
 	if llmUpstream != "" {
-		resp, err := http.Get(strings.TrimRight(llmUpstream, "/") + "/v1/models")
+		u, _ := http.NewRequest(http.MethodGet, strings.TrimRight(llmUpstream, "/")+"/v1/models", nil)
+		resp, err := llmClient().Do(u)
 		if err == nil {
 			defer resp.Body.Close()
 			w.Header().Set("Content-Type", "application/json")
@@ -145,7 +154,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		uReq.Header.Set("Authorization", auth)
 	}
 
-	resp, err := http.DefaultClient.Do(uReq)
+	resp, err := llmClient().Do(uReq)
 	if err != nil {
 		atomic.AddUint64(&llmReqErr, 1)
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
@@ -154,6 +163,9 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	for k, vv := range resp.Header {
+		if skipUpstreamHeader(k) {
+			continue
+		}
 		for _, v := range vv {
 			w.Header().Add(k, v)
 		}
@@ -178,6 +190,29 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_, _ = io.Copy(w, resp.Body)
 	}
+}
+
+// skipUpstreamHeader reports whether an upstream response header must not
+// reach the client.
+//
+// Go's transport already decoded the upstream body for us: chunked framing is
+// removed by resp.Body, and gzip is decoded because the transport adds
+// Accept-Encoding: gzip itself. Copying those headers on would tell the
+// client the body is still gzip-framed or chunk-framed when it is plain bytes,
+// so the client either fails to parse it or hangs waiting for a chunk that is
+// not there. Connection/Keep-Alive are hop-by-hop: they describe the upstream
+// socket, not the client's.
+//
+// Content-Length is dropped for the same reason in the streaming case: the
+// bytes we forward are the DECODED ones, so the upstream's length does not
+// describe them.
+func skipUpstreamHeader(k string) bool {
+	switch http.CanonicalHeaderKey(k) {
+	case "Content-Length", "Content-Encoding", "Transfer-Encoding",
+		"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer":
+		return true
+	}
+	return false
 }
 
 func handleMetrics(w http.ResponseWriter, r *http.Request) {
