@@ -85,7 +85,7 @@ type dashboardChainStatus struct {
 // time-parked, so they are always false and nil.
 //
 // Priority carries the live routing score with its breakdown (intelligence,
-// observed t/s, the error divisor and the host penalty), so the card can show
+// observed t/s, the success rate and the host penalty), so the card can show
 // the arithmetic that ranked this endpoint instead of only the outcome.
 // Rank is the endpoint's 1-based position in the chain's live ranking.
 type dashboardEndpointInfo struct {

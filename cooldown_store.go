@@ -98,8 +98,10 @@ CREATE TABLE IF NOT EXISTS cooldowns (
 	expiry     INTEGER NOT NULL,
 	status_code INTEGER NOT NULL,
 	error_count INTEGER NOT NULL,
+	success_count INTEGER NOT NULL DEFAULT 0,
 	last_error  TEXT NOT NULL,
-	error_events TEXT NOT NULL DEFAULT '[]'
+	error_events TEXT NOT NULL DEFAULT '[]',
+	success_events TEXT NOT NULL DEFAULT '[]'
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS circuits (
@@ -220,12 +222,19 @@ func openCooldownStore(path string) (*cooldownStore, error) {
 		return nil, fmt.Errorf("initialize state database %s: %w", path, err)
 	}
 	// Existing databases created before the error_events column need the
-	// column added. SQLite returns "duplicate column name" if it already
-	// exists, which is harmless.
-	if _, err := db.Exec(`ALTER TABLE cooldowns ADD COLUMN error_events TEXT NOT NULL DEFAULT '[]'`); err != nil {
-		if !strings.Contains(err.Error(), "duplicate column name") {
-			db.Close()
-			return nil, fmt.Errorf("migrate cooldowns table %s: %w", path, err)
+	// column added, and pre-success-ratio databases need success_count and
+	// success_events. SQLite returns "duplicate column name" if a column
+	// already exists, which is harmless.
+	for _, migration := range []string{
+		`ALTER TABLE cooldowns ADD COLUMN error_events TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE cooldowns ADD COLUMN success_count INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cooldowns ADD COLUMN success_events TEXT NOT NULL DEFAULT '[]'`,
+	} {
+		if _, err := db.Exec(migration); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				db.Close()
+				return nil, fmt.Errorf("migrate cooldowns table %s: %w", path, err)
+			}
 		}
 	}
 
@@ -349,16 +358,17 @@ func (s *cooldownStore) migrateLegacy(renamedPath string) error {
 // count for a row written before the error_events column existed (or before
 // the router recorded events at all).
 //
-// The count is the durable ranking state: rankEndpointsLocked divides the score
-// by (1 + len(ErrorEvents)), so a count with no events demotes NOTHING and a
-// restart silently restores a failing model to full rank. The events are
-// seeded at the row's expiry — the last failure the row remembers — so the
-// demotion is real from the first selection and a single success clears it.
+// The count is the durable ranking state: the priority score is multiplied by
+// successes / (successes + failures) inside the rolling window, so a count
+// with no events demoted NOTHING and a restart silently restored a failing
+// model to full rank. The events are seeded at the row's expiry — the last
+// failure the row remembers — so the demotion is real from the first
+// selection, and successes (not time) restore the ratio.
 func synthesizeErrorEvents(cd *CooldownEntry) {
 	if cd.ErrorCount <= 0 || len(cd.ErrorEvents) > 0 {
 		return
 	}
-	cd.ErrorEvents = make([]errorEvent, cd.ErrorCount)
+	cd.ErrorEvents = make([]attemptEvent, cd.ErrorCount)
 	for i := range cd.ErrorEvents {
 		cd.ErrorEvents[i].Timestamp = cd.Expiry
 	}
@@ -452,7 +462,7 @@ func (s *cooldownStore) importLegacy(cds map[string]CooldownEntry, cbs map[strin
 	// INSERT OR IGNORE: if a row already exists, it is newer than the legacy
 	// snapshot and must win. This makes the migration safe to retry.
 	cdStmt, err := tx.Prepare(`INSERT OR IGNORE INTO cooldowns
-		(key, expiry, status_code, error_count, last_error, error_events) VALUES (?, ?, ?, ?, ?, ?)`)
+		(key, expiry, status_code, error_count, success_count, last_error, error_events, success_events) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -462,7 +472,11 @@ func (s *cooldownStore) importLegacy(cds map[string]CooldownEntry, cbs map[strin
 		if err != nil {
 			return err
 		}
-		if _, err := cdStmt.Exec(k, unixNano(v.Expiry), v.StatusCode, v.ErrorCount, v.LastError, string(eventsJSON)); err != nil {
+		successJSON, err := json.Marshal(v.SuccessEvents)
+		if err != nil {
+			return err
+		}
+		if _, err := cdStmt.Exec(k, unixNano(v.Expiry), v.StatusCode, v.ErrorCount, v.SuccessCount, v.LastError, string(eventsJSON), string(successJSON)); err != nil {
 			return err
 		}
 	}
@@ -520,36 +534,46 @@ func (s *cooldownStore) loadCooldowns(now time.Time) (map[string]CooldownEntry, 
 		return nil, nil, err
 	}
 
-	rows, err := tx.Query(`SELECT key, expiry, status_code, error_count, last_error, error_events FROM cooldowns`)
+	rows, err := tx.Query(`SELECT key, expiry, status_code, error_count, success_count, last_error, error_events, success_events FROM cooldowns`)
 	if err != nil {
 		return nil, nil, err
 	}
 	cooldowns := make(map[string]CooldownEntry)
 	for rows.Next() {
 		var (
-			key         string
-			expiry      int64
-			status      int
-			errCount    int
-			lastError   string
-			errorEvents string
+			key           string
+			expiry        int64
+			status        int
+			errCount      int
+			succCount     int
+			lastError     string
+			errorEvents   string
+			successEvents string
 		)
-		if err := rows.Scan(&key, &expiry, &status, &errCount, &lastError, &errorEvents); err != nil {
+		if err := rows.Scan(&key, &expiry, &status, &errCount, &succCount, &lastError, &errorEvents, &successEvents); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
-		var events []errorEvent
+		var events []attemptEvent
 		if errorEvents != "" && errorEvents != "[]" && errorEvents != "null" {
 			if err := json.Unmarshal([]byte(errorEvents), &events); err != nil {
 				log.Printf("[warn] ignoring malformed error_events for %s: %v", key, err)
 			}
 		}
+		var successes []attemptEvent
+		if successEvents != "" && successEvents != "[]" && successEvents != "null" {
+			if err := json.Unmarshal([]byte(successEvents), &successes); err != nil {
+				log.Printf("[warn] ignoring malformed success_events for %s: %v", key, err)
+			}
+		}
 		entry := CooldownEntry{
-			Expiry:      timeFromUnixNano(expiry),
-			StatusCode:  status,
-			ErrorCount:  errCount,
-			LastError:   lastError,
-			ErrorEvents: events,
+			Expiry:        timeFromUnixNano(expiry),
+			StatusCode:    status,
+			ErrorCount:    errCount,
+			SuccessCount:  succCount,
+			LastError:     lastError,
+			ErrorEvents:   events,
+			SuccessEvents: successes,
 		}
 		// A row from before the error_events column (or before the router
 		// recorded events) carries a durable count with no history: rebuild it
@@ -718,13 +742,15 @@ func (s *cooldownStore) apply(d cooldownDiff, now time.Time) error {
 
 	if len(d.upsertCooldowns) > 0 {
 		stmt, err := tx.Prepare(`INSERT INTO cooldowns
-			(key, expiry, status_code, error_count, last_error, error_events) VALUES (?, ?, ?, ?, ?, ?)
+			(key, expiry, status_code, error_count, success_count, last_error, error_events, success_events) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(key) DO UPDATE SET
 				expiry = excluded.expiry,
 				status_code = excluded.status_code,
 				error_count = excluded.error_count,
+				success_count = excluded.success_count,
 				last_error = excluded.last_error,
-				error_events = excluded.error_events`)
+				error_events = excluded.error_events,
+				success_events = excluded.success_events`)
 		if err != nil {
 			return err
 		}
@@ -734,7 +760,12 @@ func (s *cooldownStore) apply(d cooldownDiff, now time.Time) error {
 				stmt.Close()
 				return err
 			}
-			if _, err := stmt.Exec(k, unixNano(v.Expiry), v.StatusCode, v.ErrorCount, v.LastError, string(eventsJSON)); err != nil {
+			successJSON, err := json.Marshal(v.SuccessEvents)
+			if err != nil {
+				stmt.Close()
+				return err
+			}
+			if _, err := stmt.Exec(k, unixNano(v.Expiry), v.StatusCode, v.ErrorCount, v.SuccessCount, v.LastError, string(eventsJSON), string(successJSON)); err != nil {
 				stmt.Close()
 				return err
 			}

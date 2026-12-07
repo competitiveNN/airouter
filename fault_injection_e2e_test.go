@@ -1217,22 +1217,30 @@ func TestE2EDeterministicFaultSequence(t *testing.T) {
 	}
 
 	// The last fault only demoted the head: it carries an error count and now
-	// scores below the healthy sibling that answered, and one success restores
-	// it to the same clean score.
+	// scores below the healthy sibling that answered. Successes are weighed
+	// against the failures they follow, so one success lifts the rate only a
+	// little; the rolling window is what finally restores it, because
+	// yesterday's failures age out and today's successes carry the rate alone.
 	chaosEp := &ModelEndpoint{Provider: "chaos", Model: "m-chaos", Intelligence: floatPtr(100)}
 	healthyEp := &ModelEndpoint{Provider: "healthy", Model: "m-healthy", Intelligence: floatPtr(100)}
 	if n := gw.router.ErrorCount(chaosEp); n < 1 {
 		t.Errorf("chaos endpoint error count = %d, want >= 1", n)
 	}
-	if s, h := gw.router.PriorityScore(chaosEp), gw.router.PriorityScore(healthyEp); s >= h {
-		t.Errorf("chaos score %v is not below the healthy sibling's %v; the fault did not demote it", s, h)
+	demoted := gw.router.PriorityScore(chaosEp)
+	clean := gw.router.PriorityScore(healthyEp)
+	if demoted >= clean {
+		t.Errorf("chaos score %v is not below the healthy sibling's %v; the fault did not demote it", demoted, clean)
 	}
 	gw.router.RecordSuccess(chaosEp)
-	if _, ok := gw.router.GetAllCooldowns()[chaosEp.Key()]; ok {
-		t.Error("a success must clear the recorded errors")
+	if got := gw.router.PriorityScore(chaosEp); got < demoted {
+		t.Errorf("score after the recovery success = %v, want at least the demoted %v: a success never lowers the rate", got, demoted)
 	}
-	if got, want := gw.router.PriorityScore(chaosEp), gw.router.PriorityScore(healthyEp); got != want {
-		t.Errorf("score after the recovery success = %v, want %v", got, want)
+	if cd, ok := gw.router.GetAllCooldowns()[chaosEp.Key()]; !ok || cd.ErrorCount < 1 || cd.SuccessCount < 1 {
+		t.Errorf("the entry must survive the success with both sides of the rate, got %+v", cd)
+	}
+	ageAttemptEvents(gw.router, chaosEp, 25*time.Hour)
+	if got := gw.router.PriorityScore(chaosEp); got != clean {
+		t.Errorf("score after the failures aged out of the window = %v, want %v", got, clean)
 	}
 }
 
@@ -1345,22 +1353,29 @@ func TestE2EConcurrentDeterministicFaultSequence(t *testing.T) {
 	}
 
 	// The faults only demoted the head: the chaos endpoint carries an error
-	// count and now scores below the healthy sibling that answered, and one
-	// success restores it to the same clean score.
+	// count and now scores below the healthy sibling that answered. Successes
+	// lift the rate back as they outnumber the failures they are compared
+	// against, and the window ages the rest out.
 	chaosEp := &ModelEndpoint{Provider: "chaos", Model: "m-chaos", Intelligence: floatPtr(100)}
 	healthyEp := &ModelEndpoint{Provider: "healthy", Model: "m-healthy", Intelligence: floatPtr(100)}
 	if n := gw.router.ErrorCount(chaosEp); n < 1 {
 		t.Errorf("chaos endpoint error count = %d, want >= 1 after the storm", n)
 	}
-	if s, h := gw.router.PriorityScore(chaosEp), gw.router.PriorityScore(healthyEp); s >= h {
-		t.Errorf("chaos score %v is not below the healthy sibling's %v; the fault did not demote it", s, h)
+	demoted := gw.router.PriorityScore(chaosEp)
+	clean := gw.router.PriorityScore(healthyEp)
+	if demoted >= clean {
+		t.Errorf("chaos score %v is not below the healthy sibling's %v; the fault did not demote it", demoted, clean)
 	}
 	gw.router.RecordSuccess(chaosEp)
-	if _, ok := gw.router.GetAllCooldowns()[chaosEp.Key()]; ok {
-		t.Error("a success must clear the recorded errors")
+	if got := gw.router.PriorityScore(chaosEp); got < demoted {
+		t.Errorf("score after the recovery success = %v, want at least the demoted %v: a success never lowers the rate", got, demoted)
 	}
-	if got, want := gw.router.PriorityScore(chaosEp), gw.router.PriorityScore(healthyEp); got != want {
-		t.Errorf("score after the recovery success = %v, want %v", got, want)
+	if cd, ok := gw.router.GetAllCooldowns()[chaosEp.Key()]; !ok || cd.ErrorCount < 1 || cd.SuccessCount < 1 {
+		t.Errorf("the entry must survive the success with both sides of the rate, got %+v", cd)
+	}
+	ageAttemptEvents(gw.router, chaosEp, 25*time.Hour)
+	if got := gw.router.PriorityScore(chaosEp); got != clean {
+		t.Errorf("score after the failures aged out of the window = %v, want %v", got, clean)
 	}
 
 	metricsRec := httptest.NewRecorder()

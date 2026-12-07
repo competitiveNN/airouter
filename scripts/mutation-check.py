@@ -474,11 +474,11 @@ MUTATIONS: list[Mutation] = [
         "chain instead of ranking the members it has.",
     ),
     Mutation(
-        "published score breakdown hides the error divisor",
+        "published score breakdown hides the success ratio",
         "priority.go",
-        "b.ErrorDivisor = 1.0 + float64(errCount)",
-        "b.ErrorDivisor = 1.0",
-        "The card would publish a live score next to a divisor that does not "
+        "b.SuccessRatio = successRatio(successCount, errCount)",
+        "b.SuccessRatio = 1.0",
+        "The card would publish a live score next to a ratio that does not "
         "explain it, so an operator could not reproduce the ranking from the "
         "numbers shown and would blame intelligence instead of failures.",
     ),
