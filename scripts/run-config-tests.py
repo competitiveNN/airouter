@@ -44,6 +44,10 @@ SUITES = [
     # the mutation harness (scripts/mutation-check.py) as a Go suite, so they
     # are counted by the dropped-test guard and run inside the sweep.
     "scripts/test_go_failover.py",
+    # Service-discovery tests for scripts/ask-opencode.py's `service` target:
+    # the CLI-spawned `opencode serve --service` process is found through the
+    # CLI's own state file, and a dead descriptor must fail closed.
+    "scripts/test_ask_opencode.py",
 ]
 
 # A floor, not an exact count: it should fail only when a suite stops being
