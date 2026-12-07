@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2026-12-06T05:05:51.091115Z",
+  "fetched_at": "2026-12-07T05:12:59.065201Z",
   "first_seen": {
     "ai21labs/jamba-1.5-large-instruct": "2026-11-06",
     "beam-free": "2026-10-16",
@@ -40,7 +40,6 @@
     "nvidia/nemotron-3.5-super-vl-120b-a12b": "2026-11-06",
     "openrouter/free": "2026-09-26",
     "perplexity-ai/pplx-decider-v1.3": "2026-12-05",
-    "pulse-alpha-free": "2026-11-04",
     "recursive/flint-v1.0:free": "2026-11-18",
     "recursive/flint-v1.1:free": "2026-12-04",
     "reflection/beam:free": "2026-10-17",
@@ -72,7 +71,6 @@
     "meta/muse-glimmer-30b": "2026-11-25",
     "nemotron-3-super": "2026-12-04",
     "nemotron-3-ultra": "2026-12-04",
-    "pulse-alpha-free": "2026-11-07",
     "recursive/flint-v1.0:free": "2026-12-04",
     "reflection/beam:free": "2026-11-10",
     "stealth/crouton-alpha": "2026-11-11",
