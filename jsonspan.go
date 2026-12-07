@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"hash"
 	"sort"
@@ -177,20 +178,62 @@ func scanJSONString(body []byte, i int) (int, bool) {
 	if i >= len(body) || body[i] != '"' {
 		return 0, false
 	}
-	for j := i + 1; j < len(body); {
-		switch body[j] {
-		case '\\':
-			j += 2
-		case '"':
-			return j + 1, true
-		default:
-			if body[j] < 0x20 {
-				return 0, false
-			}
-			j++
+	j := i + 1
+	for j < len(body) {
+		// The closing quote is found with IndexByte (SIMD) instead of a
+		// byte-at-a-time loop: a request body is mostly ONE long string, and
+		// the scan that walks it used to dominate the per-attempt cost of
+		// rewriting the model name (measured 80% of a 1 MiB attempt).
+		q := bytes.IndexByte(body[j:], '"')
+		if q < 0 {
+			return 0, false
 		}
+		q += j
+		seg := body[j:q]
+		// A backslash means the quote may be escaped, and a control byte
+		// (< 0x20) is not allowed in a JSON string. Both are rare, so the
+		// fast path checks them with vectorized scans and only falls back to
+		// the byte loop when one is actually present.
+		if bytes.IndexByte(seg, '\\') < 0 && !hasControlByte(seg) {
+			return q + 1, true
+		}
+		for k := j; k < len(body); {
+			switch body[k] {
+			case '\\':
+				k += 2
+			case '"':
+				return k + 1, true
+			default:
+				if body[k] < 0x20 {
+					return 0, false
+				}
+				k++
+			}
+		}
+		return 0, false
 	}
 	return 0, false
+}
+
+// hasControlByte reports whether b holds a byte below 0x20, which JSON does
+// not allow inside a string. It reads eight bytes at a time: a byte is below
+// 0x20 when subtracting 0x20 from it borrows into its high bit.
+func hasControlByte(b []byte) bool {
+	const ones = 0x0101010101010101
+	const highs = 0x8080808080808080
+	for len(b) >= 8 {
+		v := binary.LittleEndian.Uint64(b)
+		if (v-0x20*ones)&^v&highs != 0 {
+			return true
+		}
+		b = b[8:]
+	}
+	for _, c := range b {
+		if c < 0x20 {
+			return true
+		}
+	}
+	return false
 }
 
 // skipJSONSpace returns the offset of the first byte at or after i that is
@@ -544,4 +587,188 @@ func jsonToolName(body []byte, span jsonSpan) string {
 		}
 	}
 	return ""
+}
+
+// jsonKeyHit is a member whose key matched a target set, with the byte range
+// of the member (its key through its value).
+type jsonKeyHit struct {
+	Key   string
+	Start int
+	End   int
+}
+
+// stripJSONFieldsFast returns body with every object member named in fields
+// removed, wherever it appears in the document.
+//
+// The recursive decode-and-re-encode it replaces copied the whole conversation
+// once per nesting level on every Gemini attempt: a 1 MiB body cost 6 ms even
+// when only one field had to go. This walks the bytes once, records the spans
+// of the members to drop and splices them out, so an unchanged body is
+// returned as it arrived and a changed one is edited in a single pass.
+func stripJSONFieldsFast(body []byte, fields map[string]bool) ([]byte, bool) {
+	hits, ok := findJSONKeys(body, fields)
+	if !ok || len(hits) == 0 {
+		return body, false
+	}
+	edits := make([]jsonEdit, 0, len(hits))
+	for _, h := range hits {
+		edits = append(edits, jsonEdit{Start: h.Start, End: h.End})
+	}
+	// A member is removed together with exactly one of its separating commas:
+	// the one that follows it when there is another member after it, the one
+	// that precedes it otherwise. Nested members of a deleted member are never
+	// recorded, because the walk skips the deleted value wholesale.
+	for i := range edits {
+		e := &edits[i]
+		if j := skipJSONSpace(body, e.End); j < len(body) && body[j] == ',' {
+			e.End = j + 1
+			continue
+		}
+		j := e.Start
+		for j > 0 {
+			switch body[j-1] {
+			case ' ', '\t', '\n', '\r':
+				j--
+				continue
+			}
+			break
+		}
+		if j > 0 && body[j-1] == ',' {
+			e.Start = j - 1
+		}
+	}
+	return applyJSONEdits(body, edits), true
+}
+
+// bodyHasAnyKey reports whether the document names any of the keys in fields.
+// It is one pass over the bytes: the alternative, a substring search per key,
+// cost more than the parse it was meant to avoid on a multi-megabyte body.
+//
+// A body the walker cannot parse (which the request path has already
+// rejected) falls back to a substring search, so the answer is never a false
+// negative.
+func bodyHasAnyKey(body []byte, fields map[string]bool) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	hits, ok := findJSONKeys(body, fields)
+	if ok {
+		return len(hits) > 0
+	}
+	for f := range fields {
+		if bytes.Contains(body, []byte(`"`+f+`"`)) {
+			return true
+		}
+	}
+	return false
+}
+
+// findJSONKeys walks the document once and returns the members whose key is
+// in fields, in document order. It reports false when the body is not one
+// complete JSON value.
+func findJSONKeys(body []byte, fields map[string]bool) ([]jsonKeyHit, bool) {
+	var hits []jsonKeyHit
+	end, ok := walkJSONForKeys(body, 0, fields, &hits)
+	if !ok || skipJSONSpace(body, end) != len(body) {
+		return nil, false
+	}
+	return hits, true
+}
+
+// walkJSONForKeys walks the JSON value starting at body[i], recording the
+// members whose key is in fields, and returns the offset just past it. It
+// fails on anything that is not one complete JSON value.
+func walkJSONForKeys(body []byte, i int, fields map[string]bool, hits *[]jsonKeyHit) (int, bool) {
+	i = skipJSONSpace(body, i)
+	if i >= len(body) {
+		return 0, false
+	}
+	switch body[i] {
+	case '{':
+		i++
+		for {
+			i = skipJSONSpace(body, i)
+			if i >= len(body) {
+				return 0, false
+			}
+			if body[i] == '}' {
+				return i + 1, true
+			}
+			if body[i] != '"' {
+				return 0, false
+			}
+			keyStart := i
+			keyEnd, ok := scanJSONString(body, i)
+			if !ok {
+				return 0, false
+			}
+			key, ok := jsonKeyName(body[keyStart+1 : keyEnd-1])
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(body, keyEnd)
+			if i >= len(body) || body[i] != ':' {
+				return 0, false
+			}
+			i = skipJSONSpace(body, i+1)
+			var valEnd int
+			if fields[key] {
+				// The member is recorded and its value skipped, so a deleted
+				// subtree records no nested members of its own.
+				end, ok := scanJSONValue(body, i)
+				if !ok {
+					return 0, false
+				}
+				valEnd = end
+				*hits = append(*hits, jsonKeyHit{Key: key, Start: keyStart, End: valEnd})
+			} else {
+				end, ok := walkJSONForKeys(body, i, fields, hits)
+				if !ok {
+					return 0, false
+				}
+				valEnd = end
+			}
+			i = skipJSONSpace(body, valEnd)
+			if i >= len(body) {
+				return 0, false
+			}
+			switch body[i] {
+			case ',':
+				i++
+			case '}':
+				return i + 1, true
+			default:
+				return 0, false
+			}
+		}
+	case '[':
+		i++
+		for {
+			i = skipJSONSpace(body, i)
+			if i >= len(body) {
+				return 0, false
+			}
+			if body[i] == ']' {
+				return i + 1, true
+			}
+			end, ok := walkJSONForKeys(body, i, fields, hits)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(body, end)
+			if i >= len(body) {
+				return 0, false
+			}
+			switch body[i] {
+			case ',':
+				i++
+			case ']':
+				return i + 1, true
+			default:
+				return 0, false
+			}
+		}
+	default:
+		return scanJSONValue(body, i)
+	}
 }

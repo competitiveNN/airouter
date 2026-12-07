@@ -195,9 +195,14 @@ func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps fl
 // rankEndpointsLocked sorts endpoints by descending priority score. The sort is
 // stable, so endpoints with equal scores keep their configured order and the
 // retry walk stays deterministic. Callers hold r.mu.
+//
+// The scores are computed once per endpoint and the sort runs over an index
+// permutation: the comparator used to call ModelEndpoint.Key() (a string
+// build) on both sides of every comparison, and this runs under the router's
+// global lock on every selection of every request.
 func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	now := time.Now()
-	scores := make(map[string]float64, len(endpoints))
+	scores := make([]float64, len(endpoints))
 	for i := range endpoints {
 		key := endpoints[i].Key()
 		var cd CooldownEntry
@@ -213,11 +218,23 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 		if hk := r.hostKeyForProviderLocked(endpoints[i].Provider); hk != "" {
 			hostPenalty = r.hostPenaltyLocked(hk)
 		}
-		scores[key] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, hostPenalty)
+		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, hostPenalty)
 	}
-	sort.SliceStable(endpoints, func(i, j int) bool {
-		return scores[endpoints[i].Key()] > scores[endpoints[j].Key()]
+	order := make([]int, len(endpoints))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return scores[order[i]] > scores[order[j]]
 	})
+	if len(order) < 2 {
+		return
+	}
+	sorted := make([]ModelEndpoint, len(endpoints))
+	for i, idx := range order {
+		sorted[i] = endpoints[idx]
+	}
+	copy(endpoints, sorted)
 }
 
 // effectiveTPSFromSamples returns the 24h rolling average of TPS samples, or
