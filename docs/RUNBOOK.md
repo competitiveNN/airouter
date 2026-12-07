@@ -95,12 +95,14 @@ make commandcode-proxy
 2. `bodySessionID` derives a stable session ID from the model + messages
    (content-addressed, 16-byte hex). This is the sticky-session key.
 3. `SelectEndpoint` / `SelectEndpointForTokens` rank the chain by live priority
-   score (`intelligence * tps / (1 + errors)`, host-penalized) and return the
-   pinned endpoint for a known session, or — for a brand-new session — one
-   endpoint drawn from the top `top_k_jitter` of the ranking.
+   score (`intelligence * tps * successes / (successes + failures)`,
+   host-penalized) and return the pinned endpoint for a known session, or — for a
+   brand-new session — one endpoint drawn from the top `top_k_jitter` of the
+   ranking.
 4. On failure the endpoint is marked `tried` (per-request set) and `RecordError`
-   demotes it by +1 on its error count; the loop re-ranks and walks on. A success
-   (`RecordSuccess`) deletes the count and restores full rank.
+   records a failure event that lowers its success rate; the loop re-ranks and
+   walks on. A success (`RecordSuccess`) records a success event, so the rate
+   climbs back as successes outnumber the failures they are compared against.
 5. Nothing is ever time-parked: `SelectEndpoint*` always returns a zero wait, so
    the walk is bounded only by `maxAttempts` and the interruption budget of the
    current pass.
@@ -199,13 +201,19 @@ shipping unbounded, bound only by a loose 10-minute timeout.
 ### Endpoint error state (priority ranking)
 
 There are no cooldowns and no circuit breakers. The router keeps one live map of
-endpoint error counts in memory and a matching one for hosts, ranks each chain by
-`intelligence * tps / (1 + errors) * hostPenalty` before every selection, and
-flushes state to `cooldowns.db` (SQLite, WAL mode) next to the config file.
+endpoint attempt events (successes and failures, each with a timestamp) in memory
+and a matching one for hosts, ranks each chain by
+`intelligence * tps * (successes / (successes + failures)) * hostPenalty` before
+every selection, and flushes state to `cooldowns.db` (SQLite, WAL mode) next to
+the config file.
 
-`ErrorCount` is the number of CONSECUTIVE failures: `RecordSuccess` deletes the
-entry outright (and clears any host penalty), and the counter is capped at 100 so
-a permanently failing endpoint can be demoted but never deleted from the ranking.
+The rate is measured inside a 24h rolling window (`errorDecayWindow`), so
+yesterday's failures stop counting against an endpoint on their own.
+`RecordSuccess` appends to the successes and clears any host penalty; the failure
+history is deliberately KEPT, because the rate is exactly the comparison between
+the two sides. Each side is capped at 100 events, so a permanently failing
+endpoint can be demoted (floored at `minSuccessRatio = 0.05`) but never deleted
+from the ranking.
 
 What each failure kind does:
 
@@ -287,12 +295,13 @@ for a selectable window:
   endpoints in their LIVE ranking (descending priority score, `rank` 1, 2, 3…),
   each carrying the
   score with the breakdown that produced it — intelligence (and whether it is
-  known), effective t/s, `error_count` with its divisor, host penalty — so the
+  known), effective t/s, the success rate with its raw successes/failures count,
+  host penalty — so the
   panel shows why an endpoint sits where it does, not merely that it does. Every
   breakdown tag is coloured on a red-to-green gradient: each relative component
   (intelligence, t/s, base) is scaled against the best value visible on THAT
-  chain, while errors and the host penalty are absolute — zero errors and a
-  healthy host are green anywhere. All chain members count as eligible: priority
+  chain, while the success rate and the host penalty are absolute — a high
+  success rate and a healthy host are green anywhere. All chain members count as eligible: priority
   routing parks nothing, so the panel is an inventory of the chain rather than a
   health view. Its payload carries no cooldown countdown and no circuit state.
   Read health from the two items below.

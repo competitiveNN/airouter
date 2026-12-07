@@ -141,7 +141,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
   </div>
   <div class="card">
     <h2>Chains</h2>
-    <p>Each profile's fallback chain as one vertical list, ranked by live priority score (intelligence &times; tps &divide; (1 + errors), host-penalized). Every entry carries its score and the breakdown of the sub-values behind it. A recorded error only divides an endpoint's score; it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
+    <p>Each profile's fallback chain as one vertical list, ranked by live priority score (intelligence &times; tps &times; success rate, host-penalized). Every entry carries its score and the breakdown of the sub-values behind it. A recorded error only lowers an endpoint's success rate; it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
     <div id="chains"></div>
   </div>
 
@@ -216,7 +216,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
 <div id="page-3" class="page">
   <div class="card">
     <h2>Endpoint Errors</h2>
-    <p>Endpoints with recorded errors. Each error divides the live score down until a success clears it; nothing is time-parked. Check entries to clear.</p>
+    <p>Endpoints with recorded errors. Each failure lowers the endpoint's success rate, and each success lifts it back; nothing is time-parked. Check entries to clear.</p>
     <div class="search-bar" id="errorSearchBar">
       <input type="search" id="errorSearch" placeholder="Filter errors by model, provider, or error text" autocomplete="off" spellcheck="false">
       <button id="errorSearchClear" class="wsel" title="Clear search">×</button>
@@ -290,12 +290,12 @@ function fmtTps(v){
   if(n>=100) return n.toFixed(0);
   return n.toFixed(2);
 }
-// The error divisor is 1 + errors: always a whole number, so it is shown as
-// one ("÷4"), never as a rounded fraction.
-function fmtDivisor(v){
+// The success ratio is a 0-1 factor, so it is shown as a percentage: 90%, not
+// 0.90.
+function fmtRatio(v){
   const n=scoreNum(v);
   if(n===null) return '—';
-  return String(Math.round(n));
+  return String(Math.round(n*100))+'%';
 }
 // The live priority score of one chain member, or null when the payload
 // carries none (an older build). Never fabricate a zero: a zero score means
@@ -323,8 +323,8 @@ function gradColors(good){
 // Scale for the relative components of one chain: each is divided by the best
 // value visible in THIS profile, so green means "strongest on this chain"
 // whatever absolute units the sub-values carry. Errors and the host penalty
-// are deliberately NOT scaled: zero errors and a healthy host are green on
-// every chain, whatever the neighbours did.
+// are deliberately NOT scaled: a healthy success rate and a healthy host are
+// green on every chain, whatever the neighbours did.
 function chainComponentScale(ch){
   const s={intel:0,eff:0,base:0};
   for(const ep of (ch.endpoints||[])){
@@ -345,14 +345,16 @@ function relGood(v,max){
   if(v===null||max<=0) return null;
   return Math.max(0,Math.min(1,v/max));
 }
-// The formula the router ranked by, spelled out: intelligence × tps ÷
-// (1 + errors), multiplied by the host penalty when the host is penalized.
+// The formula the router ranked by, spelled out: intelligence × tps × the
+// success rate, multiplied by the host penalty when the host is penalized.
 function formulaText(p){
   if(!p) return '';
   const intel=scoreNum(p.intelligence);
   const known=p.known_intelligence!==false && intel!==null;
   const eff=scoreNum(p.effective_tps);
-  const div=scoreNum(p.error_divisor);
+  const ratio=scoreNum(p.success_ratio);
+  const suc=scoreNum(p.success_count)||0;
+  const err=scoreNum(p.error_count)||0;
   const host=scoreNum(p.host_penalty);
   const parts=[];
   // An endpoint with no recorded quality index has no product to show: it
@@ -360,7 +362,7 @@ function formulaText(p){
   if(!known) return 'unknown intelligence → score '+fmtScore(scoreNum(p.score));
   parts.push(fmtScore(intel));
   parts.push('× '+fmtTps(eff));
-  parts.push('÷ '+fmtDivisor(div));
+  parts.push('× '+fmtRatio(ratio)+' '+suc+'/'+(suc+err));
   if(host!==null && host<1) parts.push('× '+fmtScore(host));
   parts.push('= '+fmtScore(scoreNum(p.score)));
   return parts.join(' ');
@@ -379,7 +381,8 @@ function buildBreakdown(ep, scale){
   const tps=scoreNum(p.tps);
   const eff=scoreNum(p.effective_tps);
   const errCount=scoreNum(p.error_count)||0;
-  const divisor=scoreNum(p.error_divisor);
+  const sucCount=scoreNum(p.success_count)||0;
+  const ratio=scoreNum(p.success_ratio);
   const host=scoreNum(p.host_penalty);
   const base=scoreNum(p.base);
   const sc=scale||{intel:0,eff:0,base:0};
@@ -399,9 +402,9 @@ function buildBreakdown(ep, scale){
   metric('tps', eff===null?'—':fmtTps(eff)+(tps?' observed':' default'),
     'Tokens per second used by the score. An endpoint that was never measured uses the default of 20.',
     relGood(eff,sc.eff));
-  metric('errors', String(errCount)+' → ÷'+fmtDivisor(divisor),
-    'Consecutive failures. Each one divides the score by (1 + errors); a success clears the count.',
-    1/(1+errCount));
+  metric('success', fmtRatio(ratio)+' '+sucCount+'/'+(sucCount+errCount),
+    'Successes and failures inside the 24h rolling window: successes / (successes + failures). A success lifts the rate straight back.',
+    ratio===null?null:Math.max(0,Math.min(1,ratio)));
   if(host!==null && host<1){
     metric('host penalty','×'+fmtScore(host),
       'The upstream host answered with no HTTP response at all, so every endpoint on that host is multiplied down.',
@@ -409,7 +412,7 @@ function buildBreakdown(ep, scale){
   }
   if(base!==null){
     metric('base',fmtScore(base),
-      'intelligence × effective tps: the score before the error divisor and the host penalty.',
+      'intelligence × effective tps: the score before the success rate and the host penalty.',
       relGood(base,sc.base));
   }
   wrap.appendChild(el('div','formula',formulaText(p)));
@@ -437,9 +440,9 @@ function renderChains(chains, errMap){
     // row, in the order the router ranks them (descending live score).
     const list=el('div','chainlist');
     // Nothing is time-parked, so the only thing needing an operator's eye is
-    // the endpoint with the highest error count. The card's OWN count leads:
-    // it is the breakdown's number, the same one the selector divides the
-    // score by, so a tag can never disagree with the score beside it. The
+    // the endpoint with the most failures. The card's OWN count leads: it is
+    // the breakdown's error count, the same one the selector's success rate
+    // divides by, so a tag can never disagree with the score beside it. The
     // error table is the fallback for a payload served by an older build.
     const ecnt=e=>{
       const p=e.priority||{};

@@ -258,8 +258,9 @@ jitter (`pickTopKJitteredLocked`). Nothing is ever time-parked, so every chain
 member stays selectable at a lower rank and no request waits for state to expire.
 
 - Score formula (`endpointPriorityScore`):
-  `score = intelligence * tps / (1 + errors) * hostPenalty`. `errors` is the
-  endpoint's consecutive error count, `tps` its observed tokens-per-second
+  `score = intelligence * tps * (successes / (successes + failures)) * hostPenalty`.
+  `successes`/`failures` are the attempt events inside the 24h rolling window
+  (`errorDecayWindow`), `tps` its observed tokens-per-second
   (`defaultTPS = 20.0` when never measured, otherwise every fresh endpoint would
   score zero and rank last), and `hostPenalty` is a factor in `(0, 1)` applied
   while the endpoint's HOST is penalized. A nil `intelligence` scores zero and
@@ -272,9 +273,12 @@ member stays selectable at a lower rank and no request waits for state to expire
   +1 on its counter; `RecordErrorFromError(ep, err)` is the transport-level form
   (status 0, no HTTP response); `PenalizeHost(ep, msg)` demotes every endpoint on
   the same upstream host after an attempt that produced no HTTP response at all;
-  `RecordSuccess(ep)` DELETES the endpoint's error count and clears its host
-  penalty, restoring full rank and persisting immediately. Errors only demote —
-  nothing is hard-blocked, and one success restores the endpoint.
+  `RecordSuccess(ep)` appends a success event (capped at `maxErrorCount = 100`
+  like the failures) and clears its host penalty. The failure history is
+  deliberately KEPT: the rate is exactly the comparison between the two sides, so
+  successes restore rank as they outnumber the failures, and the rolling window
+  ages the rest out. Errors only demote — nothing is hard-blocked, and a
+  never-succeeded endpoint is floored at `minSuccessRatio` above zero.
 - A `*ProxyError` is NEVER charged to an endpoint. Every fallback loop (chat
   non-stream, chat stream, Responses non-stream, Responses stream, and the
   WebSocket turn loop) must guard with `errors.As(err, &pErr)` and instead mark
@@ -287,8 +291,9 @@ member stays selectable at a lower rank and no request waits for state to expire
   as already expired and the penalty is deleted at the next tick, letting every
   sibling key stampede a host that never answered. The TTL lapses only for a host
   that stopped receiving traffic; one that stays dark keeps being refreshed.
-- `ErrorCount` is the number of CONSECUTIVE failures, capped at
-  `maxErrorCount = 100`. `PriorityScore(ep)` (alias `HealthScore(ep)`) reports the
+- `ErrorCount` is the number of recorded failure events retained, capped at
+  `maxErrorCount = 100`; `SuccessCount` is the same for successes, and
+  `attemptWindowCounts` counts only the ones still inside the window. `PriorityScore(ep)` (alias `HealthScore(ep)`) reports the
   live score; `IsAvailable(ep)` is always `true`; `ProbeAvailability(ep)` returns
   `(true, false, lastError, time.Time{})` — never "on cooldown", never a circuit
   string, never a countdown.
@@ -296,12 +301,14 @@ member stays selectable at a lower rank and no request waits for state to expire
   `DashboardChainStatus` returns each chain's members in LIVE ranking order
   (descending score, configured order breaking ties) with a 1-based `rank`, and
   every member carries `Router.ScoreBreakdown`'s breakdown — intelligence (and
-  whether it is known), effective t/s, `error_count` with its divisor, host
-  penalty — so the card's numbers are the selector's arithmetic via
+  whether it is known), effective t/s, `success_count`/`error_count` with the
+  `success_ratio` they produce, host penalty — so the card's numbers are the
+  selector's arithmetic via
   `endpointScoreBreakdown`, never a second opinion about it.
 - There is no status-class cooldown table and no `Retry-After` floor. A 404, a
-  401/403, a 429 and a transport timeout all do the same thing: +1 on the error
-  count, which divides the score. What still reads the status code is (a) the
+  401/403, a 429 and a transport timeout all do the same thing: one more failure
+  event, which lowers the success rate the score is multiplied by. What still
+  reads the status code is (a) the
   protocol flip — a `ModelProtocolUnsupported` refusal (`isProtocolUnsupported`)
   makes the router remember the other wire shape for the SAME endpoint and retry
   it, because the refusal is about the protocol, not the model's health; (b) the

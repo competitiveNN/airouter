@@ -1293,8 +1293,13 @@ func TestPoolProxyFailureChargesTheProxyNotTheEndpoint(t *testing.T) {
 	if svc.isReady(deadURL) {
 		t.Error("the dead proxy was marked ready")
 	}
-	for _, cd := range router.GetAllCooldowns() {
-		t.Errorf("endpoint penalised for a proxy failure: %+v", cd)
+	// A dead middleman says nothing about the model behind it, so no endpoint
+	// may carry a FAILURE for it. A success entry is the opposite statement:
+	// the endpoint answered, and its rate needs both sides.
+	for key, cd := range router.GetAllCooldowns() {
+		if cd.ErrorCount > 0 || len(cd.ErrorEvents) > 0 {
+			t.Errorf("endpoint %s penalised for a proxy failure: %+v", key, cd)
+		}
 	}
 }
 

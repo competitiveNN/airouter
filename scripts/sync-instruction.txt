@@ -178,7 +178,7 @@ Rules:
   11. Every concrete endpoint must also carry an `intelligence:` field with its
       numeric score, on its own line after `vision:`. The gateway reads this at
       runtime as the first factor of its priority score
-      (`intelligence * tps / (1 + errors)`), so a missing score ranks an endpoint
+      (`intelligence * tps * successes / (successes + failures)`), so a missing score ranks an endpoint
       last instead of placing it in the elite tier a brand-new session's first
       pick is drawn from (`preferences.top_k_jitter`, default 3, range 1-16).
       The auto-fallback meta-router carries no score (it is a router, not a

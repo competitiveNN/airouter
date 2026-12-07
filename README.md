@@ -15,10 +15,11 @@ invisible to the client, so:
   failure moves the session to the next endpoint in the chain and
   continues. The client sees a slight delay, never an error.
 - **Errors demote, they do not park.** Every endpoint carries a live
-  priority score (`intelligence * tps / (1 + errors)`, host-penalized);
-  a failure divides the score, the next-best endpoint is picked instead,
-  and a single success restores full rank. No endpoint is ever taken out
-  of rotation for minutes or days, so there is nothing to wait out.
+  priority score (`intelligence * tps * successes / (successes +
+  failures)`, host-penalized); a failure lowers the endpoint's success
+  rate, the next-best endpoint is picked instead, and successes lift the
+  rate back. No endpoint is ever taken out of rotation for minutes or
+  days, so there is nothing to wait out.
 - **Failures are caught mid-stream too.** If the upstream dies after the
   first chunk, the gateway rewinds and resumes on the next endpoint, so
   the client receives one coherent stream.
@@ -243,8 +244,9 @@ for quick or verbose-but-simple work, and `large` something with a very
 large context window for big inputs and context compression.
 
 Chains are not walked top-down: before every selection the chain is
-ranked by live priority score (`intelligence * tps / (1 + errors)`,
-host-penalized), and the best-scoring untouched endpoint is taken. The
+ranked by live priority score (`intelligence * tps * successes /
+(successes + failures)`, host-penalized), and the best-scoring untouched
+endpoint is taken. The
 stable sort keeps configured order for equal scores, so a chain written
 best-first behaves best-first. A brand-new session's first pick is
 jittered across the top `top_k_jitter` entries (below).
@@ -268,8 +270,8 @@ one: `top_k_jitter: 1` means "best-first", where omitting the key uses the
 default of 3.
 
 Routing itself is not tunable beyond `top_k_jitter`: the score is
-`intelligence * tps / (1 + errors)`, and failures only ever demote an
-endpoint. There is no cooldown duration, no per-status escalation ladder,
+`intelligence * tps * successes / (successes + failures)`, and failures
+only ever demote an endpoint. There is no cooldown duration, no per-status escalation ladder,
 no jitter fraction and no circuit threshold to set.
 
 ### `max_label_cardinality`
@@ -371,7 +373,7 @@ There are no cooldowns and no circuit breakers. Every endpoint carries a live
 priority score, recomputed before each selection:
 
 ```text
-score = intelligence * tps / (1 + errors) * hostPenalty
+score = intelligence * tps * (successes / (successes + failures)) * hostPenalty
 ```
 
 `tps` is the endpoint's observed tokens-per-second (default 20 when it has never
@@ -381,15 +383,17 @@ that answered with no HTTP response at all, e.g. a dial/TLS failure, when every
 sibling key would otherwise burn its own attempt timeout.
 
 The chain is sorted by score with a stable sort, so equal scores keep configured
-order. A failure (`RecordError` / `RecordErrorFromError`) adds 1 to the endpoint's
-consecutive error count — capped at 100 — which divides the score; the next
-attempt therefore reaches for the best-scoring untouched endpoint. A success
-(`RecordSuccess`) deletes the count and clears the host penalty, restoring full
-rank immediately. `PenalizeHost` demotes every endpoint on a host that produced
-no HTTP response.
+order. A failure (`RecordError` / `RecordErrorFromError`) records one failure
+event and a success (`RecordSuccess`) records one success event, both capped at
+100 each; the score's factor is the RATE between the two inside a 24h rolling
+window, so failures only ever lower it and successes lift it back as they
+outnumber the failures they are compared against. A success also clears the host
+penalty. `PenalizeHost` demotes every endpoint on a host that produced no HTTP
+response.
 
-The state that lives in `cooldowns.db` is that error count, the observed t/s, and
-the sticky sessions. The file is opened in WAL mode with `synchronous=NORMAL`, one
+The state that lives in `cooldowns.db` is both sides of that rate (the success
+and failure events with their timestamps), the observed t/s, and the sticky
+sessions. The file is opened in WAL mode with `synchronous=NORMAL`, one
 connection, and row-scoped upserts inside a single transaction, so a burst of
 failures updates only the affected rows instead of rewriting a JSON file. A legacy
 `cooldowns.json`/`cooldowns.priority.json` is imported once and renamed to
@@ -436,9 +440,9 @@ breakdown of every sub-value behind it:
 |---|---|
 | `intelligence` | The model's quality index, and whether it is known at all. An endpoint without one scores zero and ranks last, but stays in the chain. |
 | `tps` | Observed tokens per second, and the effective value the score used (`defaultTPS` = 20 for an endpoint that was never measured). |
-| `errors` / `error_divisor` | The consecutive failure count and the `(1 + errors)` factor the score is divided by. |
+| `success_count` / `error_count` / `success_ratio` | The successes and failures inside the 24h rolling window, and the rate the score is multiplied by. A floored ratio keeps a never-succeeded endpoint above zero. |
 | `host_penalty` | The multiplier applied while the endpoint's upstream host answered with no HTTP response at all (1 when the host is healthy). |
-| `base` | `intelligence × effective tps`, the score before the divisor and the penalty. |
+| `base` | `intelligence × effective tps`, the score before the success rate and the penalty. |
 
 The numbers are the selector's arithmetic, not a second opinion about it: the
 card reads them from the same `endpointScoreBreakdown` the ranking is computed

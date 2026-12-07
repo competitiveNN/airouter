@@ -90,25 +90,34 @@ func (r *Router) VisionChainStatus(logicalModel, sessionID string) (VisionChainS
 }
 
 type CooldownEntry struct {
-	Expiry     time.Time `json:"expiry"`
-	StatusCode int       `json:"status_code"`
-	ErrorCount int       `json:"error_count"`
-	LastError  string    `json:"last_error"`
-	// ErrorEvents records each failed attempt with its wall-clock timestamp so
-	// the error's contribution to the priority score can decay as it ages.
-	ErrorEvents []errorEvent `json:"error_events,omitempty"`
+	Expiry       time.Time `json:"expiry"`
+	StatusCode   int       `json:"status_code"`
+	ErrorCount   int       `json:"error_count"`
+	SuccessCount int       `json:"success_count"`
+	LastError    string    `json:"last_error"`
+	// ErrorEvents records each failed attempt and SuccessEvents each
+	// successful one, both with wall-clock timestamps. The two together are
+	// the 24h success-rate ratio the priority score ranks by, so the history
+	// is durable ranking state rather than a backoff duration.
+	ErrorEvents   []attemptEvent `json:"error_events,omitempty"`
+	SuccessEvents []attemptEvent `json:"success_events,omitempty"`
 }
 
 // cooldownEqual compares two CooldownEntry values without comparing the
-// ErrorEvents slice directly (which is not comparable with == in Go). It
-// checks the scalar fields; ErrorEvents is compared by length and timestamp
-// equality.
+// event slices directly (which are not comparable with == in Go). It
+// checks the scalar fields; both event slices are compared by length and
+// timestamp equality.
 func cooldownEqual(a, b CooldownEntry) bool {
-	if a.Expiry != b.Expiry || a.StatusCode != b.StatusCode || a.ErrorCount != b.ErrorCount || a.LastError != b.LastError || len(a.ErrorEvents) != len(b.ErrorEvents) {
+	if a.Expiry != b.Expiry || a.StatusCode != b.StatusCode || a.ErrorCount != b.ErrorCount || a.SuccessCount != b.SuccessCount || a.LastError != b.LastError || len(a.ErrorEvents) != len(b.ErrorEvents) || len(a.SuccessEvents) != len(b.SuccessEvents) {
 		return false
 	}
 	for i := range a.ErrorEvents {
 		if a.ErrorEvents[i].Timestamp != b.ErrorEvents[i].Timestamp {
+			return false
+		}
+	}
+	for i := range a.SuccessEvents {
+		if a.SuccessEvents[i].Timestamp != b.SuccessEvents[i].Timestamp {
 			return false
 		}
 	}
@@ -340,11 +349,12 @@ func (r *Router) cleanupStaleEntries() {
 			delete(r.cooldowns, k)
 			continue
 		}
-		// Cap ErrorCount so a persistently-failing model's counter can't grow
-		// without bound: past 100 the score is already divided down to the
-		// ranking floor, so further increments only waste memory.
-		if cd := r.cooldowns[k]; cd.ErrorCount > 100 {
-			cd.ErrorCount = 100
+		// Cap both counters so a persistently-failing or persistently-succeeding
+		// model's history can't grow without bound: past 100 events the success
+		// ratio has stopped moving, so more events only waste memory.
+		if cd := r.cooldowns[k]; cd.ErrorCount > maxErrorCount || cd.SuccessCount > maxErrorCount {
+			cd.ErrorCount = min(cd.ErrorCount, maxErrorCount)
+			cd.SuccessCount = min(cd.SuccessCount, maxErrorCount)
 			r.cooldowns[k] = cd
 		}
 	}
@@ -934,8 +944,8 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 		// Expand the chain to include all API key indices for multi-key providers
 		endpoints := r.expandChainWithAPIKeys(cfg, nextChain.Chain)
 
-		// Rank endpoints by live priority score (intelligence * tps /
-		// (1 + errors), host-penalized) so the fallback walk always reaches
+		// Rank endpoints by live priority score (intelligence * tps * success
+		// ratio, host-penalized) so the fallback walk always reaches
 		// for the best currently-scoring model. The sort is stable, so equal
 		// scores keep configured order and multi-key providers keep their
 		// key-index grouping.
@@ -1241,8 +1251,8 @@ func (r *Router) endpointInChain(chain []ModelEndpoint, ep ModelEndpoint) bool {
 
 // selectInitialEndpoint picks the first endpoint for a brand new session.
 //
-// The chain is ranked by live priority score (intelligence * tps /
-// (1 + errors), host-penalized) and the pick is spread across the top K of
+// The chain is ranked by live priority score (intelligence * tps * the 24h
+// success ratio, host-penalized) and the pick is spread across the top K of
 // that ranking. Ranking means the best currently-scoring models are the ones
 // new traffic lands on, and errors demote a model out of the elite tier
 // automatically; the K-wide jitter means not every client stampedes the single
@@ -1661,14 +1671,15 @@ func (r *Router) GetAllMeta() map[string]string {
 	return m
 }
 
-// EndpointErrorState is one endpoint's live ranking state: the consecutive
-// error count that demotes it, plus the score the selector ranks by.
+// EndpointErrorState is one endpoint's live ranking state: the successes and
+// failures behind its success ratio, plus the score the selector ranks by.
 type EndpointErrorState struct {
-	ModelKey   string  `json:"model_key"`
-	ErrorCount int     `json:"error_count"`
-	StatusCode int     `json:"status_code"`
-	LastError  string  `json:"last_error"`
-	Score      float64 `json:"score"`
+	ModelKey     string  `json:"model_key"`
+	ErrorCount   int     `json:"error_count"`
+	SuccessCount int     `json:"success_count"`
+	StatusCode   int     `json:"status_code"`
+	LastError    string  `json:"last_error"`
+	Score        float64 `json:"score"`
 }
 
 // GetAllEndpointState snapshots every endpoint's error count and live score,
@@ -1696,19 +1707,20 @@ func (r *Router) GetAllEndpointState() []EndpointErrorState {
 				hostPenalty = r.hostPenaltyLocked(hk)
 			}
 		}
+		successCount, errCount := attemptWindowCounts(cd, time.Now())
 		out = append(out, EndpointErrorState{
-			ModelKey:   key,
-			ErrorCount: cd.ErrorCount,
-			StatusCode: cd.StatusCode,
-			LastError:  cd.LastError,
+			ModelKey:     key,
+			ErrorCount:   cd.ErrorCount,
+			SuccessCount: cd.SuccessCount,
+			StatusCode:   cd.StatusCode,
+			LastError:    cd.LastError,
 			Score: func() float64 {
 				now := time.Now()
-				errCount := len(cd.ErrorEvents)
 				effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
 				if effectiveTPS <= 0 {
 					effectiveTPS = r.tps[key]
 				}
-				return endpointPriorityScore(eps[key], errCount, effectiveTPS, hostPenalty)
+				return endpointPriorityScore(eps[key], successCount, errCount, effectiveTPS, hostPenalty)
 			}(),
 		})
 	}

@@ -293,8 +293,9 @@ fi
 # non-trivial: without them every endpoint scores zero (an unknown quality
 # index ranks last) and the card's ranking and breakdown would be untested.
 # The broken endpoint carries one so it leads its chain even after the 500
-# divides its score (90 * tps / 2 errors still beats an unknown-quality
-# sibling's zero), and the recovery half of this check keeps reaching it.
+# lowers its success rate (90 * tps * a ratio of 2/3 still beats an
+# unknown-quality sibling's zero), and the recovery half of this check keeps
+# reaching it.
 # The healthy sibling deliberately has NO intelligence: an endpoint with an
 # unknown quality index ranks last but stays selectable, which is exactly the
 # behaviour this fixture needs to keep proving.
@@ -502,15 +503,17 @@ for e in c["endpoints"]:
               file=sys.stderr)
         sys.exit(1)
     for k in ("score", "intelligence", "known_intelligence", "tps",
-              "effective_tps", "error_count", "error_divisor", "host_penalty"):
+              "effective_tps", "success_count", "error_count",
+              "success_ratio", "base", "host_penalty"):
         if k not in p:
             print(f"  FAIL {e['endpoint']} breakdown is missing {k}: {p}",
                   file=sys.stderr)
             sys.exit(1)
     intel = p["intelligence"] if p["known_intelligence"] else 0.0
-    # Score formula: intelligence * (1 + effective_tps * tpsWeight) / (1 + error_count)
-    # where tpsWeight = 0.001 per token/second.
-    want = intel * (1.0 + p["effective_tps"] * 0.001) / p["error_divisor"]
+    # Score formula: intelligence * (1 + effective_tps * tpsWeight) * successRatio
+    # where tpsWeight = 0.001 per token/second and the ratio is
+    # success_count / (success_count + error_count).
+    want = intel * (1.0 + p["effective_tps"] * 0.001) * p["success_ratio"]
     if 0 < p["host_penalty"] < 1:
         want *= p["host_penalty"]
     if abs(want - p["score"]) > 1e-6:
@@ -521,9 +524,19 @@ for e in c["endpoints"]:
         print(f"  FAIL {e['endpoint']} card error_count {e.get('error_count')} "
               f"disagrees with the breakdown's {p['error_count']}", file=sys.stderr)
         sys.exit(1)
-    if abs(p["error_divisor"] - (1 + p["error_count"])) > 1e-9:
-        print(f"  FAIL {e['endpoint']} error divisor {p['error_divisor']} is "
-              f"not 1 + {p['error_count']} errors", file=sys.stderr)
+    # The published ratio is the window's arithmetic: successes over the total
+    # attempts inside it, floored at the ranking minimum.
+    total = p["success_count"] + p["error_count"]
+    want_ratio = (p["success_count"] / total) if total else 1.0
+    want_ratio = max(want_ratio, 0.05)
+    if abs(p["success_ratio"] - want_ratio) > 1e-9:
+        print(f"  FAIL {e['endpoint']} success ratio {p['success_ratio']} is not "
+              f"{p['success_count']}/({p['success_count']} + {p['error_count']})",
+              file=sys.stderr)
+        sys.exit(1)
+    if abs(p["base"] - intel * (1.0 + p["effective_tps"] * 0.001)) > 1e-9:
+        print(f"  FAIL {e['endpoint']} base {p['base']} is not intelligence * "
+              f"(1 + effective tps * 0.001)", file=sys.stderr)
         sys.exit(1)
 # The card is ranked by live score, with a 1-based rank on every entry: a
 # card in configured order would show a chain that does not exist at request
@@ -1082,18 +1095,18 @@ global.fetch = async () => resp;
       const bd = entry.children.find(c => c.className === 'breakdown');
       if (!bd) { console.error('chain row has no .breakdown'); process.exit(1); }
       const bdText = bd.textContent;
-      for (const label of ['intelligence', 'tps', 'errors']) {
+      for (const label of ['intelligence', 'tps', 'success']) {
         if (!bdText.includes(label)) {
           console.error('breakdown is missing the ' + label + ' metric: ' + bdText);
           process.exit(1);
         }
       }
       const formula = bd.children.find(c => c.className === 'formula');
-      // The formula either shows the arithmetic (intelligence × tps ÷
-      // (1 + errors)) or states that the quality index is unknown, which is
+      // The formula either shows the arithmetic (intelligence × tps × the
+      // success rate) or states that the quality index is unknown, which is
       // why an endpoint with no intelligence scores zero.
       const fText = formula ? formula.textContent : '';
-      const arithmetic = fText.includes('÷') && fText.includes('=');
+      const arithmetic = fText.includes('×') && fText.includes('=');
       const unknown = fText.includes('unknown intelligence');
       if (!formula || (!arithmetic && !unknown)) {
         console.error('breakdown carries no formula: ' + bdText);
@@ -1102,7 +1115,7 @@ global.fetch = async () => resp;
       // Every breakdown chip is coloured on a red-to-green gradient derived
       // from the component's goodness: the relative components
       // (intelligence, tps, base) against the best value on THIS chain, the
-      // errors and host penalty on absolute scales. A revert to plain tags,
+      // success rate and host penalty on absolute scales. A revert to plain tags,
       // a value colour that disagrees with its chip, or an
       // "unknown intelligence" chip that got colour anyway fails here.
       const metrics = Array.from(bd.children).filter(c => c.className === 'metric');
@@ -1133,6 +1146,10 @@ global.fetch = async () => resp;
           return Math.round(Math.max(0, Math.min(1, pr.effective_tps / mx.e)) * 140);
         }
         if (key === 'errors') return Math.round(Math.min(1, 1 / (1 + (pr.error_count || 0))) * 140);
+        if (key === 'success') {
+          if (pr.success_ratio == null) return null;
+          return Math.round(Math.max(0, Math.min(1, pr.success_ratio)) * 140);
+        }
         if (key === 'host penalty') return Math.round(Math.max(0, Math.min(1, pr.host_penalty || 1)) * 140);
         if (key === 'base') {
           if (pr.base == null || mx.b <= 0) return null;

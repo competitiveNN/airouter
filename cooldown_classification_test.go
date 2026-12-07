@@ -7,8 +7,9 @@ package main
 // Reported on 2026-10-01: commandcode:stealth/space-bunny-alpha carried
 // status_code 0, error_count 3, an injected SSE error event, and a 24-hour
 // expiry. The duration logic that produced that ban is gone: RecordError only
-// bumps an endpoint's error count, which divides its score down, and
-// RecordSuccess deletes the entry. Nothing is time-parked and no status class
+// records a failure event that lowers the endpoint's success rate, which
+// multiplies its score down, and RecordSuccess adds to the successes those
+// failures are weighed against. Nothing is time-parked and no status class
 // picks a wait.
 //
 // What IS still classified is what these tests pin: the statusless/transport
@@ -19,6 +20,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 )
@@ -65,7 +67,7 @@ func TestSSEErrorIsTreatedAsAnOrdinaryError(t *testing.T) {
 
 // TestASSEErrorDemotesButNeverBlocks is the end-to-end statement of the 2026-10-01
 // bug: the reported error, applied three times, must only demote the endpoint.
-// It stays ranked and selectable, with a zero wait, and one success restores it.
+// It stays ranked and selectable, with a zero wait, and successes lift it back.
 func TestASSEErrorDemotesButNeverBlocks(t *testing.T) {
 	cfg := loadTestConfig(t)
 	r := NewRouter(cfg, "")
@@ -75,6 +77,9 @@ func TestASSEErrorDemotesButNeverBlocks(t *testing.T) {
 	}
 	ep := &chain[0]
 	clean := r.PriorityScore(ep)
+	// One success first, so the three failures have something to be compared
+	// against: the score's factor is successes / (successes + failures).
+	r.RecordSuccess(ep)
 
 	err := error(&SSEError{Data: `{"message":"JSON error injected into SSE stream","type":"upstream_error"}`})
 	for i := 0; i < 3; i++ {
@@ -88,6 +93,8 @@ func TestASSEErrorDemotesButNeverBlocks(t *testing.T) {
 	if count != 3 {
 		t.Errorf("error_count = %d, want 3", count)
 	}
+	// 1 success against 3 failures is a 1/4 rate, so the score is a quarter
+	// of the clean one -- demoted, never zero and never out of the chain.
 	if got, want := r.PriorityScore(ep), clean/4; got != want {
 		t.Errorf("score after 3 SSE error events = %v, want the demoted %v", got, want)
 	}
@@ -102,12 +109,17 @@ func TestASSEErrorDemotesButNeverBlocks(t *testing.T) {
 		t.Errorf("the endpoint that kept failing must stay reachable, got %+v", pick)
 	}
 
+	// A success adds to the numerator only: the failure history is KEPT,
+	// because the ratio is exactly the comparison between the two sides. Two
+	// successes against three failures is a 0.4 rate -- climbing back, but
+	// not the clean score again.
 	r.RecordSuccess(ep)
-	if _, ok := r.GetAllCooldowns()[ep.Key()]; ok {
-		t.Error("one success must delete the entry and restore full rank")
+	cd, ok := r.GetAllCooldowns()[ep.Key()]
+	if !ok || cd.ErrorCount != 3 || cd.SuccessCount != 2 {
+		t.Errorf("the entry must survive the success with its whole history, got %+v", cd)
 	}
-	if got := r.PriorityScore(ep); got != clean {
-		t.Errorf("score after the recovery success = %v, want %v", got, clean)
+	if got, want := r.PriorityScore(ep), clean*2/5; math.Abs(got-want) > 1e-9 {
+		t.Errorf("score after the recovery success = %v, want %v (2 successes over 3 failures)", got, want)
 	}
 }
 
@@ -123,6 +135,9 @@ func TestATransportTimeoutIsNotAPermanentFailure(t *testing.T) {
 	}
 	ep := &chain[0]
 	clean := r.PriorityScore(ep)
+	// One success first, so the three timeouts demote a rate rather than an
+	// endpoint that was never known to work.
+	r.RecordSuccess(ep)
 
 	const timeoutMsg = `Post "https://integrate.api.nvidia.com/v1/chat/completions": net/http: timeout awaiting response headers`
 	for i := 0; i < 3; i++ {
@@ -143,7 +158,7 @@ func TestATransportTimeoutIsNotAPermanentFailure(t *testing.T) {
 		t.Errorf("last_error = %q, want the transport message kept for the admin views", cd.LastError)
 	}
 	if got, want := r.PriorityScore(ep), clean/4; got != want {
-		t.Errorf("score after 3 timeouts = %v, want the demoted %v", got, want)
+		t.Errorf("score after 3 timeouts = %v, want the demoted %v (1 success over 3 failures)", got, want)
 	}
 	if !r.IsAvailable(ep) {
 		t.Error("a timeout is the most transient failure there is; it must not retire the endpoint")
@@ -174,7 +189,7 @@ func TestTransportErrorNeverManufacturesAStatus(t *testing.T) {
 
 // TestAClientErrorIsStillRecorded: a 400 earns no parking, but the recorded
 // entry must stay visible for diagnosis (status + message), and the demotion it
-// does cause is undone by the next success.
+// does cause is lifted by each success that follows it.
 func TestAClientErrorIsStillRecorded(t *testing.T) {
 	r := NewRouter(&Config{}, "")
 	ep := &ModelEndpoint{Provider: "opencode", Model: "space-bunny-free"}
@@ -197,8 +212,9 @@ func TestAClientErrorIsStillRecorded(t *testing.T) {
 		t.Errorf("wait = %v, want 0", wait)
 	}
 	r.RecordSuccess(ep)
-	if _, ok := r.GetAllCooldowns()[ep.Key()]; ok {
-		t.Error("a success must clear the entry even after a client error")
+	after, ok := r.GetAllCooldowns()[ep.Key()]
+	if !ok || after.ErrorCount != 1 || after.SuccessCount != 1 {
+		t.Errorf("the entry must survive the success with its whole history, got %+v", after)
 	}
 }
 
@@ -285,10 +301,15 @@ func TestProtocolRefusalIsNarrow(t *testing.T) {
 // TestScoreNeverImprovesAsErrorsAccumulate replaces the old "the cooldown never
 // shrinks as errors accumulate": no status class may make an endpoint look
 // healthier the more it fails, so the recorded score is monotonically
-// non-increasing until a success clears the entry.
+// non-increasing while failures accumulate. The failure history is
+// deliberately KEPT, so a success only lifts the ratio back toward its clean
+// value one success at a time -- it never snapshots straight back to it.
 func TestScoreNeverImprovesAsErrorsAccumulate(t *testing.T) {
-	r := NewRouter(&Config{}, "")
 	for _, status := range []int{400, 401, 402, 404, 409, 418, 422, 429, 500, 502, 503, 504, 0} {
+		// One fresh router per status: the ratio compares both sides of the
+		// endpoint's own history, so sharing one router would let an earlier
+		// status's successes argue with a later status's failures.
+		r := NewRouter(&Config{}, "")
 		ep := &ModelEndpoint{Provider: "p", Model: "m", Intelligence: floatPtr(100)}
 		clean := r.PriorityScore(ep)
 		prev := clean
@@ -302,14 +323,28 @@ func TestScoreNeverImprovesAsErrorsAccumulate(t *testing.T) {
 			prev = got
 		}
 		// A 404 is as demoted as any other status: nothing is hard-blocked, so
-		// the chain can still fall through to it.
+		// the chain can still fall through to it. The floor keeps a
+		// never-succeeded endpoint above zero instead of burying it.
 		if prev <= 0 || prev >= clean {
 			t.Errorf("status %d: score after 30 failures = %v, want strictly inside (0, %v)", status, prev, clean)
 		}
+		// A success can only lift the score: the ratio compares the two sides
+		// of the endpoint's history, so one success over 30 failures barely
+		// moves it off the floor and never restores the clean score.
 		r.RecordSuccess(ep)
-		if got := r.PriorityScore(ep); got != clean {
-			t.Errorf("status %d: score after the recovery success = %v, want %v", status, got, clean)
+		recovered := r.PriorityScore(ep)
+		if recovered < prev || recovered >= clean {
+			t.Errorf("status %d: score after one success = %v, want in [%v, %v)", status, recovered, prev, clean)
 		}
+		// Successes accumulate and the endpoint climbs back toward clean: 71
+		// successes against the 30 failures is a ~0.70 rate.
+		for i := 0; i < 70; i++ {
+			r.RecordSuccess(ep)
+		}
+		if got := r.PriorityScore(ep); got <= prev || got >= clean {
+			t.Errorf("status %d: score after 71 successes = %v, want strictly between %v and %v", status, got, prev, clean)
+		}
+		r.Close()
 	}
 }
 

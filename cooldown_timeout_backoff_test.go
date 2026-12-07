@@ -108,6 +108,24 @@ func demoteEndpoint(r *Router, ep *ModelEndpoint, status int, msg string, n int)
 	}
 }
 
+// ageAttemptEvents backdates an endpoint's recorded error events by `age`, which
+// is how a real endpoint's yesterday failures stop counting against it: the
+// score's success ratio is a rolling-window rate, so an event older than the
+// window contributes nothing to either side.
+func ageAttemptEvents(r *Router, ep *ModelEndpoint, age time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cd, ok := r.cooldowns[ep.Key()]
+	if !ok {
+		return
+	}
+	cd.ErrorEvents = nil
+	for i := 0; i < cd.ErrorCount; i++ {
+		cd.ErrorEvents = append(cd.ErrorEvents, attemptEvent{Timestamp: time.Now().Add(-age)})
+	}
+	r.cooldowns[ep.Key()] = cd
+}
+
 // TestATimeoutIsRecognisedByTypeAndNotOnlyByText splits the two signals, because
 // only one of them is a property of the failure.
 //
@@ -152,7 +170,8 @@ func TestATimeoutIsRecognisedByTypeAndNotOnlyByText(t *testing.T) {
 // endpoint that burned four full 30-second stalls is demoted in the ranking
 // (it stops being the first pick) while remaining in the chain, because a
 // statusless failure must never retire a model outright -- 2026-10-01 is what
-// happens when it does. One success puts it back.
+// happens when it does. Successes put it back, as they outnumber the failures
+// they are compared against.
 func TestARealHeaderTimeoutDemotesTheEndpointWithoutSoftBanningIt(t *testing.T) {
 	r := NewRouter(timeoutBackoffConfig(), "")
 	defer r.Close()
@@ -209,13 +228,24 @@ func TestARealHeaderTimeoutDemotesTheEndpointWithoutSoftBanningIt(t *testing.T) 
 			"only shows up as one", count, maxErrorCount)
 	}
 
-	r.RecordSuccess(victim)
-	if count := r.ErrorCount(victim); count != 0 {
-		t.Errorf("error_count = %d after a success, want 0: one good answer must "+
-			"restore full rank", count)
+	// Successes climb the ratio back up, but they are compared against the
+	// failure history the endpoint already earned: a hundred successes over
+	// a hundred failures is a 0.5 rate, which is still a demoted endpoint.
+	for i := 0; i < 100; i++ {
+		r.RecordSuccess(victim)
+	}
+	if got := r.PriorityScore(victim); got <= 0 || got >= before {
+		t.Errorf("score after 100 successes over 100 failures = %v, want strictly "+
+			"inside (0, %v)", got, before)
+	}
+	// The rolling window is what finally restores it: yesterday's failures
+	// age out and today's successes carry the rate on their own.
+	ageAttemptEvents(r, victim, 25*time.Hour)
+	if got := r.PriorityScore(victim); got != before {
+		t.Errorf("score after the failures aged out of the window = %v, want %v", got, before)
 	}
 	if restored := mustSelect(r, t, "s3"); restored.Model != victim.Model {
-		t.Errorf("selected %s after the success, want the restored %s", restored.Model, victim.Model)
+		t.Errorf("selected %s after the recovery, want the restored %s", restored.Model, victim.Model)
 	}
 }
 

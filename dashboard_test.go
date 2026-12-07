@@ -387,12 +387,13 @@ func TestDashboardChainCardRanksByLiveScore(t *testing.T) {
 	if chains[0].Operational != 3 {
 		t.Fatalf("operational = %d, want 3: a demoted endpoint stays selectable", chains[0].Operational)
 	}
-	// Live scores with new formula (intelligence * (1 + tps*0.001) / (1+errors)):
-	// p1: 100 * 1.02 = 102
-	// p2: 900 * 1.02 / 3 = 306 (2 errors -> error count 2, divisor 3)
+	// Live scores with the success-ratio formula
+	// (intelligence * (1 + tps*0.001) * successes / (successes + failures)):
+	// p1: 100 * 1.02 = 102 (no attempts, ratio 1)
+	// p2: 900 * 1.02 * 0.05 = 45.9 (2 failures, no successes -> floored ratio)
 	// p3: 500 * 1.02 = 510
-	// Ranking: p3 > p2 > p1
-	wantOrder := []string{"p3:m3", "p2:m2", "p1:m1"}
+	// Ranking: p3 > p1 > p2
+	wantOrder := []string{"p3:m3", "p1:m1", "p2:m2"}
 	for i, want := range wantOrder {
 		got := chains[0].Endpoints[i]
 		if got.Endpoint != want {
@@ -465,12 +466,14 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	ep1 := &ModelEndpoint{Provider: "p1", Model: "m1", Intelligence: f64(900)}
 	router.RecordError(ep1, 500, "boom")
 	router.RecordError(ep1, 500, "boom")
+	// Two successes alongside the failures: the ratio is 2/4, not a divisor.
+	router.RecordSuccess(ep1)
+	router.RecordSuccess(ep1)
 
 	b := router.ScoreBreakdown(ep1)
-	// Two fresh errors at full weight: errWeight = 2 * 0.05 = 0.1, error count = 2.
-	// The score divisor is (1 + error_count), not (1 + errWeight).
-	if b.ErrorCount != 2 || b.ErrorDivisor != 3.0 {
-		t.Fatalf("breakdown = %+v, want error_count 2 behind a divisor of 3 (1 + 2 errors)", b)
+	// Two fresh successes and two fresh failures: success ratio 2/4 = 0.5.
+	if b.SuccessCount != 2 || b.ErrorCount != 2 || b.SuccessRatio != 0.5 {
+		t.Fatalf("breakdown = %+v, want 2 successes over 2 failures (ratio 0.5)", b)
 	}
 	if b.TPS != 0 || b.EffectiveTPS != defaultTPS {
 		t.Fatalf("breakdown tps = %v (effective %v), want unmeasured 0 assuming defaultTPS", b.TPS, b.EffectiveTPS)
@@ -482,12 +485,12 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	if b.Base != 918 {
 		t.Fatalf("breakdown base = %v, want 918 (intelligence * (1 + effective tps * 0.001))", b.Base)
 	}
-	// Score = intelligence * (1 + tps * tpsWeight) / (1 + error_count) = 900 * 1.02 / 3 = 306
-	wantScore := 900 * 1.02 / 3.0
+	// Score = base * successRatio = 918 * 0.5
+	wantScore := 900 * 1.02 / 2.0
 	if b.Score != wantScore {
 		t.Fatalf("breakdown score = %v, want %v", b.Score, wantScore)
 	}
-	if b.Score != endpointPriorityScore(*ep1, 2, defaultTPS, 1.0) {
+	if b.Score != endpointPriorityScore(*ep1, b.SuccessCount, b.ErrorCount, defaultTPS, 1.0) {
 		t.Fatal("breakdown score must equal the score the selector ranks by")
 	}
 	if !b.KnownIntelligence || b.Intelligence != 900 {
@@ -808,8 +811,8 @@ func TestDashboardChainCardRendersTheScoreBreakdown(t *testing.T) {
 	body := w.Body.String()
 	for _, want := range []string{
 		"chainlist", "chainrow", "ep.priority", "ep.rank",
-		"known_intelligence", "effective_tps", "error_divisor", "host_penalty",
-		"intelligence", "tps", "errors",
+		"known_intelligence", "effective_tps", "success_ratio", "success_count",
+		"host_penalty", "intelligence", "tps", "success", "base",
 	} {
 		if !contains(body, want) {
 			t.Errorf("dashboard page missing %q — the chain card lost the score breakdown", want)

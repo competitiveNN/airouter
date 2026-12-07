@@ -168,7 +168,7 @@ preferences:
   #
   # Routing is priority-scored, not time-gated. Every endpoint in a chain
   # carries a live score
-  #     score = intelligence * tps / (1 + errors) * hostPenalty
+  #     score = intelligence * tps * (successes / (successes + failures)) * hostPenalty
   # and the router takes the best-scoring eligible endpoint. An endpoint
   # failure only demotes that endpoint inside the ranking; a success restores
   # its full rank. Nothing is parked for a while and no breaker opens, so an
