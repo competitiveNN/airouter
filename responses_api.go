@@ -118,6 +118,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 	ctx := r.Context()
 	tokens := estimateTokens(req)
 	timeout := requestAttemptTimeout(tokens)
+	g.logContextSubset(sessionID, req.Model, tokens)
 	// Wall-clock budget for this request's fallback walk. Shared policy with
 	// the chat loops: this path was the one that shipped unbounded for a
 	// while, so it must use the same bound rather than its own copy.
@@ -229,10 +230,19 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		// milliseconds) does not hold a client open for a full 30s attempt.
 		// Command Code prefill is slower than the size-derived estimate;
 		// floor the per-attempt budget at max_interruption (see api.go).
-		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
+		attemptBase := minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens))
+		attemptTimeout := walk.attemptTimeout(attemptBase)
 		if attemptTimeout <= 0 {
-			// Only a non-positive computed base reaches this: the interruption
-			// window is refreshed on every rollover, so a spent budget cycles.
+			if attemptBase > 0 {
+				// The walk ran out of TIME, not the endpoint out of timeout:
+				// a VISIBLE failure (503), never the empty 200.
+				log.Printf("[debug] session=%s model=%s -> fallback budget exhausted after %d attempts in %v; answering 503", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+				g.writeCycleExhausted(w, sessionID, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			}
+			// Only a non-positive computed base reaches this: there is
+			// nothing to retry it with.
 			log.Printf("[debug] session=%s model=%s -> non-positive attempt timeout for %s/%s in %v; returning 200 degraded", sessionID, req.Model, ep.Provider, ep.Model, walk.elapsed().Round(time.Millisecond))
 			g.writeDegradedCompletion(w, sessionID)
 			g.recordRequest(req.Model, 200, time.Since(start))
@@ -531,7 +541,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		if ep == nil {
 			if chainLen == 0 {
 				// A genuinely empty chain: nothing to cycle.
-				writeDegradedResponsesSSE(w, flusher, req.Model)
+				writeDegradedResponsesSSE(g, w, flusher, req.Model)
 				g.recordRequest(req.Model, 200, time.Since(start))
 				return
 			}
@@ -601,8 +611,19 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		}
 		var attemptReasoning strings.Builder
 		for proxyTry := 0; proxyTry < maxProxyTries; proxyTry++ {
-			proxyTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
+			proxyBase := minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens))
+			proxyTimeout := walk.attemptTimeout(proxyBase)
 			if proxyTimeout <= 0 {
+				if proxyBase > 0 {
+					// The walk ran out of TIME. That is not the endpoint's
+					// fault, so it must not be recorded as a failed attempt
+					// and it must not demote the endpoint: the walk simply
+					// has nothing left to try. Answer visibly.
+					log.Printf("[debug] session=%s model=%s -> responses stream fallback budget exhausted after %d attempts in %v; answering 503", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+					writeCycleExhaustedResponsesSSE(w, flusher, req.Model, walk.elapsed())
+					g.recordRequest(req.Model, 503, time.Since(start))
+					return
+				}
 				err = context.DeadlineExceeded
 				break
 			}
@@ -717,10 +738,9 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 	}
 	allowProxy := proxyAllowedForBody(len(body))
 	if !allowProxy && g.proxy.proxyTries(&ep) > 0 {
-		log.Printf("[proxy] body %d bytes exceeds %d; sending %s/%s direct",
-			len(body), maxProxiedBodyBytes, ep.Provider, ep.Model)
+		logProxyUnavailable(&ep, len(body), false)
 	}
-	client, usedProxy := g.proxy.attemptClient(&ep, timeout, allowProxy)
+	client, usedProxy, proxyErr := g.proxy.attemptClient(&ep, timeout, allowProxy, len(body))
 
 	// Record proxy routing decision telemetry in responses_api
 	if g.metrics != nil {
@@ -736,14 +756,16 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 		} else if usedProxy == nil {
 			decision = "direct_pool_unavailable"
 		}
+		if proxyErr != nil {
+			// The attempt was REFUSED, not sent direct: the operator's
+			// mandatory-proxy rule forbade the only route that was left.
+			decision = "proxy_mandatory_unavailable"
+		}
 		g.metrics.ProxyRequestDecision(decision)
 	}
 	if client == nil {
 		// Mandatory proxy routing is enabled but no proxy is available.
-		return "", nil, &ProxyError{
-			Proxy: nil,
-			Err:   fmt.Errorf("mandatory proxy routing enabled but no proxy available for %s/%s", ep.Provider, ep.Model),
-		}
+		return "", nil, proxyErr
 	}
 	// Bound this attempt by the gateway-wide upstream concurrency cap, so the
 	// Responses surfaces cannot bypass the cap that the chat surfaces enforce.

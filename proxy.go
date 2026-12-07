@@ -459,7 +459,15 @@ func (p *Proxy) MarkProxyReady(proxyURL string) {
 // failure a per-attempt budget exists to prevent. The timeouts are applied to a
 // CLONE rather than to the shared transport, because mutating the shared one
 // would change every other in-flight request.
-func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowProxy bool) (*http.Client, *ProxyInfo) {
+// attemptClient selects the transport for one attempt and reports the proxy
+// that will carry it.
+//
+// bodyLen is the request body size: it decides whether the proxy pool may
+// carry this attempt at all, and that decision is what makes a
+// mandatory-proxy provider's failure actionable. The returned error is
+// non-nil exactly when the attempt cannot be made because the operator's
+// mandatory-proxy rule forbids the only route that was available.
+func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowProxy bool, bodyLen int) (*http.Client, *ProxyInfo, *ProxyError) {
 	client := p.client
 	transport := p.baseTransport
 	isCommandCode := p.effectiveProtocol(ep) == protocolCommandCode
@@ -511,8 +519,8 @@ func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowPro
 	// connection, defeating the mandatory flag.
 	if usedProxy == nil && p.config != nil {
 		if cfg := p.config.Load(); cfg != nil {
-			if provider := cfg.Providers[ep.Provider]; provider.IsProxyMandatoryAt(ep.APIKeyIndex) {
-				return nil, nil
+			if provider, ok := cfg.Providers[ep.Provider]; ok && provider.IsProxyMandatoryAt(ep.APIKeyIndex) {
+				return nil, nil, p.mandatoryProxyRefusal(ep, bodyLen)
 			}
 		}
 	}
@@ -534,7 +542,47 @@ func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowPro
 			client = &http.Client{Transport: transport}
 		}
 	}
-	return client, usedProxy
+	return client, usedProxy, nil
+}
+
+// mandatoryProxyRefusal builds the error for an attempt the operator's
+// mandatory-proxy rule forbids.
+//
+// The message names WHY no proxy carried the attempt, because the two causes
+// need opposite operator actions: an empty pool means fix the pool, while a
+// body over the proxy limit means this API key can never serve a request
+// this large, no matter how healthy the pool is.
+func (p *Proxy) mandatoryProxyRefusal(ep *ModelEndpoint, bodyLen int) *ProxyError {
+	cause := "the proxy pool has no usable proxy"
+	impossible := false
+	if bodyLen > maxProxiedBodyBytes {
+		cause = fmt.Sprintf("the request body is %d bytes, over the %d-byte proxy limit, so the proxy pool cannot carry it", bodyLen, maxProxiedBodyBytes)
+		impossible = true
+	}
+	return &ProxyError{
+		Proxy:           nil,
+		NoProxyPossible: impossible,
+		Err: fmt.Errorf("mandatory proxy routing enabled but no proxy available for %s/%s: %s",
+			ep.Provider, ep.Model, cause),
+	}
+}
+
+// logProxyUnavailable explains why an attempt cannot use the proxy pool.
+//
+// The message has to be accurate. The old wording claimed "sending ...
+// direct" even when the attempt was REFUSED because the provider mandates
+// proxy routing, and it blamed the body size on a direct retry whose body
+// was perfectly small. That misdirection is what made 20,000 identical log
+// lines unreadable: the operator could not tell a dead pool from a body
+// that is too big to proxy from a retry that was direct on purpose.
+func logProxyUnavailable(ep *ModelEndpoint, bodyLen int, direct bool) {
+	switch {
+	case direct:
+		log.Printf("[proxy] retrying %s/%s direct after a proxy failure", ep.Provider, ep.Model)
+	case bodyLen > maxProxiedBodyBytes:
+		log.Printf("[proxy] body %d bytes exceeds the %d-byte proxy limit; %s/%s cannot use the proxy pool",
+			bodyLen, maxProxiedBodyBytes, ep.Provider, ep.Model)
+	}
 }
 
 // requiredProxyTries is how many proxies must be simultaneously ready: the sum
@@ -1117,6 +1165,20 @@ type ProxyError struct {
 	// duplicate it. The proxy is still marked down and the request still falls
 	// back to the next model in the chain, resuming from the replayed context.
 	MidStream bool
+
+	// NoProxyPossible marks an attempt that could not use the proxy pool at
+	// all -- the request body is over the proxy limit -- and whose provider
+	// forbids going direct. Retrying such an attempt DIRECT fails
+	// identically, so the caller must advance the chain instead of spending a
+	// second attempt on the same key.
+	//
+	// It is the difference between a dead proxy (worth another try, maybe
+	// with another proxy or a direct connection) and a key that can never
+	// serve this request. Measured 2026-12-07: every large request spent two
+	// of its nineteen chain attempts on opencode's proxied keys, each
+	// printing the same "sending ... direct" line and then failing with
+	// "no proxy available".
+	NoProxyPossible bool
 }
 
 // ProxyURL is the URL of the proxy this error is charged to, or "" when no
@@ -1332,8 +1394,7 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 	var usedProxy *ProxyInfo
 	allowProxy := proxyAllowedForBody(len(body))
 	if !allowProxy && p.proxyTries(&endpoint) > 0 {
-		log.Printf("[proxy] body %d bytes exceeds %d; sending %s/%s direct",
-			len(body), maxProxiedBodyBytes, endpoint.Provider, endpoint.Model)
+		logProxyUnavailable(&endpoint, len(body), false)
 	}
 	if allowProxy && p.proxyTries(&endpoint) > 0 {
 		p.proxyMu.RLock()
@@ -1391,10 +1452,7 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 	// attempt instead of falling back to a direct connection.
 	if usedProxy == nil && providerCfg.IsProxyMandatoryAt(endpoint.APIKeyIndex) {
 		cancel()
-		return nil, nil, func() {}, &ProxyError{
-			Proxy: nil,
-			Err:   fmt.Errorf("mandatory proxy routing enabled but no proxy available for %s/%s", endpoint.Provider, endpoint.Model),
-		}
+		return nil, nil, func() {}, p.mandatoryProxyRefusal(&endpoint, len(body))
 	}
 
 	resp, err := p.doWithStaleRetry(client, req)
@@ -1827,10 +1885,9 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 	// that asks for Direct skips it too (the proxy-failure retry).
 	allowProxy := proxyAllowedForBody(len(body)) && !opts.Direct
 	if !allowProxy && p.proxyTries(&endpoint) > 0 {
-		log.Printf("[proxy] body %d bytes exceeds %d; sending %s/%s direct",
-			len(body), maxProxiedBodyBytes, endpoint.Provider, endpoint.Model)
+		logProxyUnavailable(&endpoint, len(body), opts.Direct)
 	}
-	client, usedProxy := p.attemptClient(&endpoint, timeout, allowProxy)
+	client, usedProxy, proxyErr := p.attemptClient(&endpoint, timeout, allowProxy, len(body))
 
 	// Record proxy routing decision telemetry
 	if p.metrics != nil {
@@ -1848,15 +1905,19 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 		} else if usedProxy == nil {
 			decision = "direct_pool_unavailable"
 		}
+		if proxyErr != nil {
+			// The attempt was REFUSED, not sent direct: the operator's
+			// mandatory-proxy rule forbade the only route that was left.
+			// Counting it as "direct_body_exceeded" hid the refusal inside a
+			// bucket that reads like a routing preference.
+			decision = "proxy_mandatory_unavailable"
+		}
 		p.metrics.ProxyRequestDecision(decision)
 	}
 	if client == nil {
 		// Mandatory proxy routing is enabled but no proxy is available.
 		// Fail this attempt so the fallback chain can advance.
-		return "", nil, 0, &ProxyError{
-			Proxy: nil,
-			Err:   fmt.Errorf("mandatory proxy routing enabled but no proxy available for %s/%s", endpoint.Provider, endpoint.Model),
-		}
+		return "", nil, 0, proxyErr
 	}
 
 	resp, err := p.doWithStaleRetry(client, req)
