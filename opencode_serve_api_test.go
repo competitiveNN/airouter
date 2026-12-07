@@ -339,3 +339,78 @@ func TestOCEventStreamCarriesTheRunEvents(t *testing.T) {
 		}
 	}
 }
+
+// TestOCFailedTurnReportsTheUpstreamError proves a turn that produced no
+// answer still TELLS the client why, in the official server's own shape: an
+// assistant message whose `error` field carries the upstream's type, status
+// and message.
+//
+// Before this, failTurn only logged and emitted an event. A client that
+// waited for the session to go idle and then read the message list -- which
+// is what scripts/ask-opencode.py does -- saw the user message and nothing
+// else. The 429 FreeUsageLimitError therefore arrived as 200 OK, no content,
+// no reason: an invisible failure, indistinguishable from a model that chose
+// to answer with nothing.
+func TestOCFailedTurnReportsTheUpstreamError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"object":"list","data":[]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprint(w, `{"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
+	}))
+	defer upstream.Close()
+	_, api := newTestOCServer(t, upstream.URL)
+	mux := http.NewServeMux()
+	registerOCRoutes(mux, api)
+
+	rr := doRequest(t, mux, http.MethodPost, "/api/session", `{"model":{"providerID":"fake","id":"fake-model"}}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("create session: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var created struct {
+		Data ocSessionInfo `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatalf("create session body: %v (%s)", err, rr.Body.String())
+	}
+
+	rr = doRequest(t, mux, http.MethodPost, "/api/session/"+created.Data.ID+"/prompt", `{"text":"ping"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("prompt: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = doRequest(t, mux, http.MethodPost, "/api/experimental/session/"+created.Data.ID+"/wait", "")
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("wait: status=%d want 204 body=%s", rr.Code, rr.Body.String())
+	}
+
+	rr = doRequest(t, mux, http.MethodGet, "/api/session/"+created.Data.ID+"/message", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("messages: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var msgs struct {
+		Data []ocMessage `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &msgs); err != nil {
+		t.Fatalf("messages body: %v (%s)", err, rr.Body.String())
+	}
+	if len(msgs.Data) == 0 || msgs.Data[0].Type != "assistant" {
+		t.Fatalf("a failed turn left no assistant message for the client to read: %+v", msgs.Data)
+	}
+	got := msgs.Data[0].Error
+	if got == nil {
+		t.Fatalf("assistant message carries no error; the refusal is invisible: %s", rr.Body.String())
+	}
+	if got.Type != "FreeUsageLimitError" {
+		t.Errorf("error type = %q, want the upstream's own FreeUsageLimitError", got.Type)
+	}
+	if got.Status != http.StatusTooManyRequests {
+		t.Errorf("error status = %d, want 429", got.Status)
+	}
+	if !strings.Contains(got.Message, "Free usage limit reached") {
+		t.Errorf("error message = %q, want the upstream's message", got.Message)
+	}
+}

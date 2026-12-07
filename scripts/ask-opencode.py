@@ -464,6 +464,32 @@ def oc_assistant_text(messages) -> str:
     return ""
 
 
+def oc_assistant_error(messages) -> str:
+    """The error of the newest assistant message that failed, if any.
+
+    The official server records a failed turn as an assistant message whose
+    `error` field names what went wrong (the OpenAPI document's
+    Session.Message.Assistant -> Session.StructuredError). Without this the
+    failed turn leaves only the user message behind, and the CLI prints an
+    EMPTY line: the refusal is invisible and reads like a model that chose
+    to answer with nothing.
+    """
+    for msg in reversed(messages):
+        if msg.get("type") != "assistant":
+            continue
+        error = msg.get("error")
+        if not isinstance(error, dict):
+            continue
+        message = error.get("message") or ""
+        kind = error.get("type") or ""
+        status = error.get("status")
+        parts = [p for p in (kind, message) if p]
+        if status:
+            parts.append(f"(HTTP {status})")
+        return " ".join(parts)
+    return ""
+
+
 def oc_delete_session(args, session_id: str) -> None:
     if args.keep_session:
         return
@@ -478,7 +504,12 @@ def opencode_non_stream(args) -> str:
     try:
         oc_prompt(args, session_id)
         oc_wait(args, session_id)
-        reply = oc_assistant_text(oc_messages(args, session_id))
+        messages = oc_messages(args, session_id)
+        reply = oc_assistant_text(messages)
+        if not reply:
+            failure = oc_assistant_error(messages)
+            if failure:
+                die(f"the session failed: {failure}")
     finally:
         oc_delete_session(args, session_id)
     return reply
@@ -506,10 +537,15 @@ def opencode_stream(args) -> str:
             if _session_idle(args, session_id):
                 break
             time.sleep(0.4)
-        text = oc_assistant_text(oc_messages(args, session_id))
+        messages = oc_messages(args, session_id)
+        text = oc_assistant_text(messages)
         if len(text) > printed:
             sys.stdout.write(text[printed:])
             printed = len(text)
+        if not printed:
+            failure = oc_assistant_error(messages)
+            if failure:
+                die(f"the session failed: {failure}")
     finally:
         oc_delete_session(args, session_id)
     sys.stdout.write("\n")

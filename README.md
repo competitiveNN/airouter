@@ -211,6 +211,18 @@ as an OpenCode gateway and gets client-attribution headers
 (`X-Session-ID`, a versioned `User-Agent`) automatically, without which
 the upstream rejects free-tier models from non-OpenCode clients.
 
+Those headers are not the whole gate. The free tier also fingerprints the
+**client's TLS handshake**: the official CLI's own request, replayed byte
+for byte with its own headers, is refused with `429 FreeUsageLimitError`
+from Go's `crypto/tls`, from `curl`, and from browser TLS profiles
+(Chrome, Safari, Firefox, Edge) alike, while the official client gets
+`200` from the same address in the same minute. OpenCode providers
+therefore dial through a transport that presents the official client's
+ClientHello (see `opencode_tls.go`); every other provider keeps the
+standard library's TLS stack. The fingerprint is pinned by
+`opencode_tls_test.go`, so a drift there shows up as a failing test
+rather than as a live empty completion.
+
 `auth_style` selects how the key is presented upstream. `bearer` (the
 default) sends `Authorization: Bearer <key>`; `raw` sends the key alone.
 The Kilo Code gateway (`api.kilo.ai`) is the one upstream that needs
