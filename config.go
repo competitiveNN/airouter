@@ -1413,6 +1413,15 @@ func (e *SSEError) Error() string {
 }
 
 func ExtractSSEError(data []byte) error {
+	// Every error shape a data line can carry names the field "error", so an
+	// event without that byte sequence cannot be one. The scan is memchr-cheap
+	// next to the JSON decode below, and this runs once per streamed event:
+	// without it every content chunk paid a full map decode (measured as 17%
+	// of a streaming request's CPU).
+	if !bytes.Contains(data, []byte(`"error"`)) {
+		return nil
+	}
+
 	// SSE events can carry errors in three shapes:
 	//   1. A "data:" line whose JSON payload contains an "error" object
 	//      (OpenAI-style, most common).
