@@ -1,8 +1,7 @@
-# Build targets. The default builds the gateway and provider proxy; the
-# standalone Command Code proxy, provider proxy and opencode-serve are the same
-# package compiled with the commandcode_proxy / airouter_proxy /
-# opencode_serve tags, which swap main.go for their own entry point and leave
-# the gateway out. opencode-serve is built on demand, not by `make all`.
+# Build targets. The default builds all binaries; the standalone Command Code
+# proxy and provider proxy are the same package compiled with the
+# commandcode_proxy / airouter_proxy tags, which swap main.go for their own
+# entry point and leave the gateway out.
 
 GO           ?= go
 BIN          ?= airouter
@@ -13,7 +12,7 @@ GOFLAGS      ?=
 
 .PHONY: all build commandcode-proxy airouter-proxy opencode-serve test vet clean
 
-all: build airouter-proxy
+all: build airouter-proxy opencode-serve
 
 build:
 	$(GO) build $(GOFLAGS) -o $(BIN) .
