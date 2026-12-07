@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -970,7 +971,10 @@ func (e ModelEndpoint) IntelligenceEqual(other ModelEndpoint) bool {
 
 func (e ModelEndpoint) Key() string {
 	if e.APIKeyIndex > 0 {
-		return fmt.Sprintf("%s:%s:%d", e.Provider, e.Model, e.APIKeyIndex)
+		// Concatenation, not fmt.Sprintf: this is called for every endpoint
+		// of every chain on every selection, and the sort comparator below
+		// calls it once per comparison.
+		return e.Provider + ":" + e.Model + ":" + strconv.Itoa(e.APIKeyIndex)
 	}
 	return e.Provider + ":" + e.Model
 }

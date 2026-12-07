@@ -820,17 +820,9 @@ func NewProxy(cfg *Config) *Proxy {
 // to all providers whose name starts with "gemini" (gemini, gemini2, ...).
 var geminiStripFields = []string{"thinking", "thinking_budget", "reasoning", "reasoning_effort"}
 
-// bodyContainsAnyField reports whether body carries any of the named JSON
-// keys. The keys are matched with their surrounding quotes so a key is only
-// found when it is a key of its own, not a prefix of a longer one.
-func bodyContainsAnyField(body []byte, fields []string) bool {
-	for _, f := range fields {
-		if bytes.Contains(body, []byte(`"`+f+`"`)) {
-			return true
-		}
-	}
-	return false
-}
+// geminiToolCallKeys are the members whose presence means the body carries a
+// tool call that may need a thought_signature.
+var geminiToolCallKeys = map[string]bool{"tool_calls": true}
 
 // sanitizeRequestBody removes provider-specific unsupported fields from the
 // request JSON, recursing into nested objects and arrays. For Gemini it also
@@ -844,17 +836,15 @@ func sanitizeRequestBody(body []byte, provider string) []byte {
 	// Both rewrites below decode the WHOLE document (and re-encode it), which
 	// on a multi-megabyte conversation is the most expensive thing the request
 	// path does. Neither can change anything when the fields it looks for are
-	// absent, and a byte scan proves that without a decode: the keys are
-	// matched with their quotes, so `"reasoning"` does not match
-	// `"reasoning_effort"`.
-	if !bodyContainsAnyField(body, geminiStripFields) {
-		return injectGeminiThoughtSignatures(body, provider)
-	}
+	// absent, and one pass over the bytes proves that without a decode.
 	fieldSet := make(map[string]bool, len(geminiStripFields))
 	for _, f := range geminiStripFields {
 		fieldSet[f] = true
 	}
-	if out, changed := stripJSONFields(body, fieldSet); changed {
+	if !bodyHasAnyKey(body, fieldSet) {
+		return injectGeminiThoughtSignatures(body, provider)
+	}
+	if out, changed := stripJSONFieldsFast(body, fieldSet); changed {
 		log.Printf("[debug] provider=%s -> stripped unsupported fields %v", provider, geminiStripFields)
 		body = out
 	}
@@ -889,7 +879,7 @@ func injectGeminiThoughtSignatures(body []byte, provider string) []byte {
 	// this test: the sentinel is written precisely onto the tool calls that
 	// do NOT carry one yet, so requiring it here would deny the signature to
 	// exactly the requests the injection exists for.
-	if !bytes.Contains(body, []byte(`"tool_calls"`)) {
+	if !bodyHasAnyKey(body, geminiToolCallKeys) {
 		return body
 	}
 	var doc map[string]any
@@ -964,67 +954,6 @@ func hasGeminiThoughtSignature(extra any) bool {
 		}
 	}
 	return false
-}
-
-// stripJSONFields recursively walks a JSON document and removes any object
-// keys present in fields. It returns the (possibly re-encoded) document and
-// whether anything was removed.
-func stripJSONFields(v json.RawMessage, fields map[string]bool) (json.RawMessage, bool) {
-	v = bytes.TrimSpace(v)
-	if len(v) == 0 {
-		return v, false
-	}
-	switch v[0] {
-	case '{':
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(v, &obj); err != nil {
-			return v, false
-		}
-		changed := false
-		for f := range fields {
-			if _, ok := obj[f]; ok {
-				delete(obj, f)
-				changed = true
-			}
-		}
-		for k, val := range obj {
-			newVal, c := stripJSONFields(val, fields)
-			if c {
-				obj[k] = newVal
-				changed = true
-			}
-		}
-		if !changed {
-			return v, false
-		}
-		out, err := json.Marshal(obj)
-		if err != nil {
-			return v, false
-		}
-		return out, true
-	case '[':
-		var arr []json.RawMessage
-		if err := json.Unmarshal(v, &arr); err != nil {
-			return v, false
-		}
-		changed := false
-		for i, val := range arr {
-			newVal, c := stripJSONFields(val, fields)
-			if c {
-				arr[i] = newVal
-				changed = true
-			}
-		}
-		if !changed {
-			return v, false
-		}
-		out, err := json.Marshal(arr)
-		if err != nil {
-			return v, false
-		}
-		return out, true
-	}
-	return v, false
 }
 
 func (p *Proxy) SetStreamIdleTimeout(d time.Duration) {
