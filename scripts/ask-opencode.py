@@ -24,11 +24,21 @@ Usage:
       --base http://127.0.0.1:4096 --password "$OPENCODE_SERVER_PASSWORD" \
       --model opencode/iceman-free "What is 2+2?"
 
+  # the `opencode serve --service` process spawned by the official CLI:
+  # discovered through the CLI's state file (~/.local/state/opencode/service.json
+  # or $XDG_STATE_HOME/opencode/service.json), no --base/--password needed
+  scripts/ask-opencode.py --target service --model opencode/big-pickle "What is 2+2?"
+
 Options:
-  --target, -t  Wire protocol: auto (default), openai, opencode.
+  --target, -t  Wire protocol: auto (default), openai, opencode, service.
                 "auto" probes the base URL and picks the native opencode API
                 when the server answers /api/info, otherwise the
-                OpenAI-compatible one.
+                OpenAI-compatible one. "service" talks to the
+                `opencode serve --service` process spawned by the official
+                CLI: the base URL and password are read from the CLI's state
+                file ($OPENCODE_SERVICE_JSON, $XDG_STATE_HOME/opencode/
+                service.json, or ~/.local/state/opencode/service.json);
+                --base/--password override it if given.
   --model, -m   Model id. For openai it is the upstream model id (or an
                 airouter profile). For opencode it is "provider/model"
                 (e.g. opencode/iceman-free); the provider part selects the
@@ -63,7 +73,7 @@ import urllib.error
 import urllib.request
 
 PROFILES = {"smart", "work", "fast", "large"}
-TARGETS = ("auto", "openai", "opencode")
+TARGETS = ("auto", "openai", "opencode", "service")
 
 
 def is_model_like(s: str) -> bool:
@@ -120,12 +130,22 @@ def parse_args() -> argparse.Namespace:
     args.prompt = prompt
     args.model = model
 
+    # Resolve the CLI-spawned `opencode serve --service` process, if asked for.
+    # An explicit --base skips discovery entirely: the operator already said
+    # which server to talk to, and a dead descriptor cannot be more right.
+    service = None
+    if args.target == "service" and args.base is None:
+        service = read_service_descriptor()
     # Resolve base URL.
     if args.base is None:
         args.base = (
-            os.environ.get("OPENCODE_SERVE_URL")
-            or os.environ.get("AIROUTER_URL")
-            or "http://127.0.0.1:4096"
+            service["url"]
+            if service
+            else (
+                os.environ.get("OPENCODE_SERVE_URL")
+                or os.environ.get("AIROUTER_URL")
+                or "http://127.0.0.1:4096"
+            )
         )
     # Resolve api key.
     if args.api_key is None:
@@ -134,10 +154,61 @@ def parse_args() -> argparse.Namespace:
     if args.username is None:
         args.username = os.environ.get("OPENCODE_SERVER_USERNAME", "opencode")
     if args.password is None:
-        args.password = os.environ.get("OPENCODE_SERVER_PASSWORD") or ""
+        args.password = (
+            service["password"]
+            if service
+            else os.environ.get("OPENCODE_SERVER_PASSWORD") or ""
+        )
     if args.target is None:
         args.target = os.environ.get("OPENCODE_TARGET", "auto")
     return args
+
+
+def service_state_path() -> str:
+    """Path of the official CLI's `opencode serve --service` descriptor."""
+    override = os.environ.get("OPENCODE_SERVICE_JSON")
+    if override:
+        return override
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state"
+    )
+    return os.path.join(state, "opencode", "service.json")
+
+
+def read_service_descriptor() -> dict:
+    """Read the address and password of the CLI-spawned service.
+
+    The official CLI records every service it spawns in
+    $XDG_STATE_HOME/opencode/service.json: {"id", "version", "url", "pid",
+    "password"}. It listens on a loopback port chosen by the CLI, so this
+    file is the only portable way to find it. The PID is checked alive when
+    present: a dead service answers nothing, and the operator should hear
+    that rather than a connection error.
+    """
+    path = service_state_path()
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        die(f"opencode service descriptor not found: {path} (is `opencode serve --service` running?)")
+    except (OSError, json.JSONDecodeError) as e:
+        die(f"could not read {path}: {e}")
+    if not isinstance(data, dict):
+        die(f"{path} is not a service descriptor")
+    url = data.get("url")
+    password = data.get("password")
+    if not url or not password:
+        die(f"{path} has no 'url'/'password': the service is misconfigured")
+    pid = data.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            die(
+                f"opencode service (pid {pid}) is not running; "
+                f"restart it with `opencode serve --service`"
+            )
+    return {"url": url, "password": password}
 
 
 def build_messages(args) -> list:
@@ -462,7 +533,7 @@ def _session_idle(args, session_id: str) -> bool:
 def main() -> int:
     args = parse_args()
     target = detect_target(args)
-    if target == "opencode":
+    if target in ("opencode", "service"):
         if args.stream:
             opencode_stream(args)
         else:
