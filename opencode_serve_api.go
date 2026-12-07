@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -92,6 +93,35 @@ type ocMessage struct {
 	Cost      float64         `json:"cost"`
 	Tokens    *ocTokenUsage   `json:"tokens,omitempty"`
 	Outcome   string          `json:"outcome,omitempty"`
+	// Error carries the failure of a turn that produced no answer. The
+	// official server's assistant message has this field (the OpenAPI
+	// document's Session.Message.Assistant lists `error` as a
+	// Session.StructuredError), and it is the ONLY place a client learns
+	// that the upstream refused.
+	//
+	// Without it a failed turn leaves only the user message in the list,
+	// and a client that reads the list to find the answer sees an empty
+	// conversation: an invisible failure, indistinguishable from a model
+	// that chose to answer with nothing. That is the shape the 429
+	// FreeUsageLimitError took here -- 200 OK, no content, no reason.
+	Error *ocStructuredError `json:"error,omitempty"`
+}
+
+// ocStructuredError is the official server's error shape
+// (Session.StructuredError): `type` and `message` are required, `status`,
+// `response` and `retryAfterMs` are optional.
+type ocStructuredError struct {
+	Type         string           `json:"type"`
+	Message      string           `json:"message"`
+	Status       int              `json:"status,omitempty"`
+	Response     *ocErrorResponse `json:"response,omitempty"`
+	RetryAfterMs int64            `json:"retryAfterMs,omitempty"`
+}
+
+// ocErrorResponse carries the upstream's own body, the official shape's
+// `response.body`.
+type ocErrorResponse struct {
+	Body string `json:"body"`
 }
 
 type ocLocation struct {
@@ -936,12 +966,12 @@ func (a *ocAPI) runTurn(s *ocSession) {
 
 	endpoint := ModelEndpoint{Provider: s.Model.ProviderID, Model: s.Model.ID}
 	if endpoint.Provider == "" {
-		a.failTurn(s, "no provider configured for the session")
+		a.failTurn(s, &ocStructuredError{Type: "ConfigurationError", Message: "no provider configured for the session"})
 		return
 	}
 	conversation := s.conversation()
 	if len(conversation) == 0 {
-		a.failTurn(s, "no messages to send")
+		a.failTurn(s, &ocStructuredError{Type: "InvalidRequestError", Message: "no messages to send"})
 		return
 	}
 	body, err := json.Marshal(map[string]any{
@@ -950,7 +980,7 @@ func (a *ocAPI) runTurn(s *ocSession) {
 		"stream":   true,
 	})
 	if err != nil {
-		a.failTurn(s, err.Error())
+		a.failTurn(s, ocErrorFromUpstream(err))
 		return
 	}
 
@@ -1016,7 +1046,7 @@ func (a *ocAPI) runTurn(s *ocSession) {
 		StreamAttemptOptions{},
 	)
 	if err != nil {
-		a.failTurn(s, err.Error())
+		a.failTurn(s, ocErrorFromUpstream(err))
 		return
 	}
 
@@ -1089,16 +1119,64 @@ func (a *ocAPI) runTurn(s *ocSession) {
 	a.publishSession(s.ID, "session.idle", map[string]any{"sessionID": s.ID}, false)
 }
 
-func (a *ocAPI) failTurn(s *ocSession, message string) {
-	log.Printf("[opencode-serve] session %s failed: %s", s.ID, message)
+// failTurn records a turn that produced no answer, the way the official
+// server does: an assistant message whose `error` field names what went
+// wrong. The error is the message's whole content, so a client reading the
+// message list for the answer gets the reason instead of silence.
+func (a *ocAPI) failTurn(s *ocSession, err *ocStructuredError) {
+	log.Printf("[opencode-serve] session %s failed: %s", s.ID, err.Message)
 	s.mu.Lock()
 	s.outcome = "failed"
 	s.mu.Unlock()
+
+	msg := ocMessage{
+		ID:        ocID("msg"),
+		SessionID: s.ID,
+		Time:      ocMessageTime{Created: ocNow()},
+		Type:      "assistant",
+		Agent:     s.Agent,
+		Model:     &s.Model,
+		Content:   []ocMessagePart{},
+		Error:     err,
+	}
+	s.appendMessage(msg)
+
 	a.publishSession(s.ID, "session.execution.failed", map[string]any{
 		"sessionID": s.ID,
-		"error":     message,
+		"error":     err.Message,
 	}, true)
 	a.publishSession(s.ID, "session.idle", map[string]any{"sessionID": s.ID}, false)
+}
+
+// ocErrorFromUpstream turns an attempt failure into the official error shape.
+// The upstream's own status, error type and body are recovered from the
+// ProviderError wrapper so the client sees "FreeUsageLimitError (429)" rather
+// than a bare "upstream error".
+func ocErrorFromUpstream(err error) *ocStructuredError {
+	out := &ocStructuredError{Type: "ProviderError", Message: err.Error()}
+	var provErr *ProviderError
+	if errors.As(err, &provErr) {
+		out.Status = provErr.StatusCode
+		if len(provErr.Body) > 0 {
+			out.Response = &ocErrorResponse{Body: string(provErr.Body)}
+			var payload struct {
+				Error struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(provErr.Body, &payload) == nil && payload.Error.Type != "" {
+				out.Type = payload.Error.Type
+				if payload.Error.Message != "" {
+					out.Message = payload.Error.Message
+				}
+			}
+		}
+		if provErr.RetryAfter > 0 {
+			out.RetryAfterMs = provErr.RetryAfter.Milliseconds()
+		}
+	}
+	return out
 }
 
 // ocDeltaWriter parses the OpenAI-compatible SSE stream the proxy writes and

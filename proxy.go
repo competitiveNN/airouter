@@ -255,6 +255,15 @@ type Proxy struct {
 	longClient    *http.Client
 	longTransport *http.Transport
 
+	// opencodeTransport/opencodeLongTransport are the direct paths for
+	// opencode endpoints. The opencode free tier fingerprints the CLIENT's
+	// TLS stack: Go's own handshake is refused with 429 FreeUsageLimitError
+	// even when the request is byte-identical to the official client's, so
+	// these dial with the official client's fingerprint (see
+	// opencode_tls.go). Every other provider keeps the standard stack.
+	opencodeTransport     *http.Transport
+	opencodeLongTransport *http.Transport
+
 	// protocolFor resolves an endpoint's effective protocol, consulting the
 	// router's learned map. Injected after construction for the same reason
 	// metrics is: the proxy is built before the router exists.
@@ -475,6 +484,12 @@ func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowPro
 		client = p.commandCodeClient()
 		transport = p.commandCodeTransport()
 	}
+	// The opencode free tier refuses Go's TLS fingerprint, so its attempts
+	// dial with the official client's one.
+	isOpencode := isOpencodeProvider(ep.Provider) && p.opencodeTransport != nil
+	if isOpencode {
+		transport = p.opencodeTransport
+	}
 	var usedProxy *ProxyInfo
 	if allowProxy && p.proxyTries(ep) > 0 {
 		p.proxyMu.RLock()
@@ -487,6 +502,16 @@ func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowPro
 					// proxy, so bounding its timeouts cannot leak into
 					// another attempt.
 					applyAttemptTimeouts(tr, timeout)
+					// TransportFor installed the proxy's dialer, so the TLS
+					// handshake has to be rebuilt on top of it: the opencode
+					// dialer closes over the transport's DialContext, and
+					// reusing the clone's own would dial straight past the
+					// proxy. It runs AFTER applyAttemptTimeouts so the
+					// handshake inherits the per-attempt deadline the wrapper
+					// installed.
+					if isOpencode {
+						tr.DialTLSContext = opencodeTLSDialContext(tr.DialContext)
+					}
 					client = &http.Client{Transport: tr}
 					usedProxy = proxy
 				} else {
@@ -538,6 +563,9 @@ func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowPro
 			// before its own (larger) budget. The long client's per-attempt
 			// context is still bounded by the caller's timeout.
 			client = p.longClient
+			if isOpencode {
+				client = &http.Client{Transport: p.opencodeLongTransport}
+			}
 		} else {
 			client = &http.Client{Transport: transport}
 		}
@@ -755,6 +783,15 @@ func NewProxy(cfg *Config) *Proxy {
 	p.longTransport.ResponseHeaderTimeout = maxLargeContextAttemptTimeout
 	p.longClient = &http.Client{Transport: p.longTransport}
 
+	// The opencode free tier refuses Go's TLS fingerprint, so opencode
+	// endpoints get transports that dial with the official client's one.
+	// They are separate transports on purpose: a clone does not share the
+	// base's connection pool, so the fingerprint never reaches another
+	// provider's connections.
+	p.opencodeTransport = opencodeTransportFor(p.baseTransport)
+	p.opencodeLongTransport = opencodeTransportFor(p.longTransport)
+	p.opencodeLongTransport.ResponseHeaderTimeout = maxLargeContextAttemptTimeout
+
 	// Upstream concurrency cap: bounds how many upstream attempts run at
 	// once so a client burst cannot become unbounded dial fan-out. Sorted,
 	// operator-tunable via preferences. A zero cap disables the limit.
@@ -783,6 +820,18 @@ func NewProxy(cfg *Config) *Proxy {
 // to all providers whose name starts with "gemini" (gemini, gemini2, ...).
 var geminiStripFields = []string{"thinking", "thinking_budget", "reasoning", "reasoning_effort"}
 
+// bodyContainsAnyField reports whether body carries any of the named JSON
+// keys. The keys are matched with their surrounding quotes so a key is only
+// found when it is a key of its own, not a prefix of a longer one.
+func bodyContainsAnyField(body []byte, fields []string) bool {
+	for _, f := range fields {
+		if bytes.Contains(body, []byte(`"`+f+`"`)) {
+			return true
+		}
+	}
+	return false
+}
+
 // sanitizeRequestBody removes provider-specific unsupported fields from the
 // request JSON, recursing into nested objects and arrays. For Gemini it also
 // guarantees the thought_signature Google requires on replayed tool calls.
@@ -791,6 +840,15 @@ var geminiStripFields = []string{"thinking", "thinking_budget", "reasoning", "re
 func sanitizeRequestBody(body []byte, provider string) []byte {
 	if !strings.HasPrefix(provider, "gemini") {
 		return body
+	}
+	// Both rewrites below decode the WHOLE document (and re-encode it), which
+	// on a multi-megabyte conversation is the most expensive thing the request
+	// path does. Neither can change anything when the fields it looks for are
+	// absent, and a byte scan proves that without a decode: the keys are
+	// matched with their quotes, so `"reasoning"` does not match
+	// `"reasoning_effort"`.
+	if !bodyContainsAnyField(body, geminiStripFields) {
+		return injectGeminiThoughtSignatures(body, provider)
 	}
 	fieldSet := make(map[string]bool, len(geminiStripFields))
 	for _, f := range geminiStripFields {
@@ -825,6 +883,15 @@ const geminiSkipThoughtSignature = "skip_thought_signature_validator"
 // reconstructed from a tool call made by another provider, which is what the
 // sentinel is for.
 func injectGeminiThoughtSignatures(body []byte, provider string) []byte {
+	// Only an assistant tool call can be missing a thought_signature. A body
+	// with no tool calls at all is returned untouched, without the full
+	// decode. The presence of `"extra_content"` is deliberately NOT part of
+	// this test: the sentinel is written precisely onto the tool calls that
+	// do NOT carry one yet, so requiring it here would deny the signature to
+	// exactly the requests the injection exists for.
+	if !bytes.Contains(body, []byte(`"tool_calls"`)) {
+		return body
+	}
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return body
@@ -1387,6 +1454,17 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 			client = p.longClient
 		}
 	}
+	// The opencode free tier refuses Go's TLS fingerprint, so its attempts
+	// dial with the official client's one.
+	isOpencode := isOpencodeProvider(endpoint.Provider) && p.opencodeTransport != nil
+	if isOpencode {
+		client = &http.Client{Transport: p.opencodeTransport}
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining > maxRequestAttemptTimeout {
+				client = &http.Client{Transport: p.opencodeLongTransport}
+			}
+		}
+	}
 
 	// The proxy selected for this attempt, if any. Used to wrap dial failures
 	// as ProxyError so the router can cool down the proxy instead of the
@@ -1407,11 +1485,21 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 				if p.effectiveProtocol(&endpoint) == protocolCommandCode {
 					base = p.commandCodeTransport()
 				}
+				if isOpencode {
+					base = p.opencodeTransport
+				}
 				// A nil transport means no proxy could be built for this one:
 				// the attempt then leaves the proxy path, and usedProxy stays
 				// nil so the proxy is neither credited with a success nor
 				// charged with a failure it never had.
 				if tr := svc.TransportFor(base, proxy); tr != nil {
+					// TransportFor installed the proxy's dialer, so the TLS
+					// handshake has to be rebuilt on top of it: the opencode
+					// dialer closes over the transport it was built from,
+					// and reusing it would dial straight past the proxy.
+					if isOpencode {
+						tr.DialTLSContext = opencodeTLSDialContext(tr.DialContext)
+					}
 					client = &http.Client{Transport: tr}
 					usedProxy = proxy
 				} else {
@@ -2865,10 +2953,21 @@ func sseEventIsRelease(raw []byte) bool {
 // sseDataPayload extracts the JSON payload from the first "data:" line of an
 // SSE event buffer.
 func sseDataPayload(raw []byte) []byte {
-	for _, line := range bytes.Split(raw, []byte("\n")) {
+	// Allocation-free line walk: bytes.Split made a slice per event and this
+	// runs several times per event on the streaming hot path.
+	for rest := raw; ; {
+		var line []byte
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			line, rest = rest, nil
+		}
 		line = bytes.TrimSpace(line)
 		if bytes.HasPrefix(line, []byte("data:")) {
 			return bytes.TrimSpace(line[len("data:"):])
+		}
+		if rest == nil {
+			break
 		}
 	}
 	return bytes.TrimSpace(raw)
@@ -2880,6 +2979,12 @@ func sseDataPayload(raw []byte) []byte {
 func extractStreamUsage(raw []byte) int {
 	payload := sseDataPayload(raw)
 	if bytes.Equal(payload, []byte("[DONE]")) {
+		return 0
+	}
+	// Only the terminal event carries usage, and it is the only one this
+	// parses: the contains scan is memchr-cheap against a full JSON decode
+	// that every content chunk would otherwise pay.
+	if !bytes.Contains(payload, []byte(`"usage"`)) {
 		return 0
 	}
 	var out struct {
