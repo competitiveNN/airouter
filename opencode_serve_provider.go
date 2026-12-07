@@ -111,14 +111,6 @@ func (s *osProviderServer) modelIDs() []string {
 			out = append(out, id)
 		}
 	}
-	// Also surface every configured provider with its own name as a model id
-	// (so a provider with no chain entries is still usable).
-	for name := range cfg.Providers {
-		id := name + "/" + name
-		if !seen[id] {
-			// skip synthetic duplicates; only add when nothing else exists
-		}
-	}
 	sort.Strings(out)
 	return out
 }
@@ -138,18 +130,17 @@ func (s *osProviderServer) handleModels(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	atomic.AddUint64(&s.reqs, 1)
-	cfg := s.cfgLoad()
 	type modelEntry struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
 		OwnedBy string `json:"owned_by"`
 	}
+	w.Header().Set("Content-Type", "application/json")
 	data := make([]modelEntry, 0)
 	for _, id := range s.modelIDs() {
 		provider, _, _ := strings.Cut(id, "/")
 		data = append(data, modelEntry{ID: id, Object: "model", OwnedBy: provider})
 	}
-	_ = cfg // keep cfg referenced
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"object": "list",
 		"data":   data,
@@ -251,10 +242,17 @@ func (s *osProviderServer) forwardChat(w http.ResponseWriter, r *http.Request, b
 			log.Printf("[opencode-serve] %s/%s (key %d) forward failed: %v", endpoint.Provider, endpoint.Model, idx, err)
 			continue
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		// Cap the read so one oversized upstream response cannot pin
+		// unbounded memory; the +1 makes an overflow detectable instead of
+		// silently truncating a valid-looking response (as does the gateway's
+		// non-stream path, api.go).
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamBodyBytes+1))
 		resp.Body.Close()
 		release()
 
+		if readErr == nil && len(raw) > maxUpstreamBodyBytes {
+			readErr = fmt.Errorf("upstream response body exceeds %d bytes", maxUpstreamBodyBytes)
+		}
 		if readErr != nil {
 			lastErr = readErr
 			lastStatus = http.StatusBadGateway
@@ -358,13 +356,18 @@ func (s *osProviderServer) streamChat(w http.ResponseWriter, r *http.Request, bo
 			break
 		}
 	}
-	if tw.n == 0 {
+	if tw.n == 0 && tw.raw == 0 {
+		// Nothing reached the wire: the 200 is uncommitted, so it is safe to
+		// drop the SSE headers and answer with a real HTTP error status.
 		w.Header().Del("Content-Type")
 		w.Header().Del("Cache-Control")
 		w.Header().Del("Connection")
 		writeAPIError(w, http.StatusBadGateway, "Upstream error", "upstream_error", "upstream_unavailable")
 		return
 	}
+	// A keepalive may already have committed the 200 status line; an HTTP
+	// error status is no longer possible. Terminate the stream well-formed
+	// instead of committing a superfluous WriteHeader.
 	_, _ = fmt.Fprintf(w, "data: {\"error\":{\"message\":\"Upstream error\",\"type\":\"upstream_error\"}}\n\n")
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	flusher.Flush()
@@ -372,14 +375,19 @@ func (s *osProviderServer) streamChat(w http.ResponseWriter, r *http.Request, bo
 
 // trackWriter counts bytes that reach the client so a streaming attempt that
 // failed before its first write can still return a real HTTP error instead of
-// a committed 200 with an empty body.
+// a committed 200 with an empty body. Keepalive comments are tracked
+// separately: they carry no content, so they do not stop a cross-key retry,
+// but they DO commit the status line on the wire, so the failure path must
+// know whether any byte reached the client.
 type trackWriter struct {
-	w io.Writer
-	n int64
+	w   io.Writer
+	n   int64
+	raw int64
 }
 
 func (t *trackWriter) Write(p []byte) (int, error) {
 	n, err := t.w.Write(p)
+	t.raw += int64(n)
 	if string(p) != ": keepalive\n\n" {
 		t.n += int64(n)
 	}

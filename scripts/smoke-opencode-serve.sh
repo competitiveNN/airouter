@@ -269,7 +269,6 @@ models:
       - provider: opencode
         model: big-pickle
 YML
-  MODELS_FILE="$WORK/providers.yaml"
   note "wrote provider config $CONFIG_PATH"
 fi
 
@@ -422,6 +421,73 @@ if printf '%s' "$METRICS" | grep -q '^opencode_serve_requests_total '; then
   ok "GET /metrics reports the serving counters"
 else
   bad "GET /metrics did not report the serving counters: $METRICS"
+fi
+
+# --- native opencode API -----------------------------------------------------
+# The official `opencode serve` server does NOT speak /v1/chat/completions: it
+# drives models through a session API under /api. The same client must be able
+# to drive this server through that API, so the session flow is proved here:
+# create a session, queue a prompt, wait for the agent to go idle, and read
+# the assistant's answer back out of the message list.
+if [ "$CONFIG_MODE" = "1" ]; then
+  INFO="$(curl -s --max-time 5 "$BASE/api/info")"
+  if printf '%s' "$INFO" | grep -q '"version"' && printf '%s' "$INFO" | grep -q '"paths"'; then
+    ok "GET /api/info reports the server identity"
+  else
+    bad "GET /api/info did not report the server identity: $INFO"
+  fi
+
+  API_MODELS="$(curl -s --max-time 5 "$BASE/api/model")"
+  if printf '%s' "$API_MODELS" | grep -q '"providerID":"opencode"'; then
+    ok "GET /api/model advertises the provider/model pairs"
+  else
+    bad "GET /api/model did not advertise the provider/model pairs: $API_MODELS"
+  fi
+
+  SESSION="$(curl -s --max-time 5 -X POST "$BASE/api/session" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":{"providerID":"opencode","id":"big-pickle"},"title":"smoke"}')"
+  SESSION_ID="$(printf '%s' "$SESSION" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])' 2>/dev/null || true)"
+  if printf '%s' "$SESSION_ID" | grep -q '^ses_'; then
+    ok "POST /api/session created a session with the official id shape"
+  else
+    bad "POST /api/session did not create a session: $SESSION"
+  fi
+
+  PROMPT_RESP="$(curl -s --max-time 5 -X POST "$BASE/api/session/$SESSION_ID/prompt" \
+    -H 'Content-Type: application/json' -d '{"text":"ping"}')"
+  if printf '%s' "$PROMPT_RESP" | grep -q '"type":"user"'; then
+    ok "POST /api/session/{id}/prompt queued the message"
+  else
+    bad "POST /api/session/{id}/prompt did not queue the message: $PROMPT_RESP"
+  fi
+
+  WAIT_CODE="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' \
+    -X POST "$BASE/api/experimental/session/$SESSION_ID/wait")"
+  if [ "$WAIT_CODE" = "204" ]; then
+    ok "POST /api/experimental/session/{id}/wait returned 204 when the agent was done"
+  else
+    bad "the wait route returned $WAIT_CODE, want 204"
+  fi
+
+  MESSAGES="$(curl -s --max-time 5 "$BASE/api/session/$SESSION_ID/message")"
+  if printf '%s' "$MESSAGES" | grep -q '"type":"assistant"'; then
+    ok "GET /api/session/{id}/message carries the assistant's answer"
+  else
+    bad "GET /api/session/{id}/message carried no assistant message: $MESSAGES"
+  fi
+  if printf '%s' "$MESSAGES" | grep -q 'PING OK'; then
+    ok "the assistant's answer carries the upstream content"
+  else
+    bad "the assistant's answer did not carry the upstream content: $MESSAGES"
+  fi
+
+  DEL_CODE="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/session/$SESSION_ID")"
+  if [ "$DEL_CODE" = "204" ]; then
+    ok "DELETE /api/session/{id} removed the session"
+  else
+    bad "DELETE /api/session/{id} returned $DEL_CODE, want 204"
+  fi
 fi
 
 # --- optional content assertion ----------------------------------------------
