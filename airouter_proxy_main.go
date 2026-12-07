@@ -443,14 +443,19 @@ func (s *providerServer) forwardChat(w http.ResponseWriter, r *http.Request, bod
 
 // trackWriter counts bytes that reach the client so a streaming attempt that
 // failed before its first write can still return a real HTTP error instead of
-// a committed 200 with an empty body.
+// a committed 200 with an empty body. Keepalive comments are tracked
+// separately: they carry no content, so they do not stop a cross-key retry,
+// but they DO commit the status line on the wire, so the failure path must
+// know whether any byte reached the client.
 type trackWriter struct {
-	w io.Writer
-	n int64
+	w   io.Writer
+	n   int64
+	raw int64
 }
 
 func (t *trackWriter) Write(p []byte) (int, error) {
 	n, err := t.w.Write(p)
+	t.raw += int64(n)
 	// Keepalive comments (": keepalive\n\n") must not count as committed
 	// client-visible output: they carry no content, so an attempt that only
 	// emitted keepalives before timing out can still be retried on the next
@@ -525,7 +530,7 @@ func (s *providerServer) streamChat(w http.ResponseWriter, r *http.Request, body
 			break
 		}
 	}
-	if tw.n == 0 {
+	if tw.n == 0 && tw.raw == 0 {
 		// Nothing has been committed to the wire yet: return a normal error
 		// response, clearing the SSE headers set above.
 		w.Header().Del("Content-Type")

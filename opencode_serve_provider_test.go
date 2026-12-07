@@ -283,6 +283,41 @@ func TestProviderServerRotatesKeys(t *testing.T) {
 	}
 }
 
+// TestForwardChatOversizedUpstreamBodyIsNotTruncated pins the response-body
+// cap: an upstream answer larger than maxUpstreamBodyBytes must fail the
+// attempt with a 502, never be silently truncated and forwarded as a valid
+// completion. io.ReadAll on a bare LimitReader reports EOF at the cap, so
+// without the +1 read and the length check the overflow is invisible and the
+// client receives a truncated body with a 200.
+func TestForwardChatOversizedUpstreamBodyIsNotTruncated(t *testing.T) {
+	oversized := make([]byte, maxUpstreamBodyBytes+1)
+	for i := range oversized {
+		oversized[i] = 'x'
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(oversized)
+	}))
+	defer upstream.Close()
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{"fake": {URL: upstream.URL}},
+		Models:    map[string]ModelConfig{},
+	}
+	srv := newOSProviderServer(cfg, 1)
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"fake/fake-model","messages":[{"role":"user","content":"hi"}]}`))
+	srv.handleChatCompletions(rr, req)
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body = %d bytes", rr.Code, rr.Body.Len())
+	}
+	if rr.Body.Len() != 0 {
+		t.Fatalf("failure body = %d bytes, want the oversized body dropped, not forwarded", rr.Body.Len())
+	}
+}
+
 // TestProviderServerRejectsNonPost pins that the chat endpoint only accepts
 // POST.
 func TestProviderServerRejectsNonPost(t *testing.T) {

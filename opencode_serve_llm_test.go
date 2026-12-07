@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,6 +100,65 @@ func TestLLMMetricsEndpoint(t *testing.T) {
 	handleMetrics(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d", rr.Code)
+	}
+}
+
+// TestTrackWriterKeepaliveVsContent pins the invariant the streamChat failure
+// path relies on: keepalive comments commit the HTTP status line but carry no
+// client-visible content, so they must not count as content bytes (retry-eligibility)
+// while still counting as raw bytes (whether the 200 was committed).
+func TestTrackWriterKeepaliveVsContent(t *testing.T) {
+	rr := httptest.NewRecorder()
+	tw := &trackWriter{w: rr}
+	if _, err := tw.Write([]byte(": keepalive\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	if tw.n != 0 {
+		t.Fatalf("keepalive counted as content: n=%d", tw.n)
+	}
+	if tw.raw == 0 {
+		t.Fatal("keepalive did not count as raw bytes committed to the wire")
+	}
+	if _, err := tw.Write([]byte("data: {\"x\":1}\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	if tw.n == 0 {
+		t.Fatal("content was not counted")
+	}
+}
+
+// TestStreamChatFailsWithHTTP502WhenNothingCommitted pins the failure path of
+// streamChat: when every upstream attempt fails before any byte reaches the
+// client, the handler must answer with a real HTTP error status instead of a
+// committed 200 with an empty body (and without a superfluous WriteHeader).
+func TestStreamChatFailsWithHTTP502WhenNothingCommitted(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid key"}}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"opencode": {URL: upstream.URL},
+		},
+		Models: map[string]ModelConfig{},
+	}
+	s := newOSProviderServer(cfg, 1)
+	body := `{"model":"opencode/some-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+	s.handleChatCompletions(rr, req)
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d want 502; body=%s", rr.Code, rr.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("error body is not JSON: %v (body=%q)", err, rr.Body.String())
+	}
+	if ct := rr.Header().Get("Content-Type"); strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("failure response kept SSE content type: %q", ct)
 	}
 }
 

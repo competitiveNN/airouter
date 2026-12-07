@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -60,14 +61,27 @@ func main() {
 	// opencode/big-pickle) against the configured providers, applying the
 	// opencode free-tier gate and client-attribution headers itself.
 	var providerSrv *osProviderServer
+	var proxySvc *ProxyService
 	if *upstream != "" {
 		log.Printf("opencode-serve: upstream %s, model %s", *upstream, *model)
 	} else if cfg, err := LoadConfig(*configPath); err == nil {
 		providerSrv = newOSProviderServer(cfg, llmMaxConc)
 		log.Printf("opencode-serve: loaded %d providers from %s", len(cfg.Providers), *configPath)
+		// Mandatory proxy routing is a provider property; wire the same proxy
+		// pool the gateway uses so keys behind proxies (e.g. opencode keys 2+)
+		// can actually route. Optional proxy_sources.txt sits next to the config.
+		proxySourcesPath := filepath.Join(filepath.Dir(*configPath), "proxy_sources.txt")
+		proxySvc = newConfiguredProxyService(cfg, proxySourcesPath, 15*time.Minute)
+		if proxyEnabled(cfg) || proxySvc.TorMode() {
+			providerSrv.proxy.SetProxyService(proxySvc)
+			providerSrv.proxy.UpdateRequiredReady()
+			go proxySvc.Start(context.Background())
+			log.Printf("opencode-serve: proxy service enabled (%d required ready)", proxySvc.RequiredReady())
+		}
 	} else {
 		log.Printf("opencode-serve: no config (%v) and no upstream configured; --upstream required", err)
 	}
+	_ = proxySvc
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/global/health", handleHealth)
@@ -80,6 +94,10 @@ func main() {
 		mux.HandleFunc("/v1/models", providerSrv.handleModels)
 		mux.HandleFunc("/v1/chat/completions", providerSrv.handleChatCompletions)
 		mux.HandleFunc("/metrics", providerSrv.handleMetrics)
+
+		// Native opencode v2 API, so the same client can drive this server
+		// and the official `opencode serve`.
+		registerOCRoutes(mux, newOCAPI(providerSrv))
 	} else {
 		mux.HandleFunc("/health", handleHealthLLM)
 		mux.HandleFunc("/v1/models", handleModels)
