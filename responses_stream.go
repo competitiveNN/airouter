@@ -592,7 +592,16 @@ func writeCycleExhaustedResponsesSSE(w http.ResponseWriter, flusher http.Flusher
 	flusher.Flush()
 }
 
-func writeDegradedResponsesSSE(w http.ResponseWriter, flusher http.Flusher, logicalModel string) {
+// writeDegradedResponsesSSE emits a degraded Responses completion. The
+// degraded counter is bumped here, not only in the JSON path: the streaming
+// surfaces answered clients with an empty completion while
+// airouter_degraded_fallbacks_total stayed at 0, because nothing on this
+// path touched the metric. A metric that is exposed must be incremented at
+// the real path.
+func writeDegradedResponsesSSE(g *GatewayContext, w http.ResponseWriter, flusher http.Flusher, logicalModel string) {
+	if g != nil && g.metrics != nil {
+		g.metrics.DegradedFallback("unavailable")
+	}
 	respID := responseIDPrefix + newCorrelationID("")
 	msgID := newCorrelationID("msg")
 	now := time.Now().Unix()

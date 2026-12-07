@@ -186,7 +186,10 @@ func TestAttemptClientReusesTheSharedTransport(t *testing.T) {
 
 	const timeout = 3 * time.Second
 	ep := ModelEndpoint{Provider: "p", Model: "m"}
-	client, usedProxy := p.attemptClient(&ep, timeout, true)
+	client, usedProxy, proxyErr := p.attemptClient(&ep, timeout, true, 0)
+	if proxyErr != nil {
+		t.Fatalf("attemptClient returned a proxy error for a provider that configures no proxy: %v", proxyErr)
+	}
 	if usedProxy != nil {
 		t.Fatal("expected a direct attempt: the provider configures no proxy")
 	}

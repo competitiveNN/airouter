@@ -619,6 +619,12 @@ func (g *GatewayContext) recordRequest(model string, status int, latency time.Du
 // it, the only signal is the metric counter, which says THAT something
 // advanced but not WHICH request or WHEN in the chain.
 func (g *GatewayContext) recordFallback(ep *ModelEndpoint, err error, statusCode int, body string, usedProxy bool) {
+	// The upstream's own status and body live on the ProviderError wrapper.
+	// The streaming surfaces have no status of their own and used to report
+	// every refusal as "status=0", which is what made the log unreadable: a
+	// 429 quota exhaustion, a 401 dead key and a 400 malformed request were
+	// indistinguishable in the line an operator reads.
+	statusCode, body = resolveUpstreamStatus(err, statusCode, body)
 	reason := failoverReasonOf(err, statusCode, body)
 	key := ""
 	if ep != nil {
@@ -638,11 +644,53 @@ func (g *GatewayContext) recordFallback(ep *ModelEndpoint, err error, statusCode
 	g.metrics.FallbackWithReason(key, reason)
 }
 
+// resolveUpstreamStatus fills in the upstream's own status and body when the
+// caller has none. The ProviderError wrapper carries both (proxy.go builds it
+// with the upstream's status code and error body), and the streaming surfaces
+// pass a zero status because the failure arrives as an error value rather
+// than as a response.
+func resolveUpstreamStatus(err error, statusCode int, body string) (int, string) {
+	if statusCode != 0 {
+		return statusCode, body
+	}
+	var provErr *ProviderError
+	if errors.As(err, &provErr) {
+		if provErr.StatusCode != 0 {
+			statusCode = provErr.StatusCode
+		}
+		if len(body) == 0 && len(provErr.Body) > 0 {
+			body = string(provErr.Body)
+		}
+	}
+	return statusCode, body
+}
+
+// logContextSubset reports, once per request, when the request's size
+// excludes part of the chain.
+//
+// The fallback log alone cannot tell "the providers are down" from "this
+// conversation no longer fits the models that are up": the excluded endpoints
+// never appear in it, because they were never tried. One line naming the
+// subset that CAN serve the request is the difference between a five-minute
+// puzzle and a one-line answer.
+func (g *GatewayContext) logContextSubset(sessionID, logicalModel string, tokens int) {
+	if tokens <= 0 {
+		return
+	}
+	eligible, total := g.router.ContextEligible(logicalModel, tokens)
+	if total == 0 || len(eligible) == 0 || len(eligible) == total {
+		return
+	}
+	log.Printf("[debug] session=%s model=%s -> ~%d tokens fit only %d of %d chain members (%s)",
+		sessionID, logicalModel, tokens, len(eligible), total, strings.Join(eligible, ", "))
+}
+
 // recordMidStreamFallback is the user-visible subset of recordFallback:
 // the last model died after content had already reached the client, so the
 // gateway replayed its partial output on the next model. It lets operators
 // count, independently, how often a customer-visible seam occurs.
 func (g *GatewayContext) recordMidStreamFallback(ep *ModelEndpoint, err error, statusCode int, body string) {
+	statusCode, body = resolveUpstreamStatus(err, statusCode, body)
 	reason := failoverReasonOf(err, statusCode, body)
 	key := ""
 	if ep != nil {
@@ -966,7 +1014,16 @@ func writeAPIError(w http.ResponseWriter, statusCode int, message, errType, code
 // error event) when the streaming fallback chain is exhausted, so the client
 // observes a degraded completion rather than a 503-class failure. The deferred
 // sendDone() emits the trailing [DONE].
-func writeDegradedSSE(w http.ResponseWriter, flusher http.Flusher, message string) {
+//
+// The degraded counter is bumped here, not only in the JSON path: the
+// streaming surfaces answered 228 clients with an empty completion in 24
+// hours while airouter_degraded_fallbacks_total stayed at 0, because nothing
+// on this path touched the metric. A metric that is exposed must be
+// incremented at the real path.
+func writeDegradedSSE(g *GatewayContext, w http.ResponseWriter, flusher http.Flusher, message string) {
+	if g != nil && g.metrics != nil {
+		g.metrics.DegradedFallback("unavailable")
+	}
 	message = strings.ReplaceAll(message, "\r", " ")
 	message = strings.ReplaceAll(message, "\n", " ")
 	chunk := map[string]any{
@@ -1189,6 +1246,7 @@ func (g *GatewayContext) HandleChatCompletions(w http.ResponseWriter, r *http.Re
 		g.recordRequest(req.Model, 400, time.Since(start))
 		return
 	}
+	g.logContextSubset(sessionID, req.Model, tokens)
 
 	if req.Stream {
 		g.handleStream(w, r, body, req, sessionID, tokens)
@@ -2032,6 +2090,15 @@ func isRetryableForChain(statusCode int, body string) bool {
 // why the fallback chain advanced past an endpoint. This classification
 // powers the airouter_failovers_total_by_endpoint metric so operators can
 // see "which endpoints are failing and WHY" without log grepping.
+//
+// The status and the body are resolved from the ProviderError wrapper when
+// the caller has no status of its own. The streaming surfaces hand this
+// function a zero status and the error text (api.go: the recordFallback
+// calls in the stream and Responses loops), and the wrapper is where the
+// upstream's own status lives. Without that resolution every HTTP refusal
+// -- a 429, a 401, a 400 -- landed in the "unknown" bucket: 82% of all
+// failovers in the live daemon, with no way to tell a rate limit from a
+// dead key from an exhausted balance.
 func failoverReasonOf(err error, statusCode int, body string) FailoverReason {
 	// Client disconnect is not an upstream failure.
 	if errors.Is(err, context.Canceled) {
@@ -2056,40 +2123,65 @@ func failoverReasonOf(err error, statusCode int, body string) FailoverReason {
 			return FailoverIdleTimeout
 		}
 
-		// HTTP status-based classification takes precedence when available.
-		if statusCode != 0 {
-			switch {
-			case statusCode == 429:
-				return FailoverHTTP429
-			case statusCode >= 500 && statusCode <= 599:
-				return FailoverHTTP5xx
-			case statusCode >= 400 && statusCode < 500:
-				// 429 already handled above; 400/401/403/404 etc.
-				return FailoverHTTP4xx
-			}
-		}
+		// The wrapper carries the upstream's own status and body.
+		statusCode, body = resolveUpstreamStatus(err, statusCode, body)
+	}
 
-		// Body-based classification for 200 OK with error payloads (SSE error events).
+	// Body-shape classification comes BEFORE the plain status switch. A 400
+	// whose text names an exhausted balance, and a 400/404 whose text says
+	// the model speaks the other wire shape, are statements about the
+	// ACCOUNT and the PROTOCOL: the status class alone files them under the
+	// generic http_4xx bucket, which is exactly the bucket an operator
+	// cannot act on.
+	//
+	// The gate used to be `statusCode == 200`, which made both predicates
+	// unreachable: isQuotaRefusal only answers for 400, and
+	// isProtocolUnsupported only for 400/404/422/501. The quota and protocol
+	// reasons were declared and never emitted.
+	if len(body) > 0 {
+		if isQuotaExhaustedRefusal(statusCode, body) {
+			return FailoverQuota
+		}
+		if isProtocolUnsupported(statusCode, body) {
+			return FailoverProtocol
+		}
+	}
+
+	// Truncation precedes the status class, and it is NOT gated on the
+	// ProviderError wrapper: the chat surface hands the read failure over as
+	// a bare error with a 502 and the read message as the body, so checking
+	// only inside the wrapper made both conditions unreachable for the one
+	// path that produces them. A body the gateway stopped reading (or one
+	// whose own text says it was cut) is a GATEWAY-side observation that the
+	// status class would otherwise bury under http_5xx.
+	if len(body) > maxUpstreamBodyBytes || strings.Contains(body, "body exceeds") {
+		return FailoverTruncation
+	}
+
+	// HTTP status-based classification.
+	if statusCode != 0 {
+		switch {
+		case statusCode == 429:
+			return FailoverHTTP429
+		case statusCode >= 500 && statusCode <= 599:
+			return FailoverHTTP5xx
+		case statusCode >= 400 && statusCode < 500:
+			// 429 already handled above; 400/401/403/404 etc.
+			return FailoverHTTP4xx
+		}
+	}
+
+	if errors.As(err, &provErr) {
+		// A 200 whose body is not a completion is a parse failure, and an SSE
+		// error event carried on a 200 is a stream failure.
 		if statusCode == 200 && len(body) > 0 {
-			if isQuotaRefusal(statusCode, body) {
-				return FailoverHTTP429
-			}
-			if isProtocolUnsupported(statusCode, body) {
-				return FailoverProtocol
-			}
 			if !isValidCompletion(body) {
 				return FailoverParse
 			}
-			// SSE error events with 200 status but error payload.
 			var sseErr *SSEError
 			if errors.As(err, &sseErr) {
 				return FailoverSSEParse
 			}
-		}
-
-		// Truncation: body exceeded maxUpstreamBodyBytes.
-		if len(body) > maxUpstreamBodyBytes {
-			return FailoverTruncation
 		}
 
 		// Transport-level errors (dial, TLS, EOF) wrapped in ProviderError.Err.
@@ -2115,19 +2207,6 @@ func failoverReasonOf(err error, statusCode int, body string) FailoverReason {
 		return FailoverIdleTimeout
 	}
 
-	// Pure HTTP status codes without an error value.
-	if statusCode != 0 {
-		switch {
-		case statusCode == 429:
-			return FailoverHTTP429
-		case statusCode >= 500 && statusCode <= 599:
-			return FailoverHTTP5xx
-		case statusCode >= 400 && statusCode < 500:
-			return FailoverHTTP4xx
-		}
-	}
-
-	// Body-based classification for 200 OK with error payloads (SSE error events).
 	// Network-level failures that arrive bare (no ProviderError wrapper, no status
 	// code) are connection-level dropouts, not application-level refusals.
 	var netErr net.Error
@@ -2319,11 +2398,26 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		// the ceiling and what the fallback walk has left, so a provider
 		// configured for a short window (a local endpoint that answers in
 		// milliseconds) does not hold a client open for 30s on a single attempt.
-		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
+		attemptBase := minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens))
+		attemptTimeout := walk.attemptTimeout(attemptBase)
 		if attemptTimeout <= 0 {
+			if attemptBase > 0 {
+				// The walk ran out of TIME, not the endpoint out of timeout.
+				// That is a VISIBLE failure (503), never the empty 200: a
+				// client handed a successful-looking empty message retries
+				// the same body forever, and the session id is derived from
+				// the body, so every retry lands on the same exhausted walk.
+				//
+				// Measured 2026-12-07: a 260k-token request whose chain was
+				// entirely rate-limited spent 13m52s walking and then got an
+				// empty 200, 228 times in 24 hours.
+				log.Printf("[debug] session=%s model=%s -> fallback budget exhausted after %d attempts in %v; answering 503", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+				g.writeCycleExhausted(w, sessionID, walk.elapsed())
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			}
 			// Only an endpoint whose computed base timeout is not positive
-			// reaches this: the interruption window is refreshed on every
-			// chain rollover, so "no budget left" always cycles instead.
+			// reaches this: there is nothing to retry it with.
 			log.Printf("[debug] session=%s model=%s -> non-positive attempt timeout for %s/%s in %v; returning 200 degraded", sessionID, req.Model, ep.Provider, ep.Model, walk.elapsed().Round(time.Millisecond))
 			g.writeDegradedCompletion(w, sessionID)
 			g.recordRequest(req.Model, 200, time.Since(start))
@@ -2866,7 +2960,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 			if chainLen == 0 {
 				// A genuinely empty chain: nothing to cycle.
 				log.Printf("[debug] session=%s model=%s -> empty chain; returning 200 degraded", sessionID, req.Model)
-				writeDegradedSSE(w, flusher, "")
+				writeDegradedSSE(g, w, flusher, "")
 				g.recordRequest(req.Model, 200, time.Since(start))
 				return
 			}
@@ -2919,14 +3013,28 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 		if tokens >= largeContextTokens && ceiling < timeout {
 			ceiling = timeout
 		}
-		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
+		attemptBase := minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens))
+		attemptTimeout := walk.attemptTimeout(attemptBase)
 		if attemptTimeout <= 0 {
+			if attemptBase > 0 {
+				// The walk ran out of TIME, not the endpoint out of timeout:
+				// a VISIBLE failure, never the empty completion. The client
+				// must be able to tell "try again later" from "here is your
+				// answer", because the session id is derived from the body
+				// and every retry of that body lands on the same walk.
+				log.Printf("[debug] session=%s model=%s -> fallback budget exhausted after %d attempts in %v; answering 503", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+				if !doneSent {
+					writeCycleExhaustedSSE(w, flusher, walk.elapsed())
+					doneSent = true
+				}
+				g.recordRequest(req.Model, 503, time.Since(start))
+				return
+			}
 			// Same policy as the completion path: a non-positive base cannot
-			// be retried into something positive, and the interruption window
-			// is refreshed on every rollover.
+			// be retried into something positive.
 			log.Printf("[debug] session=%s model=%s -> non-positive stream attempt timeout for %s/%s in %v; returning 200 degraded", sessionID, req.Model, ep.Provider, ep.Model, walk.elapsed().Round(time.Millisecond))
 			if accumulatedContent == "" {
-				writeDegradedSSE(w, flusher, "")
+				writeDegradedSSE(g, w, flusher, "")
 			}
 			g.recordRequest(req.Model, 200, time.Since(start))
 			return
@@ -3013,6 +3121,16 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 						g.proxy.MarkProxyDown(url, proxyCooldown)
 					}
 					if pErr.MidStream {
+						break
+					}
+					// The attempt could not use the proxy pool at all (the body
+					// is over the proxy limit) and the provider forbids going
+					// direct. A direct retry fails identically, so spending a
+					// second attempt on the same key buys nothing: measured
+					// 2026-12-07, every large request wasted two of its
+					// nineteen attempts this way and printed the same log line
+					// twice. Advance the chain instead.
+					if pErr.NoProxyPossible {
 						break
 					}
 					// The direct attempt already failed: the endpoint itself is

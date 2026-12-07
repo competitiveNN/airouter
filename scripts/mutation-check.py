@@ -127,6 +127,9 @@ INVENTORY_ONLY = [
     # graded by the gate (here) and counted by the dropped-test guard in
     # mutation-check.py, but not run inside its sweep.
     "scripts/test_gate_invariants.py",
+    # Service-discovery tests for scripts/ask-opencode.py's `service` target:
+    # counted by the dropped-test guard and run via scripts/run-config-tests.py.
+    "scripts/test_ask_opencode.py",
 ]
 
 
@@ -395,10 +398,19 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "provider branch 429 classification to unknown",
         "api.go",
-        "\t\t\tcase statusCode == 429:\n\t\t\t\treturn FailoverHTTP429\n\t\t\tcase statusCode >= 500 && statusCode <= 599:\n\t\t\t\treturn FailoverHTTP5xx\n\t\t\tcase statusCode >= 400 && statusCode < 500:\n\t\t\t\t// 429 already handled above; 400/401/403/404 etc.\n\t\t\t\treturn FailoverHTTP4xx\n\t\t\t}\n\t\t}\n\n\t\t// Body-based classification for 200 OK with error payloads (SSE error events).",
-        "\t\t\tcase False:\n\t\t\t\treturn FailoverUnknown\n\t\t\tcase statusCode >= 500 && statusCode <= 599:\n\t\t\t\treturn FailoverHTTP5xx\n\t\t\tcase statusCode >= 400 && statusCode < 500:\n\t\t\t\t// 429 already handled above; 400/401/403/404 etc.\n\t\t\t\treturn FailoverHTTP4xx\n\t\t\t}\n\t\t}\n\n\t\t// Body-based classification for 200 OK with error payloads (SSE error events).",
+        "\t// HTTP status-based classification.\n\tif statusCode != 0 {\n\t\tswitch {\n\t\tcase statusCode == 429:\n\t\t\treturn FailoverHTTP429\n\t\tcase statusCode >= 500 && statusCode <= 599:\n\t\t\treturn FailoverHTTP5xx\n\t\tcase statusCode >= 400 && statusCode < 500:\n\t\t\t// 429 already handled above; 400/401/403/404 etc.\n\t\t\treturn FailoverHTTP4xx\n\t\t}\n\t}",
+        "\t// HTTP status-based classification.\n\tif statusCode != 0 {\n\t\tswitch {\n\t\tcase statusCode == 429:\n\t\t\treturn FailoverUnknown\n\t\tcase statusCode >= 500 && statusCode <= 599:\n\t\t\treturn FailoverHTTP5xx\n\t\tcase statusCode >= 400 && statusCode < 500:\n\t\t\t// 429 already handled above; 400/401/403/404 etc.\n\t\t\treturn FailoverHTTP4xx\n\t\t}\n\t}",
         "A 429 upstream refusal would be classified as unknown, hiding rate-limit "
         "pressure and breaking the airouter_failovers_total_by_reason metric.",
+    ),
+    Mutation(
+        "failover truncation classification unreachable",
+        "api.go",
+        "\tif len(body) > maxUpstreamBodyBytes || strings.Contains(body, \"body exceeds\") {\n\t\treturn FailoverTruncation\n\t}",
+        "\tif false {\n\t\treturn FailoverTruncation\n\t}",
+        "A body the gateway stopped reading would be filed under the status "
+        "class, so an operator could not tell the upstream exceeded the read "
+        "cap from the upstream being down.",
     ),
     Mutation(
         "recordFallback log line replaced with no-op",
@@ -540,6 +552,10 @@ SUITE_TEST_FLOORS = {
     # fetch output (2026-11-20).
     "scripts/test_fetch_free_models.py": 88,
     "scripts/test_mutation_check.py": 19,
+    # 4 -- the four ways scripts/ask-opencode.py's `service` target can behave
+    # wrongly: the descriptor is found and used, a dead pid is refused, a
+    # missing file fails closed, and an explicit --base still wins.
+    "scripts/test_ask_opencode.py": 4,
     # 48 through the distribution rules and the terminator/comment machinery,
     # plus the 11 covering the `protocol:` field: emitted when a probe proved a
     # shape, never emitted for chat, an unrecognised value dropped rather than
@@ -614,7 +630,10 @@ SUITE_TEST_FLOORS = {
     # chain-card tests that grade the dashboard ranking mutations: live ranking,
     # configured-order ties, breakdown arithmetic, and the nil-callback card
     # (whose scoreless member would nil-deref without the guard).
-    "scripts/test_go_failover.py": 26,
+    # 28 -- the 26 E2E/hardening/ranking wrappers plus the two failover-reason
+    # classification guards: truncation reachable through the chat surface's
+    # bare-error shape, and the status class surviving the body-shape reorder.
+    "scripts/test_go_failover.py": 28,
 
 }
 

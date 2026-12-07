@@ -1196,6 +1196,42 @@ func (r *Router) chainOrderLocked(cfg *Config, logicalModel string) []string {
 	return []string{logicalModel}
 }
 
+// ContextEligible reports how many chain members can carry a request of the
+// given size, and which ones they are.
+//
+// It answers "which models could serve this request at all?", which is what
+// an operator needs when the walk keeps failing. A conversation that has
+// outgrown the small windows is not a provider outage, and the two look
+// identical in the fallback log: measured 2026-12-07, a 264,743-token
+// request could only reach the four 1M-window members of `smart` -- Gemini
+// (daily quota exhausted), OpenCode (free usage limit), KiloCode (401) and
+// Command Code (no credits) -- while the eight NVIDIA members that were
+// answering normally were all excluded by their 128k/256k windows. The
+// result was 19 attempts per pass, pass after pass, with nothing in the log
+// saying why the healthy models were never tried.
+func (r *Router) ContextEligible(logicalModel string, promptTokens int) (eligible []string, total int) {
+	// Read-only: it reports state, it never writes it. The shared lock would
+	// serialise it against every concurrent selection on the same router,
+	// and every chat/completions request calls this through logContextSubset.
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cfg := r.config.Load()
+	for _, name := range r.chainOrderLocked(cfg, logicalModel) {
+		chain, ok := cfg.Models[name]
+		if !ok {
+			continue
+		}
+		for i := range chain.Chain {
+			ep := &chain.Chain[i]
+			total++
+			if contextFits(ep, promptTokens) {
+				eligible = append(eligible, ep.Provider+"/"+ep.Model)
+			}
+		}
+	}
+	return eligible, total
+}
+
 // bindSessionLocked points the session at ep, which lives in chain, keeping
 // `model` as the logical model the client asked for so the dashboard reports
 // the profile the client is talking to.
@@ -1473,6 +1509,62 @@ func isProtocolUnsupported(statusCode int, body string) bool {
 	lower := strings.ToLower(body)
 	return strings.Contains(lower, "modelprotocolunsupported") ||
 		strings.Contains(lower, "model does not support this protocol")
+}
+
+// quotaExhaustedPhrases are the words an upstream uses when the ACCOUNT is
+// out of allowance rather than the request being wrong. They are deliberately
+// narrow: a generic "limit" or "exceeded" would swallow plain rate limits
+// and turn every momentary 429 into a quota finding.
+var quotaExhaustedPhrases = []string{
+	"exceeded your current quota",
+	"quota exceeded",
+	"quota_exceeded",
+	"resource_exhausted",
+	"per day limit exceeded",
+	"daily limit",
+	"free usage limit",
+	"freeusagelimiterror",
+	"insufficient credits",
+	"out of credits",
+	"not enough credits",
+	"purchase more credits",
+	"insufficient quota",
+}
+
+// isQuotaExhaustedRefusal reports whether a refusal is an exhausted ACCOUNT
+// rather than a malformed request or a momentary rate limit.
+//
+// It is the failover-reason classifier's counterpart to isQuotaRefusal. That
+// predicate answers for HTTP 400 only, because it decides whether a 400 is
+// the endpoint's fault (demote) or the client's (do not). The failover reason
+// needs a wider question: "is this a durable account state or a transient
+// limit?", and the providers answer that in two shapes:
+//
+//   - a 400 credit refusal ("insufficient credits", "purchase more credits"),
+//     the Command Code shape, and
+//   - a 429 quota refusal ("Quota exceeded for metric ...", "per day limit
+//     exceeded on Free Tier", OpenCode's FreeUsageLimitError), the Google and
+//     OpenCode shape.
+//
+// The distinction is the one an operator acts on: a rate limit clears in
+// seconds, an exhausted balance or a daily free-tier cap does not, and the
+// two were filed under the same "http_429" label.
+//
+// A plain rate limit ("rate limited", "too many requests") carries none of
+// these words and stays a rate limit.
+func isQuotaExhaustedRefusal(statusCode int, msg string) bool {
+	switch statusCode {
+	case 400, 402, 422, 429:
+	default:
+		return false
+	}
+	lower := strings.ToLower(msg)
+	for _, phrase := range quotaExhaustedPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // isQuotaRefusal reports whether a 400 body is a quota or credit

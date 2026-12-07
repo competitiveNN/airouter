@@ -187,6 +187,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	chainLen := g.router.ChainLength(req.Model)
 	walk := newBudgetState(turnStart, timeout, chainLen)
 	tokens := estimateTokens(chatReq)
+	g.logContextSubset(sessionID, req.Model, tokens)
 
 	maxAttempts := chainLen*3 + 1
 	if maxAttempts <= 1 {
@@ -287,8 +288,16 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		} else {
 			perAttemptBase = minDuration(timeout, ceiling)
 		}
-		attemptTimeout := walk.attemptTimeout(minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens)))
+		attemptBase := minDuration(g.computeAttemptBase(*ep, timeout, tokens), attemptCeiling(tokens))
+		attemptTimeout := walk.attemptTimeout(attemptBase)
 		if attemptTimeout <= 0 {
+			if attemptBase > 0 {
+				// The walk ran out of TIME, not the endpoint out of timeout:
+				// a VISIBLE failure frame, never a degraded completion.
+				log.Printf("[debug] session=%s model=%s -> ws fallback budget exhausted after %d attempts in %v; answering 503", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+				g.wsSendCycleExhausted(conn, corrID, walk.elapsed())
+				return
+			}
 			g.wsSendDegraded(conn, corrID)
 			return
 		}

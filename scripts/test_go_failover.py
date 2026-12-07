@@ -125,3 +125,11 @@ def test_RouterScoreBreakdownMatchesSelector():
 def test_DashboardChainStatusCountsEligible():
     _run("TestDashboardChainStatusCountsEligible")
 
+
+def test_FailoverReasonTruncationIsReachable():
+    _run("TestFailoverReasonTruncationIsReachable")
+
+
+def test_FailoverReasonStatusClassSurvivesOrdering():
+    _run("TestFailoverReasonStatusClassSurvivesOrdering")
+
