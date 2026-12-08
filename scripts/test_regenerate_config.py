@@ -225,7 +225,7 @@ def test_write_refuses_invalid_config(tmp_path, monkeypatch):
 #
 # These pin two things the rules are written down as but nothing enforced:
 # the exact shape of the trailing comment, and the terminator choice. The
-# terminator is a constant — opencode/big-pickle, carried by the `fast`
+# terminator is a constant — opencode/big-pickle, carried by the `work`
 # profile only — and the comment records the probe verdict behind it. A rule
 # that is only prose decays into a wrong config.
 # --------------------------------------------------------------------------
@@ -282,7 +282,7 @@ def test_terminator_is_opencode_regardless_of_chain_counts():
     catalog = _catalog()
     models = [_model(f"k/{i}", "kilocode", 30.0 - i) for i in range(2)]
     models += [_model(f"o/{i}", "opencode", 20.0 - i) for i in range(9)]
-    chain = gen.build_chain(models, "fast", catalog)
+    chain = gen.build_chain(models, "work", catalog)
     assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
     assert "dominates" not in chain[-1]["comment"], "count comparison is back"
 
@@ -290,11 +290,11 @@ def test_terminator_is_opencode_regardless_of_chain_counts():
 def test_terminator_is_opencode_with_or_without_opencode_endpoints():
     """opencode/big-pickle even when the chain has no opencode endpoint at all."""
     catalog = _catalog()
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", catalog)
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "work", catalog)
     assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
 
     # Neither opencode nor kilocode in the chain: same terminator.
-    chain = gen.build_chain([_model("gemini-2b", "google-ai-studio", 7.8)], "fast", catalog)
+    chain = gen.build_chain([_model("gemini-2b", "google-ai-studio", 7.8)], "work", catalog)
     assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
 
 
@@ -307,11 +307,11 @@ def test_terminator_refuses_a_probed_and_failed_auto_model():
     regenerating at all.
     """
     with pytest.raises(SystemExit, match="terminator"):
-        gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast",
+        gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "work",
                         _catalog(verified=False))
 
     # verified=None means "not probed" and must not block a regeneration.
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", _catalog())
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "work", _catalog())
     assert chain[-1]["model"] == "big-pickle"
 
 
@@ -327,16 +327,16 @@ def test_unprobed_router_preserves_the_previous_comment():
     """
     models = [_model("qwen/x:free", "kilocode", 33.7)]
     kept = "# last: opencode (auto router probed live)"
-    chain = gen.build_chain(models, "fast", _catalog(),
+    chain = gen.build_chain(models, "work", _catalog(),
                             previous=("opencode", "big-pickle", kept))
     assert chain[-1]["comment"] == kept, "an unverifiable run rewrote the claim"
 
-    chain = gen.build_chain(models, "fast", _catalog())
+    chain = gen.build_chain(models, "work", _catalog())
     assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
     assert "not probed" in chain[-1]["comment"] and "probed live" not in chain[-1]["comment"]
 
     # And a router that DID answer gets that recorded instead.
-    chain = gen.build_chain(models, "fast", _catalog(verified=True))
+    chain = gen.build_chain(models, "work", _catalog(verified=True))
     assert "probed live" in chain[-1]["comment"]
 
 
@@ -348,7 +348,7 @@ def test_transport_failure_does_not_move_or_block_the_terminator():
     The fetcher side of this is classify_probe_status; the point of this test is
     that the generator cannot act on a probe that never reached a verdict.
     """
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", _catalog())
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "work", _catalog())
     assert chain[-1]["model"] == "big-pickle"
     assert "not probed" in chain[-1]["comment"]
 
@@ -361,10 +361,10 @@ def test_dead_router_blocks_the_write_only_while_the_verdict_is_fresh():
     models = [_model("qwen/x:free", "kilocode", 33.7),
               _model("space-bunny-free", "opencode", 25.0)]
     with pytest.raises(SystemExit, match="refusing to write"):
-        gen.build_chain(models, "fast", _catalog(verified=False))
+        gen.build_chain(models, "work", _catalog(verified=False))
 
     # An unprobed router is not a verdict in either direction.
-    chain = gen.build_chain(models, "fast", _catalog())
+    chain = gen.build_chain(models, "work", _catalog())
     assert chain[-1]["model"] == "big-pickle"
 
 
@@ -382,21 +382,21 @@ def test_a_stale_verdict_decays_to_unknown_in_both_directions():
     models = [_model("qwen/x:free", "kilocode", 33.7)]
 
     # Stale live: the comment decays to "not probed" rather than staying pinned.
-    chain = gen.build_chain(models, "fast", _catalog(verified=True, age_days=stale))
+    chain = gen.build_chain(models, "work", _catalog(verified=True, age_days=stale))
     assert chain[-1]["model"] == "big-pickle"
     assert "probed live" not in chain[-1]["comment"]
     assert "not probed" in chain[-1]["comment"]
 
     # Stale dead: a verdict that old is not grounds for refusing to write.
-    chain = gen.build_chain(models, "fast", _catalog(verified=False, age_days=stale))
+    chain = gen.build_chain(models, "work", _catalog(verified=False, age_days=stale))
     assert chain[-1]["model"] == "big-pickle"
 
     # Just inside the window the verdict is still actionable in both directions.
     inside = gen.AUTO_PROBE_MAX_AGE_DAYS - 1
-    chain = gen.build_chain(models, "fast", _catalog(verified=True, age_days=inside))
+    chain = gen.build_chain(models, "work", _catalog(verified=True, age_days=inside))
     assert "probed live" in chain[-1]["comment"]
     with pytest.raises(SystemExit, match="refusing to write"):
-        gen.build_chain(models, "fast", _catalog(verified=False, age_days=inside))
+        gen.build_chain(models, "work", _catalog(verified=False, age_days=inside))
 
 
 def test_a_verdict_without_a_timestamp_is_not_trusted():
@@ -407,7 +407,7 @@ def test_a_verdict_without_a_timestamp_is_not_trusted():
     the direction that fails safe.
     """
     untrusted = _model("big-pickle", "opencode", None, verified=True)  # no timestamp
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast",
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "work",
                             {("opencode", "big-pickle"): untrusted})
     assert chain[-1]["model"] == "big-pickle"
     assert "not probed" in chain[-1]["comment"]
@@ -470,7 +470,7 @@ def test_key_groups_are_emitted_whole_and_in_order():
         _model("poolside/laguna-s-2.1-free", "commandcode", 25.0, ctx=256000),
         _model("qwen/qwen3.8-27b:free", "kilocode", 33.7, ctx=262144),
     ]
-    chain = gen.build_chain(models, "fast", catalog)[:-1]
+    chain = gen.build_chain(models, "work", catalog)[:-1]
     # Multi-key providers emit one entry per model; the gateway expands the
     # chain at runtime to try every API key.
     assert [(e["provider"], e["model"]) for e in chain] == [
@@ -497,11 +497,32 @@ def test_comment_shape_is_score_then_elo_and_context_is_a_field():
 def test_every_concrete_endpoint_carries_a_score_and_the_router_does_not():
     """Rule 11: `intelligence` is what the router rotates over; the auto
     meta-router is not a model and must not carry one."""
-    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "fast", _catalog())
+    chain = gen.build_chain([_model("qwen/x:free", "kilocode", 33.7)], "work", _catalog())
     concrete, router = chain[:-1], chain[-1]
     assert all(e["intelligence"] == 33.7 for e in concrete)
     assert "intelligence" not in router
     assert concrete[0]["vision"] is False and router["vision"] is True
+
+
+def test_the_auto_router_terminates_work_and_never_fast():
+    """Placement, not just liveness: big-pickle belongs to `work` only.
+
+    `fast` is the small-model tier; routing its exhausted chain through the
+    opencode meta-router is what this change undoes. Both halves are asserted:
+    a work chain without the router is as wrong as a fast chain carrying it.
+    """
+    models = [_model("qwen/x:free", "kilocode", 33.7)]
+    work = gen.build_chain(models, "work", _catalog())
+    assert (work[-1]["provider"], work[-1]["model"]) == ("opencode", "big-pickle")
+
+    for profile in ("smart", "fast", "large"):
+        chain = gen.build_chain(models, profile, _catalog())
+        assert all(e["model"] != "big-pickle" for e in chain), (
+            f"{profile} carries the auto router: {chain}"
+        )
+        assert all(e.get("intelligence") is not None for e in chain), (
+            f"{profile} has an unscored entry: {chain}"
+        )
 
 
 def test_real_config_matches_the_pinned_shapes():
@@ -515,13 +536,13 @@ def test_real_config_matches_the_pinned_shapes():
     for name, body in cfg["models"].items():
         chain = body["chain"]
         assert chain, f"{name} chain is empty"
-        # Only `fast` carries the auto-router terminator; the other profiles'
+        # Only `work` carries the auto-router terminator; the other profiles'
         # last entries are ordinary concrete endpoints.
-        concrete = chain[:-1] if name == "fast" else chain
+        concrete = chain[:-1] if name == "work" else chain
         for ep in concrete:
             assert isinstance(ep.get("vision"), bool), f"{name}: {ep} has no vision bool"
             assert isinstance(ep.get("intelligence"), (int, float)), f"{name}: {ep} has no score"
-        if name == "fast":
+        if name == "work":
             assert (chain[-1]["provider"], chain[-1]["model"]) == ("opencode", "big-pickle")
             assert chain[-1].get("vision") is True
             assert "intelligence" not in chain[-1], f"{name} terminator must carry no score"
@@ -617,7 +638,7 @@ def _run_cli(tmp_path, verdict, extra=(), runs=1, base=None):
 
 
 def _terminator(text):
-    block = re.search(r"(?ms)^  fast:\n    chain:\n(.*?)(?=^  \w+:|\Z)", text)
+    block = re.search(r"(?ms)^  work:\n    chain:\n(.*?)(?=^  \w+:|\Z)", text)
     lines = [ln for ln in block.group(1).splitlines() if ln.startswith("        model: ")]
     return lines[-1].split("model: ", 1)[1].strip()
 
@@ -659,6 +680,13 @@ def test_cli_keeps_the_opencode_terminator_when_the_chain_has_no_opencode_endpoi
         "id": "gemma4:31b", "provider": "ollama-cloud", "context_length": 1000000,
         "intelligence": 30.0, "elo": None, "released": None,
         "capabilities": {"vision": True}, "source": "ollama-cloud", "raw": {},
+        }, {
+        # A fast-tier entry, so the fast chain is non-empty: the auto router
+        # terminates `work` now, so an empty fast chain would make the
+        # generator refuse the write for a reason unrelated to the terminator.
+        "id": "gemma4:4b", "provider": "ollama-cloud", "context_length": 262144,
+        "intelligence": 5.0, "elo": None, "released": None,
+        "capabilities": {"vision": False}, "source": "ollama-cloud", "raw": {},
         }]
     models = tmp_path / "models.json"
     models.write_text(json.dumps(
@@ -836,7 +864,7 @@ def test_preservation_never_inherits_a_comment_naming_another_endpoint(tmp_path)
     endpoint would keep that endpoint's `last: ...` comment on the new
     opencode/big-pickle entry — a comment describing an endpoint the chain no
     longer uses, which is worse than no comment. The starting config here is
-    one whose fast chain still terminates on the old kilocode router.
+    one whose work chain still terminates on the old kilocode router.
     """
     old = re.sub(
         r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$",
@@ -844,7 +872,7 @@ def test_preservation_never_inherits_a_comment_naming_another_endpoint(tmp_path)
         "(auto router probed live)",
         CONFIG.read_text(), count=1,
     )
-    assert gen.parse_terminators(old)["fast"][:2] == ("kilocode", "kilo-auto/free")
+    assert gen.parse_terminators(old)["work"][:2] == ("kilocode", "kilo-auto/free")
 
     # Regenerated with no verdict at all: the decision is unverifiable, so the
     # opencode terminator must get its own fresh comment, not the kilocode one.
@@ -871,8 +899,8 @@ def test_checker_catches_a_terminator_comment_that_contradicts_the_probe():
     assert any(p.startswith("rule6") for p in problems), problems
 
 
-def test_checker_catches_a_fast_chain_without_the_auto_router():
-    """`fast` must end in the auto router: without it an exhausted fast chain
+def test_checker_catches_a_work_chain_without_the_auto_router():
+    """`work` must end in the auto router: without it an exhausted work chain
     has no last resort. This fires with no model list at all, because the
     rule is about the chain's shape, not the probe."""
     text = re.sub(
@@ -882,6 +910,29 @@ def test_checker_catches_a_fast_chain_without_the_auto_router():
     )
     problems = _checker_problems(text)
     assert any("expected an auto router" in p for p in problems), problems
+
+
+def test_checker_catches_a_fast_chain_that_carries_the_auto_router():
+    """The router is work's terminator; a fast chain ending on it is a defect.
+
+    `fast` is the small-model tier. Ending it on the opencode meta-router
+    sends small requests through a router that has no business there, and it
+    hides the fact that the fast chain has no last resort of its own.
+    """
+    text = CONFIG.read_text()
+    terminator = re.search(
+        r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$\n"
+        r"        vision: true\n",
+        text,
+    )
+    assert terminator is not None, "the shipped config carries no terminator"
+    moved = text[:terminator.start()] + text[terminator.end():]
+    # Put it at the end of the fast chain.
+    fast_end = re.search(r"(?m)^  large:\n", moved)
+    assert fast_end is not None
+    moved = moved[:fast_end.start()] + terminator.group(0) + moved[fast_end.start():]
+    problems = _checker_problems(moved)
+    assert any("belongs to work only" in p for p in problems), problems
 
 
 def test_checker_skips_the_comment_rule_without_a_model_list():
@@ -973,9 +1024,9 @@ def test_parse_terminators_round_trips_the_comment_including_its_hash():
     assert set(parsed) == {"smart", "work", "fast", "large"}
     for profile, (provider, model, comment) in parsed.items():
         assert comment.startswith("#"), f"{profile}: {comment!r} lost its hash"
-    # Only the `fast` profile carries the auto-router terminator; the other
+    # Only the `work` profile carries the auto-router terminator; the other
     # profiles' last entries are ordinary concrete endpoints.
-    assert parsed["fast"][:2] == ("opencode", "big-pickle")
+    assert parsed["work"][:2] == ("opencode", "big-pickle")
 
 
 def test_cli_rejects_a_typo_instead_of_exiting_zero(tmp_path, capsys):
@@ -1136,7 +1187,7 @@ COMMENT_SHAPES = [
 def test_any_comment_survives_a_parse_emit_validate_round_trip(tmp_path, shape):
     """A preserved terminator comment is written back verbatim, whatever it says."""
     text = CONFIG.read_text()
-    # Substitute the shape into the fast chain's terminator line.
+    # Substitute the shape into the work chain's terminator line.
     shaped = re.sub(
         r"(?m)^(      - provider: opencode\n        model: big-pickle)  # last:.*$",
         lambda m: f"{m.group(1)}  {shape}",
@@ -1147,18 +1198,18 @@ def test_any_comment_survives_a_parse_emit_validate_round_trip(tmp_path, shape):
     substituted = re.findall(
         rf"(?m)^        model: big-pickle  {re.escape(shape)}$", shaped
     )
-    assert len(substituted) == 1, "the substitution did not reach the fast chain"
+    assert len(substituted) == 1, "the substitution did not reach the work chain"
 
     parsed = gen.parse_terminators(shaped)
-    assert parsed["fast"][2] == shape
+    assert parsed["work"][2] == shape
 
     # A verdict-less run must preserve it, and the result must still be a valid
-    # config. Only `fast` carries the terminator; the other profiles' last
+    # config. Only `work` carries the terminator; the other profiles' last
     # entries are concrete endpoints and keep their own comments.
     out = _run_cli(tmp_path, "absent", runs=2, base=shaped)
     assert gen.validate_config_text(out) == []
-    assert _terminator_in(out, "fast") == f"big-pickle  {shape}", (
-        f"terminator comment did not survive: {_terminator_in(out, 'fast')!r}"
+    assert _terminator_in(out, "work") == f"big-pickle  {shape}", (
+        f"terminator comment did not survive: {_terminator_in(out, 'work')!r}"
     )
 
 
@@ -1174,23 +1225,23 @@ def test_a_terminator_with_no_comment_gets_one_only_from_a_real_verdict(tmp_path
         CONFIG.read_text(),
     )
     parsed = gen.parse_terminators(bare)
-    assert parsed["fast"][2] == "", parsed
+    assert parsed["work"][2] == "", parsed
 
     # One run: the bare comment is preserved as-is (previous endpoint matches).
     out = _run_cli(tmp_path / "bare", "absent", runs=1, base=bare)
     assert gen.validate_config_text(out) == []
-    assert _terminator_in(out, "fast") == "big-pickle  ", (
-        f"the bare terminator was rewritten: {_terminator_in(out, 'fast')!r}"
+    assert _terminator_in(out, "work") == "big-pickle  ", (
+        f"the bare terminator was rewritten: {_terminator_in(out, 'work')!r}"
     )
 
     # A second run cannot re-parse the emitted bare line (trailing spaces, no
     # '#'), so previous is None and the fresh "not probed" comment is written.
     out = _run_cli(tmp_path / "bare2", "absent", runs=2, base=bare)
-    assert "not probed" in _terminator_in(out, "fast")
+    assert "not probed" in _terminator_in(out, "work")
 
     # A live verdict writes a fresh comment rather than leaving it bare.
     out = _run_cli(tmp_path / "live", True, base=bare)
-    assert "probed live" in _terminator_in(out, "fast")
+    assert "probed live" in _terminator_in(out, "work")
 
 
 def _terminator_in(text, profile):
@@ -1232,7 +1283,7 @@ def test_emit_writes_vision_and_intelligence_for_concrete_endpoints_only():
             _model("qwen/vision:free", "kilocode", 33.7, vision=True),
             _model("text-only:free", "kilocode", 20.1, vision=False),
         ],
-        "fast", catalog,
+        "work", catalog,
     )
     text = gen.format_chain_yaml(chain)
     assert "vision: true" in text
@@ -1252,7 +1303,7 @@ def test_emit_output_passes_the_generators_own_validator():
     chain = gen.build_chain(
         [_model("m/a:free", "kilocode", 30.0, vision=True),
          _model("m/b:free", "kilocode", 22.0, vision=False)],
-        "fast", catalog,
+        "work", catalog,
     )
     block = "models:\n  smart:\n    chain:\n" + gen.format_chain_yaml(chain) + "\n"
     merged = gen.merge_models_section(CONFIG.read_text(), block)
@@ -1330,8 +1381,8 @@ def test_a_regenerated_chain_is_sorted_by_intelligence_desc(tmp_path):
                            _record_json("order/b:free", "kilocode", 20.0, vision=False)])
     parsed = yaml.safe_load(text)["models"]
     for name, body in parsed.items():
-        # Only `fast` carries the auto terminator; drop it there alone.
-        chain = body["chain"][:-1] if name == "fast" else body["chain"]
+        # Only `work` carries the auto terminator; drop it there alone.
+        chain = body["chain"][:-1] if name == "work" else body["chain"]
         if not chain:
             continue
         scores = [e["intelligence"] for e in chain if "intelligence" in e]
@@ -1607,9 +1658,6 @@ def test_rule13_fires_when_the_config_drops_a_proved_protocol(tmp_path):
         vision: false
         intelligence: 40.0
         context_length: 1000
-      - provider: opencode
-        model: big-pickle  # last: opencode (auto router not probed (unknown verdict))
-        vision: true
   work:
     chain:
       - provider: opencode
@@ -1623,13 +1671,17 @@ def test_rule13_fires_when_the_config_drops_a_proved_protocol(tmp_path):
   fast:
     chain:
       - provider: opencode
-        model: big-pickle  # last: opencode (auto router not probed (unknown verdict))
-        vision: true
+        model: resp-only-free  # 40.0
+        vision: false
+        intelligence: 40.0
+        context_length: 1000
   large:
     chain:
       - provider: opencode
-        model: big-pickle  # last: opencode (auto router not probed (unknown verdict))
-        vision: true
+        model: resp-only-free  # 40.0
+        vision: false
+        intelligence: 40.0
+        context_length: 1000
 """
     problems = _checker_problems(config, models_path)
     assert [p for p in problems if p.startswith("rule13")], problems
@@ -1681,6 +1733,29 @@ def test_validate_config_accepts_the_shipped_config(tmp_path):
     assert run.returncode == 0, run.stdout + run.stderr
 
 
+def test_validate_config_rejects_a_fast_chain_that_carries_the_auto_router(tmp_path):
+    """The auto router is work's terminator; `fast` must not carry it.
+
+    The validator is the last gate before a hand-edited config reaches the
+    daemon, so the placement rule has to live there too: a fast chain ending
+    on big-pickle is refused, not quietly loaded.
+    """
+    text = CONFIG.read_text()
+    terminator = re.search(
+        r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$\n"
+        r"        vision: true\n",
+        text,
+    )
+    assert terminator is not None, "the shipped config carries no terminator"
+    moved = text[:terminator.start()] + text[terminator.end():]
+    fast_end = re.search(r"(?m)^  large:\n", moved)
+    assert fast_end is not None
+    moved = moved[:fast_end.start()] + terminator.group(0) + moved[fast_end.start():]
+    run = _validate_config(tmp_path, moved)
+    assert run.returncode == 1, run.stdout
+    assert "belongs to the work profile" in run.stdout, run.stdout
+
+
 @pytest.mark.parametrize("value", ["respones", "chat/completions", "", "RESPONSES!"])
 def test_validate_config_rejects_a_protocol_the_router_would_ignore(tmp_path, value):
     """config.go's protocolFor maps anything unrecognised to chat, so a typo is a
@@ -1729,7 +1804,9 @@ def _a_commandcode_config():
     terminator = ("      - provider: opencode\n"
                   "        model: big-pickle  # last: opencode (auto router probed live)\n"
                   "        vision: true\n")
-    chain = "".join([entry("commandcode"), terminator])
+    # Only `work` terminates on the auto router; the other profiles end on an
+    # ordinary model, which is what the shipped config looks like.
+    chain = entry("commandcode")
     return (
         "providers:\n"
         "  commandcode:\n"
@@ -1746,7 +1823,7 @@ def _a_commandcode_config():
         "  smart:\n"
         "    chain:\n" + chain +
         "  work:\n"
-        "    chain:\n" + chain +
+        "    chain:\n" + chain + terminator +
         "  fast:\n"
         "    chain:\n" + chain +
         "  large:\n"
@@ -1916,6 +1993,18 @@ def test_the_collapse_guard_does_not_fire_on_a_small_test_fixture(tmp_path):
             "context_length": 1000000,
             "intelligence": 33.7,
             "released": "2026-01-01",
+            "capabilities": {"vision": False},
+            "raw": {},
+        },
+        # A fast-tier entry: the auto router terminates `work` now, so without
+        # one the fast chain is empty and the write is refused for that reason
+        # alone, which says nothing about the collapse guard under test.
+        {
+            "id": "qwen/small-free",
+            "provider": "kilocode",
+            "context_length": 262144,
+            "intelligence": 5.0,
+            "released": None,
             "capabilities": {"vision": False},
             "raw": {},
         },

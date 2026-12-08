@@ -405,6 +405,13 @@ member stays selectable at a lower rank and no request waits for state to expire
   set. Rule 14 keeps a blacklisted id out of config.yaml.
 - Rule 8: every model in a chain must be in the fetched model list. Rule 6: 
   terminator comment must match probe verdict.
+- Terminator placement: the auto-router terminator (`opencode/big-pickle`) is
+  the LAST entry of the `work` profile and of no other. `fast` carries small
+  models only and must never terminate on the router; `smart` and `large`
+  exhaust their concrete endpoints. `regenerate_config.py` appends the
+  terminator to `work` only, `validate-config.py` rejects a `fast` chain that
+  ends on it, and `check-rules.py` (rule 6) reports both a `work` chain
+  without it and a non-`work` chain carrying it.
 - `regenerate_config.py` safe by default (no `--write` = report only). 
   `validate_config_text` refuses to write if a provider lost its url, a protected 
   top-level key vanished, or a profile ends up empty. Backup (`config.yaml.bak`) 

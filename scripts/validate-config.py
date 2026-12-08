@@ -149,12 +149,18 @@ def main() -> int:
                 )
 
         last_model = chain[-1].get("model")
-        # Only the `fast` profile carries an auto-router as its trailing entry;
+        # Only the `work` profile carries an auto-router as its trailing entry;
         # the others exhaust their concrete endpoints and fall through to another
-        # profile, so their last entry is an ordinary model.
-        if name == "fast" and last_model not in ("big-pickle"):
+        # profile, so their last entry is an ordinary model. In particular `fast`
+        # holds small models only and must never terminate on the router.
+        if name == "work" and last_model not in ("big-pickle"):
             problems.append(
                 f"{name}: last chain entry must be big-pickle, got {last_model!r}"
+            )
+        elif name != "work" and last_model in ("big-pickle"):
+            problems.append(
+                f"{name}: last chain entry is big-pickle, which belongs to the work "
+                f"profile only"
             )
 
         # Enforce provider-group completeness: if a model from a grouped

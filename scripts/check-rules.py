@@ -10,7 +10,7 @@ sync is supposed to follow (see scripts/sync-instruction.txt):
 
   4  no null-intelligence models (except the auto router); best-first order
   5  exactly the four routable profiles; per-profile membership rules
-  6  the last entry of every chain is the auto fallback, chosen on liveness
+  6  the work chain's last entry is the auto fallback, chosen on liveness
   7  a vision boolean on every endpoint, matching the source record
   8  no invented ids, no stealth/* outside commandcode, no content-safety
  10  providers exist, nvidia trios and commandcode pairs complete + adjacent
@@ -87,6 +87,9 @@ PROVIDER_GROUPS = {
 # derived by calling regenerate_config.auto_fallback_terminator() — the same
 # function the generator uses, so the checker cannot police a rule the generator
 # does not implement. The ladder, for a reader:
+#
+# The auto router is the LAST entry of the `work` chain and of no other:
+# `fast` holds small models only and must never terminate on a router.
 #
 #   preferred = opencode only when the chain has opencode endpoints and no
 #               kilocode ones; otherwise kilocode
@@ -263,18 +266,26 @@ def check(
         # function degrades to the pre-probe choice.
         last = chain[-1]
         is_auto_terminator = last.get("model") in AUTO_MODELS
-        # Concrete entries = everything except the meta-router. Only `fast`
+        # Concrete entries = everything except the meta-router. Only `work`
         # carries that router, so for every other profile the whole chain is
         # concrete. Initialising here matters: `rest` is used unconditionally
         # below (rule5), and it used to be assigned only inside the terminator
-        # branch, so a non-fast profile crashed the checker with
-        # UnboundLocalError once the terminator became fast-only.
+        # branch, so a non-work profile crashed the checker with
+        # UnboundLocalError once the terminator became work-only.
         rest = chain
         if is_auto_terminator:
             rest = chain[:-1]
-        elif profile == "fast":
-            # `fast` must end in the auto router: without it an exhausted fast
-            # chain has no last resort. A fast chain whose last entry is a
+            if profile != "work":
+                # The meta-router is a router, not a model of this tier: it is
+                # work's last resort only, and a fast chain ending on it would
+                # send small requests through opencode/big-pickle.
+                problems.append(
+                    f"rule6: {tag0} carries the auto router {last.get('model')!r} as its "
+                    f"terminator, but it belongs to work only ({TERMINATOR_LADDER})"
+                )
+        elif profile == "work":
+            # `work` must end in the auto router: without it an exhausted work
+            # chain has no last resort. A work chain whose last entry is a
             # concrete model is a sync bug, not a valid configuration.
             problems.append(
                 f"rule6: {tag0} terminator is {last.get('model')!r}, expected an auto "

@@ -511,9 +511,10 @@ for e in c["endpoints"]:
             sys.exit(1)
     intel = p["intelligence"] if p["known_intelligence"] else 0.0
     # Score formula: intelligence * (1 + effective_tps * tpsWeight) * successRatio
-    # where tpsWeight = 0.001 per token/second and the ratio is
+    # where tpsWeight = 0.0025 per token/second (priority.go; 100 tps adds
+    # 0.25) and the ratio is
     # success_count / (success_count + error_count).
-    want = intel * (1.0 + p["effective_tps"] * 0.001) * p["success_ratio"]
+    want = intel * (1.0 + p["effective_tps"] * 0.0025) * p["success_ratio"]
     if 0 < p["host_penalty"] < 1:
         want *= p["host_penalty"]
     if abs(want - p["score"]) > 1e-6:
@@ -534,9 +535,9 @@ for e in c["endpoints"]:
               f"{p['success_count']}/({p['success_count']} + {p['error_count']})",
               file=sys.stderr)
         sys.exit(1)
-    if abs(p["base"] - intel * (1.0 + p["effective_tps"] * 0.001)) > 1e-9:
+    if abs(p["base"] - intel * (1.0 + p["effective_tps"] * 0.0025)) > 1e-9:
         print(f"  FAIL {e['endpoint']} base {p['base']} is not intelligence * "
-              f"(1 + effective tps * 0.001)", file=sys.stderr)
+              f"(1 + effective tps * 0.0025)", file=sys.stderr)
         sys.exit(1)
 # The card is ranked by live score, with a 1-based rank on every entry: a
 # card in configured order would show a chain that does not exist at request
