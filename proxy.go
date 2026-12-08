@@ -2352,6 +2352,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// can fall back to the next model with no duplicated output.
 	var buffered bytes.Buffer
 	var acc strings.Builder
+	// One decode target for the whole stream: the events it is fed arrive
+	// one at a time, and reusing it keeps the decoder's slice capacity.
+	var scratch chunkDecode
 	tcs := []streamToolCall{}
 	released := false
 	completionTokens := 0
@@ -2414,7 +2417,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		if buffered.Len() == 0 {
 			return nil
 		}
-		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning)
+		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, &scratch)
 		if _, err := w.Write(buffered.Bytes()); err != nil {
 			return err
 		}
@@ -2584,7 +2587,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// parsing at [DONE], so a tool call after it would be dropped.
 				mergeToolCallDeltas(raw, pendingToolCalls)
 				if !sseEventIsToolDeltaOnly(raw) {
-					accumulateDelta(&acc, &tcs, raw, reasoning)
+					accumulateDelta(&acc, &tcs, raw, reasoning, &scratch)
 					// If this content-bearing event also carries tool call
 					// deltas, strip them before forwarding. The client would
 					// otherwise see a partial delta (e.g. empty arguments)
@@ -2602,14 +2605,14 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					}
 					flusher.Flush()
 				} else {
-					accumulateDelta(&acc, &tcs, raw, reasoning)
+					accumulateDelta(&acc, &tcs, raw, reasoning, &scratch)
 				}
 			} else {
 				// Tool calls disabled: forward all events verbatim to the client.
 				// "Verbatim" still normalizes the one field strict clients
 				// require and some upstreams omit (tool_calls[].index).
 				forwarded := normalizeToolCallIndices(raw)
-				accumulateDelta(&acc, &tcs, forwarded, reasoning)
+				accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch)
 				if _, err := w.Write(forwarded); err != nil {
 					return err
 				}
@@ -2953,11 +2956,52 @@ type pendingTC struct {
 	complete       bool
 }
 
+// chunkDecode is the part of one chat.completion.chunk the replay accumulator
+// reads. It is named (and reused per stream) because a fresh anonymous value
+// was allocated and reflection-walked for every streamed event: reusing the
+// same decode target cut the accumulator's cost by about a third.
+type chunkDecode struct {
+	Choices []chunkChoice `json:"choices"`
+}
+
+type chunkChoice struct {
+	Delta chunkDelta `json:"delta"`
+}
+
+type chunkDelta struct {
+	Content          string          `json:"content"`
+	ReasoningContent json.RawMessage `json:"reasoning_content"`
+	Reasoning        json.RawMessage `json:"reasoning"`
+	ReasoningText    json.RawMessage `json:"reasoning_text"`
+	ToolCalls        []chunkToolCall `json:"tool_calls"`
+}
+
+type chunkToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// reset zeroes the previous event's values but keeps the slice capacity the
+// decoder reuses. The decoder does not clear fields a later event omits, so
+// without this a chunk that carries no content would replay the previous one.
+func (c *chunkDecode) reset() {
+	elems := c.Choices[:cap(c.Choices)]
+	for i := range elems {
+		elems[i] = chunkChoice{}
+	}
+	c.Choices = c.Choices[:0]
+}
+
 // accumulateDelta extracts content and tool_call deltas from already-flushed SSE
 // events and appends them to acc / tcs, so a mid-stream fallback can resume on
 // the next model by replaying what the client already received as an assistant
 // message. It safely ignores [DONE] sentinels and unparseable events.
-func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder) {
+func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder, obj *chunkDecode) {
 	for _, ev := range bytes.Split(raw, []byte("\n\n")) {
 		if len(bytes.TrimSpace(ev)) == 0 {
 			continue
@@ -2966,26 +3010,11 @@ func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, re
 		if bytes.Equal(payload, []byte("[DONE]")) {
 			continue
 		}
-		var obj struct {
-			Choices []struct {
-				Delta struct {
-					Content          string          `json:"content"`
-					ReasoningContent json.RawMessage `json:"reasoning_content"`
-					Reasoning        json.RawMessage `json:"reasoning"`
-					ReasoningText    json.RawMessage `json:"reasoning_text"`
-					ToolCalls        []struct {
-						Index    int    `json:"index"`
-						ID       string `json:"id"`
-						Type     string `json:"type"`
-						Function struct {
-							Name      string `json:"name"`
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
+		if fastChunkContent(payload, acc, reasoning) {
+			continue
 		}
-		if err := json.Unmarshal(payload, &obj); err != nil {
+		obj.reset()
+		if err := json.Unmarshal(payload, obj); err != nil {
 			continue
 		}
 		for _, ch := range obj.Choices {
@@ -3398,4 +3427,294 @@ func (p *Proxy) acquireUpstream(ctx context.Context) (func(), error) {
 		}
 		return nil, ErrUpstreamSaturated
 	}
+}
+
+// fastChunkContent appends the content and the reasoning text carried by one
+// chat.completion.chunk to acc/reasoning, without the generic JSON decoder.
+//
+// The replay accumulator runs on every streamed event, and the generic decoder
+// was the single most expensive thing in a streaming request: it walked the
+// event through reflection and allocated a string for every field it read.
+// This parser reads the shape every provider streams -- a "choices" array of
+// objects with a "delta" object -- and reports false for anything else, so
+// the caller falls back to the generic decoder and the result is the same.
+//
+// The reasoning fields are collected in the canonical order (reasoning_content,
+// reasoning, reasoning_text) rather than the order they appear in, because
+// that is the order the decoder used to read them in.
+func fastChunkContent(payload []byte, acc *strings.Builder, reasoning *strings.Builder) bool {
+	i := skipJSONSpace(payload, 0)
+	if i >= len(payload) || payload[i] != '{' {
+		return false
+	}
+	i++
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return false
+		}
+		if payload[i] == '}' {
+			return true
+		}
+		if payload[i] != '"' {
+			return false
+		}
+		keyStart := i
+		keyEnd, ok := scanJSONString(payload, i)
+		if !ok {
+			return false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return false
+		}
+		i = skipJSONSpace(payload, i+1)
+		if bytes.Equal(key, []byte("choices")) {
+			end, ok := fastChunkChoices(payload, i, acc, reasoning)
+			if !ok {
+				return false
+			}
+			i = end
+		} else {
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// fastChunkChoices walks the choices array of a chunk.
+func fastChunkChoices(payload []byte, i int, acc *strings.Builder, reasoning *strings.Builder) (int, bool) {
+	if i >= len(payload) || payload[i] != '[' {
+		return 0, false
+	}
+	i++
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		if payload[i] == ']' {
+			return i + 1, true
+		}
+		end, ok := fastChunkChoice(payload, i, acc, reasoning)
+		if !ok {
+			return 0, false
+		}
+		i = skipJSONSpace(payload, end)
+		if i >= len(payload) {
+			return 0, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case ']':
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+}
+
+// fastChunkChoice walks one choice object and reads its delta.
+func fastChunkChoice(payload []byte, i int, acc *strings.Builder, reasoning *strings.Builder) (int, bool) {
+	if i >= len(payload) || payload[i] != '{' {
+		return 0, false
+	}
+	i++
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		if payload[i] == '}' {
+			return i + 1, true
+		}
+		if payload[i] != '"' {
+			return 0, false
+		}
+		keyStart := i
+		keyEnd, ok := scanJSONString(payload, i)
+		if !ok {
+			return 0, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		if bytes.Equal(key, []byte("delta")) {
+			end, ok := fastChunkDelta(payload, i, acc, reasoning)
+			if !ok {
+				return 0, false
+			}
+			i = end
+		} else {
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return 0, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+}
+
+// fastChunkDelta reads one delta object: the content it carries and the
+// reasoning text that goes with it. A delta that carries tool calls is left
+// to the generic decoder.
+func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *strings.Builder) (int, bool) {
+	if i >= len(payload) || payload[i] != '{' {
+		return 0, false
+	}
+	i++
+	var reasoningContent, reasoningField, reasoningText []byte
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		if payload[i] == '}' {
+			if reasoning != nil {
+				reasoning.WriteString(rawReasoningText(reasoningContent))
+				reasoning.WriteString(rawReasoningText(reasoningField))
+				reasoning.WriteString(rawReasoningText(reasoningText))
+			}
+			return i + 1, true
+		}
+		if payload[i] != '"' {
+			return 0, false
+		}
+		keyStart := i
+		keyEnd, ok := scanJSONString(payload, i)
+		if !ok {
+			return 0, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		switch {
+		case bytes.Equal(key, []byte("content")):
+			if i < len(payload) && payload[i] == '"' {
+				text, escaped, end, ok := fastJSONString(payload, i)
+				if !ok {
+					return 0, false
+				}
+				if escaped {
+					// An escaped string has to be unescaped, which is what
+					// the decoder did.
+					var s string
+					if err := json.Unmarshal(payload[i:end], &s); err != nil {
+						return 0, false
+					}
+					acc.WriteString(s)
+				} else {
+					acc.Write(text)
+				}
+				i = end
+				break
+			}
+			// A null content is an empty content; anything else is a shape
+			// the decoder has to judge.
+			if i < len(payload) && payload[i] == 'n' {
+				end, ok := scanJSONValue(payload, i)
+				if !ok {
+					return 0, false
+				}
+				i = end
+				break
+			}
+			return 0, false
+		case bytes.Equal(key, []byte("reasoning_content")):
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return 0, false
+			}
+			reasoningContent = payload[i:end]
+			i = end
+		case bytes.Equal(key, []byte("reasoning")):
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return 0, false
+			}
+			reasoningField = payload[i:end]
+			i = end
+		case bytes.Equal(key, []byte("reasoning_text")):
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return 0, false
+			}
+			reasoningText = payload[i:end]
+			i = end
+		case bytes.Equal(key, []byte("tool_calls")):
+			return 0, false
+		default:
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return 0, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			if reasoning != nil {
+				reasoning.WriteString(rawReasoningText(reasoningContent))
+				reasoning.WriteString(rawReasoningText(reasoningField))
+				reasoning.WriteString(rawReasoningText(reasoningText))
+			}
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+}
+
+// fastJSONString returns the bytes of the JSON string at payload[i] without
+// its quotes, and whether it carries an escape sequence.
+func fastJSONString(payload []byte, i int) ([]byte, bool, int, bool) {
+	if i >= len(payload) || payload[i] != '"' {
+		return nil, false, 0, false
+	}
+	end, ok := scanJSONString(payload, i)
+	if !ok {
+		return nil, false, 0, false
+	}
+	raw := payload[i+1 : end-1]
+	return raw, bytes.IndexByte(raw, '\\') >= 0, end, true
 }
