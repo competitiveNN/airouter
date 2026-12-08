@@ -49,7 +49,7 @@ const (
 	//	            * successRatio * hostPenalty
 	//
 	intelligenceWeight = 1.0
-	tpsWeight          = 0.001 // per token per second; 100 tps adds 0.1
+	tpsWeight          = 0.0025 // per token per second; 100 tps adds 0.25
 
 	// errorDecayWindow is the rolling window attempt events count inside: the
 	// score's success ratio is a 24-hour success rate, and events older than
