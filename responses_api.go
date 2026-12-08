@@ -298,7 +298,13 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 				// failure, and only the client's own request-context
 				// cancellation means the client went away. See the matching
 				// comment in api.go's handleCompletion.
-				writeAPIError(w, 499, "Client disconnected", "server_error", "client_disconnected")
+				//
+				// A client that is gone gets no body (the disconnect is the one
+				// exit that writes nothing); a client that is still on the line
+				// gets the 499, because that client is waiting for an answer.
+				if r.Context().Err() == nil {
+					writeAPIError(w, 499, "Client disconnected", "server_error", "client_disconnected")
+				}
 				g.recordTransportDrop()
 				g.recordRequest(req.Model, 499, time.Since(start))
 				return

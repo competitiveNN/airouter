@@ -245,6 +245,27 @@ type Router struct {
 	tps        map[string]float64
 	tpsSamples map[string][]tpsSample
 	latencies  map[string][]time.Duration // recent latencies per endpoint
+	// Ranking scratch buffers. The ranking runs under r.mu on every
+	// selection of every request; allocating its score, order and copy
+	// buffers per call put megabytes of garbage through the collector on a
+	// busy gateway.
+	rankScores []float64
+	rankOrder  []int
+	rankSorted []ModelEndpoint
+	rankKeyBuf []byte
+	// Selection scratch buffers. The expanded chain and the eligible list are
+	// rebuilt on every selection; allocating them per call put ~18 KB of
+	// garbage through the collector on every attempt of a long chain. The
+	// initial-pick buffers are separate because the initial pick runs INSIDE
+	// a selection and must not overwrite the caller's chain.
+	expandBuf        []ModelEndpoint
+	initialExpandBuf []ModelEndpoint
+	initialEligible  []ModelEndpoint
+	dedupeSeen       map[modelPair]bool
+	// hostKeys caches the provider -> upstream host key mapping for the
+	// config currently loaded. The ranking asks for it once per endpoint,
+	// and building the key allocated a string every time.
+	hostKeys atomic.Pointer[hostKeyCache]
 	// hostCooldowns is the host-wide error penalty (provider URL), not an
 	// endpoint. hostPenaltyLocked divides every endpoint on that host down by
 	// its count, so an upstream that answers nothing at all demotes its whole
@@ -380,6 +401,14 @@ func (r *Router) cleanupStaleEntries() {
 	for k := range r.tps {
 		if !valid[k] {
 			delete(r.tps, k)
+		}
+	}
+	// The sample lists are keyed the same way as the averages, so they have
+	// to go with them: an endpoint that left the config would otherwise keep
+	// its measurements (and their memory) forever.
+	for k := range r.tpsSamples {
+		if !valid[k] {
+			delete(r.tpsSamples, k)
 		}
 	}
 	for k := range r.latencies {
@@ -658,22 +687,34 @@ func (r *Router) savePriorities() {
 func (r *Router) RecordTPS(ep ModelEndpoint, tps float64) {
 	r.mu.Lock()
 	key := ep.Key()
-	r.tpsSamples[key] = append(r.tpsSamples[key], tpsSample{Timestamp: time.Now(), Value: tps})
-	// Prune samples outside the 24h window and compute the rolling average.
 	now := time.Now()
+	samples := append(r.tpsSamples[key], tpsSample{Timestamp: now, Value: tps})
+	// Prune samples outside the 24h window and compute the rolling average.
+	// Samples are appended in time order, so the expired ones are a prefix:
+	// they are dropped in place. The list used to be rebuilt on every call,
+	// which allocated a fresh slice per answered request and copied every
+	// sample the endpoint had ever recorded.
 	cutoff := now.Add(-errorDecayWindow)
-	var valid []tpsSample
+	drop := 0
+	for drop < len(samples) && samples[drop].Timestamp.Before(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		samples = samples[:copy(samples, samples[drop:])]
+	}
+	// Keep the most recent measurements only. The average is a rolling
+	// estimate of the endpoint's current throughput, not a lifetime
+	// statistic, and the list is re-scanned on every ranking.
+	if len(samples) > maxTPSamples {
+		samples = samples[:copy(samples, samples[len(samples)-maxTPSamples:])]
+	}
 	var sum float64
-	for _, s := range r.tpsSamples[key] {
-		if s.Timestamp.Before(cutoff) {
-			continue
-		}
-		valid = append(valid, s)
+	for _, s := range samples {
 		sum += s.Value
 	}
-	r.tpsSamples[key] = valid
-	if len(valid) > 0 {
-		r.tps[key] = sum / float64(len(valid))
+	r.tpsSamples[key] = samples
+	if len(samples) > 0 {
+		r.tps[key] = sum / float64(len(samples))
 	}
 	r.mu.Unlock()
 }
@@ -879,7 +920,14 @@ func contextFits(ep *ModelEndpoint, promptTokens int) bool {
 // API key index of providers that have multiple keys. Returns a slice of
 // ModelEndpoint where each entry has APIKeyIndex set appropriately.
 func (r *Router) expandChainWithAPIKeys(cfg *Config, chain []ModelEndpoint) []ModelEndpoint {
-	expanded := make([]ModelEndpoint, 0, len(chain)*3) // rough estimate
+	return appendExpandedChain(nil, cfg, chain)
+}
+
+// appendExpandedChain writes the API-key expansion of chain into dst and
+// returns it. Passing a reusable buffer keeps the selection off the
+// allocator: the expansion is rebuilt on every attempt of every request.
+func appendExpandedChain(dst []ModelEndpoint, cfg *Config, chain []ModelEndpoint) []ModelEndpoint {
+	expanded := dst[:0]
 	for _, ep := range chain {
 		providerCfg, ok := cfg.Providers[ep.Provider]
 		if !ok {
@@ -942,7 +990,11 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 			continue
 		}
 		// Expand the chain to include all API key indices for multi-key providers
-		endpoints := r.expandChainWithAPIKeys(cfg, nextChain.Chain)
+		// The buffer is reused across selections: the expansion is rebuilt on
+		// every attempt of every request, and a fresh slice per attempt put
+		// kilobytes of garbage through the collector on a long chain.
+		r.expandBuf = appendExpandedChain(r.expandBuf, cfg, nextChain.Chain)
+		endpoints := r.expandBuf
 
 		// Rank endpoints by live priority score (intelligence * tps * success
 		// ratio, host-penalized) so the fallback walk always reaches
@@ -1126,15 +1178,30 @@ func (r *Router) hostKeyForProviderLocked(provider string) string {
 	if cfg == nil {
 		return ""
 	}
-	pc, ok := cfg.Providers[provider]
-	if !ok {
-		return ""
+	c := r.hostKeys.Load()
+	if c == nil || c.cfg != cfg {
+		// The cache belongs to the config that was loaded when it was built.
+		// A reload swaps the config pointer, so the mapping is rebuilt and
+		// published atomically: the map is immutable once it is stored, so
+		// readers under the read lock never see a half-built one.
+		byProvider := make(map[string]string, len(cfg.Providers))
+		for name, pc := range cfg.Providers {
+			url := normalizeUpstreamURL(pc.URL)
+			if url == "" {
+				continue
+			}
+			byProvider[name] = "host:" + url
+		}
+		c = &hostKeyCache{cfg: cfg, byProvider: byProvider}
+		r.hostKeys.Store(c)
 	}
-	url := normalizeUpstreamURL(pc.URL)
-	if url == "" {
-		return ""
-	}
-	return "host:" + url
+	return c.byProvider[provider]
+}
+
+// hostKeyCache is the provider -> host key mapping of one config version.
+type hostKeyCache struct {
+	cfg        *Config
+	byProvider map[string]string
 }
 
 // normalizeUpstreamURL reduces a provider URL to the thing two providers share
@@ -1251,10 +1318,17 @@ func (r *Router) bindSessionLocked(sessionID string, ep ModelEndpoint, model, ch
 
 // evictOverCapLocked trims the sessions map to maxSessionEntries by evicting the
 // least-recently-used entries. Caller must hold r.mu (write).
+//
+// The trim runs in batches: the LRU order is an O(n log n) sort over EVERY
+// session, and running it on every new session past the cap made the cost of a
+// new conversation grow with the size of the map while the router's write lock
+// was held. Trimming to a lower watermark amortises the sort over the sessions
+// that filled the batch, and the map still never exceeds the cap.
 func (r *Router) evictOverCapLocked() {
 	if len(r.sessions) <= maxSessionEntries {
 		return
 	}
+	target := maxSessionEntries * 9 / 10
 	type item struct {
 		id       string
 		lastUsed time.Time
@@ -1266,7 +1340,7 @@ func (r *Router) evictOverCapLocked() {
 	sort.Slice(items, func(i, j int) bool {
 		return items[i].lastUsed.Before(items[j].lastUsed)
 	})
-	excess := len(r.sessions) - maxSessionEntries
+	excess := len(r.sessions) - target
 	for i := 0; i < excess; i++ {
 		delete(r.sessions, items[i].id)
 	}
@@ -1312,25 +1386,44 @@ func (r *Router) endpointInChain(chain []ModelEndpoint, ep ModelEndpoint) bool {
 // distinct sessions spread across the tier.
 // dedupeByModelLocked keeps the first (key index 0) entry of each model in an
 // already-ranked list, preserving rank order.
-func dedupeByModelLocked(endpoints []ModelEndpoint) []ModelEndpoint {
-	seen := make(map[string]bool, len(endpoints))
+//
+// The set is keyed by the provider and model as a struct, so no key string is
+// built per endpoint: this runs on the first pick of every new session, and
+// the string form was the largest allocation source on that path.
+func (r *Router) dedupeByModelLocked(endpoints []ModelEndpoint) []ModelEndpoint {
+	seen := r.dedupeSeen
+	if seen == nil {
+		seen = make(map[modelPair]bool, len(endpoints))
+		r.dedupeSeen = seen
+	}
+	clear(seen)
 	out := endpoints[:0]
 	for _, ep := range endpoints {
-		if seen[ep.ModelKey()] {
+		p := modelPair{provider: ep.Provider, model: ep.Model}
+		if seen[p] {
 			continue
 		}
-		seen[ep.ModelKey()] = true
+		seen[p] = true
 		out = append(out, ep)
 	}
 	return out
 }
 
+// modelPair identifies a model within a chain without building a key string.
+type modelPair struct {
+	provider string
+	model    string
+}
+
 func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *ModelConfig, requireVision bool, promptTokens int) *ModelEndpoint {
-	endpoints := r.expandChainWithAPIKeys(r.config.Load(), chain.Chain)
+	// This runs INSIDE a selection, so it uses its own buffers: the caller's
+	// expanded chain must survive this call.
+	r.initialExpandBuf = appendExpandedChain(r.initialExpandBuf, r.config.Load(), chain.Chain)
+	endpoints := r.initialExpandBuf
 
 	// eligible is the tier's filter: usable right now, able to accept the
 	// request's images, and able to hold its prompt.
-	eligible := make([]ModelEndpoint, 0, len(endpoints))
+	eligible := r.initialEligible[:0]
 	for i := range endpoints {
 		ep := endpoints[i]
 		if r.visionEligible(&ep, requireVision) && contextFits(&ep, promptTokens) {
@@ -1343,12 +1436,13 @@ func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *Mo
 	if len(eligible) == 0 {
 		return nil
 	}
+	r.initialEligible = eligible
 
 	r.rankEndpointsLocked(eligible)
 	// One entry per MODEL, key index 0: a multi-key provider emits the same
 	// model on every key, so without this the whole elite tier could be three
 	// keys of one model and the spread would be invisible to the client.
-	eligible = dedupeByModelLocked(eligible)
+	eligible = r.dedupeByModelLocked(eligible)
 	k := r.config.Load().Preferences.TopKJitterValue()
 	ep := pickTopKJitteredLocked(eligible, logicalModel, sessionID, k)
 	if ep == nil {

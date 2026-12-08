@@ -979,6 +979,20 @@ func (e ModelEndpoint) Key() string {
 	return e.Provider + ":" + e.Model
 }
 
+// appendEndpointKey appends the endpoint's key to buf without building a
+// string. The ranking looks the key up in maps under the router's lock, and a
+// map read with a string(bytes) conversion does not allocate.
+func appendEndpointKey(buf []byte, ep *ModelEndpoint) []byte {
+	buf = append(buf, ep.Provider...)
+	buf = append(buf, ':')
+	buf = append(buf, ep.Model...)
+	if ep.APIKeyIndex > 0 {
+		buf = append(buf, ':')
+		buf = strconv.AppendInt(buf, int64(ep.APIKeyIndex), 10)
+	}
+	return buf
+}
+
 // ModelKey returns a key that identifies the model regardless of which API key
 // is used. This is used for properties that are model-level (vision support,
 // protocol) rather than key-level (cooldowns, circuits).
@@ -1416,13 +1430,16 @@ func (e *SSEError) Error() string {
 	return "SSE error event: " + e.Data
 }
 
-func ExtractSSEError(data []byte) error {
+// extractSSEError is ExtractSSEError with the `"error"` needle precomputed.
+// The streaming hot path scans every suspicious key once per event
+// (scanKeyNeedles) and passes the result in here.
+func extractSSEError(data []byte, hasErrorNeedle bool) error {
 	// Every error shape a data line can carry names the field "error", so an
 	// event without that byte sequence cannot be one. The scan is memchr-cheap
 	// next to the JSON decode below, and this runs once per streamed event:
 	// without it every content chunk paid a full map decode (measured as 17%
 	// of a streaming request's CPU).
-	if !bytes.Contains(data, []byte(`"error"`)) {
+	if !hasErrorNeedle {
 		return nil
 	}
 
@@ -1479,6 +1496,13 @@ func ExtractSSEError(data []byte) error {
 	}
 
 	return nil
+}
+
+// ExtractSSEError reports whether the raw SSE event carries an error payload,
+// and if so returns it as an *SSEError. The needle scan is folded in for
+// callers that have not precomputed it.
+func ExtractSSEError(data []byte) error {
+	return extractSSEError(data, bytes.Contains(data, []byte(`"error"`)))
 }
 
 // proxyEnabled reports whether any provider, or any endpoint in any model

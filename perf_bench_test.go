@@ -1,0 +1,175 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// benchFlusher is an io.Writer + http.Flusher that discards everything: the
+// benchmark measures the gateway's per-event work, not the client socket.
+type benchFlusher struct{}
+
+func (benchFlusher) Write(p []byte) (int, error) { return len(p), nil }
+func (benchFlusher) Flush()                      {}
+
+func buildChunkStream(events int) string {
+	var b strings.Builder
+	b.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n")
+	content := strings.Repeat("word ", 10)
+	for i := 0; i < events; i++ {
+		b.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"` + content + `"}}]}` + "\n\n")
+	}
+	b.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1234,"total_tokens":1244}}` + "\n\n")
+	b.WriteString("data: [DONE]\n\n")
+	return b.String()
+}
+
+// BenchmarkStreamSSE measures the whole per-event path of a streaming
+// completion: error scan, release test, usage scan, verbatim forward, and the
+// replay accumulator.
+func BenchmarkStreamSSE(b *testing.B) {
+	input := buildChunkStream(200)
+	p := &Proxy{}
+	fl := benchFlusher{}
+	b.SetBytes(int64(len(input)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkStreamSSEToolCalls measures the coalescing path, which decodes each
+// event several times to keep partial tool-call deltas away from the client.
+func BenchmarkStreamSSEToolCalls(b *testing.B) {
+	input := buildChunkStream(200)
+	p := &Proxy{}
+	p.toolCalls.Store(true)
+	fl := benchFlusher{}
+	b.SetBytes(int64(len(input)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+type zeroReader struct{ n int }
+
+func (z *zeroReader) Read(p []byte) (int, error) {
+	if z.n == 0 {
+		return 0, io.EOF
+	}
+	z.n--
+	return 1, nil
+}
+
+// BenchmarkIdleTimeoutReaderRead isolates the wrapper's per-read cost: two
+// mutex round-trips and an atomic load on top of the underlying read.
+func BenchmarkIdleTimeoutReaderRead(b *testing.B) {
+	i := newIdleTimeoutReader(&zeroReader{n: 1}, time.Minute)
+	defer i.Close()
+	var buf [1]byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		i.Read(buf[:])
+	}
+}
+
+func BenchmarkBareReaderRead(b *testing.B) {
+	var buf [1]byte
+	r := io.Reader(io.LimitReader(strings.NewReader(strings.Repeat("x", b.N+1)), int64(b.N)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		r.Read(buf[:])
+	}
+}
+
+// BenchmarkChatStreamRequest measures a complete streaming request through the
+// gateway -- routing, body rewrite, upstream call, SSE translation -- so the
+// stream parser's cost can be seen against the rest of the request path.
+func BenchmarkChatStreamRequest(b *testing.B) {
+	stream := buildChunkStream(50)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, stream)
+	}))
+	defer backend.Close()
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers:   map[string]ProviderConfig{"a": {URL: backend.URL}},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "a", Model: "m1"}}},
+		},
+	}
+	router := NewRouter(cfg, "")
+	proxy := NewProxy(cfg)
+	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
+	body := `{"model":"smart","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		gateway.HandleChatCompletions(rec, req)
+		if rec.Code != 200 {
+			b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// BenchmarkRecordTPS measures the per-request bookkeeping of the throughput
+// samples. The sample list is capped, so the cost must stay flat as the
+// endpoint accumulates measurements: it used to rebuild the whole list on
+// every call, which made the cost grow with the day's traffic.
+func BenchmarkRecordTPS(b *testing.B) {
+	router := NewRouter(&Config{}, "")
+	ep := ModelEndpoint{Provider: "a", Model: "m"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		router.RecordTPS(ep, 42.0)
+	}
+}
+
+// BenchmarkSelectEndpoint measures one selection over a long chain: the
+// ranking runs under the router's global lock on every attempt of every
+// request.
+func BenchmarkSelectEndpoint(b *testing.B) {
+	chain := make([]ModelEndpoint, 0, 48)
+	for i := 0; i < 48; i++ {
+		chain = append(chain, ModelEndpoint{Provider: fmt.Sprintf("p%d", i), Model: fmt.Sprintf("m%d", i)})
+	}
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers:   map[string]ProviderConfig{},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: chain},
+		},
+	}
+	for i := range chain {
+		cfg.Providers[chain[i].Provider] = ProviderConfig{URL: "https://example.invalid"}
+	}
+	router := NewRouter(cfg, "")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// A distinct session per iteration: this is the new-session path,
+		// which ranks the chain and spreads the pick across the elite tier.
+		session := fmt.Sprintf("sess-%d", i)
+		if ep, _ := router.SelectEndpoint("smart", session, false, nil); ep == nil {
+			b.Fatal("no endpoint selected")
+		}
+	}
+}
