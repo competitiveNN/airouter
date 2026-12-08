@@ -388,10 +388,10 @@ func TestDashboardChainCardRanksByLiveScore(t *testing.T) {
 		t.Fatalf("operational = %d, want 3: a demoted endpoint stays selectable", chains[0].Operational)
 	}
 	// Live scores with the success-ratio formula
-	// (intelligence * (1 + tps*0.001) * successes / (successes + failures)):
-	// p1: 100 * 1.02 = 102 (no attempts, ratio 1)
-	// p2: 900 * 1.02 * 0.05 = 45.9 (2 failures, no successes -> floored ratio)
-	// p3: 500 * 1.02 = 510
+	// (intelligence * (1 + tps*0.0025) * successes / (successes + failures)):
+	// p1: 100 * 1.05 = 105 (no attempts, ratio 1)
+	// p2: 900 * 1.05 * 0.05 = 47.25 (2 failures, no successes -> floored ratio)
+	// p3: 500 * 1.05 = 525
 	// Ranking: p3 > p1 > p2
 	wantOrder := []string{"p3:m3", "p1:m1", "p2:m2"}
 	for i, want := range wantOrder {
@@ -406,8 +406,8 @@ func TestDashboardChainCardRanksByLiveScore(t *testing.T) {
 			t.Fatalf("endpoint %s card published no score", want)
 		}
 	}
-	// p3 is now at index 0 because its score 510 > p2 score 306 > p1 score 102
-	wantScore := 500 * 1.02
+	// p3 is at index 0 because its score 525 > p1 score 105 > p2 score 47.25
+	wantScore := 500 * 1.05
 	if s := chains[0].Endpoints[0].Priority.Score; s != wantScore {
 		t.Fatalf("p3 score = %v, want %v", s, wantScore)
 	}
@@ -481,12 +481,12 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	if b.HostPenalty != 1.0 {
 		t.Fatalf("breakdown host penalty = %v, want 1.0 on a healthy host", b.HostPenalty)
 	}
-	// Base = intelligence * (1 + effectiveTPS * tpsWeight) = 900 * (1 + 20 * 0.001) = 900 * 1.02 = 918
-	if b.Base != 918 {
-		t.Fatalf("breakdown base = %v, want 918 (intelligence * (1 + effective tps * 0.001))", b.Base)
+	// Base = intelligence * (1 + effectiveTPS * tpsWeight) = 900 * (1 + 20 * 0.0025) = 900 * 1.05 = 945
+	if b.Base != 945 {
+		t.Fatalf("breakdown base = %v, want 945 (intelligence * (1 + effective tps * 0.0025))", b.Base)
 	}
-	// Score = base * successRatio = 918 * 0.5
-	wantScore := 900 * 1.02 / 2.0
+	// Score = base * successRatio = 945 * 0.5
+	wantScore := 900 * 1.05 / 2.0
 	if b.Score != wantScore {
 		t.Fatalf("breakdown score = %v, want %v", b.Score, wantScore)
 	}
