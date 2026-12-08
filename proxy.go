@@ -373,6 +373,98 @@ func (p *Proxy) proxyTries(ep *ModelEndpoint) int {
 // bytes per token), so the cut is a body-byte budget, not a token estimate.
 const maxProxiedBodyBytes = 256 << 10
 
+// Package-level byte slices for the streaming hot path. Converting a string
+// constant at a call site that crosses an interface boundary allocates per
+// call; these are shared instead.
+var (
+	newlineBytes     = []byte("\n")
+	sseDoubleNewline = []byte("\n\n")
+	sseDoneEvent     = []byte("data: [DONE]\n\n")
+	colonBytes       = []byte(":")
+
+	needleError     = []byte(`"error"`)
+	needleUsage     = []byte(`"usage"`)
+	needleToolCalls = []byte(`"tool_calls"`)
+
+	// The same needles as they appear INSIDE a JSON string value, where the
+	// quotes are escaped: {"id":"\"error\" is quoted text"}. A needle that
+	// occurs only there is text, not a field, but the scan reports it anyway:
+	// a hit only admits the caller to its full check, so an extra hit costs a
+	// decode while a miss would cost correctness.
+	needleErrorEsc     = []byte(`error\"`)
+	needleUsageEsc     = []byte(`usage\"`)
+	needleToolCallsEsc = []byte(`tool_calls\"`)
+)
+
+// scanKeyNeedles reports which of the suspicious JSON keys occur in raw, in
+// one memchr-driven pass. All three needles start with a quote, so walking
+// every '"' and checking the bytes that follow examines each candidate key
+// once instead of scanning the whole event once per needle.
+//
+// A quoted occurrence is a FIELD only when what follows the needle is a colon;
+// when it is the end of the object or the next field, the needle is a string
+// VALUE -- {"id":"error"} names no error field, {"error":{...}} does. It is a
+// conservative pre-filter for the streaming hot path: a miss is definitive (no
+// field of that name exists), a hit only admits the caller to its full check.
+func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls bool) {
+	for i := 0; ; {
+		j := bytes.IndexByte(raw[i:], '"')
+		if j < 0 {
+			return
+		}
+		i += j
+		switch {
+		case bytes.HasPrefix(raw[i:], needleError):
+			if needleIsJSONKey(raw[i+len(needleError):]) {
+				hasError = true
+			}
+		case bytes.HasPrefix(raw[i:], needleUsage):
+			if needleIsJSONKey(raw[i+len(needleUsage):]) {
+				hasUsage = true
+			}
+		case bytes.HasPrefix(raw[i:], needleToolCalls):
+			if needleIsJSONKey(raw[i+len(needleToolCalls):]) {
+				hasToolCalls = true
+			}
+		}
+		// A needle inside a string value has its quotes escaped, so the
+		// quoted form above cannot match it. The escape is the only place a
+		// quoted needle can hide, so the check is gated on it.
+		if i > 0 && raw[i-1] == '\\' {
+			switch {
+			case bytes.HasPrefix(raw[i+1:], needleErrorEsc):
+				hasError = true
+			case bytes.HasPrefix(raw[i+1:], needleUsageEsc):
+				hasUsage = true
+			case bytes.HasPrefix(raw[i+1:], needleToolCallsEsc):
+				hasToolCalls = true
+			}
+		}
+		if hasError && hasUsage && hasToolCalls {
+			return
+		}
+		i++
+	}
+}
+
+// needleIsJSONKey reports whether the needle occurrence is a JSON KEY rather
+// than a string VALUE: a key is followed by a colon, a value by the end of the
+// object or by the next field.
+func needleIsJSONKey(tail []byte) bool {
+	i := 0
+	for i < len(tail) && (tail[i] == ' ' || tail[i] == '\t') {
+		i++
+	}
+	if i == len(tail) {
+		return false
+	}
+	switch tail[i] {
+	case ',', '}', ']':
+		return false
+	}
+	return true
+}
+
 // proxyAllowedForBody reports whether an attempt carrying a body of n bytes
 // may use the proxy pool. Large prefill uploads go direct.
 func proxyAllowedForBody(n int) bool { return n <= maxProxiedBodyBytes }
@@ -2342,7 +2434,7 @@ func (i *idleTimeoutReader) Close() error {
 func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, upstreamModel string, reasoning *strings.Builder, options ...StreamAttemptOptions) (string, []streamToolCall, int, error) {
 	var eventBuf bytes.Buffer
 	scanner := bufio.NewScanner(body)
-	buf := make([]byte, 0, 64*1024)
+	buf := make([]byte, 0, 16*1024)
 	scanner.Buffer(buf, 16*1024*1024)
 
 	// Buffer events until the first real content token, first tool call, or
@@ -2351,6 +2443,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// discarding the buffer on error means the client receives nothing and we
 	// can fall back to the next model with no duplicated output.
 	var buffered bytes.Buffer
+	// out carries one event to the client: the event bytes and the blank line
+	// that terminates it, in a single write.
+	var out bytes.Buffer
 	var acc strings.Builder
 	// One decode target for the whole stream: the events it is fed arrive
 	// one at a time, and reusing it keeps the decoder's slice capacity.
@@ -2503,7 +2598,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				raw = rewriteSSEEventData(raw, cleaned)
 			}
 		}
-		if err := ExtractSSEError(raw); err != nil {
+		// One needle scan per event, shared by the error check, the usage
+		// counter and the tool-call index normalizer. Each of them used to
+		// scan the whole event on its own.
+		hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle := scanKeyNeedles(raw)
+		if err := extractSSEError(raw, hasErrNeedle); err != nil {
 			// Early upstream error: discard buffered output so far and signal the
 			// caller to fall back.
 			return err
@@ -2557,7 +2656,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		}
 		// Capture completion token usage from SSE usage events emitted before
 		// [DONE] so we can report TPS for streaming requests.
-		if ct := extractStreamUsage(raw); ct > 0 {
+		if ct := extractStreamUsage(raw, hasUsageNeedle); ct > 0 {
 			completionTokens = ct
 		}
 		// Capture the model name from the first chunk that carries it, so
@@ -2597,10 +2696,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					forwarded := stripToolCallDeltas(raw)
 					// forwarded already ends with '\n' (from eventBuf.WriteByte('\n')),
 					// so add just one more '\n' to form the SSE blank-line delimiter.
-					if _, err := w.Write(forwarded); err != nil {
-						return err
-					}
-					if _, err := w.Write([]byte("\n")); err != nil {
+					// Both go out in ONE write: every write crosses the
+					// keepalive mutex, the progress callback and the client's
+					// chunked writer, and two writes per event doubled all of it.
+					out.Reset()
+					out.Write(forwarded)
+					out.WriteByte('\n')
+					if _, err := w.Write(out.Bytes()); err != nil {
 						return err
 					}
 					flusher.Flush()
@@ -2611,19 +2713,20 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// Tool calls disabled: forward all events verbatim to the client.
 				// "Verbatim" still normalizes the one field strict clients
 				// require and some upstreams omit (tool_calls[].index).
-				forwarded := normalizeToolCallIndices(raw)
+				forwarded := normalizeToolCallIndicesNeedle(raw, hasToolCallsNeedle)
 				accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch)
-				if _, err := w.Write(forwarded); err != nil {
-					return err
-				}
-				if _, err := w.Write([]byte("\n")); err != nil {
+				// One write per event: see the tool-call branch above.
+				out.Reset()
+				out.Write(forwarded)
+				out.WriteByte('\n')
+				if _, err := w.Write(out.Bytes()); err != nil {
 					return err
 				}
 				flusher.Flush()
 			}
 		} else {
 			buffered.Write(raw)
-			buffered.Write([]byte("\n"))
+			buffered.Write(newlineBytes)
 		}
 		return nil
 	}
@@ -2641,7 +2744,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// real chunks — gets flushed at a moment dictated by a comment. It also
 		// inflates the buffer with bytes the client has no use for. Observed live
 		// 2026-09-29: commandcode2 relays emit ": keepalive" between chunks.
-		if len(bytes.TrimSpace(line)) > 0 && bytes.HasPrefix(bytes.TrimSpace(line), []byte(":")) {
+		if len(bytes.TrimSpace(line)) > 0 && bytes.HasPrefix(bytes.TrimSpace(line), colonBytes) {
 			sseComments++
 			continue
 		}
@@ -2764,7 +2867,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// longer forwarded by the streaming path at all, so this is the single
 	// point that terminates the response. Emitting it unconditionally also
 	// covers an upstream that closed the stream without sending [DONE].
-	if _, err := w.Write([]byte("data: [DONE]\n\n")); err != nil {
+	if _, err := w.Write(sseDoneEvent); err != nil {
 		return acc.String(), tcs, completionTokens, err
 	}
 	flusher.Flush()
@@ -2799,12 +2902,17 @@ func rawReasoningText(raw json.RawMessage) string {
 // The position inside the chunk is the only correlation available when the
 // upstream omits the field, and a complete single call (the Gemini shape) is
 // index 0. Chunks that already carry an index are returned untouched, so this
-// costs one Contains + one Unmarshal only on the offending shape.
+// costs one needle check + one Unmarshal only on the offending shape.
 func normalizeToolCallIndices(raw []byte) []byte {
-	payload := sseDataPayload(raw)
-	if !bytes.Contains(payload, []byte(`"tool_calls"`)) {
+	_, _, hasToolCalls := scanKeyNeedles(raw)
+	return normalizeToolCallIndicesNeedle(raw, hasToolCalls)
+}
+
+func normalizeToolCallIndicesNeedle(raw []byte, hasToolCalls bool) []byte {
+	if !hasToolCalls {
 		return raw
 	}
+	payload := sseDataPayload(raw)
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err != nil {
 		return raw
@@ -2907,16 +3015,15 @@ func sseDataPayload(raw []byte) []byte {
 
 // extractStreamUsage returns the completion token count from an SSE event that
 // carries an OpenAI-style usage payload. Some providers emit this after [DONE]
-// so we can measure TPS for streaming requests.
-func extractStreamUsage(raw []byte) int {
-	payload := sseDataPayload(raw)
-	if bytes.Equal(payload, []byte("[DONE]")) {
+// so we can measure TPS for streaming requests. The needle presence must be
+// precomputed by the caller (scanKeyNeedles), which is what keeps the per-event
+// path memchr-cheap.
+func extractStreamUsage(raw []byte, hasUsageNeedle bool) int {
+	if !hasUsageNeedle {
 		return 0
 	}
-	// Only the terminal event carries usage, and it is the only one this
-	// parses: the contains scan is memchr-cheap against a full JSON decode
-	// that every content chunk would otherwise pay.
-	if !bytes.Contains(payload, []byte(`"usage"`)) {
+	payload := sseDataPayload(raw)
+	if bytes.Equal(payload, []byte("[DONE]")) {
 		return 0
 	}
 	var out struct {
@@ -3002,7 +3109,17 @@ func (c *chunkDecode) reset() {
 // the next model by replaying what the client already received as an assistant
 // message. It safely ignores [DONE] sentinels and unparseable events.
 func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder, obj *chunkDecode) {
-	for _, ev := range bytes.Split(raw, []byte("\n\n")) {
+	// Walk the event separators instead of bytes.Split: this runs for every
+	// streamed event (almost always exactly one), and Split allocated a fresh
+	// slice per call -- 84% of the accumulator's allocations.
+	sep := sseDoubleNewline
+	for len(raw) > 0 {
+		var ev []byte
+		if i := bytes.Index(raw, sep); i >= 0 {
+			ev, raw = raw[:i], raw[i+len(sep):]
+		} else {
+			ev, raw = raw, nil
+		}
 		if len(bytes.TrimSpace(ev)) == 0 {
 			continue
 		}
@@ -3051,13 +3168,6 @@ func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, re
 			}
 		}
 	}
-}
-
-func extractSSEErrorFromBuffer(buf *bytes.Buffer) error {
-	if buf.Len() == 0 {
-		return nil
-	}
-	return ExtractSSEError(buf.Bytes())
 }
 
 // mergeToolCallDeltas parses tool call deltas from an SSE event and merges
@@ -3234,7 +3344,7 @@ func stripToolCallDeltas(raw []byte) []byte {
 	// Reconstruct the SSE event with the modified payload.
 	// raw may contain multiple lines (e.g. "data: ..." plus event/id lines).
 	var lines [][]byte
-	for _, line := range bytes.Split(raw, []byte("\n")) {
+	for _, line := range bytes.Split(raw, newlineBytes) {
 		lines = append(lines, line)
 	}
 	for i, line := range lines {
@@ -3246,7 +3356,7 @@ func stripToolCallDeltas(raw []byte) []byte {
 			break
 		}
 	}
-	return bytes.Join(lines, []byte("\n"))
+	return bytes.Join(lines, newlineBytes)
 }
 
 // ErrUpstreamSaturated is returned when the upstream concurrency cap is

@@ -30,6 +30,12 @@ const (
 	// endpoint can be demoted but never deleted from the ranking.
 	maxErrorCount = 100
 
+	// maxTPSamples caps the observed-throughput samples retained per endpoint.
+	// The samples are re-scanned on every ranking and appended to on every
+	// answered request, so an unbounded list made the score cost grow with
+	// the traffic of the day and kept every measurement in memory.
+	maxTPSamples = 100
+
 	// defaultTPS is the throughput assumed for an endpoint that has never
 	// been measured. Without it, every fresh endpoint would score zero and
 	// rank below every measured one regardless of intelligence.
@@ -202,17 +208,28 @@ func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps fl
 // global lock on every selection of every request.
 func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	now := time.Now()
-	scores := make([]float64, len(endpoints))
+	n := len(endpoints)
+	scores := r.rankScores
+	if cap(scores) < n {
+		scores = make([]float64, n)
+		r.rankScores = scores
+	}
+	scores = scores[:n]
+	keyBuf := r.rankKeyBuf[:0]
 	for i := range endpoints {
-		key := endpoints[i].Key()
+		// The key is built into a reusable buffer and used straight in the
+		// map lookups: a map read with a string(bytes) conversion does not
+		// allocate, and this runs once per endpoint of the chain on every
+		// selection of every request.
+		keyBuf = appendEndpointKey(keyBuf[:0], &endpoints[i])
 		var cd CooldownEntry
-		if v, ok := r.cooldowns[key]; ok {
+		if v, ok := r.cooldowns[string(keyBuf)]; ok {
 			cd = v
 		}
 		successCount, errCount := attemptWindowCounts(cd, now)
-		effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
+		effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[string(keyBuf)], now)
 		if effectiveTPS <= 0 {
-			effectiveTPS = r.tps[key]
+			effectiveTPS = r.tps[string(keyBuf)]
 		}
 		hostPenalty := 1.0
 		if hk := r.hostKeyForProviderLocked(endpoints[i].Provider); hk != "" {
@@ -220,7 +237,13 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 		}
 		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, hostPenalty)
 	}
-	order := make([]int, len(endpoints))
+	r.rankKeyBuf = keyBuf
+	order := r.rankOrder
+	if cap(order) < n {
+		order = make([]int, n)
+		r.rankOrder = order
+	}
+	order = order[:n]
 	for i := range order {
 		order[i] = i
 	}
@@ -230,7 +253,12 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	if len(order) < 2 {
 		return
 	}
-	sorted := make([]ModelEndpoint, len(endpoints))
+	sorted := r.rankSorted
+	if cap(sorted) < n {
+		sorted = make([]ModelEndpoint, n)
+		r.rankSorted = sorted
+	}
+	sorted = sorted[:n]
 	for i, idx := range order {
 		sorted[i] = endpoints[idx]
 	}

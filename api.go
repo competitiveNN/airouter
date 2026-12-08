@@ -2508,7 +2508,16 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 				// 2026-10-30 against a self-signed TLS backend that hijacks and
 				// closes immediately: the client saw 499 "Client disconnected"
 				// instead of the healthy fallback answer.
-				writeAPIError(w, 499, "Client disconnected", "server_error", "client_disconnected")
+				//
+				// A client that is gone gets no body: the disconnect is the one
+				// exit that writes nothing. The status is still recorded, so the
+				// request is counted as a transport drop and not as an answered
+				// request. An attempt cancelled while the client is still on the
+				// line does get the 499, because that client is waiting for an
+				// answer.
+				if r.Context().Err() == nil {
+					writeAPIError(w, 499, "Client disconnected", "server_error", "client_disconnected")
+				}
 				g.recordRequest(req.Model, 499, time.Since(start))
 				return
 			}
