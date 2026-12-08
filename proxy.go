@@ -497,21 +497,12 @@ func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowPro
 		p.proxyMu.RUnlock()
 		if svc != nil {
 			if proxy := svc.pick(); proxy != nil {
-				if tr := svc.TransportFor(transport, proxy); tr != nil {
-					// TransportFor already built this transport for this one
-					// proxy, so bounding its timeouts cannot leak into
-					// another attempt.
-					applyAttemptTimeouts(tr, timeout)
-					// TransportFor installed the proxy's dialer, so the TLS
-					// handshake has to be rebuilt on top of it: the opencode
-					// dialer closes over the transport's DialContext, and
-					// reusing the clone's own would dial straight past the
-					// proxy. It runs AFTER applyAttemptTimeouts so the
-					// handshake inherits the per-attempt deadline the wrapper
-					// installed.
-					if isOpencode {
-						tr.DialTLSContext = opencodeTLSDialContext(tr.DialContext)
-					}
+				if tr := svc.TransportForCached(transport, proxy, timeout, isOpencode); tr != nil {
+					// The transport is pooled for this proxy and reused by later
+					// attempts instead of re-dialing. What used to be configured
+					// per attempt -- the deadlines, the opencode TLS dialer --
+					// was applied once at build time, so nothing is rewritten
+					// under a concurrent user of the same pool.
 					client = &http.Client{Transport: tr}
 					usedProxy = proxy
 				} else {
@@ -1420,15 +1411,11 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 				// A nil transport means no proxy could be built for this one:
 				// the attempt then leaves the proxy path, and usedProxy stays
 				// nil so the proxy is neither credited with a success nor
-				// charged with a failure it never had.
-				if tr := svc.TransportFor(base, proxy); tr != nil {
-					// TransportFor installed the proxy's dialer, so the TLS
-					// handshake has to be rebuilt on top of it: the opencode
-					// dialer closes over the transport it was built from,
-					// and reusing it would dial straight past the proxy.
-					if isOpencode {
-						tr.DialTLSContext = opencodeTLSDialContext(tr.DialContext)
-					}
+				// charged with a failure it never had. The transport is pooled
+				// for this proxy so a fallback hop back to it reuses its
+				// connection instead of re-dialing; the opencode TLS dialer was
+				// rebuilt on top of the proxy dialer at build time.
+				if tr := svc.TransportForCached(base, proxy, 0, isOpencode); tr != nil {
 					client = &http.Client{Transport: tr}
 					usedProxy = proxy
 				} else {

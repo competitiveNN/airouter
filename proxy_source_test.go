@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1374,5 +1375,204 @@ func TestProxyServiceStopKillsTorInstances(t *testing.T) {
 	}
 	if err := syscall.Kill(pid, 0); err == nil {
 		t.Fatalf("process %d still alive after Stop", pid)
+	}
+}
+
+// TestTransportForCachedReusesThePool: the cached form must hand back the SAME
+// transport for the same proxy and attempt timeout, because a fresh clone is a
+// fresh empty connection pool: every retry, fallback hop and new session paid a
+// full dial + CONNECT + TLS handshake to the same proxy and left the result to
+// rot for IdleConnTimeout. That is the multi-second stall a client reads as a
+// hung gateway while the model behind it was never reached twice.
+func TestTransportForCachedReusesThePool(t *testing.T) {
+	base := &http.Transport{}
+	svc := NewProxyService("", time.Minute)
+	p := &ProxyInfo{URL: "http://203.0.113.9:8080", IP: "203.0.113.9", Port: "8080", Protocol: "https"}
+
+	const timeout = 30 * time.Second
+	first := svc.TransportForCached(base, p, timeout, false)
+	if first == nil {
+		t.Fatal("TransportForCached returned nil for a well-formed proxy")
+	}
+	second := svc.TransportForCached(base, p, timeout, false)
+	if second != first {
+		t.Fatal("the second attempt for the same proxy rebuilt the transport: " +
+			"an empty pool means a fresh dial + TLS handshake on every attempt")
+	}
+	if got := len(svc.transportCache); got != 1 {
+		t.Fatalf("cache holds %d entries for one proxy/timeout pair, want 1", got)
+	}
+
+	// A different attempt timeout is a different set of dial/TLS/header
+	// deadlines, so it must NOT share the pooled transport: writing them onto a
+	// live transport would race with the attempts already using it.
+	other := svc.TransportForCached(base, p, timeout+5*time.Second, false)
+	if other == first {
+		t.Fatal("a different attempt timeout shared the pooled transport")
+	}
+	if other.ResponseHeaderTimeout != timeout+5*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want the attempt's own %v",
+			other.ResponseHeaderTimeout, timeout+5*time.Second)
+	}
+	// The first entry keeps its own deadlines: nothing rewrites a pooled
+	// transport after it is handed out.
+	if first.ResponseHeaderTimeout != timeout {
+		t.Fatalf("ResponseHeaderTimeout = %v, want %v: a cached transport was mutated in place",
+			first.ResponseHeaderTimeout, timeout)
+	}
+}
+
+// TestTransportForCachedRefusesAProxyItCannotRepresent mirrors
+// TestTransportForRefusesAProxyItCannotRepresent for the cached form: a nil
+// return is the only safe answer, because a caller would otherwise dial direct
+// and still charge the proxy with the attempt.
+func TestTransportForCachedRefusesAProxyItCannotRepresent(t *testing.T) {
+	base := &http.Transport{}
+	svc := NewProxyService("", time.Minute)
+	bad := &ProxyInfo{URL: "http://[bad", IP: "203.0.113.9", Port: "8080", Protocol: "https"}
+
+	for i := 0; i < 2; i++ {
+		if tr := svc.TransportForCached(base, bad, 30*time.Second, false); tr != nil {
+			t.Fatal("TransportForCached returned a transport for an unparseable URL")
+		}
+	}
+	if len(svc.transportCache) != 0 {
+		t.Fatal("a refused proxy left a cache entry behind")
+	}
+}
+
+// TestTransportForCachedIsBounded: the cache is an fd bound. Without the group
+// and global limits a fallback walk -- which clamps each later attempt to the
+// budget that is left, producing a new timeout for the same proxy every time --
+// would pool a transport per attempt and hold a whole pool of idle connections
+// until IdleConnTimeout.
+func TestTransportForCachedIsBounded(t *testing.T) {
+	base := &http.Transport{}
+	svc := NewProxyService("", time.Minute)
+	p := &ProxyInfo{URL: "http://203.0.113.10:8080", IP: "203.0.113.10", Port: "8080", Protocol: "https"}
+
+	for i := 0; i < proxyTransportGroupMax+4; i++ {
+		if tr := svc.TransportForCached(base, p, time.Duration(i+1)*time.Second, false); tr == nil {
+			t.Fatalf("attempt %d: no transport", i)
+		}
+	}
+	if n := svc.groupSizeLocked(proxyTransportKey{base: base, proxy: p.URL, timeout: 0}); n > proxyTransportGroupMax {
+		t.Fatalf("cache holds %d timeouts for one proxy, want at most %d", n, proxyTransportGroupMax)
+	}
+
+	// The global bound holds across proxies, not just inside one group.
+	for i := 0; i < proxyTransportMaxEntries+8; i++ {
+		q := &ProxyInfo{
+			URL:      fmt.Sprintf("http://203.0.113.%d:8080", i%250+11),
+			IP:       fmt.Sprintf("203.0.113.%d", i%250+11),
+			Port:     "8080",
+			Protocol: "https",
+		}
+		if tr := svc.TransportForCached(base, q, 30*time.Second, false); tr == nil {
+			t.Fatalf("global bound pass %d: no transport", i)
+		}
+	}
+	if n := len(svc.transportCache); n > proxyTransportMaxEntries {
+		t.Fatalf("cache holds %d entries, want at most %d", n, proxyTransportMaxEntries)
+	}
+}
+
+// TestMarkDownDropsProxyTransports: a proxy that just failed, or was
+// blacklisted, must not keep its pooled connections open for IdleConnTimeout.
+// Those are idle file descriptors per dead proxy, and a free-proxy pool turns
+// over wholesale.
+func TestMarkDownDropsProxyTransports(t *testing.T) {
+	base := &http.Transport{}
+	svc := NewProxyService("", time.Minute)
+	url := "http://203.0.113.11:8080"
+	p := &ProxyInfo{URL: url, IP: "203.0.113.11", Port: "8080", Protocol: "https"}
+
+	first := svc.TransportForCached(base, p, 30*time.Second, false)
+	if first == nil {
+		t.Fatal("no transport for a well-formed proxy")
+	}
+	svc.MarkDown(url, proxyCooldown)
+
+	after := svc.TransportForCached(base, p, 30*time.Second, false)
+	if after == first {
+		t.Fatal("the cooled-down proxy kept its pooled transport: its sockets stay open for IdleConnTimeout")
+	}
+}
+
+// TestTransportForCachedIsRaceFree: the cached transport is shared by every
+// concurrent attempt for the same proxy, so the per-attempt deadline has to be
+// applied once at build time rather than per use. Run with -race.
+func TestTransportForCachedIsRaceFree(t *testing.T) {
+	base := &http.Transport{}
+	svc := NewProxyService("", time.Minute)
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			p := &ProxyInfo{
+				URL:      fmt.Sprintf("http://203.0.113.%d:8080", i%8+20),
+				IP:       fmt.Sprintf("203.0.113.%d", i%8+20),
+				Port:     "8080",
+				Protocol: "https",
+			}
+			if tr := svc.TransportForCached(base, p, time.Duration(i%4+1)*time.Second, false); tr == nil {
+				t.Error("no transport")
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// TestTransportForCachedKeepsTheOpencodeFingerprint: the opencode free tier
+// refuses Go's TLS stack with 429 FreeUsageLimitError, so its attempts dial with
+// the official client's fingerprint (opencode_tls.go). Pooling the transport
+// must not cost that: the fingerprint dialer has to be rebuilt ON TOP of the
+// proxy dialer -- reusing the base's own would dial straight past the proxy --
+// and applied once at build time, because rewriting DialTLSContext on reuse
+// would race with the attempts already using the pool.
+func TestTransportForCachedKeepsTheOpencodeFingerprint(t *testing.T) {
+	direct := &http.Transport{}
+	opencodeBase := opencodeTransportFor(direct)
+	if opencodeBase.DialTLSContext == nil {
+		t.Fatal("setup: opencodeTransportFor must install a fingerprint dialer")
+	}
+	svc := NewProxyService("", time.Minute)
+	p := &ProxyInfo{URL: "http://203.0.113.31:8080", IP: "203.0.113.31", Port: "8080", Protocol: "https"}
+	const timeout = 30 * time.Second
+
+	// With the flag: the pooled transport carries the fingerprint dialer, and
+	// asking again returns that same pooled transport rather than a bare clone.
+	withFingerprint := svc.TransportForCached(opencodeBase, p, timeout, true)
+	if withFingerprint == nil {
+		t.Fatal("no transport")
+	}
+	if withFingerprint.DialTLSContext == nil {
+		t.Fatal("pooling dropped the opencode fingerprint: every attempt would dial with Go's TLS and be refused")
+	}
+	if again := svc.TransportForCached(opencodeBase, p, timeout, true); again != withFingerprint {
+		t.Fatal("a repeat request rebuilt the transport: the pool is not being reused")
+	}
+
+	// Without the flag the same base and proxy get its own pool, so a
+	// non-opencode attempt is never handed the fingerprint and an opencode one
+	// is never handed a bare clone.
+	plain := svc.TransportForCached(opencodeBase, p, timeout, false)
+	if plain == nil {
+		t.Fatal("no transport for the plain request")
+	}
+	if plain == withFingerprint {
+		t.Fatal("the opencode and plain attempts shared one transport: the key must separate them")
+	}
+	if plain.DialTLSContext != nil {
+		t.Fatal("a plain attempt was handed the opencode fingerprint dialer")
+	}
+	// The fingerprint dialer must wrap the PROXY dialer, not the base's direct
+	// one. The two differ, so the closure identity is the evidence.
+	if withFingerprint.DialContext == nil {
+		t.Fatal("TransportFor installed no proxy dialer")
+	}
+	if fmt.Sprintf("%p", withFingerprint.DialContext) == fmt.Sprintf("%p", direct.DialContext) {
+		t.Fatal("the pooled transport dials direct: it never routes through the proxy")
 	}
 }

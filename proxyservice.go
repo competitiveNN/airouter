@@ -199,7 +199,47 @@ type ProxyService struct {
 	// (hundreds of calls) even though a given IP's country never changes.
 	geoMu    sync.Mutex
 	geoCache map[string]geoEntry
+
+	// transportCache pools one http.Transport per (base, proxy, attempt
+	// timeout) so an attempt to the same proxy reuses its connections instead
+	// of paying a fresh dial + CONNECT + TLS handshake. Guarded by
+	// transportMu; reads take RLock, inserts and evictions the write lock.
+	transportMu    sync.RWMutex
+	transportCache map[proxyTransportKey]*proxyTransportEntry
 }
+
+// proxyTransportKey identifies one pooled transport: the base it was cloned
+// from, the proxy it routes through, and the attempt timeout its dial/TLS/
+// header phases are buckled to. Attempts that agree on all three may share a
+// pool; any difference gets its own.
+type proxyTransportKey struct {
+	base    *http.Transport
+	proxy   string
+	timeout time.Duration
+	// opencodeTLS is carried in the key as well as the base pointer: the same
+	// base can be asked for with and without the fingerprint dialer, and a
+	// mismatch must produce a separate pool rather than a misconfigured one.
+	opencodeTLS bool
+}
+
+// proxyTransportEntry is one pooled transport with its last-use stamp, for LRU
+// eviction. The stamp is atomic so the read path stays under RLock.
+type proxyTransportEntry struct {
+	tr   *http.Transport
+	used atomic.Int64
+}
+
+// proxyTransportMaxEntries bounds the transport cache. Every entry owns a
+// connection pool, so the bound is an fd bound: a free-proxy pool is replaced
+// wholesale on every refresh and each proxy in it would otherwise hold idle
+// connections until IdleConnTimeout.
+const proxyTransportMaxEntries = 256
+
+// proxyTransportGroupMax bounds how many distinct attempt timeouts one proxy may
+// pool. A fallback walk clamps each later attempt to the budget that is left, so
+// one request can produce several timeouts for the same proxy; uncapped, the
+// walk would pool a fresh transport per attempt and win nothing.
+const proxyTransportGroupMax = 8
 
 // geoEntry is one memoized geolocation result.
 type geoEntry struct {
@@ -264,6 +304,7 @@ func NewProxyService(sourcesFile string, refreshInterval time.Duration) *ProxySe
 		ready:           make(map[string]time.Time),
 		readyLatency:    make(map[string]time.Duration),
 		geoCache:        make(map[string]geoEntry),
+		transportCache:  make(map[proxyTransportKey]*proxyTransportEntry),
 		torState:        make(map[string]*torInstanceState),
 		refreshInterval: refreshInterval,
 		stopCh:          make(chan struct{}),
@@ -1181,6 +1222,7 @@ func (s *ProxyService) MarkDown(url string, d time.Duration) {
 	}
 	s.sourceMu.Unlock()
 
+	s.dropProxyTransports(url)
 	s.dropReady(url)
 }
 
@@ -2052,6 +2094,134 @@ func (s *ProxyService) TransportFor(base *http.Transport, p *ProxyInfo) *http.Tr
 		tr.Proxy = http.ProxyURL(proxyURL)
 	}
 	return tr
+}
+
+// TransportForCached is TransportFor with the connection pool retained across
+// attempts.
+//
+// A fresh clone per attempt means every retry, every fallback hop and every new
+// session pays a full dial + CONNECT + TLS handshake to the same proxy and then
+// leaves the result to rot for IdleConnTimeout: the multi-second stall a client
+// reads as a hung gateway, while the model behind it was never reached twice.
+//
+// Everything a caller used to configure per attempt is applied ONCE here, at
+// build time, because the transport is shared: rewriting
+// ResponseHeaderTimeout, TLSHandshakeTimeout or DialContext on reuse would race
+// with the attempts already using the pool. The key -- timeout and opencodeTLS
+// included -- is what guarantees every user of an entry wants exactly these
+// values.
+//
+// opencodeTLS rebuilds the TLS dialer on top of the proxy dialer TransportFor
+// installed: the opencode free tier refuses Go's TLS fingerprint, and reusing the
+// base's own dialer would dial straight past the proxy. It runs AFTER
+// applyAttemptTimeouts so the handshake inherits the per-attempt deadline.
+func (s *ProxyService) TransportForCached(base *http.Transport, p *ProxyInfo, timeout time.Duration, opencodeTLS bool) *http.Transport {
+	if base == nil || p == nil {
+		return s.TransportFor(base, p)
+	}
+	key := proxyTransportKey{base: base, proxy: p.URL, timeout: timeout, opencodeTLS: opencodeTLS}
+	s.transportMu.RLock()
+	e, ok := s.transportCache[key]
+	s.transportMu.RUnlock()
+	if ok {
+		e.used.Store(time.Now().UnixNano())
+		return e.tr
+	}
+
+	tr := s.TransportFor(base, p)
+	if tr == nil {
+		return nil
+	}
+	applyAttemptTimeouts(tr, timeout)
+	// The TLS dialer is set from the key alone, never inherited from the base:
+	// a clone of opencodeTransport carries its fingerprint dialer, and that one
+	// closes over the base's DIRECT dialer, so reusing it would send the request
+	// straight past the proxy this transport exists to route through. nil is the
+	// correct answer for every non-opencode attempt -- Go then dials TLS over
+	// the proxy dialer TransportFor installed.
+	if opencodeTLS {
+		tr.DialTLSContext = opencodeTLSDialContext(tr.DialContext)
+	} else {
+		tr.DialTLSContext = nil
+	}
+
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	if s.transportCache == nil {
+		s.transportCache = make(map[proxyTransportKey]*proxyTransportEntry)
+	}
+	// A concurrent attempt may have built this entry while this one dialed:
+	// the first wins, so the pool is not split between two transports.
+	if e, ok := s.transportCache[key]; ok {
+		tr.CloseIdleConnections()
+		e.used.Store(time.Now().UnixNano())
+		return e.tr
+	}
+	if n := s.groupSizeLocked(key); n >= proxyTransportGroupMax {
+		s.evictStaleTransportLocked(key.base, key.proxy)
+	}
+	if len(s.transportCache) >= proxyTransportMaxEntries {
+		s.evictStaleTransportLocked(nil, "")
+	}
+	ne := &proxyTransportEntry{tr: tr}
+	ne.used.Store(time.Now().UnixNano())
+	s.transportCache[key] = ne
+	return tr
+}
+
+// groupSizeLocked counts the entries pooled for one proxy and base. Called with
+// transportMu held for writing.
+func (s *ProxyService) groupSizeLocked(k proxyTransportKey) int {
+	n := 0
+	for c := range s.transportCache {
+		if c.base == k.base && c.proxy == k.proxy {
+			n++
+		}
+	}
+	return n
+}
+
+// dropProxyTransports closes the pooled connections of every cached transport
+// for url. A proxy that just failed, or was blacklisted, must not hold its
+// sockets for IdleConnTimeout: that is idle file descriptors per dead proxy,
+// and a free-proxy pool turns over wholesale.
+func (s *ProxyService) dropProxyTransports(url string) {
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	for k, e := range s.transportCache {
+		if k.proxy != url {
+			continue
+		}
+		e.tr.CloseIdleConnections()
+		delete(s.transportCache, k)
+	}
+}
+
+// evictStaleTransportLocked closes and drops the least-recently-used cached
+// transport. A non-nil base restricts the search to that proxy's group, so a
+// churning attempt timeout cannot evict another proxy's warm pool; a nil base
+// scans the whole cache as the global bound. Called with transportMu held for
+// writing.
+func (s *ProxyService) evictStaleTransportLocked(base *http.Transport, proxy string) {
+	var oldestKey proxyTransportKey
+	var oldest int64
+	first := true
+	for k, e := range s.transportCache {
+		if base != nil && (k.base != base || k.proxy != proxy) {
+			continue
+		}
+		u := e.used.Load()
+		if first || u < oldest {
+			oldest, oldestKey, first = u, k, false
+		}
+	}
+	if first {
+		return
+	}
+	if e, ok := s.transportCache[oldestKey]; ok {
+		e.tr.CloseIdleConnections()
+	}
+	delete(s.transportCache, oldestKey)
 }
 
 // ProxySourceStat is per-source failure statistics for the dashboard.
