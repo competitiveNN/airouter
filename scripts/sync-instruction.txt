@@ -83,9 +83,11 @@ Rules:
    - large: context_length >= 200000 only. Sort by context_length desc, then
      intelligence desc.
 
-6. The LAST entry of EVERY chain is that profile's auto fallback. It must be an
-   endpoint that can actually be called — never a model that 403s. The choice
-   is made on a PROBE VERDICT, never on a count:
+6. The LAST entry of the `work` chain is that profile's auto fallback, and no
+   other chain carries one. `fast` is small models only and must never
+   terminate on the auto router; `smart` and `large` end on a concrete model.
+   The terminator must be an endpoint that can actually be called — never a
+   model that 403s. The choice is made on a PROBE VERDICT, never on a count:
    - preferred = `opencode`/`big-pickle` only when the chain contains opencode
      endpoints and no kilocode ones; otherwise `opencode`/`big-pickle`.
    - `fetch-free-models.py --probe-auto` records a verdict per router in the

@@ -685,9 +685,10 @@ def build_chain(
             chain.append(entry_for(m.mapped_provider, m))
 
     # The last-resort endpoint must itself be callable, so the choice is a
-    # liveness question, never a popularity one. Only the `fast` profile
-    # carries the meta-router as its trailing entry.
-    if profile != 'fast':
+    # liveness question, never a popularity one. Only the `work` profile
+    # carries the meta-router as its trailing entry: `fast` is for small
+    # models and never terminates on a router.
+    if profile != 'work':
         return chain
 
     auto_provider, auto_model, auto_comment = auto_fallback_terminator(

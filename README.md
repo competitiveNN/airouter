@@ -359,8 +359,8 @@ file. `scripts/sync-models.sh` (the timer's unit) runs:
    with an intelligence score (Artificial Analysis index, or a normalized
    arena.ai code-leaderboard ELO when AA has none), and **proves every
    candidate with a real 1-token completion** — a listing is not evidence
-   a model is callable. It also probes both chain terminators
-   (opencode `big-pickle`) and records a
+   a model is callable. It also probes the chain terminator
+   (opencode `big-pickle`, the last entry of the `work` profile) and records a
    live/dead verdict per router, prunes models the providers no longer
    list. First-seen dates are committed in `first-seen-cache.json`, so they
    survive a fresh clone.

@@ -598,7 +598,11 @@ SUITE_TEST_FLOORS = {
     # 78 -- the 77 above plus the Nemotron 3 Ultra/Super large-only routing
     # rule: those ids are dropped from smart/work/fast and admitted into large
     # below the 500k context floor (2026-12-01).
-    "scripts/test_regenerate_config.py": 78,
+    # 81 -- the 78 above plus 3 for the terminator's placement: the auto
+    # router terminates `work` and no other profile (smart/fast/large must not
+    # carry it), the rules checker reports a fast chain that ends on it, and
+    # validate-config.py refuses that config outright (2026-12-08).
+    "scripts/test_regenerate_config.py": 81,
     # EXACT, matching every other floor in this table (66/66, 65/65, 19/19, 16/16).
     # An earlier version of this entry sat at 14 against 22 functions on the
     # theory that a floor should have slack so that adding tests needs no edit.

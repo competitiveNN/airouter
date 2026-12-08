@@ -147,7 +147,8 @@ func TestRealConfigChainInvariants(t *testing.T) {
 		// The terminator is the chain's last resort, so it must be a
 		// meta-router, must be callable, and must not pretend to be a model
 		// with a quality score. Only chains that actually carry an auto-router
-		// as their last entry (today just `fast`) are subject to this: the
+		// as their last entry (today just `work`, where the generator puts
+		// opencode/big-pickle) are subject to this: the
 		// others exhaust their concrete endpoints and fall through to another
 		// profile instead.
 		last := chain[len(chain)-1]
@@ -168,6 +169,19 @@ func TestRealConfigChainInvariants(t *testing.T) {
 				t.Errorf("%s: terminator carries intelligence %v; it is a router, not a model",
 					name, *last.Intelligence)
 			}
+		}
+
+		// The auto router lives on `work` alone: the generator appends it there,
+		// while a `fast` chain ending on it would route small-model requests
+		// through the meta-router. Both halves are asserted so the placement
+		// cannot drift back into `fast` silently.
+		if name == "work" && !isAuto {
+			t.Errorf("work: last entry is %s/%s, want the opencode/big-pickle auto router",
+				last.Provider, last.Model)
+		}
+		if name != "work" && isAuto {
+			t.Errorf("%s: last entry is the auto router %s/%s; it belongs to work only",
+				name, last.Provider, last.Model)
 		}
 
 		for i, ep := range concrete {
