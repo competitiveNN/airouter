@@ -4,8 +4,10 @@
 
 # Build artifacts
 airouter
+airouter.test
 commandcode-proxy
 NOTES.txt
+.gate.log
 __pycache__/
 *.bak
 
