@@ -2736,14 +2736,18 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		// artifacts (e.g. tool calls a model traps inside its
 		// thinking block) after the protocol translations
 		// above, so every upstream shape is normalized before
-		// the patch runs.
-		if patch := modelPatchFor(ep.Model); patch != nil {
-			respBody = patch.TransformCompletion(respBody)
-		}
-		// Drop leaked tool-call markup from the content field, whatever the
-		// model: it is garbage to the client and never executes.
-		if cleaned, calls := ScrubMarkupBody(respBody); len(calls) > 0 || !bytes.Equal(cleaned, respBody) {
-			respBody = cleaned
+		// the patch runs. Tool-call handling is one flag: with
+		// -tool-calls off the body reaches the client as the
+		// upstream produced it.
+		if g.proxy.ToolCallsEnabled() {
+			if patch := modelPatchFor(ep.Model); patch != nil {
+				respBody = patch.TransformCompletion(respBody)
+			}
+			// Drop leaked tool-call markup from the content field, whatever
+			// the model: it is garbage to the client and never executes.
+			if cleaned, calls := ScrubMarkupBody(respBody); len(calls) > 0 || !bytes.Equal(cleaned, respBody) {
+				respBody = cleaned
+			}
 		}
 
 		g.router.RecordSuccess(ep)

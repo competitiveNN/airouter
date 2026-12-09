@@ -530,6 +530,14 @@ returns HTTP 200. `proxy.go streamSSE` therefore guarantees:
 - with `--tool-calls`, partial tool-call deltas are coalesced into one complete
   call emitted immediately before `[DONE]`, never after it.
 
+`--tool-calls` is the ONE switch for all tool-call handling: delta coalescing,
+the model patch that rescues a call a model traps inside its thinking block,
+and the leaked-markup scrubber all run only while it is enabled. With it off
+(the default) the upstream stream — and the upstream completion body, on the
+non-streaming surfaces — reaches the client exactly as the model produced them.
+The one exception is `tool_calls[].index`, which strict clients require and
+some upstreams omit, so it is normalized on both sides of the flag.
+
 Verify against a running gateway — this checks captured bytes, not status
 codes:
 

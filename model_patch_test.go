@@ -310,44 +310,45 @@ func TestStreamSSE_DotsThinkingOnlyStream(t *testing.T) {
 		"data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"model\":\"dots-studio/dots-3-note-preview:free\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"_function_call>\\n<invoke name=\\\"bg_status\\\">\\n<parameter name=\\\"read\\\">true</parameter>\\n</invoke>\\n</dots_function_call>\"}}]}\n\n" +
 		"data: [DONE]\n\n"
 
-	for _, toolCalls := range []bool{true, false} {
-		t.Run(map[bool]string{true: "coalesced", false: "verbatim"}[toolCalls], func(t *testing.T) {
-			buf := &bytes.Buffer{}
-			flusher := &testFlusher{buf}
-			p := &Proxy{}
-			p.SetToolCalls(toolCalls)
+	// The patch is part of tool-call handling, so it runs only with
+	// -tool-calls enabled: the disabled half of this stream is asserted
+	// by TestStreamSSE_ForwardsVerbatimWhenToolCallsDisabled.
+	t.Run("coalesced", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		flusher := &testFlusher{buf}
+		p := &Proxy{}
+		p.SetToolCalls(true)
 
-			acc, tcs, _, err := p.streamSSE(flusher, flusher, strings.NewReader(input), "dots-studio/dots-3-note-preview:free", nil)
-			if err != nil {
-				t.Fatalf("streamSSE returned error: %v", err)
-			}
-			_ = acc
+		acc, tcs, _, err := p.streamSSE(flusher, flusher, strings.NewReader(input), "dots-studio/dots-3-note-preview:free", nil)
+		if err != nil {
+			t.Fatalf("streamSSE returned error: %v", err)
+		}
+		_ = acc
 
-			clientPayload := buf.String()
-			// The tag must never reach the client's thinking.
-			if strings.Contains(clientPayload, "dots_function_call") {
-				t.Errorf("client stream leaked the raw tag:\n%s", clientPayload)
-			}
-			// The tool call must be synthesized...
-			if !strings.Contains(clientPayload, `"name":"bg_status"`) {
-				t.Errorf("client stream missing the rescued tool call:\n%s", clientPayload)
-			}
-			if !strings.Contains(clientPayload, `"arguments":"{\"read\":\"true\"}"`) {
-				t.Errorf("client stream missing the rescued tool arguments:\n%s", clientPayload)
-			}
-			// ...before [DONE]: clients finalize parsing there.
-			tcIdx := strings.Index(clientPayload, `"name":"bg_status"`)
-			doneIdx := strings.Index(clientPayload, "[DONE]")
-			if tcIdx == -1 || doneIdx == -1 || tcIdx > doneIdx {
-				t.Errorf("tool call does not precede [DONE]:\n%s", clientPayload)
-			}
-			// And the fallback accumulator carries it, so a
-			// mid-stream failure replays it.
-			if len(tcs) != 1 || tcs[0].Name != "bg_status" {
-				t.Errorf("fallback accumulator = %+v, want one bg_status call", tcs)
-			}
-		})
-	}
+		clientPayload := buf.String()
+		// The tag must never reach the client's thinking.
+		if strings.Contains(clientPayload, "dots_function_call") {
+			t.Errorf("client stream leaked the raw tag:\n%s", clientPayload)
+		}
+		// The tool call must be synthesized...
+		if !strings.Contains(clientPayload, `"name":"bg_status"`) {
+			t.Errorf("client stream missing the rescued tool call:\n%s", clientPayload)
+		}
+		if !strings.Contains(clientPayload, `"arguments":"{\"read\":\"true\"}"`) {
+			t.Errorf("client stream missing the rescued tool arguments:\n%s", clientPayload)
+		}
+		// ...before [DONE]: clients finalize parsing there.
+		tcIdx := strings.Index(clientPayload, `"name":"bg_status"`)
+		doneIdx := strings.Index(clientPayload, "[DONE]")
+		if tcIdx == -1 || doneIdx == -1 || tcIdx > doneIdx {
+			t.Errorf("tool call does not precede [DONE]:\n%s", clientPayload)
+		}
+		// And the fallback accumulator carries it, so a
+		// mid-stream failure replays it.
+		if len(tcs) != 1 || tcs[0].Name != "bg_status" {
+			t.Errorf("fallback accumulator = %+v, want one bg_status call", tcs)
+		}
+	})
 }
 
 func TestStreamSSE_DotsStreamWithContent(t *testing.T) {
@@ -408,7 +409,7 @@ func TestTranslateChatSSE_DotsThinkingCall(t *testing.T) {
 
 	buf := &bytes.Buffer{}
 	sw := newResponsesStreamWriter(buf, nopFlusher{}, "smart")
-	_, tcs, err := translateChatSSE(strings.NewReader(input), sw, "dots-studio/dots-3-note-preview:free", nil)
+	_, tcs, err := translateChatSSE(strings.NewReader(input), sw, "dots-studio/dots-3-note-preview:free", true, nil)
 	if err != nil {
 		t.Fatalf("translateChatSSE returned error: %v", err)
 	}
@@ -438,7 +439,7 @@ func TestTranslateChatSSE_FiresOnProgressOnFirstTextDeltaDuringPrefill(t *testin
 	fired := false
 	sw.SetProgressCallback(func() { fired = true })
 
-	_, _, err := translateChatSSE(strings.NewReader(input), sw, "m", nil)
+	_, _, err := translateChatSSE(strings.NewReader(input), sw, "m", true, nil)
 	// The error event is expected to abort the attempt; the assertion is
 	// about onProgress, not about success.
 	_ = err
@@ -471,7 +472,7 @@ func TestTranslateChatSSE_ToolCallDeltasKeepIdleWatchdogAlive(t *testing.T) {
 
 	buf := &bytes.Buffer{}
 	sw := newResponsesStreamWriter(buf, nopFlusher{}, "smart")
-	_, tcs, err := translateChatSSE(idle, sw, "m", nil)
+	_, tcs, err := translateChatSSE(idle, sw, "m", true, nil)
 	if err != nil {
 		t.Fatalf("translateChatSSE aborted a live tool-call stream: %v", err)
 	}

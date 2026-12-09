@@ -300,7 +300,7 @@ func (s *responsesStreamWriter) fail(code, message, errType string) {
 // caller buffers each attempt in order to decide whether to replay it. The
 // lifecycle events (response.created / response.in_progress) have already been
 // written by newResponsesStreamWriter before this is called.
-func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel string, reasoning *strings.Builder) (string, []streamToolCall, error) {
+func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel string, toolCalls bool, reasoning *strings.Builder) (string, []streamToolCall, error) {
 	var buffered bytes.Buffer
 	released := false
 	var acc strings.Builder
@@ -319,13 +319,18 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 	// A model patch rescues tool calls a model traps inside its
 	// thinking block. The thinking itself is not surfaced on the
 	// Responses surface, so only the extracted calls matter here.
-	patch := modelPatchFor(upstreamModel)
+	// Tool-call handling is one flag: with -tool-calls off no patch
+	// and no scrubber rewrite the stream.
+	var patch ModelPatch
+	if toolCalls {
+		patch = modelPatchFor(upstreamModel)
+	}
 	var patchState PatchStreamState
 	if patch != nil {
 		patchState = patch.BeginStream()
 	}
 	// markupState scrubs leaked tool-call markup out of the content
-	// field of every chunk, whatever the upstream model.
+	// field of every chunk, whatever the upstream model. Same flag.
 	markupState := newMarkupStreamState()
 
 	release := func() {
@@ -360,6 +365,8 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 				_, extracted := patch.FlushStream(patchState)
 				registerPatchCalls(&tcs, extracted)
 			}
+			// The scrubber only ran while tool calls were enabled, so a
+			// disabled stream flushes an empty tail.
 			tail := markupState.scrubMarkupTail()
 			for _, c := range tail.calls {
 				tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
@@ -396,16 +403,19 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 		// closing tag arrived here is accumulated like an upstream
 		// tool call delta. The cleaned payload differs from raw only
 		// in the thinking fields, which this surface does not
-		// forward, so the cleaned form is safe to decode.
+		// forward, so the cleaned form is safe to decode. patch is nil
+		// unless tool-call handling is enabled.
 		if patch != nil {
 			cleaned, extracted := patch.TransformStreamChunk(patchState, raw)
 			registerPatchCalls(&tcs, extracted)
 			raw = cleaned
 		}
-		if cleaned, calls := scrubMarkupChunk(markupState, raw); !bytes.Equal(cleaned, raw) {
-			raw = cleaned
-			for _, c := range calls {
-				tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+		if toolCalls {
+			if cleaned, calls := scrubMarkupChunk(markupState, raw); !bytes.Equal(cleaned, raw) {
+				raw = cleaned
+				for _, c := range calls {
+					tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+				}
 			}
 		}
 
