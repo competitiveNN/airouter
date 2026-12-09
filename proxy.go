@@ -2539,11 +2539,16 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// A model patch rewrites one upstream model's output (e.g. tool
 	// calls a model traps inside its thinking block). It is nil for
 	// every model without a registered patch, in which case the
-	// stream is untouched.
-	patch := modelPatchFor(upstreamModel)
+	// stream is untouched. Tool-call handling is ONE feature: with
+	// -tool-calls off no patch runs, so the client sees the stream
+	// exactly as the upstream produced it.
+	var patch ModelPatch
+	if toolCalls {
+		patch = modelPatchFor(upstreamModel)
+	}
 	var patchState PatchStreamState
 	// markupState scrubs leaked tool-call markup out of the content
-	// field of every chunk, whatever the upstream model.
+	// field of every chunk, whatever the upstream model. Same flag.
 	markupState := newMarkupStreamState()
 	if patch != nil {
 		patchState = patch.BeginStream()
@@ -2680,15 +2685,19 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		}
 		// Leaked Hermes-style tool markup in the content field is garbage
 		// to the client and never executes: drop it, and re-emit the call.
-		// It runs for every upstream model, not only the patched ones.
-		if payload := sseDataPayload(raw); len(payload) > 0 {
-			if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {
-				for _, c := range calls {
-					idx := takePendingToolCallIndex(pendingToolCalls)
-					pendingToolCalls[idx] = &pendingTC{id: c.ID, name: c.Name, args: c.Arguments, argsReceived: true, complete: true}
-					tcs = append(tcs, streamToolCall{Index: idx, ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+		// It runs for every upstream model, not only the patched ones, but
+		// only while tool-call handling is enabled: with the feature off
+		// the client's stream is forwarded untouched.
+		if toolCalls {
+			if payload := sseDataPayload(raw); len(payload) > 0 {
+				if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {
+					for _, c := range calls {
+						idx := takePendingToolCallIndex(pendingToolCalls)
+						pendingToolCalls[idx] = &pendingTC{id: c.ID, name: c.Name, args: c.Arguments, argsReceived: true, complete: true}
+						tcs = append(tcs, streamToolCall{Index: idx, ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+					}
+					raw = rewriteSSEEventData(raw, cleaned)
 				}
-				raw = rewriteSSEEventData(raw, cleaned)
 			}
 		}
 		// One needle scan per event, shared by the error check, the usage
@@ -2901,6 +2910,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// that never resolved, or a block whose closer never arrived) is
 	// emitted as one final event so no thinking text is lost, and any
 	// call completed by the flush is registered like the ones below.
+	// patch is nil unless tool-call handling is enabled.
 	if patch != nil {
 		final, extracted := patch.FlushStream(patchState)
 		for _, c := range extracted {
@@ -2929,7 +2939,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	}
 	// Close the markup scrubber: a held-back tail inside an
 	// unterminated block is dropped with the block, and any call it
-	// rescued while flushing is synthesized like the patch's.
+	// rescued while flushing is synthesized like the patch's. With
+	// tool-call handling disabled the scrubber never ran, so this flush
+	// has an empty tail and costs nothing.
 	tail := markupState.scrubMarkupTail()
 	for _, c := range tail.calls {
 		idx := takePendingToolCallIndex(pendingToolCalls)
@@ -2965,11 +2977,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// be silently dropped. Iterate in deterministic index order so the
 	// client receives tool calls in the same order the upstream intended.
 	//
-	// This also runs with toolCalls disabled when a model patch
-	// extracted calls: the patch's calls are complete by construction,
-	// and the client must receive them even when raw upstream tool
-	// deltas are forwarded verbatim.
-	if toolCalls || len(pendingToolCalls) > 0 {
+	// This runs only with toolCalls enabled: every producer of a
+	// pending tool call (upstream deltas, a model patch, the markup
+	// scrubber) is itself gated on that flag, so a disabled stream
+	// forwards the upstream's own tool-call events verbatim.
+	if toolCalls {
 		var indices []int
 		for idx := range pendingToolCalls {
 			indices = append(indices, idx)

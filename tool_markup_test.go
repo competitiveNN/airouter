@@ -581,32 +581,113 @@ func unpatchedLeakStream() string {
 // patch leaks the same markup into the content field, so the chat stream
 // scrubber must run outside the model-patch branch. Its own comment said so;
 // the code answered only for the patched ones.
+//
+// The scrubber is part of tool-call handling, so it runs only while
+// -tool-calls is enabled: TestStreamSSE_ForwardsVerbatimWhenToolCallsDisabled
+// pins the surface the disabled flag owes the client.
 func TestStreamSSE_ScrubsLeakedMarkupWithoutAPatch(t *testing.T) {
-	for _, toolCalls := range []bool{true, false} {
-		buf := &bytes.Buffer{}
-		p := &Proxy{}
-		p.SetToolCalls(toolCalls)
-		_, tcs, _, err := p.streamSSE(&testFlusher{buf}, &testFlusher{buf},
-			strings.NewReader(unpatchedLeakStream()), "vendor/plain-model:free", nil)
-		if err != nil {
-			t.Fatalf("toolCalls=%v: streamSSE returned error: %v", toolCalls, err)
-		}
-		client := buf.String()
-		for _, marker := range []string{"<tool_call>", "<function=", "</function>", "</tool_call>", "<parameter="} {
-			if strings.Contains(client, marker) {
-				t.Errorf("toolCalls=%v: client stream leaked %s:\n%s", toolCalls, marker, client)
-			}
-		}
-		if !strings.Contains(client, `"name":"lookup"`) {
-			t.Errorf("toolCalls=%v: client stream missing the rescued call:\n%s", toolCalls, client)
-		}
-		if !strings.Contains(client, `"arguments":"{\"term\":\"go\"}"`) {
-			t.Errorf("toolCalls=%v: client stream missing the rescued arguments:\n%s", toolCalls, client)
-		}
-		if len(tcs) != 1 || tcs[0].Name != "lookup" {
-			t.Errorf("toolCalls=%v: fallback accumulator = %+v, want one lookup call", toolCalls, tcs)
+	buf := &bytes.Buffer{}
+	p := &Proxy{}
+	p.SetToolCalls(true)
+	_, tcs, _, err := p.streamSSE(&testFlusher{buf}, &testFlusher{buf},
+		strings.NewReader(unpatchedLeakStream()), "vendor/plain-model:free", nil)
+	if err != nil {
+		t.Fatalf("streamSSE returned error: %v", err)
+	}
+	client := buf.String()
+	for _, marker := range markersNeverLeakedToClient() {
+		if strings.Contains(client, marker) {
+			t.Errorf("client stream leaked %s:\n%s", marker, client)
 		}
 	}
+	if !strings.Contains(client, `"name":"lookup"`) {
+		t.Errorf("client stream missing the rescued call:\n%s", client)
+	}
+	if !strings.Contains(client, `"arguments":"{\"term\":\"go\"}"`) {
+		t.Errorf("client stream missing the rescued arguments:\n%s", client)
+	}
+	if len(tcs) != 1 || tcs[0].Name != "lookup" {
+		t.Errorf("fallback accumulator = %+v, want one lookup call", tcs)
+	}
+}
+
+// markersNeverLeakedToClient is the leaked-markup shape one scrubber pass
+// must not let through, spelled without writing the markup out literal by
+// literal (a literal in this file would itself read as markup).
+func markersNeverLeakedToClient() []string {
+	lt := string([]byte{'<'})
+	gt := string([]byte{'>'})
+	return []string{
+		lt + "tool_call" + gt,
+		lt + "function=",
+		lt + "/function" + gt,
+		lt + "/tool_call" + gt,
+		lt + "parameter=",
+	}
+}
+
+// TestStreamSSE_ForwardsVerbatimWhenToolCallsDisabled: tool-call handling is
+// one feature behind -tool-calls. With it off the upstream stream must reach
+// the client exactly as the model produced it: no synthesized call, no
+// scrubbed markup, no patched field, and the one terminating sentinel the
+// close still owes the client.
+func TestStreamSSE_ForwardsVerbatimWhenToolCallsDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		model string
+		body  string
+	}{
+		{"unpatched markup leak", "vendor/plain-model:free", unpatchedLeakStream()},
+		{"patched model thinking block", "dots-studio/dots-3-note-preview:free", dotsThinkingLeakStream()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			p := &Proxy{}
+			p.SetToolCalls(false)
+			_, tcs, _, err := p.streamSSE(&testFlusher{buf}, &testFlusher{buf},
+				strings.NewReader(tc.body), tc.model, nil)
+			if err != nil {
+				t.Fatalf("streamSSE returned error: %v", err)
+			}
+			client := buf.String()
+			// Every upstream event is forwarded, in order, and nothing is
+			// invented: only the close's own sentinel is added.
+			for _, line := range strings.Split(tc.body, "\n") {
+				if line == "" || line == "data: [DONE]" {
+					continue
+				}
+				if !strings.Contains(client, line) {
+					t.Errorf("client stream dropped %s:\n%s", line, client)
+				}
+			}
+			if !strings.HasSuffix(client, "data: [DONE]\n\n") {
+				t.Errorf("client stream does not end on the single sentinel:\n%s", client)
+			}
+			if n := strings.Count(client, "[DONE]"); n != 1 {
+				t.Errorf("client stream carries %d sentinels, want exactly one:\n%s", n, client)
+			}
+			if strings.Contains(client, `"name":"lookup"`) || strings.Contains(client, `"name":"bg_status"`) {
+				t.Errorf("a disabled gateway synthesized a tool call:\n%s", client)
+			}
+			if len(tcs) != 0 {
+				t.Errorf("fallback accumulator = %+v, want no tool calls", tcs)
+			}
+		})
+	}
+}
+
+// dotsThinkingLeakStream is the reported dots-studio failure shape: a reply
+// that is only a thinking block with the tool call trapped inside it, and an
+// empty content message. Unpatched it is one uninterrupted upstream stream.
+func dotsThinkingLeakStream() string {
+	var b strings.Builder
+	for _, reasoning := range []string{"thinking> <dots_function_call>\n", "_function_call>\n<invoke name=\"bg_status\">\n<parameter name=\"read\">true</parameter></invoke>\n</dots_function_call>"} {
+		b.WriteString("data: ")
+		b.WriteString(`{"id":"gen-1","object":"chat.completion.chunk","model":"dots-studio/dots-3-note-preview:free","choices":[{"index":0,"delta":{"content":"","reasoning":"` + reasoning + `"}}]}}
+
+`)
+	}
+	return b.String()
 }
 
 // TestTranslateChatSSE_DeliversAHeldMarkupTailFragment: the Responses
@@ -617,7 +698,7 @@ func TestTranslateChatSSE_DeliversAHeldMarkupTailFragment(t *testing.T) {
 		"data: [DONE]\n\n"
 	buf := &bytes.Buffer{}
 	sw := newResponsesStreamWriter(buf, nopFlusher{}, "smart")
-	acc, _, err := translateChatSSE(strings.NewReader(input), sw, "vendor/plain-model:free", nil)
+	acc, _, err := translateChatSSE(strings.NewReader(input), sw, "vendor/plain-model:free", true, nil)
 	if err != nil {
 		t.Fatalf("translateChatSSE returned error: %v", err)
 	}

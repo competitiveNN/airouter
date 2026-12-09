@@ -21,7 +21,7 @@ func main() {
 	gatewayAPIKey := flag.String("api-key", "", "Gateway API key (optional, can be set via GATEWAY_API_KEY env var)")
 	allowNoAuth := flag.Bool("allow-no-auth", false, "Allow running without an API key (INSECURE: all endpoints including admin become unauthenticated)")
 	warmup := flag.Bool("warmup", false, "Warm up model profiles on startup (fires test requests to each provider)")
-	toolCalls := flag.Bool("tool-calls", false, "Enable synthesized tool-call events in streaming responses (disabled by default for compatibility)")
+	toolCalls := flag.Bool("tool-calls", false, "Enable all tool-call handling: synthesized tool-call events, model patches that rescue a call trapped inside a thinking block, and the leaked-markup scrubber (disabled by default for compatibility)")
 	pruneStats := flag.String("prune-stats", "", "Prune the dashboard stats journal at PATH to the 30-day retention window, then exit")
 	flag.Parse()
 

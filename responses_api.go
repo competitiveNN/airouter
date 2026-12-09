@@ -387,14 +387,18 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		// Model patches rewrite provider-specific output artifacts
 		// (e.g. tool calls a model traps inside its thinking
 		// block) before the body is parsed, so the parsed
-		// completion carries the rescued tool calls.
-		if patch := modelPatchFor(ep.Model); patch != nil {
-			respBody = patch.TransformCompletion(respBody)
-		}
-		// Drop leaked tool-call markup from the content field, whatever the
-		// model: it is garbage to the client and never executes.
-		if cleaned, calls := ScrubMarkupBody(respBody); len(calls) > 0 || !bytes.Equal(cleaned, respBody) {
-			respBody = cleaned
+		// completion carries the rescued tool calls. Tool-call
+		// handling is one flag: with -tool-calls off the body
+		// reaches the client as the upstream produced it.
+		if g.proxy.ToolCallsEnabled() {
+			if patch := modelPatchFor(ep.Model); patch != nil {
+				respBody = patch.TransformCompletion(respBody)
+			}
+			// Drop leaked tool-call markup from the content field, whatever
+			// the model: it is garbage to the client and never executes.
+			if cleaned, calls := ScrubMarkupBody(respBody); len(calls) > 0 || !bytes.Equal(cleaned, respBody) {
+				respBody = cleaned
+			}
 		}
 
 		chat, err := parseChatResponse(respBody)
@@ -838,7 +842,7 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 	idle := newIdleTimeoutReader(guarded, minDuration(g.proxy.streamIdleTimeout, timeout))
 	defer idle.Close()
 
-	text, toolCalls, err := translateChatSSE(idle, sw, ep.Model, reasoning)
+	text, toolCalls, err := translateChatSSE(idle, sw, ep.Model, g.proxy.ToolCallsEnabled(), reasoning)
 	return text, toolCalls, err
 }
 
