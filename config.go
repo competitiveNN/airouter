@@ -345,13 +345,10 @@ func opencodeSessionFor(sessionID string) string {
 // opencodeConversationID derives the identity of the *conversation* a request
 // belongs to, for use as the x-opencode-session anchor.
 //
-// It deliberately is NOT bodySessionID. bodySessionID hashes the entire messages
-// array, so it changes on every turn as the conversation grows — verified on
-// 2026-10-02: turns 1 and 2 of one conversation hashed to
-// ses_dffbfe945e634cljkHio0gqPnr and ses_234deac3449ad7AA327gYNHOu0. A session
-// id that drifts per turn is a prompt-cache miss on every single request, which
-// is the precise thing the free tier asks the id to prevent ("a stable session
-// ID ... for each conversation so we can optimize routing and prompt caching").
+// The anchor is the opening of the conversation rather than the gateway's
+// own session id, so the upstream id stays stable even if the gateway's
+// session-id scheme or a captive middleware ever stops being turn-stable.
+// (bodySessionID hashes model + first system + first user too, see api.go.)
 //
 // So the anchor is the *opening* of the conversation: the logical model plus the
 // first system and first user message. Those are fixed for the life of a

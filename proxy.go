@@ -1210,12 +1210,12 @@ func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEnd
 			req.Header.Set(k, v)
 		}
 		// The free tier asks for a session id that is stable "for each
-		// conversation", so it is anchored on the conversation rather than on
-		// the gateway session id, which is a hash of the whole messages array
-		// and therefore drifts on every turn. `body` is the client's original
-		// body on purpose: the logical model is part of the anchor, and using
-		// backendBody would key the anchor on the endpoint's substituted model
-		// name and split one conversation across a fallback chain.
+		// conversation", so it is anchored on the conversation's opening
+		// rather than on the gateway session id. `body` is the client's
+		// original body on purpose: the logical model is part of the anchor,
+		// and using backendBody would key the anchor on the endpoint's
+		// substituted model name and split one conversation across a
+		// fallback chain.
 		// For opencode providers, the official CLI only sends x-opencode-session
 		// and x-opencode-session-id (not X-Session-ID or x-session-affinity).
 		setSession := func(id string) {

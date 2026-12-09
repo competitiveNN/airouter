@@ -6143,7 +6143,7 @@ func TestScanJSONObjectRejectsWhatItDoesNotUnderstand(t *testing.T) {
 }
 
 // TestBodySessionIDFingerprint pins what the fingerprint covers: the model
-// and the messages, and nothing else.
+// and the conversation opening (first system and user message), and nothing else.
 func TestBodySessionIDFingerprint(t *testing.T) {
 	base := `{"model":"smart","messages":[{"role":"user","content":"hello"}]}`
 	id := bodySessionID([]byte(base))
