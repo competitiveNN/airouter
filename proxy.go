@@ -2629,6 +2629,32 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		return []byte("data: " + string(payload) + "\n\n")
 	}
 
+	// synthesizeTextDelta builds one SSE event carrying a text or reasoning
+	// delta. The upstream's own event was already forwarded with the
+	// fragment the scrubber held back missing from it, so the remainder
+	// needs an event of its own.
+	synthesizeTextDelta := func(field, text, model string) []byte {
+		// HTML escaping is off: the upstream's own event carried the text
+		// verbatim, and a client that reads the stream as bytes must see
+		// the same characters here ("<" must not become "\\u003c").
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(map[string]any{
+			"id":      "airouter-tail",
+			"object":  "chat.completion.chunk",
+			"created": time.Now().Unix(),
+			"model":   model,
+			"choices": []map[string]any{{
+				"index": 0,
+				"delta": map[string]any{field: text},
+			}},
+		}); err != nil {
+			return nil
+		}
+		return []byte("data: " + strings.TrimRight(buf.String(), "\n") + "\n\n")
+	}
+
 	// processEvent handles one fully-formed SSE event (raw bytes, ending in a
 	// blank line). It extracts errors, decides whether the stream is now
 	// "released" (safe to flush), and either flushes or buffers the event.
@@ -2917,10 +2943,34 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// Close the markup scrubber: a held-back tail inside an
 	// unterminated block is dropped with the block, and any call it
 	// rescued while flushing is synthesized like the patch's.
-	for _, c := range markupState.scrubMarkupTail() {
+	tail := markupState.scrubMarkupTail()
+	for _, c := range tail.calls {
 		idx := takePendingToolCallIndex(pendingToolCalls)
 		pendingToolCalls[idx] = &pendingTC{id: c.ID, name: c.Name, args: c.Arguments, argsReceived: true, complete: true}
 		tcs = append(tcs, streamToolCall{Index: idx, ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+	}
+	// Text the scrubber held back is text the upstream sent: the client
+	// must receive it (and the fallback replay must carry it) or the
+	// answer arrives truncated.
+	if tail.content != "" {
+		acc.WriteString(tail.content)
+		if synth := synthesizeTextDelta("content", tail.content, streamModel); synth != nil {
+			if _, err := w.Write(synth); err != nil {
+				return acc.String(), tcs, completionTokens, err
+			}
+			flusher.Flush()
+		}
+	}
+	if tail.reasoning != "" {
+		if reasoning != nil {
+			reasoning.WriteString(tail.reasoning)
+		}
+		if synth := synthesizeTextDelta("reasoning_content", tail.reasoning, streamModel); synth != nil {
+			if _, err := w.Write(synth); err != nil {
+				return acc.String(), tcs, completionTokens, err
+			}
+			flusher.Flush()
+		}
 	}
 
 	// Emit synthesized tool calls BEFORE [DONE] so the client parser still

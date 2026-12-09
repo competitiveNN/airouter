@@ -89,7 +89,6 @@ type markupStreamState struct {
 	reasoning markupFieldState
 	pending   []hermesToolCall
 	callNo    int
-	changed   bool // the last scrub dropped or rescued something
 }
 
 func newMarkupStreamState() *markupStreamState { return &markupStreamState{} }
@@ -152,10 +151,8 @@ func (s *markupStreamState) scrubField(f *markupFieldState, text string) string 
 		tag := f.fin[idx : idx+end+1]
 		s.discharge(f, &out, f.fin[:idx])
 		f.fin = f.fin[idx+end+1:]
-		// A vocabulary tag never reaches the client, so every one that is
-		// consumed is a change -- openers included. An opener alone used to
-		// leave the flag clear, and its chunk went out unscrubbed.
-		s.changed = true
+		// A vocabulary tag never reaches the client: it is consumed here,
+		// and whatever it wrapped is either dropped or parsed into a call.
 		if f.inBlock {
 			f.block.WriteString(tag)
 			if closer {
@@ -240,13 +237,17 @@ type hermesToolCall struct {
 // parseHermesCall extracts the function name and its parameters from a
 // completed markup block. Parameters may be quoted or bare; their
 // values are the text between the tags.
+//
+// A block that names a function but carries no parameter tag is a
+// complete call with an empty argument object, not a broken one: the
+// dots patch makes the same distinction, and a parameterless function
+// (a listing, a clock, a no-argument search) is ordinary.
 func parseHermesCall(block string) (name string, args string) {
-	params := parseHermesParams(block)
-	if len(params) == 0 {
+	name = hermesFunctionName(block)
+	if name == "" {
 		return "", ""
 	}
-	name = hermesFunctionName(block)
-	return name, hermesParamsJSON(params)
+	return name, hermesParamsJSON(parseHermesParams(block))
 }
 
 // hermesFunctionName finds the function name in the block's opening
@@ -268,13 +269,16 @@ func hermesFunctionName(block string) string {
 }
 
 // hermesParamsJSON encodes the parameter map as a JSON object string.
+// A call with no parameters gets an empty object, never an empty string:
+// an empty arguments field is not a valid tool call, and the client
+// parser rejects it.
 func hermesParamsJSON(params map[string]string) string {
 	if len(params) == 0 {
-		return ""
+		return "{}"
 	}
 	b, err := json.Marshal(params)
 	if err != nil {
-		return ""
+		return "{}"
 	}
 	return string(b)
 }
@@ -435,13 +439,33 @@ func scrubMarkupChunk(st *markupStreamState, payload []byte) ([]byte, []hermesTo
 	return out, st.takeCalls()
 }
 
-// scrubMarkupTail flushes held-back text at the end of a stream so no
+// markupTail is what the scrubber held back at the end of a stream: the
+// visible text of each field and any call rescued while flushing.
+type markupTail struct {
+	content   string
+	reasoning string
+	calls     []hermesToolCall
+}
+
+// scrubMarkupTail releases the text held back at the end of a stream so no
 // visible text is lost, and reports any call rescued while flushing.
-func (s *markupStreamState) scrubMarkupTail() []hermesToolCall {
-	// Held text inside an unterminated block is dropped with it.
+//
+// A fragment held inside an unterminated block is dropped with the block:
+// it is markup, not prose. A fragment held outside one is ordinary text
+// the upstream sent (a trailing "<", say), and the client is entitled to
+// it: dropping it truncates the answer.
+func (s *markupStreamState) scrubMarkupTail() markupTail {
+	var tail markupTail
+	if !s.content.inBlock {
+		tail.content = s.content.fin
+	}
+	if !s.reasoning.inBlock {
+		tail.reasoning = s.reasoning.fin
+	}
 	s.content.fin = ""
 	s.reasoning.fin = ""
-	return s.takeCalls()
+	tail.calls = s.takeCalls()
+	return tail
 }
 
 // ScrubMarkupBody removes leaked markup from a completed

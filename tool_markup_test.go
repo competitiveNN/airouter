@@ -95,6 +95,29 @@ func TestScrubMarkupStreamRescuesACompleteBlock(t *testing.T) {
 	}
 }
 
+// TestScrubMarkupStreamRescuesAParameterlessBlock: a block that names a
+// function and carries no parameter tag is a complete call, not a broken
+// one. Dropping it lost the call and left the client with nothing at all,
+// while the dots patch has always emitted an empty argument object.
+func TestScrubMarkupStreamRescuesAParameterlessBlock(t *testing.T) {
+	st := newMarkupStreamState()
+	text := "<tool_call>" + "<function=list_files>" + "<" + "/function><" + "/tool_call>"
+	got := st.scrubMarkupStream(text)
+	if got != "" {
+		t.Errorf("scrubMarkupStream left markup in the content: %q", got)
+	}
+	calls := st.takeCalls()
+	if len(calls) != 1 {
+		t.Fatalf("rescued %d calls, want 1", len(calls))
+	}
+	if calls[0].Name != "list_files" {
+		t.Errorf("call name = %q, want list_files", calls[0].Name)
+	}
+	if calls[0].Arguments != "{}" {
+		t.Errorf("arguments = %q, want {}", calls[0].Arguments)
+	}
+}
+
 // TestScrubMarkupStreamReadsBothAttributeSpellings: the openers admit the
 // short <parameter=key> spelling and the long <parameter name=key> one, so
 // the reader must accept both. Only the long form used to parse, which
@@ -204,6 +227,40 @@ func TestScrubMarkupStreamHeldBackTailFlushes(t *testing.T) {
 	}
 }
 
+// TestScrubMarkupStreamTailDeliversAHeldFragment: a stream whose last text
+// ends in a fragment that could still have become a tag holds that fragment
+// back until the next delta resolves it. No next delta comes, so the tail
+// flush must hand it over: dropping it truncates the answer.
+func TestScrubMarkupStreamTailDeliversAHeldFragment(t *testing.T) {
+	st := newMarkupStreamState()
+	out := st.scrubMarkupStream("answer: 2 <")
+	if out != "answer: 2 " {
+		t.Errorf("streamed = %q, want the fragment held back", out)
+	}
+	tail := st.scrubMarkupTail()
+	if tail.content != "<" {
+		t.Errorf("tail = %q, want the held fragment delivered", tail.content)
+	}
+	if out+tail.content != "answer: 2 <" {
+		t.Errorf("streamed + tail = %q, want the whole text", out+tail.content)
+	}
+}
+
+// TestScrubMarkupStreamTailDropsABlockFragment: text held inside an
+// unterminated block is markup, so the tail flush drops it with the block
+// instead of leaking it to the client.
+func TestScrubMarkupStreamTailDropsABlockFragment(t *testing.T) {
+	st := newMarkupStreamState()
+	out := st.scrubMarkupStream("<tool_call><function=f>")
+	if out != "" {
+		t.Errorf("streamed = %q, want the block suppressed", out)
+	}
+	tail := st.scrubMarkupTail()
+	if tail.content != "" {
+		t.Errorf("tail = %q, want the block fragment dropped", tail.content)
+	}
+}
+
 // TestScrubMarkupStreamNamesTheCallAndKeepsProseIDsDistinct: two blocks in
 // one field yield two calls with distinct ids, in arrival order.
 func TestScrubMarkupStreamNamesTheCallAndKeepsProseIDsDistinct(t *testing.T) {
@@ -299,6 +356,32 @@ func TestScrubMarkupBodyRescuesFromACompletion(t *testing.T) {
 	args, _ := fn["arguments"].(string)
 	if !strings.Contains(args, `"zone":"UTC"`) {
 		t.Errorf("arguments = %s, want the zone parameter", args)
+	}
+}
+
+// TestScrubMarkupBodyRescuesAParameterlessBlock: the completion path
+// rescues a parameterless block the same way the stream path does, with an
+// empty argument object on the message's tool_calls.
+func TestScrubMarkupBodyRescuesAParameterlessBlock(t *testing.T) {
+	leak := "<tool_call>" + "<function=list_files>" + "<" + "/function><" + "/tool_call>"
+	body := []byte(`{"choices":[{"message":{"role":"assistant","content":"` + leak + `"}}]}`)
+	cleaned, calls := ScrubMarkupBody(body)
+	if len(calls) != 1 || calls[0].Name != "list_files" {
+		t.Fatalf("rescued %+v, want one call named list_files", calls)
+	}
+	content, toolCalls := messageOf(cleaned)
+	if content != "" {
+		t.Errorf("content = %q, want the markup gone", content)
+	}
+	if len(toolCalls) != 1 {
+		t.Fatalf("message carries %d tool_calls, want 1", len(toolCalls))
+	}
+	fn, _ := toolCalls[0]["function"].(map[string]any)
+	if fn == nil {
+		t.Fatalf("tool call has no function object: %v", toolCalls[0])
+	}
+	if fn["arguments"] != "{}" {
+		t.Errorf("arguments = %v, want {}", fn["arguments"])
 	}
 }
 
@@ -522,6 +605,71 @@ func TestStreamSSE_ScrubsLeakedMarkupWithoutAPatch(t *testing.T) {
 		}
 		if len(tcs) != 1 || tcs[0].Name != "lookup" {
 			t.Errorf("toolCalls=%v: fallback accumulator = %+v, want one lookup call", toolCalls, tcs)
+		}
+	}
+}
+
+// TestTranslateChatSSE_DeliversAHeldMarkupTailFragment: the Responses
+// surface drops the same held fragment as the chat surface, so the tail
+// flush must deliver it there too.
+func TestTranslateChatSSE_DeliversAHeldMarkupTailFragment(t *testing.T) {
+	input := "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"answer: 2 <\"}}]}\n\n" +
+		"data: [DONE]\n\n"
+	buf := &bytes.Buffer{}
+	sw := newResponsesStreamWriter(buf, nopFlusher{}, "smart")
+	acc, _, err := translateChatSSE(strings.NewReader(input), sw, "vendor/plain-model:free", nil)
+	if err != nil {
+		t.Fatalf("translateChatSSE returned error: %v", err)
+	}
+	if acc != "answer: 2 <" {
+		t.Errorf("translated text = %q, want the held fragment delivered", acc)
+	}
+	// The Responses writer escapes '<' in its JSON ("<"), so the
+	// fragment reaches the client in that spelling.
+	if !strings.Contains(buf.String(), "answer: 2 \\u003c") {
+		t.Errorf("client stream lost the held fragment:\n%s", buf.String())
+	}
+}
+
+// clientContentOf concatenates the content deltas of a chat SSE stream, so
+// a test can assert on the text the client assembles rather than on one
+// event's payload.
+func clientContentOf(payload string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(payload, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		body := strings.TrimPrefix(line, "data: ")
+		if body == "[DONE]" {
+			continue
+		}
+		b.WriteString(deltaContentOf([]byte(body)))
+	}
+	return b.String()
+}
+
+// TestStreamSSE_DeliversAHeldMarkupTailFragment: the scrubber holds back a
+// trailing fragment that could still have become a tag. No next delta
+// resolves it, so the end-of-stream flush must hand it to the client: the
+// answer arrived truncated while the fragment was dropped.
+func TestStreamSSE_DeliversAHeldMarkupTailFragment(t *testing.T) {
+	input := "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"answer: 2 <\"}}]}\n\n" +
+		"data: [DONE]\n\n"
+	for _, toolCalls := range []bool{true, false} {
+		buf := &bytes.Buffer{}
+		p := &Proxy{}
+		p.SetToolCalls(toolCalls)
+		acc, _, _, err := p.streamSSE(&testFlusher{buf}, &testFlusher{buf},
+			strings.NewReader(input), "vendor/plain-model:free", nil)
+		if err != nil {
+			t.Fatalf("toolCalls=%v: streamSSE returned error: %v", toolCalls, err)
+		}
+		if got := clientContentOf(buf.String()); got != "answer: 2 <" {
+			t.Errorf("toolCalls=%v: client content = %q, want the held fragment delivered", toolCalls, got)
+		}
+		if acc != "answer: 2 <" {
+			t.Errorf("toolCalls=%v: fallback accumulator = %q, want the whole text", toolCalls, acc)
 		}
 	}
 }
