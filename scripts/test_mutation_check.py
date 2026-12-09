@@ -409,6 +409,35 @@ def _score_below_floor(text, profile, floor):
     return text[:m.start(2)] + new_block + text[m.end(2):]
 
 
+def _score_above_ceiling(text, profile, cap):
+    """Rewrite the first scored entry of `profile` to an intelligence above `cap`.
+
+    The ceiling rules (work, large: intelligence <= 40) say such a model belongs
+    to `smart` exclusively, so its presence in the chain is the violation.
+    Derived from the live chain, same reasoning as `_score_below_floor`.
+    """
+    pattern = re.compile(rf"(?ms)(^  {re.escape(profile)}:\n    chain:\n)(.*?)(?=^  \w+:|\Z)")
+    m = pattern.search(text)
+    assert m, f"no block for {profile}"
+    block = m.group(2)
+    entry = re.compile(
+        r"(?ms)^(      - provider: \w+\n        model: [^\n]*\n"
+        r"        vision: (?:true|false)\n        intelligence: )([0-9.]+)"
+    )
+    m2 = entry.search(block)
+    assert m2, f"no scored entry in the {profile} chain to push above {cap}"
+    planted = repr(round(cap + 0.1, 1))
+    head = block[:m2.start(2)]
+    lines = head.splitlines(keepends=True)
+    for i in range(len(lines) - 1, -1, -1):
+        mm = re.match(r"^(        model: [^\n]*?  # )([0-9.]+)(\n?)$", lines[i])
+        if mm:
+            lines[i] = mm.group(1) + planted + mm.group(3)
+            break
+    new_block = "".join(lines) + planted + block[m2.end(2):]
+    return text[:m.start(2)] + new_block + text[m.end(2):]
+
+
 def _large_head_ctx_below_second(text):
     """Drop the large profile's first context_length one below the second entry's.
 
@@ -693,6 +722,20 @@ CHECK_RULE_CASES = [
         lambda t: _score_below_floor(
             t, "smart", _checker().PROFILE_RULES["smart"]["min_intelligence"]),
         f"below intelligence {_checker().PROFILE_RULES['smart']['min_intelligence']}",
+    ),
+    (
+        "work entry above the intelligence ceiling",
+        # The cap is read from the checker's PROFILE_RULES, not restated here,
+        # so the case cannot drift from the rule it is supposed to break.
+        lambda t: _score_above_ceiling(
+            t, "work", _checker().PROFILE_RULES["work"]["max_intelligence_inclusive"]),
+        f"above the {_checker().PROFILE_RULES['work']['max_intelligence_inclusive']} ceiling",
+    ),
+    (
+        "large entry above the intelligence ceiling",
+        lambda t: _score_above_ceiling(
+            t, "large", _checker().PROFILE_RULES["large"]["max_intelligence_inclusive"]),
+        f"above the {_checker().PROFILE_RULES['large']['max_intelligence_inclusive']} ceiling",
     ),
 ]
 

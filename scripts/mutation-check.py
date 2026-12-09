@@ -366,12 +366,41 @@ MUTATIONS: list[Mutation] = [
         "regenerate_config.py",
         "            if m.score is not None and m.score >= 10\n"
         "            and not m.is_excluded and m.is_chain_candidate\n"
-        "            and not m.is_large_profile_only]",
+        "            and not m.is_large_profile_only\n"
+        "            and m.score <= WORK_MAX_INTELLIGENCE]",
         "            if m.score is not None and m.score >= 5\n"
         "            and not m.is_excluded and m.is_chain_candidate\n"
-        "            and not m.is_large_profile_only]",
+        "            and not m.is_large_profile_only\n"
+        "            and m.score <= WORK_MAX_INTELLIGENCE]",
         "Dropping the work floor to 5 would admit fast-tier models (intelligence < 10) "
         "into the coding workhorse tier.",
+    ),
+    Mutation(
+        "work ceiling dropped",
+        "regenerate_config.py",
+        "            and not m.is_large_profile_only\n"
+        "            and m.score <= WORK_MAX_INTELLIGENCE]",
+        "            and not m.is_large_profile_only]",
+        "A model above the ceiling belongs to `smart` exclusively; without the "
+        "term the coding workhorse tier spends its first attempts on the frontier "
+        "models the `smart` profile exists to serve.",
+    ),
+    Mutation(
+        "large ceiling dropped",
+        "regenerate_config.py",
+        "                      and m.is_chain_candidate\n"
+        "                      and m.score <= WORK_MAX_INTELLIGENCE)]",
+        "                      and m.is_chain_candidate)]",
+        "`large` is a context-window tier, not a frontier tier: an uncapped pool "
+        "puts the strongest models in the profile whose job is to fit the prompt.",
+    ),
+    Mutation(
+        "ceiling value inflated",
+        "regenerate_config.py",
+        "WORK_MAX_INTELLIGENCE = 40.0",
+        "WORK_MAX_INTELLIGENCE = 55.0",
+        "Every frontier model in the list would qualify for the workhorse tiers "
+        "and `work` would cap far above 40.0.",
     ),
     Mutation(
         "chain order reversed",
@@ -550,7 +579,18 @@ SUITE_TEST_FLOORS = {
     # 88 -- the 86 above plus 2 for specialized-task-model blacklisting tests
     # (PII/image-gen/voice) added while filtering those models out of the
     # fetch output (2026-11-20).
-    "scripts/test_fetch_free_models.py": 88,
+    # 101 -- the 88 above plus 13 for the NVIDIA NIM model-page context length:
+    # the artifact key drops the org prefix and every separator, the model page
+    # outranks the API and the table, the API's `context_window` is read when
+    # the page is unreachable, the table then the 256k default take over, the
+    # spec fetcher resolves the catalog artifact (and survives NVIDIA being
+    # down, and uses the cache without touching the network), the NIM listing
+    # normalizes with the page value, the catalogue's first page is fetched
+    # without the query string the WAF answers with an empty 202, the token
+    # counts are read with their binary suffixes, the architecture section's
+    # ISL line is ignored, and the spec cache is gitignored so it cannot flip a
+    # gate run's tree fingerprint (2026-12-08).
+    "scripts/test_fetch_free_models.py": 101,
     "scripts/test_mutation_check.py": 19,
     # 4 -- the four ways scripts/ask-opencode.py's `service` target can behave
     # wrongly: the descriptor is found and used, a dead pid is refused, a
@@ -602,7 +642,14 @@ SUITE_TEST_FLOORS = {
     # router terminates `work` and no other profile (smart/fast/large must not
     # carry it), the rules checker reports a fast chain that ends on it, and
     # validate-config.py refuses that config outright (2026-12-08).
-    "scripts/test_regenerate_config.py": 81,
+    # 84 -- the 81 above plus 3 for the intelligence ceiling: a frontier model
+    # (over 40) is `smart`-only, the ceiling itself is inclusive for the
+    # workhorse tiers, and the written file never carries one in work/large
+    # (2026-12-09).
+    # 85 -- the 84 above plus 1 for the gemini-flash-lite-latest large-only
+    # routing rule: it is dropped from smart/work/fast and admitted into large
+    # (2026-12-09).
+    "scripts/test_regenerate_config.py": 85,
     # EXACT, matching every other floor in this table (66/66, 65/65, 19/19, 16/16).
     # An earlier version of this entry sat at 14 against 22 functions on the
     # theory that a floor should have slack so that adding tests needs no edit.
