@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1374,5 +1376,140 @@ func TestProxyServiceStopKillsTorInstances(t *testing.T) {
 	}
 	if err := syscall.Kill(pid, 0); err == nil {
 		t.Fatalf("process %d still alive after Stop", pid)
+	}
+}
+
+// connectRelay is a real HTTP CONNECT tunnel: on CONNECT it answers 200 to
+// the client, dials the requested origin and pipes both directions. Unlike
+// newRelayProxy (which forwards the request line to the origin, for plain
+// HTTP absolute-form proxying), this one carries a TLS handshake untouched.
+type connectRelay struct {
+	ln   net.Listener
+	hits atomic.Int32
+}
+
+func newConnectRelay(t *testing.T) *connectRelay {
+	t.Helper()
+	cr := &connectRelay{}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	cr.ln = ln
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		cr.hits.Add(1)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("relay needs a hijackable connection")
+			return
+		}
+		clientConn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("relay: hijack: %v", err)
+			return
+		}
+		defer clientConn.Close()
+		if _, err := fmt.Fprintf(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		backConn, err := net.DialTimeout("tcp", r.Host, 5*time.Second)
+		if err != nil {
+			return
+		}
+		defer backConn.Close()
+		done := make(chan struct{})
+		go func() {
+			io.Copy(clientConn, backConn)
+			close(done)
+		}()
+		io.Copy(backConn, clientConn)
+		<-done
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close(); ln.Close() })
+	return cr
+}
+
+// TestOpencodeProxiedAttemptActuallyTunnelsThroughTheProxy proves an opencode
+// attempt carried by an HTTP CONNECT pool proxy both (a) really travels
+// through the proxy and (b) still presents the official client's uTLS
+// fingerprint to the origin. Through an http-scheme proxy net/http skips
+// DialTLSContext entirely (the first-hop scheme is "http"), runs CONNECT and
+// then handshakes with stock crypto/tls -- the Go fingerprint the opencode
+// free tier refuses with 429 -- so before the fix every mandatory-proxy
+// opencode key 429'd behind a "working" proxy. The test backend records the
+// ALPN of every ClientHello it sees: stock Go offers h2, the pinned uTLS spec
+// offers http/1.1 only.
+func TestOpencodeProxiedAttemptActuallyTunnelsThroughTheProxy(t *testing.T) {
+	var mu sync.Mutex
+	var alpns [][]string
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"x","object":"chat.completion","created":1,"model":"m",`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	backend.TLS = &tls.Config{
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			alpns = append(alpns, append([]string(nil), hello.SupportedProtos...))
+			mu.Unlock()
+			return nil, nil
+		},
+	}
+	backend.StartTLS()
+	defer backend.Close()
+
+	relay := newConnectRelay(t)
+
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"opencode": {URL: backend.URL, APIKeyEnv: "OPENCODE_API_KEY", Proxies: ProxyConfig{Retries: 2}},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "opencode", Model: "m"}}},
+		},
+	}
+	t.Setenv("OPENCODE_API_KEY", "test-key")
+
+	p := NewProxy(cfg)
+	svc := NewProxyService("", time.Minute)
+	svc.pool.set([]*ProxyInfo{{URL: "http://" + relay.ln.Addr().String(), IP: "127.0.0.1", Port: "0", Protocol: "http"}})
+	p.SetProxyService(svc)
+	svc.SetRequiredReady(1)
+
+	router := NewRouter(cfg, "")
+	ep, _ := router.SelectEndpoint("smart", "opencode-proxy-tunnel", false, nil)
+	if ep == nil {
+		t.Fatal("no endpoint selected")
+	}
+
+	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
+	// The test backend's certificate is not in the system roots, so the
+	// handshake is expected to fail verification either way; what matters is
+	// which ClientHello reached the origin and through which path.
+	_, cancel, err := p.Forward(context.Background(), []byte(body), *ep, "")
+	cancel()
+	if err == nil {
+		t.Fatal("expected the self-signed test backend to fail certificate verification")
+	}
+
+	if got := relay.hits.Load(); got < 1 {
+		t.Errorf("relay carried %d CONNECTs, want >= 1: the proxied opencode attempt never reached the proxy", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(alpns) == 0 {
+		t.Fatal("the origin never saw a ClientHello: the attempt did not get past the proxy")
+	}
+	for _, a := range alpns {
+		for _, proto := range a {
+			if proto == "h2" {
+				t.Fatalf("proxied opencode attempt offered ALPN h2 (%v): the handshake through the proxy used stock crypto/tls, not the pinned uTLS fingerprint", a)
+			}
+		}
 	}
 }

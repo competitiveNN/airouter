@@ -385,6 +385,13 @@ var (
 	needleError     = []byte(`"error"`)
 	needleUsage     = []byte(`"usage"`)
 	needleToolCalls = []byte(`"tool_calls"`)
+	// The three fields that carry model output. A delta that carries only
+	// these still means the upstream is producing: the stream watchdog is fed
+	// by them even when the event is buffered or suppressed client-side.
+	needleContent          = []byte(`"content"`)
+	needleReasoning        = []byte(`"reasoning"`)
+	needleReasoningContent = []byte(`"reasoning_content"`)
+	needleReasoningText    = []byte(`"reasoning_text"`)
 
 	// The same needles as they appear INSIDE a JSON string value, where the
 	// quotes are escaped: {"id":"\"error\" is quoted text"}. A needle that
@@ -397,7 +404,7 @@ var (
 )
 
 // scanKeyNeedles reports which of the suspicious JSON keys occur in raw, in
-// one memchr-driven pass. All three needles start with a quote, so walking
+// one memchr-driven pass. All the needles start with a quote, so walking
 // every '"' and checking the bytes that follow examines each candidate key
 // once instead of scanning the whole event once per needle.
 //
@@ -406,7 +413,11 @@ var (
 // VALUE -- {"id":"error"} names no error field, {"error":{...}} does. It is a
 // conservative pre-filter for the streaming hot path: a miss is definitive (no
 // field of that name exists), a hit only admits the caller to its full check.
-func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls bool) {
+//
+// hasTokens covers the content / reasoning / tool_calls families: the fields
+// that may carry model output. Presence alone is only a cheap pre-filter; an
+// empty content field is not output (see sseEventCarriesModelOutput).
+func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens bool) {
 	for i := 0; ; {
 		j := bytes.IndexByte(raw[i:], '"')
 		if j < 0 {
@@ -426,6 +437,22 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls bool) {
 			if needleIsJSONKey(raw[i+len(needleToolCalls):]) {
 				hasToolCalls = true
 			}
+		case bytes.HasPrefix(raw[i:], needleContent):
+			if needleIsJSONKey(raw[i+len(needleContent):]) {
+				hasTokens = true
+			}
+		case bytes.HasPrefix(raw[i:], needleReasoning):
+			if needleIsJSONKey(raw[i+len(needleReasoning):]) {
+				hasTokens = true
+			}
+		case bytes.HasPrefix(raw[i:], needleReasoningContent):
+			if needleIsJSONKey(raw[i+len(needleReasoningContent):]) {
+				hasTokens = true
+			}
+		case bytes.HasPrefix(raw[i:], needleReasoningText):
+			if needleIsJSONKey(raw[i+len(needleReasoningText):]) {
+				hasTokens = true
+			}
 		}
 		// A needle inside a string value has its quotes escaped, so the
 		// quoted form above cannot match it. The escape is the only place a
@@ -440,7 +467,7 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls bool) {
 				hasToolCalls = true
 			}
 		}
-		if hasError && hasUsage && hasToolCalls {
+		if hasError && hasUsage && hasToolCalls && hasTokens {
 			return
 		}
 		i++
@@ -594,15 +621,15 @@ func (p *Proxy) attemptClient(ep *ModelEndpoint, timeout time.Duration, allowPro
 					// proxy, so bounding its timeouts cannot leak into
 					// another attempt.
 					applyAttemptTimeouts(tr, timeout)
-					// TransportFor installed the proxy's dialer, so the TLS
-					// handshake has to be rebuilt on top of it: the opencode
-					// dialer closes over the transport's DialContext, and
-					// reusing the clone's own would dial straight past the
-					// proxy. It runs AFTER applyAttemptTimeouts so the
-					// handshake inherits the per-attempt deadline the wrapper
-					// installed.
+					// opencodeProxyTransport rebuilds the TLS dialer on top
+					// of the proxy's dialer and moves CONNECT proxies into
+					// DialContext: through an HTTP proxy, net/http would
+					// otherwise handshake with stock crypto/tls and lose the
+					// uTLS fingerprint. It runs AFTER applyAttemptTimeouts so
+					// the proxy dial inherits the per-attempt deadline the
+					// wrapper installed.
 					if isOpencode {
-						tr.DialTLSContext = opencodeTLSDialContext(tr.DialContext)
+						opencodeProxyTransport(tr, proxy)
 					}
 					client = &http.Client{Transport: tr}
 					usedProxy = proxy
@@ -1514,12 +1541,14 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 				// nil so the proxy is neither credited with a success nor
 				// charged with a failure it never had.
 				if tr := svc.TransportFor(base, proxy); tr != nil {
-					// TransportFor installed the proxy's dialer, so the TLS
-					// handshake has to be rebuilt on top of it: the opencode
-					// dialer closes over the transport it was built from,
-					// and reusing it would dial straight past the proxy.
+					// For HTTP CONNECT proxies the CONNECT itself has to be
+					// dialed inside DialContext and the proxy removed from
+					// Transport.Proxy: net/http otherwise runs a stock
+					// crypto/tls handshake to the origin after the CONNECT,
+					// losing the uTLS fingerprint the opencode free tier
+					// requires.
 					if isOpencode {
-						tr.DialTLSContext = opencodeTLSDialContext(tr.DialContext)
+						opencodeProxyTransport(tr, proxy)
 					}
 					client = &http.Client{Transport: tr}
 					usedProxy = proxy
@@ -2238,10 +2267,17 @@ func (f *firstByteReader) Close() error {
 }
 
 // streamIdleTimeout bounds the time the CLIENT may see no output while an
-// upstream stream is active. It is reset only when output actually reaches the
-// client, not merely when the upstream sends bytes: role-only preambles,
-// keepalives, and tool-call deltas that are still buffered are not progress
-// from the client's point of view.
+// upstream stream is active. It is reset when output reaches the client, and
+// also when the upstream produces tokens the client cannot see yet: tool-call
+// deltas held until the call is complete, or a reasoning block still buffered
+// before the release point. What does NOT reset it is traffic that carries no
+// model output at all — role-only preambles and keepalive comments — because a
+// provider can send those for minutes without producing anything, and that is
+// the stall the watchdog exists to catch.
+//
+// In other words this is a liveness detector for the upstream, not a cap on
+// how long the client waits for output: a tool call whose arguments stream
+// for two minutes is a working model, not a hung one.
 //
 // If an upstream stalls (rate limit, dropped connection that never returns EOF,
 // etc.) without emitting an SSE error event, we detect it here and fall back to
@@ -2257,12 +2293,13 @@ const defaultStreamIdleTimeout = maxSessionInterruption
 // Read so the error can propagate and trigger a fallback.
 //
 // SAFETY: A dedicated watchdog goroutine waits on the timer channel. Only a
-// client-visible progress event sends a reset signal; the watchdog drains the
-// timer channel and resets it. This avoids the classic timer.Reset-after-fire
-// race: with time.AfterFunc there is no channel to drain, so Reset on a fired
-// timer is undefined. Using time.NewTimer + an explicit drain in the watchdog
-// goroutine makes the reset safe. The goroutine exits when the timer fires
-// (timeout) or when Close() is called (stream done).
+// progress event (client-visible output, or upstream token activity) sends a
+// reset signal; the watchdog drains the timer channel and resets it. This
+// avoids the classic timer.Reset-after-fire race: with time.AfterFunc there is
+// no channel to drain, so Reset on a fired timer is undefined. Using
+// time.NewTimer + an explicit drain in the watchdog goroutine makes the reset
+// safe. The goroutine exits when the timer fires (timeout) or when Close() is
+// called (stream done).
 type idleTimeoutReader struct {
 	r       io.Reader
 	timeout time.Duration
@@ -2314,6 +2351,23 @@ func newIdleTimeoutReader(r io.Reader, timeout time.Duration) *idleTimeoutReader
 // window. Upstream bytes alone do not call this: only the write path knows
 // whether an event was visible to the client or was still being buffered.
 func (i *idleTimeoutReader) MarkProgress() {
+	i.resetWindow()
+}
+
+// MarkUpstreamActivity records that the upstream is still producing output
+// even though nothing has reached the client yet. streamSSE calls it for every
+// event carrying model tokens -- tool-call deltas coalesced until [DONE]
+// time, and a reasoning block still held before the release point. The
+// watchdog's job is to catch a stalled upstream, not to cap how long the
+// client waits for output, so a live model must never be charged for it.
+func (i *idleTimeoutReader) MarkUpstreamActivity() {
+	i.resetWindow()
+}
+
+// resetWindow asks the watchdog for one more full idle window. Deliberately
+// not evidence of client-visible output: it only proves the other side is
+// alive, which is why both entry points share it.
+func (i *idleTimeoutReader) resetWindow() {
 	i.mu.Lock()
 	closed := i.closed
 	i.mu.Unlock()
@@ -2485,12 +2539,25 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// tool-call deltas themselves.
 	toolCalls := p.toolCalls.Load()
 
+	// The reader body is the idle watchdog on the normal paths (see
+	// StreamToClient). Upstream token activity feeds it even when nothing
+	// reaches the client: a tool call buffered until complete, or a
+	// reasoning block held before the release point, is a working upstream,
+	// not a stalled one. Tests pass a plain reader and get nothing to mark.
+	var markUpstreamActivity func()
+	if m, ok := body.(interface{ MarkUpstreamActivity() }); ok {
+		markUpstreamActivity = m.MarkUpstreamActivity
+	}
+
 	// A model patch rewrites one upstream model's output (e.g. tool
 	// calls a model traps inside its thinking block). It is nil for
 	// every model without a registered patch, in which case the
 	// stream is untouched.
 	patch := modelPatchFor(upstreamModel)
 	var patchState PatchStreamState
+	// markupState scrubs leaked tool-call markup out of the content
+	// field of every chunk, whatever the upstream model.
+	markupState := newMarkupStreamState()
 	if patch != nil {
 		patchState = patch.BeginStream()
 	}
@@ -2598,10 +2665,37 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				raw = rewriteSSEEventData(raw, cleaned)
 			}
 		}
+		// Leaked Hermes-style tool markup in the content field is garbage
+		// to the client and never executes: drop it, and re-emit the call.
+		// It runs for every upstream model, not only the patched ones.
+		if payload := sseDataPayload(raw); len(payload) > 0 {
+			if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {
+				for _, c := range calls {
+					idx := takePendingToolCallIndex(pendingToolCalls)
+					pendingToolCalls[idx] = &pendingTC{id: c.ID, name: c.Name, args: c.Arguments, argsReceived: true, complete: true}
+					tcs = append(tcs, streamToolCall{Index: idx, ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+				}
+				raw = rewriteSSEEventData(raw, cleaned)
+			}
+		}
 		// One needle scan per event, shared by the error check, the usage
 		// counter and the tool-call index normalizer. Each of them used to
 		// scan the whole event on its own.
-		hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle := scanKeyNeedles(raw)
+		hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens := scanKeyNeedles(raw)
+		// The needle scan only proves a token KEY is present, not that it
+		// carries a model token: one role-only preamble arrives as
+		// "content":"". That chatty-but-empty traffic is exactly the stall
+		// the watchdog exists to catch, so the cheap hit is confirmed against
+		// the actual delta before it resets the window.
+		if markUpstreamActivity != nil && (hasTokens || hasToolCallsNeedle) &&
+			sseEventCarriesModelOutput(raw) {
+			// The upstream is producing output, so the model is working even
+			// though this event may be buffered (a pre-release reasoning
+			// block) or suppressed (a tool-call delta held until complete).
+			// The watchdog exists to catch a stalled upstream, not to cap
+			// how long a tool call may take to stream.
+			markUpstreamActivity()
+		}
 		if err := extractSSEError(raw, hasErrNeedle); err != nil {
 			// Early upstream error: discard buffered output so far and signal the
 			// caller to fall back.
@@ -2820,6 +2914,14 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			flusher.Flush()
 		}
 	}
+	// Close the markup scrubber: a held-back tail inside an
+	// unterminated block is dropped with the block, and any call it
+	// rescued while flushing is synthesized like the patch's.
+	for _, c := range markupState.scrubMarkupTail() {
+		idx := takePendingToolCallIndex(pendingToolCalls)
+		pendingToolCalls[idx] = &pendingTC{id: c.ID, name: c.Name, args: c.Arguments, argsReceived: true, complete: true}
+		tcs = append(tcs, streamToolCall{Index: idx, ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+	}
 
 	// Emit synthesized tool calls BEFORE [DONE] so the client parser still
 	// processes them as part of the stream. Arriving after [DONE] they would
@@ -2904,7 +3006,7 @@ func rawReasoningText(raw json.RawMessage) string {
 // index 0. Chunks that already carry an index are returned untouched, so this
 // costs one needle check + one Unmarshal only on the offending shape.
 func normalizeToolCallIndices(raw []byte) []byte {
-	_, _, hasToolCalls := scanKeyNeedles(raw)
+	_, _, hasToolCalls, _ := scanKeyNeedles(raw)
 	return normalizeToolCallIndicesNeedle(raw, hasToolCalls)
 }
 
@@ -2988,6 +3090,35 @@ func sseEventIsRelease(raw []byte) bool {
 		}
 	}
 	return false
+}
+
+// sseEventCarriesModelOutput reports whether a Chat Completions SSE event
+// carries an actual model token, as opposed to a chatty but empty preamble.
+// The needle scan only proves a key is present; `"content":""` is not output.
+func sseEventCarriesModelOutput(raw []byte) bool {
+	payload := sseDataPayload(raw)
+	var obj struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				Reasoning        string `json:"reasoning"`
+				ReasoningContent string `json:"reasoning_content"`
+				ReasoningText    string `json:"reasoning_text"`
+				ToolCalls        []struct {
+					Index int `json:"index"`
+				} `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(payload, &obj); err != nil {
+		return false
+	}
+	if len(obj.Choices) == 0 {
+		return false
+	}
+	d := obj.Choices[0].Delta
+	return d.Content != "" || d.Reasoning != "" || d.ReasoningContent != "" ||
+		d.ReasoningText != "" || len(d.ToolCalls) > 0
 }
 
 // sseDataPayload extracts the JSON payload from the first "data:" line of an

@@ -119,11 +119,13 @@ func TestAppendEndpointKeyMatchesKey(t *testing.T) {
 }
 
 // TestScanKeyNeedlesFindsTheSuspiciousKeys: the streaming path scans for the
-// three keys that change what it does with an event, in ONE pass.
+// keys that change what it does with an event, in ONE pass. hasTokens is a
+// pre-filter only (key presence); whether the value carries output is
+// sseEventCarriesModelOutput's job.
 func TestScanKeyNeedlesFindsTheSuspiciousKeys(t *testing.T) {
 	cases := []struct {
-		raw                   string
-		err, usage, toolCalls bool
+		raw                        string
+		err, usage, toolCalls, tok bool
 	}{
 		{raw: `data: {"id":"x","choices":[]}`},
 		{raw: `data: {"error":{"message":"boom"}}`, err: true},
@@ -133,12 +135,55 @@ func TestScanKeyNeedlesFindsTheSuspiciousKeys(t *testing.T) {
 		{raw: `data: {"id":"error"}`},
 		{raw: `data: {"id":"usage"}`},
 		{raw: `data: {"id":"tool_calls"}`},
+		// The token fields: the ones that tell the watchdog the model is
+		// producing even when the client cannot see the event yet. Key
+		// PRESENCE is all this scan reports: what the value holds (an empty
+		// string, a null) is sseEventCarriesModelOutput's decision, so an
+		// empty value is still a hit here.
+		{raw: `data: {"choices":[{"delta":{"content":"hi"}}]}`, tok: true},
+		{raw: `data: {"choices":[{"delta":{"content":""}}]}`, tok: true},
+		{raw: `data: {"choices":[{"delta":{"reasoning":"hmm"}}]}`, tok: true},
+		{raw: `data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}`, tok: true},
+		{raw: `data: {"choices":[{"delta":{"reasoning_text":"hmm"}}]}`, tok: true},
+		{raw: `data: {"choices":[{"delta":{"reasoning":null}}]}`, tok: true},
+		{raw: `data: {"choices":[{"delta":{"role":"assistant"}}]}`},
+		{raw: `data: {"id":"reasoning is not a field here"}`},
 	}
 	for _, tc := range cases {
-		gotErr, gotUsage, gotToolCalls := scanKeyNeedles([]byte(tc.raw))
-		if gotErr != tc.err || gotUsage != tc.usage || gotToolCalls != tc.toolCalls {
-			t.Errorf("scanKeyNeedles(%q) = (%v,%v,%v), want (%v,%v,%v)",
-				tc.raw, gotErr, gotUsage, gotToolCalls, tc.err, tc.usage, tc.toolCalls)
+		gotErr, gotUsage, gotToolCalls, gotTokens := scanKeyNeedles([]byte(tc.raw))
+		if gotErr != tc.err || gotUsage != tc.usage || gotToolCalls != tc.toolCalls || gotTokens != tc.tok {
+			t.Errorf("scanKeyNeedles(%q) = (%v,%v,%v,%v), want (%v,%v,%v,%v)",
+				tc.raw, gotErr, gotUsage, gotToolCalls, gotTokens, tc.err, tc.usage, tc.toolCalls, tc.tok)
+		}
+	}
+}
+
+// TestSSEEventCarriesModelOutput: the needle scan's hit is confirmed here
+// against the parsed delta. A role-only preamble ("content":"", a null
+// reasoning field) is chatty traffic with no model output in it, and it must
+// NOT be reported as output: those bytes are what a stalled upstream sends
+// while the client gets nothing.
+func TestSSEEventCarriesModelOutput(t *testing.T) {
+	cases := []struct {
+		raw string
+		out bool
+	}{
+		{raw: `data: {"choices":[{"delta":{"content":"hi"}}]}`, out: true},
+		{raw: `data: {"choices":[{"delta":{"content":""}}]}`},
+		{raw: `data: {"choices":[{"delta":{"reasoning":null}}]}`},
+		{raw: `data: {"choices":[{"delta":{"reasoning":"hmm"}}]}`, out: true},
+		{raw: `data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}`, out: true},
+		{raw: `data: {"choices":[{"delta":{"role":"assistant"}}]}`},
+		{raw: `data: {"choices":[{"delta":{"role":"assistant","content":""}}]}`},
+		{raw: `data: {"choices":[{"delta":{"tool_calls":[]}}]}`},
+		{raw: `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`},
+		{raw: `data: {"choices":[]}`},
+		{raw: `data: not json`},
+		{raw: `data: {"usage":{"completion_tokens":7}}`},
+	}
+	for _, tc := range cases {
+		if got := sseEventCarriesModelOutput([]byte(tc.raw)); got != tc.out {
+			t.Errorf("sseEventCarriesModelOutput(%q) = %v, want %v", tc.raw, got, tc.out)
 		}
 	}
 }
