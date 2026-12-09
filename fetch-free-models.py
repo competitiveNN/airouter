@@ -552,7 +552,9 @@ NVIDIA_NIM_CTX: dict[str, int] = {
     "zamba": 131_072,
     "palmyra": 131_072,
     "step": 131_072,
-    "inkling": 131_072,
+    "inkling": 131_072,  # inkling-2-small/mini are 1048576; kept only as a last-resort guard, registries win
+    "gemma-3-12b": 131_072,
+    "gemma-3-4b": 131_072,
     "qwen": 131_072,
     "gpt-oss": 131_072,
 }
@@ -680,8 +682,13 @@ def fetch_json(
     return None
 
 
-def _fetch_text(url: str, headers: dict[str, str]) -> str | None:
-    """Fetch raw text (HTML) with retry on 429/5xx and timeout handling."""
+def _fetch_text(url: str, headers: dict[str, str], quiet_404: bool = False) -> str | None:
+    """Fetch raw text (HTML) with retry on 429/5xx and timeout handling.
+
+    ``quiet_404`` suppresses the per-URL 404 line: a caller probing a page
+    that may not exist (an NVIDIA NIM model with no page in the catalog)
+    reports the miss once, in aggregate, instead of once per guess.
+    """
     req = urllib.request.Request(url, headers=headers)
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -698,7 +705,8 @@ def _fetch_text(url: str, headers: dict[str, str]) -> str | None:
                 print(f"Server error {e.code}, retrying in {wait}s... (attempt {attempt}/{MAX_RETRIES})", file=sys.stderr)
                 time.sleep(wait)
                 continue
-            print(f"HTTP {e.code}: {e.reason} for {url}", file=sys.stderr)
+            if e.code != 404 or not quiet_404:
+                print(f"HTTP {e.code}: {e.reason} for {url}", file=sys.stderr)
             return None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             print(f"Network error fetching {url}: {e}", file=sys.stderr)
@@ -956,6 +964,13 @@ def normalize_nvidia_nim(
                 ctx = val
                 ctx_source = "table"
                 break
+    # Models the NIM website has no page for (google/gemma-3-*-it,
+    # thinkingmachines/inkling-2-mini) reach here: the table understates
+    # inkling-2-mini (131072 for a 1048576 model) and the Gemmas fall to
+    # the 262144 default (their real window is 131072). enrich_capabilities
+    # overwrites table/default values with the registries' context, but
+    # only for sources it actually reads: context_source records that the
+    # value is provisional, and a nim-model-page/nim-api value is final.
     if ctx == 0:
         # Models with no ctx entry default to 256k (262144) instead of 0.
         ctx = 262_144
@@ -2690,7 +2705,7 @@ def _nim_artifact_candidates(model_id: str) -> list[str]:
     return seen
 
 
-def _nim_fetch_text(url: str) -> str | None:
+def _nim_fetch_text(url: str, quiet_404: bool = False) -> str | None:
     """GET one model-page body, retrying the way the project's fetchers do.
 
     The site hands out occasional 429s (observed: one in three rapid
@@ -2698,7 +2713,7 @@ def _nim_fetch_text(url: str) -> str | None:
     shot. Never raises: the page being unreachable must degrade to "no
     enrichment", never to a failed sync.
     """
-    return _fetch_text(url, NVIDIA_NIM_HEADERS)
+    return _fetch_text(url, NVIDIA_NIM_HEADERS, quiet_404=quiet_404)
 
 
 def _nim_model_page_artifacts() -> dict[str, str]:
@@ -2782,7 +2797,7 @@ def _nim_spec_context_length(artifact: str) -> int | None:
     served as Markdown at /qc69jvmznzxy/<artifact>.md) displays as
     "Context Length" under Specifications.
     """
-    body = _nim_fetch_text(NVIDIA_NIM_MODEL_MD.format(artifact=artifact))
+    body = _nim_fetch_text(NVIDIA_NIM_MODEL_MD.format(artifact=artifact), quiet_404=True)
     if not body:
         return None
     return _nim_page_context_length(body)
@@ -2823,6 +2838,12 @@ def fetch_nvidia_nim_specs(
 
     for key in missing:
         artifact = artifacts.get(key)
+        if artifacts and not artifact:
+            # The catalog was fetched and has no page for this model: it is
+            # a third-party model the NIM site never published (the Gemmas,
+            # inkling-2-mini). Guessing spellings would only 404, so skip
+            # the guess; the registries supply the context downstream.
+            continue
         candidates = [artifact] if artifact else _nim_artifact_candidates(
             next((m for m in model_ids if nim_artifact_key(m) == key), "")
         )
@@ -2890,6 +2911,7 @@ def fetch_models_dev_capabilities(force: bool = False) -> dict[str, dict[str, An
                 "modalities": modalities_in,
                 "reasoning": bool(model.get("reasoning")),
                 "tool_calling": bool(model.get("tool_call")),
+                "context_length": (model.get("limit") or {}).get("context"),
             }
             # Index by canonical model ID (primary key for cross-registry mapping)
             if canonical:
@@ -2937,6 +2959,7 @@ def fetch_litellm_capabilities(force: bool = False) -> dict[str, dict[str, Any]]
             "modalities": ["image"] if model.get("supports_vision") else ["text"],
             "reasoning": bool(model.get("supports_reasoning")),
             "tool_calling": bool(model.get("supports_function_calling")),
+            "context_length": model.get("max_input_tokens") or model.get("max_tokens"),
         }
         result[key.lower()] = caps
         # Also store bare model name for fallback matching
@@ -2986,6 +3009,7 @@ def fetch_openrouter_capabilities(force: bool = False) -> dict[str, dict[str, An
             "modalities": input_modalities,
             "reasoning": "reasoning" in supported,
             "tool_calling": "tools" in supported or "tool_choice" in supported,
+            "context_length": model.get("context_length"),
         }
         # Index by both id and canonical_slug
         for key in (model.get("id"), model.get("canonical_slug")):
@@ -3146,6 +3170,7 @@ def enrich_capabilities(
         agg_reasoning = None
         agg_tool = None
         agg_modalities = None
+        agg_context = None
         sources = []
 
         # 1. models.dev (most authoritative for modalities via canonical_model_id)
@@ -3160,6 +3185,8 @@ def enrich_capabilities(
                     agg_tool = caps["tool_calling"]
                 if agg_modalities is None and caps.get("modalities"):
                     agg_modalities = caps["modalities"]
+                if agg_context is None and caps.get("context_length"):
+                    agg_context = caps["context_length"]
                 sources.append("models.dev")
                 break
 
@@ -3175,6 +3202,8 @@ def enrich_capabilities(
                     agg_tool = caps["tool_calling"]
                 if agg_modalities is None and caps.get("modalities"):
                     agg_modalities = caps["modalities"]
+                if agg_context is None and caps.get("context_length"):
+                    agg_context = caps["context_length"]
                 sources.append("openrouter")
                 break
 
@@ -3190,6 +3219,8 @@ def enrich_capabilities(
                     agg_tool = caps["tool_calling"]
                 if agg_modalities is None and caps.get("modalities"):
                     agg_modalities = caps["modalities"]
+                if agg_context is None and caps.get("context_length"):
+                    agg_context = caps["context_length"]
                 sources.append("litellm")
                 break
 
@@ -3208,7 +3239,9 @@ def enrich_capabilities(
             "tool_calling": agg_tool,
             "modalities": agg_modalities,
             "capability_source": capability_source,
-            "genai_context_window": genai_model.get("context_window") if genai_model else None,
+            "context_length": agg_context if agg_context is not None else (
+                genai_model.get("context_window") if genai_model else None
+            ),
         }
 
     # Apply to all models
@@ -3232,8 +3265,12 @@ def enrich_capabilities(
         if caps["modalities"] is not None:
             cur_caps["modalities"] = caps["modalities"]
         cur_caps["capability_source"] = caps["capability_source"]
-        if caps["genai_context_window"] is not None and cur_caps.get("context_length") is None:
-            cur_caps["context_length"] = caps["genai_context_window"]
+        # Registry context wins over a provisional table/default value (the
+        # NIM models with no model page), never over the NIM site's own
+        # figure or the listing's.
+        if caps.get("context_length") and model.get("context_source") in (None, "table", "default"):
+            model["context_length"] = int(caps["context_length"])
+            model["context_source"] = "registry"
 
 
 def fetch_artificial_analysis_data(force: bool = False) -> dict[str, dict[str, Any]]:
