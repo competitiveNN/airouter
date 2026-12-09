@@ -1794,3 +1794,243 @@ def test_unscored_model_intelligence_assignment_by_param_count():
     # Model with unknown param count gets intelligence SMART_FLOOR (10.0)
     unknown_model = {"id": "reflection/beam-free"}
     assert ff.guess_param_count(unknown_model["id"]) is None
+
+
+# ── NVIDIA NIM context length from the dedicated model page ─────────────────────
+# The NIM listing (integrate.api.nvidia.com/v1/models) carries a context
+# window for only a handful of models and calls it `context_window`; every
+# other model used to fall back to a hard-coded family table that
+# understated the fleet (kimi-k3.1-pro: 262144 on the table, 1048576 on its
+# model page). The dedicated model page on the NVIDIA NIM website publishes
+# the authoritative "Context Length", and the fetcher has to read it from
+# there — otherwise config.yaml keeps advertising a window the model does
+# not have and the router refuses prompts the upstream would serve.
+#
+# Read from the page's own Markdown, not from the api.ngc.nvidia.com JSON
+# behind it: that API throttled, changed shape and 404'd on spellings it had
+# served before, which silently cost the sync its enrichment.
+
+
+def _nim_model_index(artifacts):
+    """The models.md catalogue: one Markdown link per model page."""
+    return "# Models\n\n" + "\n".join(
+        f"- [display name](/qc69jvmznzxy/{a}.md) — a description" for a in artifacts
+    )
+
+
+def _nim_model_page(ctx):
+    """One model page's Markdown, as the site publishes it."""
+    value = f"{ctx:,} tokens" if isinstance(ctx, int) else ctx
+    return (
+        "---\n"
+        'title: "a-model"\n'
+        'publisher: "nvidia"\n'
+        "---\n\n"
+        "## Description\n\n"
+        "A model.\n\n"
+        "## Specifications\n\n"
+        f"- **Context Length:** {value}\n"
+        "- **Parameters:** 2.8T\n"
+    )
+
+
+def test_artifact_key_drops_the_org_prefix_and_every_separator():
+    """NVIDIA spells artifacts inconsistently ("kimi-k3_1-pro", "glm-5-3-flash").
+
+    The model id carries an org prefix the catalog does not use, so the key
+    has to normalize both sides or the model page is never found.
+    """
+    assert ff.nim_artifact_key("moonshotai/kimi-k3.1-pro") == ff.nim_artifact_key("kimi-k3_1-pro")
+    assert ff.nim_artifact_key("z-ai/glm-5.3-flash") == ff.nim_artifact_key("glm-5-3-flash")
+    assert ff.nim_artifact_key("nvidia/nemotron-3-ultra-550b-a55b") == "nemotron3ultra550ba55b"
+
+
+def test_model_page_context_length_wins_over_the_api_and_the_table(tmp_path, monkeypatch):
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+    specs = {"kimik31pro": {"artifact": "kimi-k3_1-pro", "context_length": 1048576}}
+    record = ff.normalize_nvidia_nim(
+        {"id": "moonshotai/kimi-k3.1-pro", "context_window": 262144},
+        "moonshotai/kimi-k3.1-pro",
+        specs,
+    )
+    assert record["context_length"] == 1048576
+    assert record["context_source"] == "nim-model-page"
+
+
+def test_api_context_window_is_used_when_the_model_page_is_unreachable(tmp_path, monkeypatch):
+    """The listing calls it `context_window`; the old code read `context_length`.
+
+    That field never exists in the listing, so every model silently fell
+    through to the hard-coded table even when NVIDIA published the number.
+    """
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+    record = ff.normalize_nvidia_nim(
+        {"id": "nvidia/some-model", "context_window": 524288},
+        "nvidia/some-model",
+        {},
+    )
+    assert record["context_length"] == 524288
+    assert record["context_source"] == "nim-api"
+
+
+def test_context_length_falls_back_to_the_table_and_then_to_the_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+    table_hit = ff.normalize_nvidia_nim(
+        {"id": "nvidia/qwen3-coder"}, "nvidia/qwen3-coder", {}
+    )
+    assert table_hit["context_length"] == ff.NVIDIA_NIM_CTX["qwen"]
+    assert table_hit["context_source"] == "table"
+
+    default_hit = ff.normalize_nvidia_nim(
+        {"id": "nvidia/never-seen-model"}, "nvidia/never-seen-model", {}
+    )
+    assert default_hit["context_length"] == 262_144
+    assert default_hit["context_source"] == "default"
+
+
+def test_fetch_nvidia_nim_specs_reads_the_context_length_off_the_model_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+    catalog = ["kimi-k3_1-pro", "glm-5-3-flash", "nemotron-3-ultra-550b-a55b"]
+    pages = {"kimi-k3_1-pro": 1048576, "glm-5-3-flash": 1048576, "nemotron-3-ultra-550b-a55b": 1048576}
+    calls = []
+
+    def _fake_fetch(url, headers=None):
+        calls.append(url)
+        if url.rstrip("?page=1") == ff.NVIDIA_NIM_MODELS_MD:
+            return _nim_model_index(catalog)
+        for name, ctx in pages.items():
+            if url == ff.NVIDIA_NIM_MODEL_MD.format(artifact=name):
+                return _nim_model_page(ctx)
+        return None
+
+    monkeypatch.setattr(ff, "_nim_fetch_text", _fake_fetch)
+    specs = ff.fetch_nvidia_nim_specs(
+        [
+            "moonshotai/kimi-k3.1-pro",
+            "z-ai/glm-5.3-flash",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+        ]
+    )
+    assert specs["kimik31pro"]["context_length"] == 1048576
+    assert specs["glm53flash"]["context_length"] == 1048576
+    assert specs["nemotron3ultra550ba55b"]["context_length"] == 1048576
+    # The artifact name comes from the model catalogue, not from a guess.
+    assert ff.NVIDIA_NIM_MODEL_MD.format(artifact="kimi-k3_1-pro") in calls
+
+
+def test_the_model_page_catalogue_is_fetched_without_the_query_string(tmp_path, monkeypatch):
+    """The WAF answers `models.md?page=N` with a 202 and no body.
+
+    An empty body reads as an empty catalogue, which would cost the sync its
+    whole artifact map and silently return every model to the hard-coded
+    table.
+    """
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+    calls = []
+    page = {"n": 0}
+
+    def _fake_fetch(url, headers=None):
+        calls.append(url)
+        page["n"] += 1
+        return _nim_model_index(["kimi-k3_1-pro"]) if page["n"] == 1 else ""
+
+    monkeypatch.setattr(ff, "_nim_fetch_text", _fake_fetch)
+    ff.fetch_nvidia_nim_specs(["moonshotai/kimi-k3.1-pro"])
+    assert calls[0] == ff.NVIDIA_NIM_MODELS_MD, calls
+
+
+def test_fetch_nvidia_nim_specs_survives_nvidia_being_down(tmp_path, monkeypatch):
+    """A dead model site must degrade to "no enrichment", never to a failed sync."""
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+    monkeypatch.setattr(ff, "_nim_fetch_text", lambda *a, **k: None)
+    assert ff.fetch_nvidia_nim_specs(["moonshotai/kimi-k3.1-pro"]) == {}
+
+
+def test_fetch_nvidia_nim_specs_uses_the_cache_without_touching_the_network(tmp_path, monkeypatch):
+    cache = tmp_path / "nim.json"
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", cache)
+    ff._save_json_cache(
+        cache, {"kimik31pro": {"artifact": "kimi-k3_1-pro", "context_length": 1048576}}
+    )
+
+    def _boom(*a, **k):
+        raise AssertionError("the cache answered; no request should be made")
+
+    monkeypatch.setattr(ff, "_nim_fetch_text", _boom)
+    specs = ff.fetch_nvidia_nim_specs(["moonshotai/kimi-k3.1-pro"])
+    assert specs["kimik31pro"]["context_length"] == 1048576
+
+
+def test_model_page_context_length_parses_the_pages_own_spelling(tmp_path, monkeypatch):
+    """The page wraps the label AND its colon in the bold markers.
+
+    A regex that expects `Context Length**:` matches the line but captures
+    the `**` into the value, the token reader refuses it, and the sync
+    silently loses the context length it just fetched.
+    """
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+
+    def _fake_fetch(url, headers=None):
+        if url.rstrip("?page=1") == ff.NVIDIA_NIM_MODELS_MD:
+            return _nim_model_index(["kimi-k3_1-pro"])
+        return _nim_model_page(1048576)
+
+    monkeypatch.setattr(ff, "_nim_fetch_text", _fake_fetch)
+    specs = ff.fetch_nvidia_nim_specs(["moonshotai/kimi-k3.1-pro"])
+    assert specs["kimik31pro"]["context_length"] == 1048576
+
+
+@pytest.mark.parametrize(
+    "value, want",
+    [
+        ("1,048,576 tokens", 1048576),
+        ("262,144 tokens", 262144),
+        ("Up to 1M tokens. Usable context and throughput vary", 1048576),
+        ("256k", 262144),
+        ("No strict token limit for text prompts", None),
+        ("", None),
+    ],
+)
+def test_nim_token_count_reads_the_units_a_model_page_uses(value, want):
+    assert ff._nim_token_count(value) == want
+
+
+def test_nim_page_context_length_ignores_the_architecture_sections_limit():
+    """"Input Context Length (ISL)" is a limit, not the context window."""
+    page = (
+        "## Model Architecture\n\n"
+        "- **Input Context Length (ISL):** 1048576\n\n"
+        "## Specifications\n\n"
+        "- **Context Length:** 131,072 tokens\n"
+    )
+    assert ff._nim_page_context_length(page) == 131072
+
+
+def test_fetch_nvidia_nim_uses_the_model_page_context_length(tmp_path, monkeypatch):
+    """End to end: the NIM listing plus the model pages produce the record."""
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+
+    def _fake_fetch(url, attempt=1, headers=None):
+        if url == ff.NVIDIA_NIM_ENDPOINT:
+            return {"data": [{"id": "moonshotai/kimi-k3.1-pro", "created": 735790403}]}
+        return None
+
+    def _fake_text(url, headers=None):
+        if url.rstrip("?page=1") == ff.NVIDIA_NIM_MODELS_MD:
+            return _nim_model_index(["kimi-k3_1-pro"])
+        if url == ff.NVIDIA_NIM_MODEL_MD.format(artifact="kimi-k3_1-pro"):
+            return _nim_model_page(1048576)
+        return None
+
+    monkeypatch.setattr(ff, "fetch_json", _fake_fetch)
+    monkeypatch.setattr(ff, "_nim_fetch_text", _fake_text)
+    models = ff.fetch_nvidia_nim()
+    assert len(models) == 1
+    assert models[0]["context_length"] == 1048576
+    assert models[0]["context_source"] == "nim-model-page"
+
+
+def test_the_nim_spec_cache_is_ignored_by_git():
+    """An untracked cache in the repo root flips a gate run's tree fingerprint."""
+    ignore = (REPO / ".gitignore").read_text().splitlines()
+    assert "nim-spec-cache.json" in ignore

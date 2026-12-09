@@ -55,8 +55,23 @@ echo "[sync] fetching free model list..."
 # verdicts: it never writes a refused terminator, and treats "no verdict"
 # (a 429, a 5xx, a timeout) as no evidence at all. Two extra calls per run
 # for the terminators, plus one probe per OpenCode candidate.
+#
+# --refresh-nim-specs re-reads the context length from every NVIDIA NIM
+# model's dedicated page on the NVIDIA NIM website (build.nvidia.com) instead
+# of reusing the cached values. The NIM listing only publishes a context
+# window for a handful of models and calls it `context_window`, so without
+# this the rest of the fleet kept the hard-coded family table, which
+# understated most of it (kimi-k3.1-pro: 262144 on the table, 1048576 on its
+# model page). The pages are read as the Markdown the site publishes for them
+# (models.md, then one page per model), not through the JSON API behind them:
+# that API throttled and 404'd on spellings it had served before. The cache
+# lives for a day and this job runs once a day, so a cached snapshot would be
+# a day stale at best; the flag makes the nightly run publish what the model
+# pages say today. The refreshed values land in
+# config.yaml through regenerate_config.py below (rule 11 checks them against
+# the model list).
 ENABLE_OPENCODE_PROBE=1 "$PYTHON" "$PROJECT_DIR/fetch-free-models.py" --json --probe-auto \
-    --save "$MODELS_JSON"
+    --refresh-nim-specs --save "$MODELS_JSON"
 
 # Multi-backup rotation: maintain config.yaml.bak and config.yaml.bak2
 # Only create backups if config.yaml content differs from existing backups

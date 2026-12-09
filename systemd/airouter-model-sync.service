@@ -1,5 +1,5 @@
 [Unit]
-Description=Airouter model sync (refresh the free-model list, permanently blacklist models gone upstream, rebuild config.yaml, commit and push the caches)
+Description=Airouter model sync (refresh the free-model list, read the NVIDIA NIM context lengths off the model pages, permanently blacklist models gone upstream, rebuild config.yaml, commit and push the caches)
 Documentation=file:%h/dev/airouter/scripts/sync-instruction.txt
 After=network.target
 
@@ -15,8 +15,19 @@ ExecStart=/bin/bash -c 'set -a; . %h/dev/airouter/.envrc; set +a; exec %h/dev/ai
 TimeoutStartSec=30min
 # This is a scheduled refresh of a file the daemon hot-reloads, not the
 # request path. The fetcher issues a few dozen API calls (six provider
-# listings, the opencode gate probes, two terminator probes) and rewrites
+# listings, the opencode gate probes, two terminator probes, one catalogue
+# page plus one Markdown model page per NVIDIA NIM model) and rewrites
 # cooldowns-independent caches, so run it strictly below the daemon.
+#
+# The NVIDIA NIM model pages (build.nvidia.com) are the authoritative source
+# for each model's context length; the NIM listing publishes one for only a
+# few models. The sync re-reads them on every run (--refresh-nim-specs) and
+# regenerate_config.py writes the result into config.yaml, so the advertised
+# context window is the one the model pages specify and not a stale cache
+# entry or a hard-coded guess. The pages are read as the Markdown the site
+# publishes for them (models.md, then one model page each): the JSON API
+# behind them throttled and 404'd on spellings it had served before, which
+# silently cost the sync its enrichment.
 Nice=10
 IOSchedulingClass=idle
 # The sync reads cooldowns.db while the daemon is writing it. That is safe by

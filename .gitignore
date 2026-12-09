@@ -29,6 +29,10 @@ models-dev-cache.json
 litellm-cache.json
 openrouter-cache.json
 genai-prices-cache.json
+# The NVIDIA NIM model-page spec cache (context length per model, read from
+# the dedicated model page on the NVIDIA NIM website). Regenerable, same
+# reason as the four above.
+nim-spec-cache.json
 
 # Runtime state (regenerated on startup)
 cooldowns.db
