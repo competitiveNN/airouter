@@ -25,9 +25,13 @@ const (
 	minTopK     = 1
 	maxTopK     = 16
 
-	// maxErrorCount caps the attempt events (errors AND successes) retained
-	// per endpoint so both sides of the success ratio stay bounded and an
-	// endpoint can be demoted but never deleted from the ranking.
+	// maxErrorCount caps the attempt EVENTS retained per endpoint: the
+	// successes and the failures together, as one sample of the most recent
+	// attempts. It bounds the ranking state's memory, so the cap applies to the
+	// history as a whole -- capping each SIDE at 100 pinned the success rate at
+	// exactly 0.5 for every endpoint that had a hundred of each (see
+	// trimAttemptEvents). An endpoint can be demoted but never deleted from
+	// the ranking.
 	maxErrorCount = 100
 
 	// maxTPSamples caps the observed-throughput samples retained per endpoint.
@@ -116,6 +120,46 @@ func successRatio(successes, failures int) float64 {
 		return minSuccessRatio
 	}
 	return ratio
+}
+
+// trimAttemptEvents bounds one endpoint's retained attempt history as a single
+// sample of the newest maxErrorCount attempts, and refreshes the counters the
+// rest of the code reads.
+//
+// Capping each SIDE at maxErrorCount pinned the success rate at exactly 0.5 for
+// every endpoint that had accumulated a hundred of each: both lists were full,
+// so one more attempt only evicted the oldest event of its own side and the
+// ratio could never move -- not to demote a fresh outage, and not to reward a
+// recovered one. The live cooldowns.db carried seven endpoints reading exactly
+// 100/200 = 0.5 that way. The cap is a memory bound, so it applies to the
+// history as a whole: the newest attempts survive whichever side they are on,
+// and the rate describes the traffic that produced them.
+func trimAttemptEvents(cd *CooldownEntry) {
+	// Both lists are appended in time order, so the oldest event of either
+	// side is always at one of the two heads: reslice from the front until the
+	// retained history fits. On a tie (same-timestamp burst) drop from the
+	// larger side so the retained ratio stays representative instead of
+	// collapsing to whichever side the tiebreaker preferred.
+	for excess := len(cd.ErrorEvents) + len(cd.SuccessEvents) - maxErrorCount; excess > 0; excess-- {
+		switch {
+		case len(cd.SuccessEvents) == 0:
+			cd.ErrorEvents = cd.ErrorEvents[1:]
+		case len(cd.ErrorEvents) == 0:
+			cd.SuccessEvents = cd.SuccessEvents[1:]
+		case cd.ErrorEvents[0].Timestamp.Before(cd.SuccessEvents[0].Timestamp):
+			cd.ErrorEvents = cd.ErrorEvents[1:]
+		case cd.SuccessEvents[0].Timestamp.Before(cd.ErrorEvents[0].Timestamp):
+			cd.SuccessEvents = cd.SuccessEvents[1:]
+		default:
+			if len(cd.ErrorEvents) >= len(cd.SuccessEvents) {
+				cd.ErrorEvents = cd.ErrorEvents[1:]
+			} else {
+				cd.SuccessEvents = cd.SuccessEvents[1:]
+			}
+		}
+	}
+	cd.ErrorCount = len(cd.ErrorEvents)
+	cd.SuccessCount = len(cd.SuccessEvents)
 }
 
 // endpointPriorityScore is the live routing score for one endpoint.
@@ -338,11 +382,7 @@ func (r *Router) RecordError(ep *ModelEndpoint, statusCode int, errMsg string) {
 		cd = CooldownEntry{}
 	}
 	cd.ErrorEvents = append(cd.ErrorEvents, attemptEvent{Timestamp: time.Now()})
-	if len(cd.ErrorEvents) > maxErrorCount {
-		// Keep the window bounded: drop the oldest events first.
-		cd.ErrorEvents = cd.ErrorEvents[len(cd.ErrorEvents)-maxErrorCount:]
-	}
-	cd.ErrorCount = len(cd.ErrorEvents)
+	trimAttemptEvents(&cd)
 	cd.StatusCode = statusCode
 	cd.LastError = truncateErr(errMsg, 200)
 	cd.Expiry = time.Now().Add(errorDecayWindow)
@@ -384,11 +424,7 @@ func (r *Router) RecordSuccess(ep *ModelEndpoint) {
 	key := ep.Key()
 	cd := r.cooldowns[key]
 	cd.SuccessEvents = append(cd.SuccessEvents, attemptEvent{Timestamp: time.Now()})
-	if len(cd.SuccessEvents) > maxErrorCount {
-		// Keep the window bounded: drop the oldest successes first.
-		cd.SuccessEvents = cd.SuccessEvents[len(cd.SuccessEvents)-maxErrorCount:]
-	}
-	cd.SuccessCount = len(cd.SuccessEvents)
+	trimAttemptEvents(&cd)
 	// Refresh the window marker so a success-only row (no failures) survives
 	// the load-time expiry sweep for as long as it can still count.
 	cd.Expiry = time.Now().Add(errorDecayWindow)

@@ -407,12 +407,11 @@ sibling key would otherwise burn its own attempt timeout.
 
 The chain is sorted by score with a stable sort, so equal scores keep configured
 order. A failure (`RecordError` / `RecordErrorFromError`) records one failure
-event and a success (`RecordSuccess`) records one success event, both capped at
-100 each; the score's factor is the RATE between the two inside a 24h rolling
-window, so failures only ever lower it and successes lift it back as they
-outnumber the failures they are compared against. A success also clears the host
-penalty. `PenalizeHost` demotes every endpoint on a host that produced no HTTP
-response.
+event and a success (`RecordSuccess`) records one success event; the score's
+factor is the RATE between the two inside a 24h rolling window, so failures only
+ever lower it and successes lift it back as they outnumber the failures they are
+compared against. A success also clears the host penalty. `PenalizeHost` demotes
+every endpoint on a host that produced no HTTP response.
 
 The state that lives in `cooldowns.db` is both sides of that rate (the success
 and failure events with their timestamps), the observed t/s, and the sticky

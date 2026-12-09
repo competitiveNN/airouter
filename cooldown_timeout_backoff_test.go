@@ -228,21 +228,38 @@ func TestARealHeaderTimeoutDemotesTheEndpointWithoutSoftBanningIt(t *testing.T) 
 			"only shows up as one", count, maxErrorCount)
 	}
 
-	// Successes climb the ratio back up, but they are compared against the
-	// failure history the endpoint already earned: a hundred successes over
-	// a hundred failures is a 0.5 rate, which is still a demoted endpoint.
-	for i := 0; i < 100; i++ {
+	// Successes climb the ratio back up, compared against the failures still
+	// inside the retained sample. The retained history is ONE bounded sample of
+	// the newest attempts (trimAttemptEvents), so a hundred consecutive
+	// successes carry the older failures out of it: an endpoint that answers
+	// every attempt it is offered is back at full rate. What must NOT happen is
+	// the rate freezing at 0.5 while both lists sit at the cap, which is what
+	// the per-side cap used to do -- an outage and a recovery looked identical.
+	for i := 0; i < maxErrorCount; i++ {
+		r.RecordSuccess(victim)
+	}
+	if got := r.PriorityScore(victim); got != before {
+		t.Fatalf("score after %d consecutive successes = %v, want the clean %v: the "+
+			"recovered endpoint must rank at full rate again", maxErrorCount, got, before)
+	}
+	// The failure history is still KEPT while it is part of that sample: mixed
+	// traffic keeps the endpoint demoted rather than scoring it clean.
+	for i := 0; i < maxErrorCount; i++ {
+		if i%2 == 0 {
+			r.RecordError(victim, 0, timeout.Error())
+			continue
+		}
 		r.RecordSuccess(victim)
 	}
 	if got := r.PriorityScore(victim); got <= 0 || got >= before {
-		t.Errorf("score after 100 successes over 100 failures = %v, want strictly "+
-			"inside (0, %v)", got, before)
+		t.Errorf("score for traffic that fails half its attempts = %v, want strictly "+
+			"inside (0, %v): the recorded failures must still demote", got, before)
 	}
-	// The rolling window is what finally restores it: yesterday's failures
-	// age out and today's successes carry the rate on their own.
+	// And the rolling window ages the rest out: yesterday's events stop
+	// counting and today's successes carry the rate on their own.
 	ageAttemptEvents(r, victim, 25*time.Hour)
 	if got := r.PriorityScore(victim); got != before {
-		t.Errorf("score after the failures aged out of the window = %v, want %v", got, before)
+		t.Errorf("score after the events aged out of the window = %v, want %v", got, before)
 	}
 	if restored := mustSelect(r, t, "s3"); restored.Model != victim.Model {
 		t.Errorf("selected %s after the recovery, want the restored %s", restored.Model, victim.Model)
