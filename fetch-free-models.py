@@ -57,6 +57,43 @@ OPENCODE_ENDPOINT = "https://opencode.ai/zen/v1"
 OPENCODE_MODELS_URL = OPENCODE_ENDPOINT + "/models"
 GOOGLE_AI_STUDIO_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 NVIDIA_NIM_ENDPOINT = "https://integrate.api.nvidia.com/v1/models"
+# NVIDIA NIM context length: the dedicated model page on the NVIDIA NIM
+# website (https://build.nvidia.com/<org>/<model>) is the authoritative source.
+# The NIM listing itself reports a context window for only a handful of models
+# (as `context_window`, a field the normalizer used not to read at all), so
+# everything else fell to a hard-coded table that understated the fleet —
+# kimi-k3.1-pro, inkling-2-small, step-5-preview, glm-5.3-flash and
+# nemotron-3.5-lightning-30b-a3b all sat at 131072/262144 in config.yaml while
+# their model pages specify 1048576, and mistral-large-4-1t-a52b sat at 131072
+# instead of 262144.
+#
+# Read from the page itself, not from an API in front of it. The page is
+# client-rendered and the JSON API it once read from
+# (https://api.ngc.nvidia.com/v2/endpoints/.../spec) is unreliable — it
+# throttled, changed shape and 404'd on spellings it had served before, which
+# silently cost the sync its enrichment. Every model page is published as
+# Markdown instead, which is the same content the page renders:
+#   https://build.nvidia.com/models.md          the whole catalog as a link list
+#   https://build.nvidia.com/qc69jvmznzxy/<artifact>.md   one model's page
+#       -> "## Specifications" -> "- **Context Length:** 1,048,576 tokens"
+# Both are static text on the same host as the page: no key, no quota, no
+# JSON schema to keep up with.
+#
+# The artifact name is NOT a mechanical rewrite of the model id: NVIDIA
+# normalizes punctuation inconsistently ("kimi-k3.1-pro" -> "kimi-k3_1-pro",
+# "glm-5.3-flash" -> "glm-5-3-flash"), so models.md resolves the real name and
+# the derived spellings are only a fallback for when it is unreachable.
+NVIDIA_NIM_MODELS_MD = "https://build.nvidia.com/models.md"
+NVIDIA_NIM_MODEL_MD = "https://build.nvidia.com/qc69jvmznzxy/{artifact}.md"
+NVIDIA_NIM_MODELS_MD_MAX_PAGES = 10
+# A browser UA: the site sits behind a WAF that answers the default
+# urllib one with a challenge, not with the page.
+NVIDIA_NIM_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64)",
+    "Accept": "text/plain, text/markdown;q=0.9, */*;q=0.5",
+}
+NVIDIA_NIM_SPEC_CACHE_FILE = Path(__file__).resolve().parent / "nim-spec-cache.json"
+NVIDIA_NIM_SPEC_CACHE_TTL_HOURS = 24
 COMMANDCODE_ENDPOINT = "https://api.commandcode.ai/provider/v1/models"
 # Artificial Analysis retired the legacy /api/v2/data/* endpoints on
 # 2026-11-04 (they now answer 410 Gone). The free replacement is
@@ -881,16 +918,43 @@ def is_nvidia_nim_recent_coding(model_id: str) -> bool:
     return True
 
 
-def normalize_nvidia_nim(model: dict[str, Any], model_id: str) -> dict[str, Any] | None:
-    """Convert NVIDIA NIM model from API response to common schema."""
+def normalize_nvidia_nim(
+    model: dict[str, Any],
+    model_id: str,
+    nim_specs: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Convert NVIDIA NIM model from API response to common schema.
+
+    ``nim_specs`` is the result of :func:`fetch_nvidia_nim_specs`: the context
+    length published on each model's page on the NVIDIA NIM website, which is
+    the authoritative value and wins over every other source.
+    """
     model_lower = model_id.lower()
 
-    # Determine context length — prefer API value, fall back to hard-coded
-    ctx = model.get("context_length") or 0
+    # Context length, in order of authority:
+    #  1. the dedicated model page on the NVIDIA NIM website (build.nvidia.com),
+    #     read through its NGC catalog spec;
+    #  2. the NIM listing's own `context_window` field, which only some models
+    #     carry (the old code read `context_length`, a field the listing never
+    #     sends, so every model fell through to the table below);
+    #  3. the hard-coded family table;
+    #  4. a 256k default.
+    ctx = 0
+    ctx_source = "default"
+    spec = (nim_specs or {}).get(nim_artifact_key(model_id))
+    if isinstance(spec, dict) and spec.get("context_length"):
+        ctx = int(spec["context_length"])
+        ctx_source = "nim-model-page"
+    if ctx == 0:
+        api_ctx = model.get("context_window") or model.get("context_length") or 0
+        if api_ctx:
+            ctx = int(api_ctx)
+            ctx_source = "nim-api"
     if ctx == 0:
         for key, val in NVIDIA_NIM_CTX.items():
             if key in model_lower:
                 ctx = val
+                ctx_source = "table"
                 break
     if ctx == 0:
         # Models with no ctx entry default to 256k (262144) instead of 0.
@@ -918,6 +982,7 @@ def normalize_nvidia_nim(model: dict[str, Any], model_id: str) -> dict[str, Any]
         "name": model_id,
         "provider": "nvidia-nim",
         "context_length": ctx,
+        "context_source": ctx_source,
         "intelligence": None,
         "elo": None,
         "released": released,
@@ -2534,14 +2599,29 @@ def fetch_google_ai_studio() -> list[dict[str, Any]]:
     return result
 
 
-def fetch_nvidia_nim() -> list[dict[str, Any]]:
-    """Fetch and normalize recent generalist coding models from NVIDIA NIM API."""
+def fetch_nvidia_nim(force_specs: bool = False) -> list[dict[str, Any]]:
+    """Fetch and normalize recent generalist coding models from NVIDIA NIM API.
+
+    ``force_specs`` re-reads every model's page on the NVIDIA NIM website
+    instead of reusing the cached context lengths. The nightly sync sets it:
+    the cache lives for a day and the sync runs once a day, so without the
+    flag the job would routinely publish yesterday's context lengths.
+    """
     print("Fetching from NVIDIA NIM API...", file=sys.stderr)
     data = fetch_json(NVIDIA_NIM_ENDPOINT)
 
     if not data or not isinstance(data, dict) or "data" not in data:
         print("NVIDIA NIM: no data or unexpected format", file=sys.stderr)
         return []
+
+    candidates = [
+        model.get("id", "")
+        for model in data["data"]
+        if model.get("id", "") and is_nvidia_nim_recent_coding(model.get("id", ""))
+    ]
+    # The context length comes from each model's page on the NVIDIA NIM
+    # website; the listing itself carries it for only a few models.
+    nim_specs = fetch_nvidia_nim_specs(candidates, force=force_specs)
 
     free_models = []
     for model in data["data"]:
@@ -2550,7 +2630,7 @@ def fetch_nvidia_nim() -> list[dict[str, Any]]:
             continue
 
         if is_nvidia_nim_recent_coding(model_id):
-            normalized = normalize_nvidia_nim(model, model_id)
+            normalized = normalize_nvidia_nim(model, model_id, nim_specs)
             if normalized:
                 free_models.append(normalized)
 
@@ -2584,6 +2664,193 @@ def _save_json_cache(cache_file: Path, data: dict[str, Any]) -> None:
         "data": data,
     }
     cache_file.write_text(json.dumps(cache, indent=2))
+
+
+# ── NVIDIA NIM model-page specifications ─────────────────────────────────────────
+def nim_artifact_key(name: str) -> str:
+    """Normalized key for an NVIDIA model id or catalog artifact name.
+
+    The org prefix is dropped (the catalog publishes the bare model name) and
+    every separator is removed, because NVIDIA's own punctuation handling is
+    inconsistent between models: "kimi-k3.1-pro" is published as
+    "kimi-k3_1-pro" and "glm-5.3-flash" as "glm-5-3-flash". Comparing the
+    keys is the only reliable way to match a model id to its artifact.
+    """
+    bare = name.split("/")[-1]
+    return re.sub(r"[^a-z0-9]+", "", bare.lower())
+
+
+def _nim_artifact_candidates(model_id: str) -> list[str]:
+    """Artifact spellings to try when the model-page catalog is unavailable."""
+    bare = model_id.split("/")[-1]
+    seen: list[str] = []
+    for candidate in (bare, bare.replace(".", "_"), bare.replace(".", "-")):
+        if candidate and candidate not in seen:
+            seen.append(candidate)
+    return seen
+
+
+def _nim_fetch_text(url: str) -> str | None:
+    """GET one model-page body, retrying the way the project's fetchers do.
+
+    The site hands out occasional 429s (observed: one in three rapid
+    requests), so the shared retry helper is used rather than a single
+    shot. Never raises: the page being unreachable must degrade to "no
+    enrichment", never to a failed sync.
+    """
+    return _fetch_text(url, NVIDIA_NIM_HEADERS)
+
+
+def _nim_model_page_artifacts() -> dict[str, str]:
+    """Map normalized artifact key -> artifact name, from the model-page catalog.
+
+    models.md is the Markdown rendering of the model catalogue on
+    build.nvidia.com: every model is one link,
+    `- [kimi-k3.1-pro](/qc69jvmznzxy/kimi-k3_1-pro.md)`. It is the only
+    reliable way to learn how NVIDIA spells a given model's artifact; the
+    per-model page 404s on every other spelling. Paginated with `?page=N`;
+    the pages stop as soon as one carries no links, so growth past one page
+    costs nothing to discover.
+    """
+    artifacts: dict[str, str] = {}
+    for page in range(1, NVIDIA_NIM_MODELS_MD_MAX_PAGES + 1):
+        # The first page is fetched WITHOUT the query string: the WAF answers
+        # the paged form with a 202 and no body, which would read as an empty
+        # catalog and cost the sync its whole artifact map.
+        url = NVIDIA_NIM_MODELS_MD if page == 1 else f"{NVIDIA_NIM_MODELS_MD}?page={page}"
+        body = _nim_fetch_text(url)
+        if not body:
+            break
+        names = re.findall(r"/qc69jvmznzxy/([a-z0-9_.\-]+)\.md", body)
+        if not names:
+            break
+        for name in names:
+            artifacts.setdefault(nim_artifact_key(name), name)
+    return artifacts
+
+
+# The value a model page publishes in its "## Specifications" section. Two
+# spellings appear ("Context Length" and "Context window"), the bold markers
+# are not always present, and prose variants exist ("Maximum context length up
+# to 256k tokens"), so the label is matched loosely and the count strictly.
+NIM_CONTEXT_LINE = re.compile(
+    r"^\s*-\s*\*{0,2}(?:Context\s+Length|Context\s+window)[\s:*]{0,6}(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _nim_token_count(value: str) -> int | None:
+    """Read a token count out of a spec value: "1,048,576 tokens", "Up to 256k".
+
+    An exact number wins. A rounded human figure ("256k", "1M") is read as
+    binary, which is the unit the page's own exact values use. A value that
+    carries no number at all ("No strict token limit for text prompts") is
+    refused rather than guessed at; the page's other prose is not mined for
+    one.
+    """
+    match = re.search(r"(\d+(?:\.\d+)?)\s*([km]?)\b", value.replace(",", ""), re.IGNORECASE)
+    if not match:
+        return None
+    scale = {"": 1, "k": 1024, "m": 1024 * 1024}[match.group(2).lower()]
+    count = int(float(match.group(1)) * scale)
+    return count if count > 0 else None
+
+
+def _nim_page_context_length(markdown: str) -> int | None:
+    """Read the context length out of one model page's Markdown."""
+    # The page's own authoritative figure lives in its Specifications
+    # section; the architecture section carries a differently-named
+    # "Input Context Length (ISL)" that is a limit, not the window.
+    section = markdown.split("## Specifications", 1)[-1]
+    for line in section.splitlines():
+        if line.lstrip().startswith("#"):
+            # The section ended: a later "Context Length" is a different spec.
+            break
+        match = NIM_CONTEXT_LINE.match(line)
+        if not match:
+            continue
+        count = _nim_token_count(match.group(1))
+        if count:
+            return count
+    return None
+
+
+def _nim_spec_context_length(artifact: str) -> int | None:
+    """Read the "Context Length" off a model page on the NVIDIA NIM website.
+
+    This is the value the page (https://build.nvidia.com/<org>/<model>,
+    served as Markdown at /qc69jvmznzxy/<artifact>.md) displays as
+    "Context Length" under Specifications.
+    """
+    body = _nim_fetch_text(NVIDIA_NIM_MODEL_MD.format(artifact=artifact))
+    if not body:
+        return None
+    return _nim_page_context_length(body)
+
+
+def fetch_nvidia_nim_specs(
+    model_ids: list[str], force: bool = False
+) -> dict[str, dict[str, Any]]:
+    """Read the context length each NVIDIA NIM model publishes on its model page.
+
+    Returns {normalized model key: {"artifact": str, "context_length": int}}.
+    The key ignores the org prefix and every separator, so "moonshotai/kimi-k3.1-pro"
+    and the model-page artifact "kimi-k3_1-pro" share one entry.
+
+    Never raises: NVIDIA's site being down must degrade to "no enrichment",
+    not to a failed sync. Whatever was learned is cached for a day so a
+    later run does not have to re-probe the same pages.
+    """
+    wanted = {nim_artifact_key(mid) for mid in model_ids if mid}
+    cached = None if force else _load_json_cache(NVIDIA_NIM_SPEC_CACHE_FILE, NVIDIA_NIM_SPEC_CACHE_TTL_HOURS)
+    specs: dict[str, dict[str, Any]] = {}
+    if isinstance(cached, dict):
+        for key, value in cached.items():
+            if isinstance(value, dict) and value.get("context_length"):
+                specs[key] = value
+
+    missing = sorted(wanted - set(specs))
+    if not missing:
+        return specs
+
+    artifacts = _nim_model_page_artifacts()
+    if not artifacts:
+        print(
+            "NVIDIA NIM: model-page catalog unreachable; falling back to the API "
+            "listing and the hard-coded table for context length",
+            file=sys.stderr,
+        )
+
+    for key in missing:
+        artifact = artifacts.get(key)
+        candidates = [artifact] if artifact else _nim_artifact_candidates(
+            next((m for m in model_ids if nim_artifact_key(m) == key), "")
+        )
+        ctx: int | None = None
+        used = artifact
+        for candidate in candidates:
+            if not candidate:
+                continue
+            ctx = _nim_spec_context_length(candidate)
+            if ctx:
+                used = candidate
+                break
+        if ctx:
+            specs[key] = {"artifact": used, "context_length": ctx}
+
+    if specs:
+        try:
+            _save_json_cache(NVIDIA_NIM_SPEC_CACHE_FILE, specs)
+        except OSError as exc:
+            print(f"NVIDIA NIM: could not write the spec cache: {exc}", file=sys.stderr)
+
+    found = len(missing) - len([k for k in missing if k not in specs])
+    print(
+        f"NVIDIA NIM: read {found}/{len(missing)} context lengths from the "
+        "model pages",
+        file=sys.stderr,
+    )
+    return specs
 
 
 # ── External capability-registry fetchers ─────────────────────────────────────────
@@ -3374,6 +3641,15 @@ def main() -> None:
     parser.add_argument("--opencode-only", action="store_true", help="Only fetch from OpenCode API")
     parser.add_argument("--google-ai-studio-only", action="store_true", help="Only fetch from Google AI Studio API")
     parser.add_argument("--nvidia-nim-only", action="store_true", help="Only fetch from NVIDIA NIM API")
+    parser.add_argument(
+        "--refresh-nim-specs",
+        action="store_true",
+        help="Re-read every NVIDIA NIM model's page on the NVIDIA NIM website "
+             "(build.nvidia.com) for its context length instead of reusing the "
+             "cached values. The daily sync sets this: the cache lives for a "
+             "day and the sync runs once a day, so a cached snapshot would be "
+             "a day stale at best.",
+    )
     parser.add_argument("--commandcode-only", action="store_true", help="Only fetch from CommandCode API")
     parser.add_argument(
         "--probe-auto",
@@ -3458,7 +3734,7 @@ def main() -> None:
         all_models.extend(google_models)
 
     if not args.kilocode_only and not args.opencode_only and not args.google_ai_studio_only:
-        nvidia_models = fetch_nvidia_nim()
+        nvidia_models = fetch_nvidia_nim(force_specs=args.refresh_nim_specs)
         all_models.extend(nvidia_models)
 
     if not args.kilocode_only and not args.opencode_only and not args.google_ai_studio_only and not args.nvidia_nim_only:
