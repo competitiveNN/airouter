@@ -360,10 +360,21 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 				_, extracted := patch.FlushStream(patchState)
 				registerPatchCalls(&tcs, extracted)
 			}
-			for _, c := range markupState.scrubMarkupTail() {
+			tail := markupState.scrubMarkupTail()
+			for _, c := range tail.calls {
 				tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
 			}
 			release()
+			// Text the scrubber held back is text the upstream sent: it
+			// must reach the client (and the fallback replay) or the
+			// answer arrives truncated.
+			if tail.content != "" {
+				acc.WriteString(tail.content)
+				sw.textDelta(tail.content)
+			}
+			if tail.reasoning != "" {
+				sw.reasoning.WriteString(tail.reasoning)
+			}
 			finish := lastFinishReason(tcs)
 			sw.finish(finish, tcs)
 			return acc.String(), tcs, nil
@@ -472,10 +483,20 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 		_, extracted := patch.FlushStream(patchState)
 		registerPatchCalls(&tcs, extracted)
 	}
-	for _, c := range markupState.scrubMarkupTail() {
+	tail := markupState.scrubMarkupTail()
+	for _, c := range tail.calls {
 		tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
 	}
 	release()
+	// Text the scrubber held back is text the upstream sent: it must reach
+	// the client (and the fallback replay) or the answer arrives truncated.
+	if tail.content != "" {
+		acc.WriteString(tail.content)
+		sw.textDelta(tail.content)
+	}
+	if tail.reasoning != "" {
+		sw.reasoning.WriteString(tail.reasoning)
+	}
 	sw.finish(lastFinishReason(tcs), tcs)
 	if reasoning != nil && sw.reasoning.Len() > 0 {
 		reasoning.WriteString(sw.reasoning.String())
