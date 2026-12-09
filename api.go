@@ -2740,6 +2740,11 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		if patch := modelPatchFor(ep.Model); patch != nil {
 			respBody = patch.TransformCompletion(respBody)
 		}
+		// Drop leaked tool-call markup from the content field, whatever the
+		// model: it is garbage to the client and never executes.
+		if cleaned, calls := ScrubMarkupBody(respBody); len(calls) > 0 || !bytes.Equal(cleaned, respBody) {
+			respBody = cleaned
+		}
 
 		g.router.RecordSuccess(ep)
 		g.router.RebindSessionOnSuccess(sessionID, *ep, tried)

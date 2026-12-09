@@ -1,0 +1,525 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+const QUOTE = "\""
+
+// Leaked tool-call markup scrubbing.
+//
+// Some upstream models emit their tool calls as Hermes-style XML in the
+// plain content field instead of as structured tool_calls deltas: an
+// opening tag naming the function, a parameter tag carrying the name
+// either bare or as a quoted attribute, and their closers.
+//
+// When that happens the tags reach the client as ordinary text, which
+// renders as garbage in the chat and is never executed. The scrubber
+// below removes it: a complete, parseable block is re-emitted as a
+// regular tool call (the same rescue the dots patch performs), and any
+// other markup of this vocabulary is dropped silently.
+//
+// The vocabulary is deliberately narrow, so ordinary prose, code samples
+// and markdown are left untouched.
+
+const (
+	markerFunctionClose  = "</function>"
+	markerParameterClose = "</parameter>"
+	markerToolCallOpen   = "<tool_call>"
+	markerToolCallClose  = "</tool_call>"
+)
+
+var markupOpeners = []string{
+	"<tool_call>",
+	"<function=",
+	"<function>",
+	"<invoke>",
+	"<invoke >",
+	"<function >",
+	"<parameter=",
+	"<parameter >",
+}
+
+var markupTags = []string{
+	"</parameter>",
+	"</tool_call>",
+	"<tool_call>",
+	"<function=",
+	"<function>",
+	"</function>",
+	"<invoke>",
+	"</invoke>",
+	"<parameter",
+}
+
+var markupClosers = []string{
+	"</function>",
+	"</parameter>",
+	"</invoke>",
+	"</tool_call>",
+}
+
+func classifyMarkupTag(s string) (isMarkup bool, closer bool) {
+	for _, t := range markupTags {
+		if strings.HasPrefix(s, t) {
+			return true, strings.HasPrefix(t, "</")
+		}
+	}
+	return false, false
+}
+
+// markupFieldState holds the scrubbing state for one streamed field.
+// Text is held back only while a trailing '<' could still grow into a
+// marker token; everything else is emitted or dropped as it arrives.
+type markupFieldState struct {
+	inBlock  bool // inside an open tool_call/function block
+	block    strings.Builder
+	blockTag string // tag that opened the block
+	fin      string
+}
+
+// markupStreamState scrubs the content and reasoning_content fields of
+// one stream. Each field keeps its own state: a fragment held back in
+// one must never be resolved by text arriving in the other.
+type markupStreamState struct {
+	content   markupFieldState
+	reasoning markupFieldState
+	pending   []hermesToolCall
+	callNo    int
+	changed   bool // the last scrub dropped or rescued something
+}
+
+func newMarkupStreamState() *markupStreamState { return &markupStreamState{} }
+
+// holdsFragment reports whether a field is holding back a fragment that
+// only the next chunk's text can resolve.
+func (s *markupStreamState) holdsFragment() bool {
+	return s.content.fin != "" || s.reasoning.fin != ""
+}
+
+// scrubMarkupStream removes leaked markup from the content field's text
+// delta, returning the text safe to show the client. Complete parseable
+// blocks are turned into tool calls (stashed) and never emitted.
+func (s *markupStreamState) scrubMarkupStream(text string) string {
+	return s.scrubField(&s.content, text)
+}
+
+// scrubReasoningStream does the same for the reasoning_content field.
+func (s *markupStreamState) scrubReasoningStream(text string) string {
+	return s.scrubField(&s.reasoning, text)
+}
+
+func (s *markupStreamState) scrubField(f *markupFieldState, text string) string {
+	f.fin += text
+	var out strings.Builder
+	for {
+		idx := strings.IndexByte(f.fin, 60)
+		if idx < 0 {
+			// No markup in sight: everything left is safe to emit.
+			s.discharge(f, &out, f.fin)
+			f.fin = ""
+			break
+		}
+		isTag, closer := classifyMarkupTag(f.fin[idx:])
+		if !isTag {
+			if markupCouldStillStart(f.fin[idx:]) {
+				// A prefix of a vocabulary tag: it might still grow into
+				// one, so hold it until the next delta resolves it. Only the
+				// fragment stays held: the prefix ahead of it was just
+				// emitted, and holding that too re-emits it on the next
+				// delta.
+				s.discharge(f, &out, f.fin[:idx])
+				f.fin = f.fin[idx:]
+				break
+			}
+			s.discharge(f, &out, f.fin[:idx+1])
+			f.fin = f.fin[idx+1:]
+			continue
+		}
+		// A vocabulary tag. Find its end, so the whole tag leaves the
+		// stream either way.
+		end := strings.IndexByte(f.fin[idx:], 62)
+		if end < 0 {
+			// Tag still streaming in: hold the fragment, with the text
+			// ahead of it consumed so it is not emitted twice.
+			s.discharge(f, &out, f.fin[:idx])
+			f.fin = f.fin[idx:]
+			break
+		}
+		tag := f.fin[idx : idx+end+1]
+		s.discharge(f, &out, f.fin[:idx])
+		f.fin = f.fin[idx+end+1:]
+		// A vocabulary tag never reaches the client, so every one that is
+		// consumed is a change -- openers included. An opener alone used to
+		// leave the flag clear, and its chunk went out unscrubbed.
+		s.changed = true
+		if f.inBlock {
+			f.block.WriteString(tag)
+			if closer {
+				// The block is over: parse it for a tool call and drop it.
+				f.inBlock = false
+				s.closeBlock(&f.block)
+				f.block.Reset()
+				f.blockTag = ""
+			}
+			continue
+		}
+		if !closer {
+			// An opener starts a suppressed region that runs until its
+			// closer: everything between the two is markup.
+			f.inBlock = true
+			f.block.Reset()
+			f.block.WriteString(tag)
+			f.blockTag = tag
+		}
+		// A stray closer is dropped: it closes nothing.
+	}
+	return out.String()
+}
+
+// discharge routes text that is not markup: while a block is open it
+// belongs to the block (the parameter values), otherwise it is emitted.
+func (s *markupStreamState) discharge(f *markupFieldState, out *strings.Builder, text string) {
+	if text == "" {
+		return
+	}
+	if f.inBlock {
+		f.block.WriteString(text)
+		return
+	}
+	out.WriteString(text)
+}
+
+// markupCouldStillStart reports whether a trailing fragment could still
+// grow into one of the openers, so it must be held back.
+func markupCouldStillStart(s string) bool {
+	for _, o := range markupOpeners {
+		if len(s) < len(o) && strings.HasPrefix(o, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// closeBlock assembles the tool call a completed block describes.
+// An unparseable block yields nothing: the markup is simply gone.
+func (s *markupStreamState) closeBlock(block *strings.Builder) {
+	inner := block.String()
+	name, args := parseHermesCall(inner)
+	if name == "" {
+		return
+	}
+	s.callNo++
+	s.pending = append(s.pending, hermesToolCall{
+		ID:        fmt.Sprintf("call_hermes_%d", s.callNo),
+		Name:      name,
+		Arguments: args,
+	})
+}
+
+// takeCalls returns the tool calls found since the last call.
+func (s *markupStreamState) takeCalls() []hermesToolCall {
+	if len(s.pending) == 0 {
+		return nil
+	}
+	out := s.pending
+	s.pending = nil
+	return out
+}
+
+// hermesToolCall is one tool call rescued from leaked markup.
+type hermesToolCall struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+// parseHermesCall extracts the function name and its parameters from a
+// completed markup block. Parameters may be quoted or bare; their
+// values are the text between the tags.
+func parseHermesCall(block string) (name string, args string) {
+	params := parseHermesParams(block)
+	if len(params) == 0 {
+		return "", ""
+	}
+	name = hermesFunctionName(block)
+	return name, hermesParamsJSON(params)
+}
+
+// hermesFunctionName finds the function name in the block's opening
+// function tag.
+func hermesFunctionName(block string) string {
+	for _, o := range []string{"function=", "function "} {
+		i := strings.Index(block, o)
+		if i < 0 {
+			continue
+		}
+		rest := block[i+len(o):]
+		j := strings.IndexByte(rest, 62)
+		if j < 0 {
+			continue
+		}
+		return strings.Trim(strings.TrimSpace(rest[:j]), QUOTE)
+	}
+	return ""
+}
+
+// hermesParamsJSON encodes the parameter map as a JSON object string.
+func hermesParamsJSON(params map[string]string) string {
+	if len(params) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(params)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// parseHermesParams extracts name/value pairs from the parameter tags
+// in a block, accepting both the quoted and the bare attribute form.
+func parseHermesParams(block string) map[string]string {
+	params := make(map[string]string)
+	rest := block
+	for {
+		i := strings.Index(rest, "parameter")
+		if i < 0 {
+			break
+		}
+		rest = rest[i+len("parameter"):]
+		key, after, ok := hermesAttr(rest)
+		if !ok {
+			continue
+		}
+		close := strings.Index(after, "</parameter")
+		if close < 0 {
+			params[key] = strings.TrimSpace(after)
+			break
+		}
+		params[key] = strings.TrimSpace(after[:close])
+		rest = after[close:]
+	}
+	return params
+}
+
+// hermesAttr reads the key from an attribute list that begins right
+// after a tag name, accepting name=KEY and the short <parameter=KEY>
+// spelling the openers already admit.
+// It returns the key, the text after the tag, and whether a key was
+// found at all.
+func hermesAttr(s string) (key string, rest string, ok bool) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i < len(s) && s[i] == '=' {
+		// The short spelling: the key follows the equals sign directly.
+		// Only the long name= form fell through to the reader below, so a
+		// vocabulary opener in this shape parsed with no parameters and
+		// the whole block was dropped as unparseable.
+		j := strings.IndexByte(s[i:], 62)
+		if j < 0 {
+			return "", s, false
+		}
+		key = strings.Trim(strings.TrimSpace(s[i+1:i+j]), QUOTE)
+		return key, s[i+j+1:], key != ""
+	}
+	if i >= len(s) || s[i] != 'n' {
+		// No attribute: skip to the tag end.
+		j := strings.IndexByte(s, 62)
+		if j < 0 {
+			return "", s, false
+		}
+		return "", s[j+1:], false
+	}
+	s = s[i:]
+	if !strings.HasPrefix(s, "name") {
+		j := strings.IndexByte(s, 62)
+		if j < 0 {
+			return "", s, false
+		}
+		return "", s[j+1:], false
+	}
+	s = s[len("name"):]
+	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {
+		s = s[1:]
+	}
+	if len(s) == 0 || s[0] != '=' {
+		j := strings.IndexByte(s, 62)
+		if j < 0 {
+			return "", s, false
+		}
+		return "", s[j+1:], false
+	}
+	s = s[1:]
+	j := strings.IndexByte(s, 62)
+	if j < 0 {
+		return "", s, false
+	}
+	key = strings.Trim(strings.TrimSpace(s[:j]), QUOTE)
+	return key, s[j+1:], key != ""
+}
+
+// scrubMarkupChunk rewrites one chat-completions SSE payload, dropping
+// leaked markup from the content and reasoning_content fields and
+// returning any tool calls it rescued. The payload is returned unchanged
+// when nothing was dropped.
+func scrubMarkupChunk(st *markupStreamState, payload []byte) ([]byte, []hermesToolCall) {
+	if st == nil || !bytes.Contains(payload, []byte("content")) {
+		return payload, nil
+	}
+	if bytes.IndexByte(payload, '<') < 0 && !st.holdsFragment() {
+		// No possible marker start, and nothing held back from an earlier
+		// chunk: the common case stays untouched. The gate is the mere '<':
+		// every opener and closer begins with one, and a narrower list (say
+		// "<f") let a chunk carrying only a bare opener through unscrubbed,
+		// leaking its text to the client. A held fragment overrides the
+		// gate: its '<' is in the state, not in this chunk, so payloads
+		// like a lone "/parameter>" closer still have to be decoded.
+		return payload, nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		return payload, nil
+	}
+	choices, _ := doc["choices"].([]any)
+	if len(choices) == 0 {
+		return payload, nil
+	}
+	choice, _ := choices[0].(map[string]any)
+	if choice == nil {
+		return payload, nil
+	}
+	delta, _ := choice["delta"].(map[string]any)
+	if delta == nil {
+		return payload, nil
+	}
+	var fields map[string]any
+	if msg, ok := delta["message"].(map[string]any); ok {
+		// A completion (non-streaming) chunk, not a delta.
+		fields = msg
+	} else {
+		fields = delta
+	}
+	changed := false
+	for _, f := range []struct {
+		name  string
+		scrub func(string) string
+	}{
+		{"content", st.scrubMarkupStream},
+		{"reasoning_content", st.scrubReasoningStream},
+	} {
+		text, ok := fields[f.name].(string)
+		if !ok || text == "" {
+			continue
+		}
+		if cleaned := f.scrub(text); cleaned != text {
+			fields[f.name] = cleaned
+			changed = true
+		}
+	}
+	// A held-back fragment is a change too: the text the client sees this
+	// chunk is not the text the upstream sent, even though no tag was
+	// consumed yet. gating on tag consumption alone returned the raw
+	// payload, prefix included.
+	if !changed && len(st.pending) == 0 {
+		return payload, nil
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return payload, nil
+	}
+	return out, st.takeCalls()
+}
+
+// scrubMarkupTail flushes held-back text at the end of a stream so no
+// visible text is lost, and reports any call rescued while flushing.
+func (s *markupStreamState) scrubMarkupTail() []hermesToolCall {
+	// Held text inside an unterminated block is dropped with it.
+	s.content.fin = ""
+	s.reasoning.fin = ""
+	return s.takeCalls()
+}
+
+// ScrubMarkupBody removes leaked markup from a completed
+// chat-completions response body, returning the cleaned body and any tool
+// calls it rescued. The calls are re-emitted on their choice's message, the
+// same rescue the dots patch performs: a call the client cannot see is no
+// rescue at all.
+func ScrubMarkupBody(body []byte) ([]byte, []hermesToolCall) {
+	if bytes.IndexByte(body, '<') < 0 {
+		// The same gate as the stream scrubber, for the same reason.
+		return body, nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return body, nil
+	}
+	choices, _ := doc["choices"].([]any)
+	var rescued []hermesToolCall
+	changed := false
+	for _, ch := range choices {
+		choice, _ := ch.(map[string]any)
+		if choice == nil {
+			continue
+		}
+		msg, _ := choice["message"].(map[string]any)
+		if msg == nil {
+			continue
+		}
+		// One state per choice: each message has its own content field, and a
+		// held-back fragment or an open block belongs to the choice it
+		// arrived on, never to its siblings.
+		st := newMarkupStreamState()
+		var calls []hermesToolCall
+		for _, f := range []struct {
+			name  string
+			scrub func(string) string
+		}{
+			{"content", st.scrubMarkupStream},
+			{"reasoning_content", st.scrubReasoningStream},
+		} {
+			text, _ := msg[f.name].(string)
+			if text == "" {
+				continue
+			}
+			if cleaned := f.scrub(text); cleaned != text {
+				msg[f.name] = cleaned
+				changed = true
+			}
+			calls = append(calls, st.takeCalls()...)
+		}
+		if len(calls) == 0 {
+			continue
+		}
+		changed = true
+		existing, _ := msg["tool_calls"].([]any)
+		for i := range calls {
+			c := calls[i]
+			// Number across the body, not the choice: each choice's state
+			// restarts its own counter and would collide on call_hermes_1.
+			c.ID = fmt.Sprintf("call_hermes_%d", len(rescued)+1)
+			rescued = append(rescued, c)
+			existing = append(existing, map[string]any{
+				"id":   c.ID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      c.Name,
+					"arguments": c.Arguments,
+				},
+			})
+		}
+		msg["tool_calls"] = existing
+	}
+	if !changed {
+		return body, nil
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return body, nil
+	}
+	return out, rescued
+}

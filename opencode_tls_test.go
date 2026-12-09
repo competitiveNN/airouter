@@ -7,9 +7,12 @@ package main
 // FreeUsageLimitError with an empty completion.
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -195,4 +198,94 @@ func TestOpencodeTLSDialRejectsAnUntrustedCertificate(t *testing.T) {
 	if err == nil {
 		t.Fatalf("a non-TLS upstream completed the handshake")
 	}
+}
+
+// TestOpencodeProxyTransportMovesConnectIntoTheDialer pins the wiring that
+// makes proxy routing work for the opencode API: after opencodeProxyTransport,
+// the transport must have NO Transport.Proxy (net/http would otherwise skip
+// DialTLSContext for an http-scheme proxy and handshake with stock crypto/tls
+// after its own CONNECT) and its DialTLSContext must establish the CONNECT
+// tunnel itself before running the uTLS handshake inside it.
+func TestOpencodeProxyTransportMovesConnectIntoTheDialer(t *testing.T) {
+	// A fake CONNECT proxy: records the CONNECT target, answers 200, then
+	// records the first bytes of the tunnel payload (a TLS ClientHello).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	connectTarget := make(chan string, 4)
+	tunnelFirst := make(chan byte, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if req.Method == http.MethodConnect {
+					connectTarget <- req.Host
+				}
+				if _, err := fmt.Fprintf(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+					return
+				}
+				var hdr [3]byte
+				if _, err := io.ReadFull(br, hdr[:]); err == nil {
+					tunnelFirst <- hdr[0]
+				}
+			}(c)
+		}
+	}()
+
+	p := NewProxy(&Config{})
+	svc := NewProxyService("", time.Minute)
+	proxyInfo := &ProxyInfo{URL: "http://" + ln.Addr().String(), IP: "127.0.0.1", Port: "0", Protocol: "http"}
+	tr := svc.TransportFor(p.opencodeTransport, proxyInfo)
+	if tr == nil {
+		t.Fatal("TransportFor returned nil")
+	}
+	if tr.Proxy == nil {
+		t.Fatal("test setup: TransportFor should have set Transport.Proxy for an HTTP proxy")
+	}
+
+	opencodeProxyTransport(tr, proxyInfo)
+
+	if tr.Proxy != nil {
+		t.Error("opencodeProxyTransport left Transport.Proxy set: net/http would then run CONNECT itself and handshake with stock crypto/tls, losing the uTLS fingerprint")
+	}
+	if tr.DialTLSContext == nil {
+		t.Fatal("opencodeProxyTransport left DialTLSContext nil: the direct path would present Go's fingerprint")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, dialErr := tr.DialTLSContext(ctx, "tcp", "opencode.ai:443")
+	if conn != nil {
+		conn.Close()
+	}
+	// The fake proxy is not a TLS server, so the handshake itself is expected
+	// to fail; what matters is that the dial went through it.
+	select {
+	case target := <-connectTarget:
+		if target != "opencode.ai:443" {
+			t.Errorf("proxy saw CONNECT %q, want opencode.ai:443", target)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the proxy never saw a CONNECT: the opencode dialer bypassed the proxy and dialed the origin directly")
+	}
+	select {
+	case b := <-tunnelFirst:
+		if b != 0x16 {
+			t.Errorf("first tunnel byte = %#x, want 0x16 (TLS handshake record): the uTLS handshake did not run inside the tunnel", b)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no bytes followed the CONNECT response: the uTLS handshake never entered the tunnel")
+	}
+	_ = dialErr
 }

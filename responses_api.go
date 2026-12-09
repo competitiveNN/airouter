@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -389,6 +390,11 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		// completion carries the rescued tool calls.
 		if patch := modelPatchFor(ep.Model); patch != nil {
 			respBody = patch.TransformCompletion(respBody)
+		}
+		// Drop leaked tool-call markup from the content field, whatever the
+		// model: it is garbage to the client and never executes.
+		if cleaned, calls := ScrubMarkupBody(respBody); len(calls) > 0 || !bytes.Equal(cleaned, respBody) {
+			respBody = cleaned
 		}
 
 		chat, err := parseChatResponse(respBody)

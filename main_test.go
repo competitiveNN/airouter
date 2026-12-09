@@ -3076,9 +3076,11 @@ func (r *trickleReader) Close() error {
 }
 
 // TestIdleTimeoutMeasuresClientSilenceNotUpstreamBytes proves that raw
-// upstream bytes do not reset the interruption watchdog. Role-only preambles,
-// keepalives, and buffered tool-call deltas are all traffic the client cannot
-// use; treating them as progress let one session remain silent indefinitely.
+// upstream bytes do not reset the interruption watchdog. Role-only preambles
+// and keepalives carry no model output; treating them as progress let one
+// session remain silent indefinitely. (Traffic that DOES carry model output
+// resets it through MarkUpstreamActivity — see
+// TestStreamSSE_ToolCallDeltasKeepIdleWatchdogAlive.)
 func TestIdleTimeoutMeasuresClientSilenceNotUpstreamBytes(t *testing.T) {
 	idle := newIdleTimeoutReader(&trickleReader{}, 60*time.Millisecond)
 	defer idle.Close()
@@ -6422,5 +6424,81 @@ func TestIdleTimeoutMidStreamFailsOverWithout500(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "[DONE]") {
 		t.Fatalf("client never got a terminal sentinel: %s", rec.Body.String())
+	}
+}
+
+// Integration test: the first opencode key is direct (proxies.mandatory_index:
+// 2) and answers 429; the walk must advance to the same model's second key,
+// which is mandatory-proxied, and that attempt must actually travel through
+// the proxy pool -- not leave it for a direct connection from the gateway's
+// own IP, which is the address the free tier rate-limits.
+func TestOpencodeFirstKey429FallsBackToProxiedSecondKey(t *testing.T) {
+	relay := newConnectRelay(t)
+
+	var mu sync.Mutex
+	var auths []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		auths = append(auths, auth)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if auth == "Bearer key-one" {
+			w.WriteHeader(429)
+			fmt.Fprint(w, `{"error":{"message":"rate limited"}}`)
+			return
+		}
+		json.NewEncoder(w).Encode(ChatCompletionResponse{
+			ID: "ok", Object: "chat.completion", Created: 1,
+			Choices: []ChatCompletionChoice{{Message: ChatCompletionMessage{Role: "assistant", Content: "proxied-key-two"}}},
+		})
+	}))
+	defer backend.Close()
+
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers: map[string]ProviderConfig{
+			"opencode": {
+				URL:        backend.URL,
+				APIKeyEnvs: []string{"OPENCODE_API_KEY", "OPENCODE_API_KEY_2"},
+				Proxies:    ProxyConfig{MandatoryIndex: 2, Retries: 2},
+			},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "opencode", Model: "m"}}},
+		},
+	}
+	t.Setenv("OPENCODE_API_KEY", "key-one")
+	t.Setenv("OPENCODE_API_KEY_2", "key-two")
+
+	router := NewRouter(cfg, "")
+	proxy := NewProxy(cfg)
+	svc := NewProxyService("", time.Minute)
+	svc.pool.set([]*ProxyInfo{{URL: "http://" + relay.ln.Addr().String(), IP: "127.0.0.1", Port: "0", Protocol: "http"}})
+	proxy.SetProxyService(svc)
+	svc.SetRequiredReady(1)
+	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
+
+	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	gateway.HandleChatCompletions(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "proxied-key-two") {
+		t.Errorf("expected the second key's answer, got %s", rec.Body.String())
+	}
+	if got := relay.hits.Load(); got < 1 {
+		t.Errorf("the fallback key's attempt did not travel through the proxy pool (relay CONNECTs=%d)", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auths) < 2 || auths[0] != "Bearer key-one" || auths[1] != "Bearer key-two" {
+		t.Errorf("expected key-one (direct, 429) then key-two (proxied, 200), got %v", auths)
+	}
+	if entry, ok := router.GetAllCooldowns()["opencode:m"]; !ok || entry.StatusCode != 429 {
+		t.Errorf("expected a 429 error entry for the first key (demoted, never parked), got %+v", entry)
 	}
 }

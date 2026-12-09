@@ -21,11 +21,14 @@ package main
 // every other provider keeps the standard library's TLS stack.
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -143,4 +146,119 @@ func opencodeTransportFor(base *http.Transport) *http.Transport {
 	tr := base.Clone()
 	tr.DialTLSContext = opencodeTLSDialContext(base.DialContext)
 	return tr
+}
+
+// tunneledConn is a connection whose first bytes may already sit in the
+// bufio.Reader that parsed the proxy's CONNECT response.
+type tunneledConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *tunneledConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+
+// connectDialContext returns a dialer that reaches addr through the HTTP
+// CONNECT proxy at proxyURL, using base to reach the proxy itself. The
+// returned connection is the raw tunnel: whatever the caller writes next
+// (here: the opencode uTLS handshake) arrives at the origin, not the proxy.
+//
+// This exists because with an http-scheme proxy net/http never consults
+// DialTLSContext (the first-hop scheme is "http", not "https"): it runs its
+// own CONNECT and then handshakes to the origin with stock crypto/tls, which
+// is the Go fingerprint the opencode free tier refuses with 429. Moving the
+// tunnel into the dialer keeps the custom handshake on the proxied path.
+func connectDialContext(proxyURL *url.URL, base dialContextFunc) dialContextFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dial := base
+		if dial == nil {
+			dial = (&net.Dialer{Timeout: minContextTimeout, KeepAlive: 30 * time.Second}).DialContext
+		}
+		proxyAddr := proxyURL.Host
+		if _, _, err := net.SplitHostPort(proxyAddr); err != nil {
+			port := "8080"
+			if proxyURL.Scheme == "https" {
+				port = "443"
+			}
+			proxyAddr = net.JoinHostPort(proxyAddr, port)
+		}
+		raw, err := dial(ctx, network, proxyAddr)
+		if err != nil {
+			return nil, err
+		}
+		if proxyURL.Scheme == "https" {
+			host, _, _ := net.SplitHostPort(proxyAddr)
+			tlsConn := tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+			deadline := time.Now().Add(minContextTimeout)
+			if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+				deadline = d
+			}
+			_ = raw.SetDeadline(deadline)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				raw.Close()
+				return nil, fmt.Errorf("proxy tls handshake: %w", err)
+			}
+			_ = raw.SetDeadline(time.Time{})
+			raw = tlsConn
+		}
+		deadline := time.Now().Add(minContextTimeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		_ = raw.SetDeadline(deadline)
+		req := &http.Request{
+			Method: "CONNECT",
+			URL:    &url.URL{Opaque: addr},
+			Host:   addr,
+			Header: make(http.Header),
+		}
+		if u := proxyURL.User; u != nil {
+			pw, _ := u.Password()
+			req.Header.Set("Proxy-Authorization", "Basic "+
+				base64.StdEncoding.EncodeToString([]byte(u.Username()+":"+pw)))
+		}
+		if err := req.Write(raw); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		br := bufio.NewReader(raw)
+		resp, err := http.ReadResponse(br, req)
+		if err != nil {
+			raw.Close()
+			return nil, err
+		}
+		_ = raw.SetDeadline(time.Time{})
+		if resp.StatusCode != http.StatusOK {
+			raw.Close()
+			return nil, fmt.Errorf("proxy CONNECT %s: %s", addr, resp.Status)
+		}
+		return &tunneledConn{Conn: raw, r: br}, nil
+	}
+}
+
+// opencodeProxyTransport rewires tr so an opencode attempt carried by a pool
+// proxy keeps the official client's TLS fingerprint end to end.
+//
+// net/http only consults DialTLSContext for "first hop" HTTPS: with an
+// http-scheme CONNECT proxy, cm.scheme() is "http", so the transport dials the
+// proxy, sends CONNECT and then runs a STOCK crypto/tls handshake to the
+// origin -- the Go fingerprint the opencode free tier refuses with 429. With
+// an https-scheme proxy it instead calls DialTLSContext with the PROXY's
+// address, which is equally wrong. SOCKS5 is the one shape that works as-is:
+// TransportFor installs the SOCKS dialer in DialContext and leaves Proxy nil,
+// so the custom TLS dialer wraps it and the handshake runs inside the tunnel.
+//
+// So for CONNECT proxies the proxy is taken OUT of Transport.Proxy and moved
+// into DialContext: connectDialContext dials the proxy and establishes the
+// CONNECT tunnel to whatever address it is handed (the origin, because with
+// Proxy nil cm.addr() is the origin), and DialTLSContext then runs the uTLS
+// handshake over that tunnel with the origin's SNI.
+func opencodeProxyTransport(tr *http.Transport, proxy *ProxyInfo) {
+	if proxy != nil && proxy.Protocol != "socks5" {
+		if u, err := url.Parse(proxy.URL); err == nil && u.Host != "" &&
+			u.Scheme != "socks5" && u.Scheme != "socks5h" {
+			tr.Proxy = nil
+			tr.DialContext = connectDialContext(u, tr.DialContext)
+		}
+	}
+	tr.DialTLSContext = opencodeTLSDialContext(tr.DialContext)
 }

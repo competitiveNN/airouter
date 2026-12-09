@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The real payload shape observed live from dots-studio/dots-3-note-preview:
@@ -443,5 +444,41 @@ func TestTranslateChatSSE_FiresOnProgressOnFirstTextDeltaDuringPrefill(t *testin
 	_ = err
 	if !fired {
 		t.Fatal("onProgress was not fired on the first text delta during prefill")
+	}
+}
+
+// TestTranslateChatSSE_ToolCallDeltasKeepIdleWatchdogAlive pins the Responses
+// surface half of the liveness contract. This path buffers the whole attempt
+// and replays it only on success, so a chunk carrying tool-call deltas is
+// invisible to the client; without upstream activity feeding the watchdog, a
+// model streaming a slow tool call had its attempt killed as if it had
+// stalled.
+func TestTranslateChatSSE_ToolCallDeltasKeepIdleWatchdogAlive(t *testing.T) {
+	events := []string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_slow","type":"function","function":{"name":"bash","arguments":""}}]}}]}` + "\n\n",
+	}
+	for _, chunk := range []string{"{", `"command"`, `:"ls"`, "}"} {
+		events = append(events, toolDeltaEvent(0, chunk))
+	}
+	events = append(events, "data: [DONE]\n\n")
+
+	const (
+		interval = 40 * time.Millisecond
+		watchdog = 300 * time.Millisecond
+	)
+	idle := newIdleTimeoutReader(&pacedEventReader{events: events, interval: interval}, watchdog)
+	defer idle.Close()
+
+	buf := &bytes.Buffer{}
+	sw := newResponsesStreamWriter(buf, nopFlusher{}, "smart")
+	_, tcs, err := translateChatSSE(idle, sw, "m", nil)
+	if err != nil {
+		t.Fatalf("translateChatSSE aborted a live tool-call stream: %v", err)
+	}
+	if idle.idle.Load() {
+		t.Fatal("the idle watchdog fired while the upstream was streaming tool-call deltas")
+	}
+	if len(tcs) != 1 || tcs[0].Arguments != `{"command":"ls"}` {
+		t.Fatalf("tool calls = %+v, want one coalesced bash call", tcs)
 	}
 }

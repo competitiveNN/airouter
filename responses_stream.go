@@ -306,6 +306,16 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 	var acc strings.Builder
 	tcs := []streamToolCall{}
 
+	// This surface buffers the whole attempt and replays it only on success,
+	// so nothing reaches the client while the upstream is working. The idle
+	// watchdog would otherwise count that buffering as silence and kill a
+	// live model mid-stream; upstream token activity is the only evidence
+	// this path has that the attempt is still progressing.
+	var markUpstreamActivity func()
+	if m, ok := r.(interface{ MarkUpstreamActivity() }); ok {
+		markUpstreamActivity = m.MarkUpstreamActivity
+	}
+
 	// A model patch rescues tool calls a model traps inside its
 	// thinking block. The thinking itself is not surfaced on the
 	// Responses surface, so only the extracted calls matter here.
@@ -314,6 +324,9 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 	if patch != nil {
 		patchState = patch.BeginStream()
 	}
+	// markupState scrubs leaked tool-call markup out of the content
+	// field of every chunk, whatever the upstream model.
+	markupState := newMarkupStreamState()
 
 	release := func() {
 		if released {
@@ -347,6 +360,9 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 				_, extracted := patch.FlushStream(patchState)
 				registerPatchCalls(&tcs, extracted)
 			}
+			for _, c := range markupState.scrubMarkupTail() {
+				tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+			}
 			release()
 			finish := lastFinishReason(tcs)
 			sw.finish(finish, tcs)
@@ -374,6 +390,12 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 			cleaned, extracted := patch.TransformStreamChunk(patchState, raw)
 			registerPatchCalls(&tcs, extracted)
 			raw = cleaned
+		}
+		if cleaned, calls := scrubMarkupChunk(markupState, raw); !bytes.Equal(cleaned, raw) {
+			raw = cleaned
+			for _, c := range calls {
+				tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+			}
 		}
 
 		// ChatCompletionStreamDelta has no ToolCalls field (the chat path
@@ -410,6 +432,14 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 			continue
 		}
 		choice := chunk.Choices[0]
+		// The model is producing, so feed the watchdog even though this event
+		// may be buffered: this surface replays its whole attempt only on
+		// success, and a chunk that carries only tool-call deltas is the
+		// exact case a buffered stream has to survive.
+		if markUpstreamActivity != nil && (choice.Delta.Content != "" ||
+			choice.Delta.ReasoningContent != "" || len(choice.Delta.ToolCalls) > 0) {
+			markUpstreamActivity()
+		}
 		// Capture reasoning content for Command Code fallback replay.
 		if rc := choice.Delta.ReasoningContent; rc != "" {
 			sw.reasoning.WriteString(rc)
@@ -441,6 +471,9 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 	if patch != nil {
 		_, extracted := patch.FlushStream(patchState)
 		registerPatchCalls(&tcs, extracted)
+	}
+	for _, c := range markupState.scrubMarkupTail() {
+		tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
 	}
 	release()
 	sw.finish(lastFinishReason(tcs), tcs)
