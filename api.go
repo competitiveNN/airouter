@@ -887,22 +887,30 @@ func apiKeysEqual(want, got string) bool {
 	return subtle.ConstantTimeCompare(w, x) == 1
 }
 
-// bodySessionID derives a stable session identifier from a request body by
-// hashing the logical model and the full conversation messages array (role +
-// content). Two requests with the same model and identical message history
-// will hash to the same ID, which means:
+// bodySessionID derives a session identifier from a request body by hashing
+// the logical model plus the opening of the conversation: the first system
+// message and the first user message. Appended turns cannot move the anchor,
+// so a multi-turn conversation keeps one session (and its sticky model) for
+// its whole life.
 //
 //   - A client re-sending the same request (e.g. after a network timeout
 //     before any flush reached the client) gets the same session and the
 //     same sticky model choice, so the request is idempotent from the
 //     gateway's perspective.
 //   - Mid-stream failures that the gateway retries by re-issuing the request
-//     with an appended assistant message continue the session, because the
-//     retry loop captures sessionID once before the loop and never recomputes
-//     it from the mutated body.
-//   - Each distinct conversation (different messages or model) maps to its
-//     own session, so different users and conversations never share a
-//     session or a model choice.
+//     with an appended assistant message continue the session: the anchor is
+//     the OPENING of the conversation, not the tail, so appending turns does
+//     not change the id. The retry loop also captures sessionID once before
+//     the loop and never recomputes it from the mutated body.
+//   - Each distinct conversation (a different opening, or a different model)
+//     maps to its own session. Two conversations that share a model and both
+//     open on the same system and user message share a session; that is the
+//     unavoidable price of a content-derived id and is the same tradeoff the
+//     OpenCode upstream session anchor makes.
+//
+// When no system or user message exists the whole messages array is hashed
+// instead, and a body with no usable anchor falls back to a hash of the whole
+// body (see the `body:` prefix).
 //
 // Fields that don't affect the conversation identity (temperature, stream,
 // max_tokens, metadata, etc.) are intentionally NOT part of the fingerprint,

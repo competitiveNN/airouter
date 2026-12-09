@@ -336,10 +336,10 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 
 	t.Run("session id holds still across the turns of one conversation", func(t *testing.T) {
 		// The requirement is a session id stable "for each conversation". The
-		// gateway session id cannot supply that: bodySessionID hashes the whole
-		// messages array, so it changes every turn as the conversation grows.
-		// Anchor on the conversation's opening instead, or the upstream prompt
-		// cache misses on every request.
+		// gateway session id cannot supply that: it is content-derived and, for
+		// the anchor fallback path, can drift as the conversation grows. Anchor
+		// the upstream id on the conversation's opening instead, or the upstream
+		// prompt cache misses on every request.
 		const (
 			turn1 = `{"model":"smart","stream":true,"messages":[` +
 				`{"role":"system","content":"you are a coding agent"},` +
@@ -359,14 +359,16 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 		)
 		turns := []string{turn1, turn2, turn3}
 
-		// Guard the premise: if bodySessionID ever stopped drifting, this test
-		// would pass vacuously and stop testing anything.
-		drifted := map[string]bool{}
+		// Guard the premise: the three turns now hash to one stable gateway
+		// session id, because bodySessionID anchors on the opening messages.
+		// If that ever regressed to hashing the whole history, this fails
+		// here rather than silently weakening the attribution check below.
+		ids := map[string]int{}
 		for _, b := range turns {
-			drifted[bodySessionID([]byte(b))] = true
+			ids[bodySessionID([]byte(b))]++
 		}
-		if len(drifted) == 0 {
-			t.Fatalf("premise broken: the turns produced no gateway session id")
+		if len(ids) != 1 {
+			t.Fatalf("premise broken: the turns produced %d gateway session ids, want 1", len(ids))
 		}
 
 		first := buildFor(t, "opencode", nil, bodySessionID([]byte(turn1)), []byte(turn1))["x-opencode-session"]

@@ -60,11 +60,12 @@ go vet clean, and pass `go test -race -count=1 ./...`.
 
 ## 2. Session stickiness & fallback
 
-- Session IDs are content-derived: `bodySessionID` hashes `model + messages` from 
-  the request body. Same body → same session → same sticky model. No client can 
-  inject or pin a session ID (no `X-Session-ID` / query param). Mid-stream resume 
-  preserves the session because `handleStream` captures `sessionID` once before the 
-  retry loop.
+- Session IDs are content-derived: `bodySessionID` hashes the logical model plus
+  the opening of the conversation (first system + first user message), so a
+  conversation keeps the same session as turns are appended — appending turns
+  never moves the anchor. No client can inject or pin a session ID (no
+  `X-Session-ID` / query param). Mid-stream resume preserves the session because
+  `handleStream` captures `sessionID` once before the retry loop.
 - A session is always routed to the same model. The sticky entry is written
   on initial selection (`len(tried)==0`) so concurrent same-session requests
   do not stomp each other's fallback routing, and it is re-pinned when a
