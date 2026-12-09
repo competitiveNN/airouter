@@ -292,12 +292,13 @@ member stays selectable at a lower rank and no request waits for state to expire
   as already expired and the penalty is deleted at the next tick, letting every
   sibling key stampede a host that never answered. The TTL lapses only for a host
   that stopped receiving traffic; one that stays dark keeps being refreshed.
-- `ErrorCount` is the number of recorded failure events retained, capped at
-  `maxErrorCount = 100`; `SuccessCount` is the same for successes, and
-  `attemptWindowCounts` counts only the ones still inside the window. `PriorityScore(ep)` (alias `HealthScore(ep)`) reports the
-  live score; `IsAvailable(ep)` is always `true`; `ProbeAvailability(ep)` returns
-  `(true, false, lastError, time.Time{})` — never "on cooldown", never a circuit
-  string, never a countdown.
+- `ErrorCount` is the number of recorded failure events retained and
+  `SuccessCount` the same for successes, the two together bounded by
+  `trimAttemptEvents` at `maxErrorCount = 100` attempts, and `attemptWindowCounts`
+  counts only the ones still inside the window. `PriorityScore(ep)` (alias
+  `HealthScore(ep)`) reports the live score; `IsAvailable(ep)` is always `true`;
+  `ProbeAvailability(ep)` returns `(true, false, lastError, time.Time{})` — never
+  "on cooldown", never a circuit string, never a countdown.
 - The admin chain card must publish the ranking it needs to explain:
   `DashboardChainStatus` returns each chain's members in LIVE ranking order
   (descending score, configured order breaking ties) with a 1-based `rank`, and
@@ -345,11 +346,12 @@ member stays selectable at a lower rank and no request waits for state to expire
   (`ClearErrors` bulk AND named) — an operator asking for a clean slate who is
   left with demoted key groups is the defect the pair of tests in
   `cooldown_timeout_backoff_test.go` exists to prevent.
-- Surviving invariants: no unbounded memory — `ErrorCount` capped at
-  `maxErrorCount = 100`, `cleanupStaleEntries` drops cooldown/noVision/tps rows
-  for endpoints that left the config and re-caps counters, labels capped (§5);
-  debounced saves; flush on `Close()`; `GetSession` reads under `RLock` (never
-  `Lock`); config is swapped atomically onto one `*atomic.Pointer[Config]`.
+- Surviving invariants: no unbounded memory — the retained attempt history
+  capped at `maxErrorCount = 100` as a whole, `cleanupStaleEntries` drops
+  cooldown/noVision/tps rows for endpoints that left the config and re-trims the
+  history, labels capped (§5); debounced saves; flush on `Close()`; `GetSession`
+  reads under `RLock` (never `Lock`); config is swapped atomically onto one
+  `*atomic.Pointer[Config]`.
 
 ## 5. Observability & metrics
 

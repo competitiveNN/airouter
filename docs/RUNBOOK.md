@@ -207,12 +207,15 @@ every selection, and flushes state to `cooldowns.db` (SQLite, WAL mode) next to
 the config file.
 
 The rate is measured inside a 24h rolling window (`errorDecayWindow`), so
-yesterday's failures stop counting against an endpoint on their own.
+yesterday's failures stop counting against an endpoint on its own.
 `RecordSuccess` appends to the successes and clears any host penalty; the failure
 history is deliberately KEPT, because the rate is exactly the comparison between
-the two sides. Each side is capped at 100 events, so a permanently failing
-endpoint can be demoted (floored at `minSuccessRatio = 0.05`) but never deleted
-from the ranking.
+the two sides. The retained history is capped at 100 attempts AS A WHOLE — the
+newest ones, whichever side they are on — so a permanently failing endpoint can
+be demoted (floored at `minSuccessRatio = 0.05`) but never deleted from the
+ranking, and the rate never freezes at 0.5 for an endpoint that accumulated a
+hundred of each (capping each side on its own pinned it there: both lists stayed
+full, so neither a fresh outage nor a recovery could move the ratio).
 
 What each failure kind does:
 

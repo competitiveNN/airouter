@@ -389,6 +389,7 @@ func parseLegacyCooldownState(data []byte) (map[string]CooldownEntry, map[string
 		for k, v := range loaded {
 			if v.Expiry.After(now) || v.ErrorCount > 0 || v.SuccessCount > 0 || len(v.SuccessEvents) > 0 || len(v.ErrorEvents) > 0 {
 				synthesizeErrorEvents(&v)
+				trimAttemptEvents(&v)
 				out[k] = v
 			}
 		}
@@ -580,6 +581,10 @@ func (s *cooldownStore) loadCooldowns(now time.Time) (map[string]CooldownEntry, 
 		// so the count keeps demoting the endpoint instead of becoming a
 		// display-only number the ranking ignores.
 		synthesizeErrorEvents(&entry)
+		// Rows written while each side of the rate was capped on its own can
+		// carry two full lists: trim them to one bounded sample of the newest
+		// attempts so the loaded rate is not pinned at half.
+		trimAttemptEvents(&entry)
 		cooldowns[key] = entry
 	}
 	if err := rows.Err(); err != nil {

@@ -370,12 +370,13 @@ func (r *Router) cleanupStaleEntries() {
 			delete(r.cooldowns, k)
 			continue
 		}
-		// Cap both counters so a persistently-failing or persistently-succeeding
-		// model's history can't grow without bound: past 100 events the success
-		// ratio has stopped moving, so more events only waste memory.
-		if cd := r.cooldowns[k]; cd.ErrorCount > maxErrorCount || cd.SuccessCount > maxErrorCount {
-			cd.ErrorCount = min(cd.ErrorCount, maxErrorCount)
-			cd.SuccessCount = min(cd.SuccessCount, maxErrorCount)
+		// Trim the retained history to one bounded sample so a
+		// persistently-failing or persistently-succeeding model's state cannot
+		// grow without bound. The cap is on the history as a whole: capping each
+		// side on its own pinned the success ratio at 0.5 for any endpoint that
+		// had a hundred of each (see trimAttemptEvents).
+		if cd := r.cooldowns[k]; len(cd.ErrorEvents)+len(cd.SuccessEvents) > maxErrorCount {
+			trimAttemptEvents(&cd)
 			r.cooldowns[k] = cd
 		}
 	}
