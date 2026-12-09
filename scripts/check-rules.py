@@ -114,19 +114,28 @@ TERMINATOR_LADDER = (
     "left, refuse to write"
 )
 
-# Per-profile membership (rule 5). `min_intelligence`/`min_context` are floors,
-# `below_intelligence` an exclusive ceiling. None means unbounded on that side.
+# Per-profile membership (rule 5). `min_intelligence`/`min_context` are
+# floors, `max_intelligence` an EXCLUSIVE ceiling (a value at the boundary is
+# a violation), `max_intelligence_inclusive` an INCLUSIVE one (the boundary
+# itself is admitted; only a value above it is). None means unbounded on that
+# side.
 PROFILE_RULES = {
-    # smart: strongest generalists, intelligence >= 15, any context length.
+    # smart: strongest generalists, intelligence >= 15, unbounded above — a
+    # frontier model belongs here and to nothing else.
     "smart": {"min_intelligence": 15.0},
-    # work: the smart pool extended down to intelligence >= 10. The tiny-model
-    # drop is NOT waived for dedicated code models: cohere/north-mini-code
-    # scores 9.9, so it stays out of `work` and only qualifies via `large`.
-    "work": {"min_intelligence": 10.0},
+    # work: the smart pool extended down to intelligence >= 10 and capped at
+    # the top by max_intelligence_inclusive, so a frontier model stays in
+    # `smart` exclusively. The tiny-model drop is NOT waived for dedicated
+    # code models: cohere/north-mini-code scores 9.9, so it stays out of
+    # `work` and only qualifies via `large`.
+    "work": {"min_intelligence": 10.0,
+             "max_intelligence_inclusive": 40.0},
     # fast: intelligence < 10, no lower floor and no cap.
     "fast": {"max_intelligence": 10.0},
-    # large: context_length >= 500000 and intelligence >= 10, sorted by ctx desc then score desc.
-    "large": {"min_context": 500000, "min_intelligence": 10.0},
+    # large: context_length >= 500000, intelligence >= 10 and the same
+    # inclusive ceiling as work, sorted by ctx desc then score desc.
+    "large": {"min_context": 500000, "min_intelligence": 10.0,
+              "max_intelligence_inclusive": 40.0},
 }
 
 
@@ -134,6 +143,17 @@ def _is_nemotron_3_ultra_or_super(model_id: str) -> bool:
     """Nemotron 3 Ultra/Super are explicitly allowed in `large` even if ctx < 500k."""
     id_lower = model_id.lower()
     return ('nemotron-3-ultra' in id_lower) or ('nemotron-3-super' in id_lower)
+
+
+def _is_large_profile_only(model_id: str) -> bool:
+    """Models the generator restricts to `large` (regenerate_config.py Model.is_large_profile_only).
+
+    They are admitted into `large` regardless of the 500k context floor, and
+    must not appear in `smart`, `work` or `fast` at all.
+    """
+    id_lower = model_id.lower()
+    return (_is_nemotron_3_ultra_or_super(id_lower)
+            or 'gemini-flash-lite-latest' in id_lower)
 
 
 def load_generator():
@@ -354,6 +374,10 @@ def check(
                 problems.append(f"rule8: {tag} is a permanently excluded id")
             if mid.lower().startswith("stealth/") and not str(provider).startswith("commandcode"):
                 problems.append(f"rule8: {tag} is stealth/* outside commandcode")
+            # rule 5: large-profile-only models never appear outside `large`
+            # (regenerate_config.py Model.is_large_profile_only owns the list).
+            if profile != "large" and _is_large_profile_only(str(mid)):
+                problems.append(f"rule5: {tag} is restricted to the large profile")
             # rule 14: a permanently blacklisted model must not appear in config.yaml
             src = model_blacklist.source_for_config_provider(str(provider))
             if model_blacklist.is_blacklisted(src, mid, blacklist):
@@ -454,12 +478,12 @@ def check(
             keys = list(zip(contexts, scores))
             if keys != sorted(keys, reverse=True):
                 problems.append("rule5: large is not sorted by context_length desc, then intelligence desc")
-            # Nemotron 3 Ultra/Super are explicitly allowed in large even if
+            # Large-profile-only models are explicitly allowed in large even if
             # ctx < 500k (is_large_profile_only), so they are exempt from the
             # context floor the same way the generator exempts them.
             filtered_contexts = [
                 ctx for i, ctx in enumerate(contexts)
-                if not _is_nemotron_3_ultra_or_super(rest[i].get("model", ""))
+                if not _is_large_profile_only(rest[i].get("model", ""))
             ]
             if filtered_contexts and min(filtered_contexts) < rules["min_context"]:
                 problems.append(f"rule5: large has an entry below context_length {rules['min_context']}")
@@ -500,6 +524,19 @@ def check(
                 sc = ep.get("intelligence")
                 if isinstance(sc, (int, float)) and sc >= max_intel:
                     problems.append(f"rule5: {profile} entry {ep.get('model')} has intelligence {sc} >= {max_intel}")
+        # An INCLUSIVE ceiling: the boundary value is admitted, only a model
+        # above it is a violation. It gates the "frontier models belong to
+        # smart exclusively" rule — an exclusive ceiling here (sc >= cap)
+        # would reject the work chain's best workhorse models.
+        inclusive_cap = rules.get("max_intelligence_inclusive")
+        if inclusive_cap is not None:
+            for ep in rest:
+                sc = ep.get("intelligence")
+                if isinstance(sc, (int, float)) and sc > inclusive_cap:
+                    problems.append(
+                        f"rule5: {profile} entry {ep.get('model')} has intelligence {sc} "
+                        f"above the {inclusive_cap} ceiling; it belongs to smart only"
+                    )
 
         # rule 3 / 10 (legacy): with multi-key providers, each provider appears
         # once in the chain and the gateway expands API keys at runtime. The

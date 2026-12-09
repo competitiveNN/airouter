@@ -1354,6 +1354,41 @@ def test_fast_cap_and_large_floor_are_enforced():
     assert {m.id for m in gen.filter_large([below, big])} == {"large/big:free"}
 
 
+@pytest.mark.parametrize("filter", ["filter_work", "filter_large"])
+def test_the_ceiling_keeps_frontier_models_out_of_the_workhorse_tiers(filter):
+    """Intelligence > 40 belongs to `smart` exclusively: the workhorse profiles
+    cap at 40 inclusive. An off-by-one here is invisible until a regeneration
+    hands the top of the coding chain back to a model the `smart` tier exists
+    to serve."""
+    at = _model("ceiling/at:free", "kilocode", 40.0, ctx=1000000)
+    over = _model("ceiling/over:free", "kilocode", 40.1, ctx=1000000)
+    way_over = _model("ceiling/frontier:free", "kilocode", 54.0, ctx=1000000)
+    picked = {m.id for m in getattr(gen, filter)([at, over, way_over])}
+    assert picked == {"ceiling/at:free"}, f"{filter} admitted a frontier model: {picked}"
+
+
+def test_the_ceiling_does_not_apply_to_smart():
+    """`smart` is the tier the frontier models belong to — no ceiling there."""
+    models = [
+        _model("frontier/a:free", "kilocode", 40.1, ctx=262144),
+        _model("frontier/b:free", "kilocode", 54.0, ctx=1048576),
+    ]
+    assert {m.id for m in gen.filter_smart(models)} == {"frontier/a:free", "frontier/b:free"}
+
+
+def test_a_regenerated_work_chain_excludes_frontier_models(tmp_path):
+    """End of the emit path: the frontier model lands in `smart` alone, so work
+    and large stay capped at <= 40 in the written file."""
+    text = _run_cli(tmp_path, True, extra=[
+        _record_json("frontier/new:free", "kilocode", 44.0, ctx=1000000),
+    ])
+    parsed = yaml.safe_load(text)["models"]
+    ids = {name: {e["model"] for e in body["chain"]} for name, body in parsed.items()}
+    assert "frontier/new:free" in ids["smart"], text
+    assert "frontier/new:free" not in ids["work"], text
+    assert "frontier/new:free" not in ids["large"], text
+
+
 def test_sort_models_returns_best_first():
     """Descending by score, with the size-tier tie-break for equal scores."""
     models = [
@@ -2072,6 +2107,50 @@ def test_nemotron_ultra_super_restricted_to_large_profile():
     large_ids = [m.id for m in large_res]
     assert "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B" in large_ids
     assert "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4" in large_ids
+
+
+def test_gemini_flash_lite_restricted_to_large_profile():
+    """gemini-flash-lite-latest must be restricted to the large profile only,
+    keeping it out of smart, work, and fast."""
+    models = [
+        gen.Model(
+            id="gemini-flash-lite-latest",
+            name="Gemini Flash Lite",
+            provider="google-ai-studio",
+            context_length=1048576,
+            intelligence=12.0,
+            intelligence_source=None,
+            intelligence_note=None,
+            elo=None,
+            vision=True,
+            raw={},
+        ),
+        gen.Model(
+            id="qwen/qwen-3-max",
+            name="Qwen 3 Max",
+            provider="kilocode",
+            context_length=1000000,
+            intelligence=35.0,
+            intelligence_source=None,
+            intelligence_note=None,
+            elo=None,
+            vision=False,
+            raw={},
+        ),
+    ]
+
+    smart_res = gen.filter_smart(models)
+    work_res = gen.filter_work(models)
+    fast_res = gen.filter_fast(models)
+    large_res = gen.filter_large(models)
+
+    # gemini-flash-lite-latest must NOT be in smart, work, or fast
+    for m in smart_res + work_res + fast_res:
+        assert "gemini-flash-lite-latest" not in m.id.lower()
+
+    # ... and MUST be in large
+    large_ids = [m.id for m in large_res]
+    assert "gemini-flash-lite-latest" in large_ids
 
 
 

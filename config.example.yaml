@@ -21,11 +21,13 @@
 #     descending; the strongest model for the profile sits at the top. `large`
 #     is the exception: it sorts by context window descending, then intelligence.
 #   - Profile membership, so a model lands where it is meant to be used:
-#       smart  intelligence >= 25, any context window
-#       work   the smart pool extended down to intelligence >= 15
-#       fast   intelligence < 25 or an id containing flash-lite / lightning /
-#              nano / gemma / lfm / laguna-xs, capped at 10 distinct models
-#       large  context_length >= 200000 only
+#       smart  intelligence >= 15, unbounded above (a model over 40 is exclusive)
+#       work   the smart pool extended down to intelligence >= 10, capped at
+#              intelligence <= 40 (smarter models go to smart only)
+#       fast   intelligence < 10, no lower floor and no cap
+#       large  context_length >= 500000, same floor and ceiling as work;
+#              the Nemotron Ultra/Super ids and gemini-flash-lite-latest are
+#              restricted to large only
 #   - Multi-key providers (nvidia, gemini, opencode, commandcode) are emitted
 #     once per model in the chain. The gateway expands the chain at runtime to
 #     try every configured API key before moving to the next model.

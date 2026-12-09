@@ -122,7 +122,7 @@ the standalone Command Code shim; `make airouter-proxy` compiles with the
 | `-api-key` | — | Bearer token clients present. Also read from `GATEWAY_API_KEY`. Required unless `-allow-no-auth` |
 | `-allow-no-auth` | `false` | Run unauthenticated (insecure: every endpoint, admin included) |
 | `-warmup` | `false` | Fire test requests at each provider on startup |
-| `-tool-calls` | `false` | Synthesize tool-call events in streaming responses |
+| `-tool-calls` | `false` | The one switch for all tool-call handling: synthesized tool-call events, model patches that rescue a call a model traps inside its thinking block, and the leaked-markup scrubber. Off forwards the upstream verbatim (bar `tool_calls[].index`) |
 | `-commandcode-port` | `3050` | Second listener serving the Command Code protocol as OpenAI-compatible `/v1/chat/completions` (empty disables it) |
 | `-commandcode-providers` | `commandcode,commandcode2` | Which providers that endpoint uses, in failover order |
 
@@ -353,7 +353,8 @@ being exported as a histogram whose finite buckets were all `0` while its own
 `config.yaml` is the output of a nightly pipeline, not a hand-edited
 file. `scripts/sync-models.sh` (the timer's unit) runs:
 
-1. **Fetch** — `fetch-free-models.py --json --probe-auto` pulls the free
+1. **Fetch** — `fetch-free-models.py --json --probe-auto --refresh-nim-specs`
+   pulls the free
    model listings from every provider (NVIDIA NIM, Kilocode, OpenCode,
    Google AI Studio, CommandCode), enriches each candidate
    with an intelligence score (Artificial Analysis index, or a normalized
@@ -362,12 +363,22 @@ file. `scripts/sync-models.sh` (the timer's unit) runs:
    a model is callable. It also probes the chain terminator
    (opencode `big-pickle`, the last entry of the `work` profile) and records a
    live/dead verdict per router, prunes models the providers no longer
-   list. First-seen dates are committed in `first-seen-cache.json`, so they
-   survive a fresh clone.
+   list. For NVIDIA NIM it reads each model's context length off its
+   dedicated page on the NVIDIA NIM website (`build.nvidia.com/<org>/<model>`,
+   the "Context Length" specification) — the NIM listing publishes one for
+   only a few models, so the rest used to keep a hard-coded family table that
+   understated most of the fleet. The pages are read as the Markdown the site
+   publishes for them (`models.md`, then one page per model), not through the
+   JSON API behind them: that API throttled and 404'd on spellings it had
+   served before. First-seen dates are committed in
+   `first-seen-cache.json`, so they survive a fresh clone.
 2. **Regenerate** — `regenerate_config.py --write` rewrites the
    `models:` section deterministically (same input, same output, ~0.1s,
-   no agent, no commits): profile membership (smart ≥ 25, work ≥ 15,
-   fast < 25 or small-model ids capped at 10, large ≥ 200k context),
+   no agent, no commits): profile membership (smart ≥ 15 and unbounded
+   above, work ≥ 10 and ≤ 40 — anything smarter belongs to `smart`
+   exclusively; the Nemotron Ultra/Super ids and
+   `gemini-flash-lite-latest` belong to `large` exclusively; fast < 10,
+   large ≥ 500k context),
    best-first ordering, the NVIDIA three-key and CommandCode two-key
    expansions, and the auto-fallback terminator chosen on the probe
    verdict — never on a count, because counts are not a health signal.
