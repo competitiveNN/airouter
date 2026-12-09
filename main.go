@@ -5,12 +5,15 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -50,14 +53,17 @@ func main() {
 		log.Fatalf("Failed to load config: %v", err)
 	}
 
-	// Cap the process heap at 20MB. The gateway is a thin proxy that
-	// buffers at most one attempt body at a time, so this is a soft
-	// ceiling: it pressures the GC to keep long-lived objects collected
-	// rather than letting heap usage drift upward across long-running
-	// sessions. (debug.SetMemoryLimit sets GOMEMLIMIT-equivalent; it is
-	// advisory — the GC tries to stay under it — but keeps the process
-	// small for operator deployments on constrained hosts.)
-	debug.SetMemoryLimit(20 * 1024 * 1024)
+	// Cap the process heap at a soft ceiling sized from the gateway's real
+	// worst case, so the GC only pressures actual leaks and never thrashes
+	// against an unreachable target. A fixed 20MB cap was below the live
+	// heap of a single `large` request (32MiB body cap), so every such
+	// request — and any concurrent traffic — kept the GC spinning across
+	// all cores. An explicit GOMEMLIMIT in the environment wins (Go reads
+	// it natively); otherwise AIROUTER_MEM_LIMIT overrides the computed
+	// default.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(gatewayMemoryLimit(cfg))
+	}
 
 	cooldownPath := filepath.Join(filepath.Dir(*configPath), defaultCooldownDBName)
 	router := NewRouter(cfg, cooldownPath)
@@ -173,4 +179,68 @@ func flagBool(b *bool) bool {
 		return false
 	}
 	return *b
+}
+
+// Memory-limit sizing for the gateway heap. The soft ceiling must sit above
+// the worst-case LIVE heap — every in-flight attempt holding its largest
+// request body plus its streaming buffers — because a ceiling below the live
+// heap makes the GC cycle continuously (GC assist spinning on every core)
+// while never reaching the target. The concurrency cap already bounds the
+// number of in-flight attempts, so the body caps bound the memory; the soft
+// limit only needs to catch leaks beyond that.
+const (
+	memLimitBase    = 256 << 20                     // base for sessions, router state, metrics, dashboard ring
+	memLimitPerSlot = maxLargeRequestBytes + 16<<20 // body cap + SSE/buffer slack per attempt
+	memLimitMin     = 256 << 20
+	memLimitMax     = 4 << 30
+	memLimitEnv     = "AIROUTER_MEM_LIMIT"
+)
+
+// gatewayMemoryLimit returns the soft heap ceiling in bytes: AIROUTER_MEM_LIMIT
+// when set, otherwise base + per-slot worst case for the configured upstream
+// concurrency, clamped to [memLimitMin, memLimitMax].
+func gatewayMemoryLimit(cfg *Config) int64 {
+	if raw := strings.TrimSpace(os.Getenv(memLimitEnv)); raw != "" {
+		if n, err := parseByteSize(raw); err == nil && n > 0 {
+			return n
+		}
+		log.Printf("ignoring unparseable %s=%q", memLimitEnv, raw)
+	}
+	concurrency := defaultMaxUpstreamConcurrency
+	if cfg != nil {
+		if n := cfg.Preferences.MaxUpstreamConcurrencyValue(); n > 0 {
+			concurrency = n
+		}
+	}
+	limit := int64(memLimitBase) + int64(concurrency)*memLimitPerSlot
+	if limit < memLimitMin {
+		limit = memLimitMin
+	}
+	if limit > memLimitMax {
+		limit = memLimitMax
+	}
+	return limit
+}
+
+// parseByteSize parses a byte count with an optional B/KiB/MiB/GiB/TiB
+// suffix (case-insensitive), or a plain byte count.
+func parseByteSize(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	mult := int64(1)
+	num := s
+	for suffix, m := range map[string]int64{
+		"tib": 1 << 40, "tb": 1 << 40, "gib": 1 << 30, "gb": 1 << 30,
+		"mib": 1 << 20, "mb": 1 << 20, "kib": 1 << 10, "kb": 1 << 10,
+	} {
+		if strings.HasSuffix(strings.ToLower(s), suffix) {
+			mult = m
+			num = strings.TrimSpace(s[:len(s)-len(suffix)])
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil || f < 0 {
+		return 0, fmt.Errorf("bad byte size %q", s)
+	}
+	return int64(f * float64(mult)), nil
 }

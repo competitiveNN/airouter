@@ -256,3 +256,69 @@ func TestSelectEndpointAllocationCeiling(t *testing.T) {
 		t.Errorf("SelectEndpoint allocated %d bytes per call over a 48-endpoint chain (limit %d): the selection is allocating per endpoint again", perRun, limit)
 	}
 }
+
+// TestGatewayMemoryLimitCoversWorstCase pins the soft heap ceiling: it must
+// sit above the worst-case live heap (every in-flight attempt holding its
+// largest request body), because a ceiling below the live heap makes the GC
+// cycle continuously and spike CPU across all cores. The old fixed 20MB cap
+// was below the 32MiB `large`-profile body cap, so a single large request
+// already thrashed it.
+func TestGatewayMemoryLimitCoversWorstCase(t *testing.T) {
+	cfg := &Config{Preferences: &Preferences{TopKJitter: intPtr(1)}}
+	limit := gatewayMemoryLimit(cfg)
+	if want := int64(memLimitBase + defaultMaxUpstreamConcurrency*memLimitPerSlot); limit != min64(want, memLimitMax) {
+		t.Fatalf("default limit = %d, want %d", limit, min64(want, memLimitMax))
+	}
+	// One large-profile body plus streaming slack must fit under the floor.
+	if memLimitMin < maxLargeRequestBytes+16<<20 {
+		t.Fatalf("memLimitMin %d is below one large request's live footprint", memLimitMin)
+	}
+	// A small configured concurrency scales the ceiling down, but never below the floor.
+	small := 4
+	cfg.Preferences.MaxUpstreamConcurrency = &small
+	want := int64(memLimitBase) + int64(4)*memLimitPerSlot
+	if got := gatewayMemoryLimit(cfg); got != want {
+		t.Fatalf("limit with concurrency 4 = %d, want %d", got, want)
+	}
+	zero := 0
+	cfg.Preferences.MaxUpstreamConcurrency = &zero // disabled: falls back to the default 128
+	wantDefault := int64(memLimitBase) + int64(defaultMaxUpstreamConcurrency)*memLimitPerSlot
+	if got := gatewayMemoryLimit(cfg); got != min64(wantDefault, memLimitMax) {
+		t.Fatalf("limit with concurrency 0 = %d, want %d", got, min64(wantDefault, memLimitMax))
+	}
+	// The env override wins when parseable.
+	t.Setenv(memLimitEnv, "512MiB")
+	if got := gatewayMemoryLimit(cfg); got != 512<<20 {
+		t.Fatalf("limit with %s=512MiB = %d, want %d", memLimitEnv, got, 512<<20)
+	}
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func TestParseByteSize(t *testing.T) {
+	cases := map[string]int64{
+		"1024":    1024,
+		"1KiB":    1 << 10,
+		"1kb":     1 << 10,
+		"32MiB":   32 << 20,
+		"1.5GiB":  1610612736,
+		"2GIB":    2 << 30,
+		" 64 mb ": 64 << 20,
+	}
+	for in, want := range cases {
+		got, err := parseByteSize(in)
+		if err != nil || got != want {
+			t.Errorf("parseByteSize(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "abc", "-5", "1XiB"} {
+		if _, err := parseByteSize(bad); err == nil {
+			t.Errorf("parseByteSize(%q) accepted a bad value", bad)
+		}
+	}
+}
