@@ -5421,6 +5421,97 @@ func TestCooldownPersistenceAudit(t *testing.T) {
 	}
 }
 
+// TestSuccessOnlyEndpointSurvivesRestart is the regression test for the
+// success-rate persistence bug: a row with success history but no failures
+// was dropped on load, by the save filter and by the SQLite sweep, all of
+// which keyed on error_count alone. RecordSuccess also stamped the row with
+// the 10-minute host-penalty TTL instead of the 24h window, so a success-only
+// endpoint's rolling success rate reset after ten idle minutes and on every
+// restart. Success events are durable ranking input now: the score's ratio
+// needs both sides, so losing the success side silently demoted endpoints.
+func TestSuccessOnlyEndpointSurvivesRestart(t *testing.T) {
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers:   map[string]ProviderConfig{"p": {URL: "https://p"}},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "p", Model: "m1", Intelligence: floatPtr(10)},
+			}},
+		},
+	}
+
+	dir := t.TempDir()
+	cooldownPath := filepath.Join(dir, "cooldowns.db")
+
+	routerA := NewRouter(cfg, cooldownPath)
+	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
+	routerA.RecordSuccess(ep)
+	routerA.saveCooldowns()
+	routerA.Close()
+
+	// The committed row must carry the success, not only the router's memory.
+	store, err := openCooldownStore(cooldownPath)
+	if err != nil {
+		t.Fatalf("reopen cooldown database: %v", err)
+	}
+	persisted, _, loadErr := store.loadCooldowns(time.Now())
+	if closeErr := store.close(); closeErr != nil {
+		t.Fatalf("close cooldown database: %v", closeErr)
+	}
+	if loadErr != nil {
+		t.Fatalf("load cooldowns: %v", loadErr)
+	}
+	entry, ok := persisted[ep.Key()]
+	if !ok {
+		t.Fatal("success-only endpoint row was dropped on load")
+	}
+	if entry.SuccessCount != 1 || len(entry.SuccessEvents) != 1 {
+		t.Fatalf("persisted entry = %d successes / %d events, want 1/1", entry.SuccessCount, len(entry.SuccessEvents))
+	}
+
+	routerB := NewRouter(cfg, cooldownPath)
+	defer routerB.Close()
+	if got := routerB.ScoreBreakdown(ep).SuccessCount; got != 1 {
+		t.Errorf("success count after restart = %d, want 1", got)
+	}
+	if got := routerB.ScoreBreakdown(ep).SuccessRatio; got != 1.0 {
+		t.Errorf("success ratio after restart = %v, want 1.0", got)
+	}
+
+	// A row whose expiry has lapsed must still survive the load-time sweep
+	// while it carries success history. The old sweep deleted it, which is
+	// exactly the stale-row shape a success-only endpoint produces once its
+	// (previously 10-minute) marker passes.
+	legacyPath := filepath.Join(dir, "legacy.db")
+	legacyStore, err := openCooldownStore(legacyPath)
+	if err != nil {
+		t.Fatalf("open legacy cooldown database: %v", err)
+	}
+	recent := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	if _, err := legacyStore.db.Exec(
+		`INSERT INTO cooldowns (key, expiry, status_code, error_count, success_count, last_error, error_events, success_events)
+		 VALUES (?, ?, 0, 0, 2, '', '[]', ?)`,
+		ep.Key(), unixNano(time.Now().Add(-time.Hour)),
+		fmt.Sprintf(`[{"timestamp":%q},{"timestamp":%q}]`, recent, recent),
+	); err != nil {
+		t.Fatalf("seed legacy success-only row: %v", err)
+	}
+	legacyLoaded, _, loadErr := legacyStore.loadCooldowns(time.Now())
+	if closeErr := legacyStore.close(); closeErr != nil {
+		t.Fatalf("close legacy cooldown database: %v", closeErr)
+	}
+	if loadErr != nil {
+		t.Fatalf("legacy load cooldowns: %v", loadErr)
+	}
+	legacyEntry, ok := legacyLoaded[ep.Key()]
+	if !ok {
+		t.Fatal("success-only row with a lapsed expiry was deleted by the load-time sweep")
+	}
+	if legacyEntry.SuccessCount != 2 {
+		t.Errorf("legacy row success count = %d, want 2", legacyEntry.SuccessCount)
+	}
+}
+
 // TestCooldownPersistenceAtomicWrite verifies that a crash mid-write cannot
 // leave a truncated state database: the file is written to a temp file and
 // renamed, so a partial write is never observed by a subsequent load.

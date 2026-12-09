@@ -345,7 +345,7 @@ func (r *Router) RecordError(ep *ModelEndpoint, statusCode int, errMsg string) {
 	cd.ErrorCount = len(cd.ErrorEvents)
 	cd.StatusCode = statusCode
 	cd.LastError = truncateErr(errMsg, 200)
-	cd.Expiry = time.Now().Add(hostPenaltyTTL)
+	cd.Expiry = time.Now().Add(errorDecayWindow)
 	r.cooldowns[key] = cd
 	r.mu.Unlock()
 
@@ -391,7 +391,7 @@ func (r *Router) RecordSuccess(ep *ModelEndpoint) {
 	cd.SuccessCount = len(cd.SuccessEvents)
 	// Refresh the window marker so a success-only row (no failures) survives
 	// the load-time expiry sweep for as long as it can still count.
-	cd.Expiry = time.Now().Add(hostPenaltyTTL)
+	cd.Expiry = time.Now().Add(errorDecayWindow)
 	r.cooldowns[key] = cd
 	delete(r.hostCooldowns, r.hostKeyForProviderLocked(ep.Provider))
 	r.mu.Unlock()

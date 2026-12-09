@@ -387,7 +387,7 @@ func parseLegacyCooldownState(data []byte) (map[string]CooldownEntry, map[string
 	active := func(loaded map[string]CooldownEntry) map[string]CooldownEntry {
 		out := make(map[string]CooldownEntry, len(loaded))
 		for k, v := range loaded {
-			if v.Expiry.After(now) || v.ErrorCount > 0 {
+			if v.Expiry.After(now) || v.ErrorCount > 0 || v.SuccessCount > 0 || len(v.SuccessEvents) > 0 || len(v.ErrorEvents) > 0 {
 				synthesizeErrorEvents(&v)
 				out[k] = v
 			}
@@ -530,7 +530,7 @@ func (s *cooldownStore) loadCooldowns(now time.Time) (map[string]CooldownEntry, 
 	// Rows are kept while they carry an error count: the count is durable
 	// ranking state now, not a backoff window. Rows with no count and a past
 	// expiry are noise.
-	if _, err := tx.Exec(`DELETE FROM cooldowns WHERE expiry <= ? AND error_count <= 0`, unixNano(now)); err != nil {
+	if _, err := tx.Exec(`DELETE FROM cooldowns WHERE expiry <= ? AND error_count <= 0 AND success_count <= 0`, unixNano(now)); err != nil {
 		return nil, nil, err
 	}
 
@@ -836,7 +836,7 @@ func (s *cooldownStore) apply(d cooldownDiff, now time.Time) error {
 	// Expiries are wall-clock values, so the database can be swept without
 	// the router having observed each individual cooldown ending. Error counts
 	// outlive the legacy expiry column (see loadCooldowns).
-	if _, err := tx.Exec(`DELETE FROM cooldowns WHERE expiry <= ? AND error_count <= 0`, unixNano(now)); err != nil {
+	if _, err := tx.Exec(`DELETE FROM cooldowns WHERE expiry <= ? AND error_count <= 0 AND success_count <= 0`, unixNano(now)); err != nil {
 		return err
 	}
 	return tx.Commit()
