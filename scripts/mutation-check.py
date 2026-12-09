@@ -590,7 +590,11 @@ SUITE_TEST_FLOORS = {
     # counts are read with their binary suffixes, the architecture section's
     # ISL line is ignored, and the spec cache is gitignored so it cannot flip a
     # gate run's tree fingerprint (2026-12-08).
-    "scripts/test_fetch_free_models.py": 101,
+    # 105 -- the 101 above plus 4 for the registry context_length fill
+    # (models.dev/LiteLLM/OpenRouter contexts fetched alongside capabilities);
+    # floor sat at 101 while the suite held 105, so the remove-one-test
+    # floor check could no longer distinguish the suites (2026-12-09).
+    "scripts/test_fetch_free_models.py": 105,
     "scripts/test_mutation_check.py": 19,
     # 4 -- the four ways scripts/ask-opencode.py's `service` target can behave
     # wrongly: the descriptor is found and used, a dead pid is refused, a
