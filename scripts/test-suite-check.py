@@ -81,6 +81,12 @@ EXEMPT = {
         "a number; testing.B is in the discovered set and a benchmark that never "
         "fails is what a benchmark is. Exempted BY NAME so the exemption cannot "
         "silently cover the next benchmark added to this file.",
+    "BenchmarkBareReaderRead":
+        "a benchmark, not an assertion (same reason as above, per name).",
+    "BenchmarkIdleTimeoutReaderRead":
+        "a benchmark, not an assertion (same reason as above, per name).",
+    "BenchmarkRecordTPS":
+        "a benchmark, not an assertion (same reason as above, per name).",
 }
 
 TEST_RE = re.compile(r"^func\s+(Test|Fuzz|Benchmark)([A-Z0-9_][\w]*)\s*\(", re.M)
