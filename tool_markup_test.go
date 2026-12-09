@@ -158,9 +158,9 @@ func TestScrubMarkupStreamLeavesOrdinaryTextAlone(t *testing.T) {
 		{"Here is the plan: first x < y, then compare a<b<c.", "Here is the plan: first x < y, then compare a<b<c."},
 		{"if (x < 10 && y > 2) { return x }", "if (x < 10 && y > 2) { return x }"},
 		{"```html\n<div class=\"x\">text</div>\n```", "```html\n<div class=\"x\">text</div>\n```"},
-		{"An orphaned closer <" + "/invoke> in prose stays", "An orphaned closer  in prose stays"},
-		{"a lonely <" + "/function> too", "a lonely  too"},
-		{"a stray " + pc + " or " + fnc + " or " + tcc + " dropped", "a stray  or  or  dropped"},
+		{"An orphaned closer <" + "/invoke> in prose stays", "An orphaned closer <" + "/invoke> in prose stays"},
+		{"a lonely <" + "/function> too", "a lonely <" + "/function> too"},
+		{"a stray " + pc + " or " + fnc + " or " + tcc + " dropped", "a stray " + pc + " or " + fnc + " or " + tcc + " dropped"},
 	}
 	for _, tc := range cases {
 		st := newMarkupStreamState()
@@ -189,8 +189,8 @@ func TestScrubMarkupStreamHoldsAPartialTagUntilItResolves(t *testing.T) {
 	if got := st.scrubMarkupStream("<function=f><parameter=q>hi"); got != "<tool_call" {
 		t.Errorf("in-block delta produced %q, want the resolved literal %q", got, "<tool_call")
 	}
-	if got := st.scrubMarkupStream("<" + "/function><" + "/tool_call>"); got != "" {
-		t.Errorf("closers produced %q, want nothing visible", got)
+	if got := st.scrubMarkupStream("<" + "/function><" + "/tool_call>"); got != "<"+"/tool_call>" {
+		t.Errorf("closers after the block produced %q, want the unopened closer kept", got)
 	}
 	calls := st.takeCalls()
 	if len(calls) != 1 || calls[0].Name != "f" {
@@ -671,5 +671,113 @@ func TestStreamSSE_DeliversAHeldMarkupTailFragment(t *testing.T) {
 		if acc != "answer: 2 <" {
 			t.Errorf("toolCalls=%v: fallback accumulator = %q, want the whole text", toolCalls, acc)
 		}
+	}
+}
+
+// TestScrubMarkupStreamPassesAStrayCloserThrough: a closer with nothing open
+// closes nothing, so it is not markup the scrubber may remove. Deleting it
+// left the opener it was written to close dangling in the client's view, and
+// a client-side parser saw a broken tool call through a gateway that removed
+// text the model had written.
+func TestScrubMarkupStreamPassesAStrayCloserThrough(t *testing.T) {
+	pc := "<" + "/parameter>"
+	fnc := "<" + "/function>"
+	tcc := "<" + "/tool_call>"
+	for _, stray := range []string{pc, fnc, tcc} {
+		st := newMarkupStreamState()
+		text := "before " + stray + " after"
+		got := st.scrubMarkupStream(text)
+		if got != text {
+			t.Errorf("scrubMarkupStream(%q) = %q, want the stray closer untouched", text, got)
+		}
+		if calls := st.takeCalls(); calls != nil {
+			t.Errorf("rescued %+v from a stray closer, want none", calls)
+		}
+	}
+}
+
+// TestScrubMarkupStreamRestoresABlockThatIsNotACall: a complete block that
+// names no function is prose the client is owed, not a tool call. Its text
+// goes back verbatim instead of vanishing into the scrubber.
+func TestScrubMarkupStreamRestoresABlockThatIsNotACall(t *testing.T) {
+	tcc := "<" + "/tool_call>"
+	block := "<tool_call>" + "<parameter=q>value<" + "/parameter>" + tcc
+	st := newMarkupStreamState()
+	text := "before " + block + " after"
+	got := st.scrubMarkupStream(text)
+	if got != text {
+		t.Errorf("scrubMarkupStream = %q, want the block restored verbatim", got)
+	}
+	if calls := st.takeCalls(); calls != nil {
+		t.Errorf("rescued %+v from a call-less block, want none", calls)
+	}
+}
+
+// TestScrubMarkupBodyRestoresWhatItDidNotRescue: the completed-response path
+// keeps the same contract: text it cannot turn into a call is left alone, and
+// the body is byte-identical when nothing was rescued.
+func TestScrubMarkupBodyRestoresWhatItDidNotRescue(t *testing.T) {
+	tcc := "<" + "/tool_call>"
+	block := "<tool_call>" + "<parameter=q>value<" + "/parameter>" + tcc
+	body := []byte(`{"choices":[{"message":{"role":"assistant","content":"a ` + block + ` b"}}]}`)
+	cleaned, calls := ScrubMarkupBody(body)
+	if calls != nil {
+		t.Errorf("rescued %+v from a call-less block, want none", calls)
+	}
+	if !bytes.Equal(cleaned, body) {
+		t.Errorf("body rewritten to %s, want the original bytes", cleaned)
+	}
+}
+
+// TestScrubMarkupStreamStillRescuesAParseableBlock: the fix above must not
+// cost the rescue. A complete block that names a function and carries
+// parameters is still converted into a real tool call and dropped.
+func TestScrubMarkupStreamStillRescuesAParseableBlock(t *testing.T) {
+	tcc := "<" + "/tool_call>"
+	pc := "<" + "/parameter>"
+	fnc := "<" + "/function>"
+	block := "<tool_call>" + "<function=get_weather>" + "<parameter=city>Berlin" + pc + fnc + tcc
+	st := newMarkupStreamState()
+	text := "before " + block + " after"
+	got := st.scrubMarkupStream(text)
+	if got != "before  after" {
+		t.Errorf("content = %q, want the rescued block gone", got)
+	}
+	calls := st.takeCalls()
+	if len(calls) != 1 || calls[0].Name != "get_weather" {
+		t.Fatalf("rescued %+v, want one call named get_weather", calls)
+	}
+	if !strings.Contains(calls[0].Arguments, `"city":"Berlin"`) {
+		t.Errorf("arguments = %s, want the city parameter", calls[0].Arguments)
+	}
+}
+
+// TestScrubMarkupStreamClosesOnTheOpenersCloser: the vocabulary nests, so the
+// block ends at the closer that matches its opener -- an inner parameter or
+// function closer is block text, not the end. Closing on the first closer to
+// arrive truncated the parse at the parameter tag and left the opener's own
+// closer behind as stray text, which is the leaked tag the client saw.
+func TestScrubMarkupStreamClosesOnTheOpenersCloser(t *testing.T) {
+	pc := "<" + "/parameter>"
+	fnc := "<" + "/function>"
+	tcc := "<" + "/tool_call>"
+	block := "<tool_call>" + "<function=get_weather>" + "<parameter=city>Berlin" + pc + fnc + tcc
+	st := newMarkupStreamState()
+	text := "before " + block + " after"
+	got := st.scrubMarkupStream(text)
+	if got != "before  after" {
+		t.Errorf("content = %q, want the whole block dropped, no stray tags", got)
+	}
+	calls := st.takeCalls()
+	if len(calls) != 1 || calls[0].Name != "get_weather" {
+		t.Fatalf("rescued %+v, want one call named get_weather", calls)
+	}
+	if !strings.Contains(calls[0].Arguments, `"city":"Berlin"`) {
+		t.Errorf("arguments = %s, want the city parameter", calls[0].Arguments)
+	}
+	// The tail is empty: nothing was left hanging for the flush to find.
+	tail := st.scrubMarkupTail()
+	if tail.content != "" {
+		t.Errorf("tail content = %q, want nothing held back", tail.content)
 	}
 }

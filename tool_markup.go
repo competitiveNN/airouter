@@ -18,9 +18,15 @@ const QUOTE = "\""
 //
 // When that happens the tags reach the client as ordinary text, which
 // renders as garbage in the chat and is never executed. The scrubber
-// below removes it: a complete, parseable block is re-emitted as a
-// regular tool call (the same rescue the dots patch performs), and any
-// other markup of this vocabulary is dropped silently.
+// below rescues it: a complete, parseable block is re-emitted as a
+// regular tool call (the same rescue the dots patch performs).
+//
+// The scrubber never removes text it did not turn into a call. A complete
+// block that names no function, and a stray closer with nothing to close,
+// both reach the client exactly as the upstream sent them: dropping them
+// left clients parsing a half-written tool call, which is worse than the
+// leak the scrubber was meant to fix. (A block the stream never closes is
+// markup, not prose, and is dropped with its text -- see scrubMarkupTail.)
 //
 // The vocabulary is deliberately narrow, so ordinary prose, code samples
 // and markdown are left untouched.
@@ -155,24 +161,39 @@ func (s *markupStreamState) scrubField(f *markupFieldState, text string) string 
 		// and whatever it wrapped is either dropped or parsed into a call.
 		if f.inBlock {
 			f.block.WriteString(tag)
-			if closer {
-				// The block is over: parse it for a tool call and drop it.
+			// The block ends at the closer that matches its opener, not at
+			// the first closer to arrive: the vocabulary nests, so an inner
+			// parameter or function closer is block text. Closing on any
+			// closer truncated the parse at the first one and left the
+			// opener's own closer to come back out as stray text -- exactly
+			// the leaked tag this scrubber exists to remove.
+			if closer && closesMarkupTag(f.blockTag, tag) {
+				// A parseable block becomes a tool call and its text never
+				// reaches the client; anything else is text the client is
+				// entitled to, so it goes back verbatim.
 				f.inBlock = false
-				s.closeBlock(&f.block)
+				out.WriteString(s.closeBlock(&f.block))
 				f.block.Reset()
 				f.blockTag = ""
 			}
 			continue
 		}
 		if !closer {
-			// An opener starts a suppressed region that runs until its
-			// closer: everything between the two is markup.
+			// An opener starts a suspected block. Its text is held until the
+			// block closes, because only a complete, parseable block may be
+			// replaced by a tool call; until then the client is owed that
+			// text.
 			f.inBlock = true
 			f.block.Reset()
 			f.block.WriteString(tag)
 			f.blockTag = tag
+			continue
 		}
-		// A stray closer is dropped: it closes nothing.
+		// A stray closer closes nothing, so it is not markup this scrubber
+		// may remove: the client gets it as the upstream sent it. Dropping
+		// it left the opener it was written to close dangling, and a
+		// client-side parser reading that pair saw a broken tool call.
+		out.WriteString(tag)
 	}
 	return out.String()
 }
@@ -201,13 +222,51 @@ func markupCouldStillStart(s string) bool {
 	return false
 }
 
+// markupTagName is the element name of a tag, with the brackets, any
+// leading slash and the attribute list removed.
+func markupTagName(tag string) string {
+	s := strings.TrimSpace(tag)
+	s = strings.TrimPrefix(s, "<")
+	s = strings.TrimPrefix(s, "/")
+	// The tag ends at '>' even when it carries an attribute list, so cut
+	// there first; only then does the attribute matter.
+	if i := strings.IndexByte(s, 62); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.IndexAny(s, " \t="); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}
+
+// closesMarkupTag reports whether tag is the closer that ends a block opened
+// by opener.
+func closesMarkupTag(opener, tag string) bool {
+	if opener == "" || tag == "" {
+		return false
+	}
+	opener = strings.TrimSpace(opener)
+	tag = strings.TrimSpace(tag)
+	if !strings.HasPrefix(opener, "<") || !strings.HasPrefix(tag, "<") {
+		return false
+	}
+	if !strings.HasPrefix(tag, "</") {
+		return false
+	}
+	return markupTagName(opener) == markupTagName(tag)
+}
+
 // closeBlock assembles the tool call a completed block describes.
-// An unparseable block yields nothing: the markup is simply gone.
-func (s *markupStreamState) closeBlock(block *strings.Builder) {
+//
+// A block that does not name a function is not a tool call, and its text
+// belongs to the client: closeBlock returns it so the caller can put it back
+// exactly where it came from. Nothing the upstream sent is ever removed
+// unless it became a call.
+func (s *markupStreamState) closeBlock(block *strings.Builder) string {
 	inner := block.String()
 	name, args := parseHermesCall(inner)
 	if name == "" {
-		return
+		return inner
 	}
 	s.callNo++
 	s.pending = append(s.pending, hermesToolCall{
@@ -215,6 +274,7 @@ func (s *markupStreamState) closeBlock(block *strings.Builder) {
 		Name:      name,
 		Arguments: args,
 	})
+	return ""
 }
 
 // takeCalls returns the tool calls found since the last call.
