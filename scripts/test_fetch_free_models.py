@@ -1894,7 +1894,7 @@ def test_fetch_nvidia_nim_specs_reads_the_context_length_off_the_model_page(tmp_
     pages = {"kimi-k3_1-pro": 1048576, "glm-5-3-flash": 1048576, "nemotron-3-ultra-550b-a55b": 1048576}
     calls = []
 
-    def _fake_fetch(url, headers=None):
+    def _fake_fetch(url, headers=None, quiet_404=False):
         calls.append(url)
         if url.rstrip("?page=1") == ff.NVIDIA_NIM_MODELS_MD:
             return _nim_model_index(catalog)
@@ -1929,7 +1929,7 @@ def test_the_model_page_catalogue_is_fetched_without_the_query_string(tmp_path, 
     calls = []
     page = {"n": 0}
 
-    def _fake_fetch(url, headers=None):
+    def _fake_fetch(url, headers=None, quiet_404=False):
         calls.append(url)
         page["n"] += 1
         return _nim_model_index(["kimi-k3_1-pro"]) if page["n"] == 1 else ""
@@ -1970,7 +1970,7 @@ def test_model_page_context_length_parses_the_pages_own_spelling(tmp_path, monke
     """
     monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
 
-    def _fake_fetch(url, headers=None):
+    def _fake_fetch(url, headers=None, quiet_404=False):
         if url.rstrip("?page=1") == ff.NVIDIA_NIM_MODELS_MD:
             return _nim_model_index(["kimi-k3_1-pro"])
         return _nim_model_page(1048576)
@@ -2010,12 +2010,12 @@ def test_fetch_nvidia_nim_uses_the_model_page_context_length(tmp_path, monkeypat
     """End to end: the NIM listing plus the model pages produce the record."""
     monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
 
-    def _fake_fetch(url, attempt=1, headers=None):
+    def _fake_fetch(url, attempt=1, headers=None, quiet_404=False):
         if url == ff.NVIDIA_NIM_ENDPOINT:
             return {"data": [{"id": "moonshotai/kimi-k3.1-pro", "created": 735790403}]}
         return None
 
-    def _fake_text(url, headers=None):
+    def _fake_text(url, headers=None, quiet_404=False):
         if url.rstrip("?page=1") == ff.NVIDIA_NIM_MODELS_MD:
             return _nim_model_index(["kimi-k3_1-pro"])
         if url == ff.NVIDIA_NIM_MODEL_MD.format(artifact="kimi-k3_1-pro"):
@@ -2034,3 +2034,106 @@ def test_the_nim_spec_cache_is_ignored_by_git():
     """An untracked cache in the repo root flips a gate run's tree fingerprint."""
     ignore = (REPO / ".gitignore").read_text().splitlines()
     assert "nim-spec-cache.json" in ignore
+
+
+def test_a_model_with_no_catalog_page_does_not_guess_spellings(tmp_path, monkeypatch, capsys):
+    """A fetched catalog with no page for a model means: no page exists.
+
+    Third-party models the NIM site never published (google/gemma-3-12b-it,
+    thinkingmachines/inkling-2-mini) used to fall through to guessed
+    artifact spellings, each 404ing loudly (`HTTP 404: Not Found for
+    .../gemma-3-12b-it.md`) on its one guess. The registries supply these
+    models' context downstream, so the spec fetcher must not probe at all.
+    """
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+    calls = []
+
+    def _fake_fetch(url, quiet_404=False):
+        calls.append(url)
+        if url.rstrip("?page=1") == ff.NVIDIA_NIM_MODELS_MD:
+            return _nim_model_index(["kimi-k3_1-pro", "inkling-2-small"])
+        return _nim_model_page(1048576)
+
+    monkeypatch.setattr(ff, "_nim_fetch_text", _fake_fetch)
+    specs = ff.fetch_nvidia_nim_specs(
+        ["google/gemma-3-12b-it", "thinkingmachines/inkling-2-mini", "thinkingmachines/inkling-2-small"]
+    )
+    assert set(specs) == {"inkling2small"}
+    assert specs["inkling2small"]["context_length"] == 1048576
+    assert not any("gemma" in u or "inkling-2-mini" in u for u in calls), calls
+    assert "404" not in capsys.readouterr().err
+
+
+def test_an_unreachable_catalog_still_guesses_spellings(tmp_path, monkeypatch):
+    """No catalog at all is not proof of no page: the guessed spellings stay."""
+    monkeypatch.setattr(ff, "NVIDIA_NIM_SPEC_CACHE_FILE", tmp_path / "nim.json")
+    calls = []
+
+    def _fake_fetch(url, quiet_404=False):
+        calls.append(url)
+        if url.startswith(ff.NVIDIA_NIM_MODELS_MD):
+            return None
+        return _nim_model_page(131072) if "gemma-3-12b-it" in url else None
+
+    monkeypatch.setattr(ff, "_nim_fetch_text", _fake_fetch)
+    specs = ff.fetch_nvidia_nim_specs(["google/gemma-3-12b-it"])
+    assert specs["gemma312bit"]["context_length"] == 131072
+    assert any("gemma-3-12b-it" in u for u in calls)
+
+
+def test_registry_context_overrides_the_table_and_the_default(monkeypatch):
+    """Models with no NIM page get their window from the capability registries.
+
+    inkling-2-mini sat at the table's 131072 (real: 1048576) and the Gemmas
+    at the 262144 default (real: 131072) because the registry fetchers
+    dropped every context field they already fetched.
+    """
+    monkeypatch.setattr(ff, "_first_seen_grew", lambda census, first_seen: False)
+    monkeypatch.setattr(ff, "fetch_models_dev_capabilities", lambda force=False: {
+        "thinkingmachines/inkling-2-mini": {"vision": True, "modalities": ["text", "image"],
+                                            "reasoning": True, "tool_calling": True,
+                                            "context_length": 1048576},
+    })
+    monkeypatch.setattr(ff, "fetch_litellm_capabilities", lambda force=False: {})
+    monkeypatch.setattr(ff, "fetch_openrouter_capabilities", lambda force=False: {
+        "google/gemma-3-12b-it": {"vision": True, "modalities": ["text", "image"],
+                                  "reasoning": False, "tool_calling": True,
+                                  "context_length": 131072},
+    })
+    monkeypatch.setattr(ff, "fetch_genai_prices_data", lambda force=False: [])
+
+    mini = ff.normalize_nvidia_nim({"id": "thinkingmachines/inkling-2-mini"},
+                                   "thinkingmachines/inkling-2-mini", {})
+    gemma = ff.normalize_nvidia_nim({"id": "google/gemma-3-12b-it"},
+                                    "google/gemma-3-12b-it", {})
+    assert mini["context_length"] == 131072 and mini["context_source"] == "table"
+    # The table now carries the Gemmas, so the registry value is an
+    # independent confirmation, not the only thing standing between the
+    # model and the 262144 default.
+    assert gemma["context_length"] == 131072 and gemma["context_source"] == "table"
+
+    ff.enrich_capabilities([mini, gemma], set(), {})
+    assert mini["context_length"] == 1048576 and mini["context_source"] == "registry"
+    assert gemma["context_length"] == 131072 and gemma["context_source"] == "registry"
+
+
+def test_registry_context_never_overrides_the_nim_model_page(monkeypatch):
+    """The NIM site's own figure stays final; registries fill only provisional values."""
+    monkeypatch.setattr(ff, "_first_seen_grew", lambda census, first_seen: False)
+    monkeypatch.setattr(ff, "fetch_models_dev_capabilities", lambda force=False: {
+        "thinkingmachines/inkling-2-small": {"vision": True, "modalities": ["text", "image"],
+                                             "reasoning": True, "tool_calling": True,
+                                             "context_length": 262144},
+    })
+    monkeypatch.setattr(ff, "fetch_litellm_capabilities", lambda force=False: {})
+    monkeypatch.setattr(ff, "fetch_openrouter_capabilities", lambda force=False: {})
+    monkeypatch.setattr(ff, "fetch_genai_prices_data", lambda force=False: [])
+
+    record = ff.normalize_nvidia_nim(
+        {"id": "thinkingmachines/inkling-2-small"}, "thinkingmachines/inkling-2-small",
+        {"inkling2small": {"artifact": "inkling-2-small", "context_length": 1048576}},
+    )
+    ff.enrich_capabilities([record], set(), {})
+    assert record["context_length"] == 1048576
+    assert record["context_source"] == "nim-model-page"
+

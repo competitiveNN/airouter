@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2026-12-09T05:14:50.270374Z",
+  "fetched_at": "2026-12-09T16:57:24.496965Z",
   "first_seen": {
     "ai21labs/jamba-1.5-large-instruct": "2026-11-06",
     "beam-free": "2026-10-16",
@@ -80,6 +80,7 @@
     "recursive/flint-v1.0:free": "2026-12-04",
     "reflection/beam:free": "2026-11-10",
     "stealth/crouton-alpha": "2026-11-11",
+    "stealth/tinsel-alpha:free": "2026-12-09",
     "tidepool-alpha-free": "2026-11-25",
     "tinsel-alpha-free": "2026-12-08"
   }
