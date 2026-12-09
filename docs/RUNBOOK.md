@@ -92,8 +92,7 @@ make commandcode-proxy
 ## Routing
 
 1. A request arrives for a logical model.
-2. `bodySessionID` derives a stable session ID from the model + messages
-   (content-addressed, 16-byte hex). This is the sticky-session key.
+2. `bodySessionID` derives a stable session ID from the logical model plus the opening of the conversation (the first system and first user message), so a conversation keeps the same id as turns are appended. This is the sticky-session key.
 3. `SelectEndpoint` / `SelectEndpointForTokens` rank the chain by live priority
    score (`intelligence * tps * successes / (successes + failures)`,
    host-penalized) and return the pinned endpoint for a known session, or — for a

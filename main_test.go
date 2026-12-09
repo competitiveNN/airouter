@@ -6185,6 +6185,48 @@ func TestBodySessionIDFingerprint(t *testing.T) {
 	}
 }
 
+// TestBodySessionIDStableAcrossTurns pins the contract that powers sticky
+// sessions across a multi-turn conversation: appending turns (or rewriting
+// later turns) must not move the session id, because the id is anchored on
+// the opening of the conversation rather than the full message array.
+func TestBodySessionIDStableAcrossTurns(t *testing.T) {
+	base := `{"model":"smart","messages":[` +
+		`{"role":"system","content":"you are a coding agent"},` +
+		`{"role":"user","content":"add a feature to foo.go"}]}`
+	id := bodySessionID([]byte(base))
+	if !strings.HasPrefix(id, "ctx:") {
+		t.Fatalf("expected a ctx: session id, got %q", id)
+	}
+
+	grown := `{"model":"smart","messages":[` +
+		`{"role":"system","content":"you are a coding agent"},` +
+		`{"role":"user","content":"add a feature to foo.go"},` +
+		`{"role":"assistant","content":"done"},` +
+		`{"role":"user","content":"now add a test"}]}`
+	if got := bodySessionID([]byte(grown)); got != id {
+		t.Errorf("appending turns moved the session id: %q vs %q", got, id)
+	}
+
+	// Rewriting a later turn (never the opening) keeps the anchor too: the
+	// client corrects an earlier assistant answer and resends history.
+	rewritten := `{"model":"smart","messages":[` +
+		`{"role":"system","content":"you are a coding agent"},` +
+		`{"role":"user","content":"add a feature to foo.go"},` +
+		`{"role":"assistant","content":"revised answer, not the first one"}]}`
+	if got := bodySessionID([]byte(rewritten)); got != id {
+		t.Errorf("rewriting a later assistant turn moved the session id: %q vs %q", got, id)
+	}
+
+	// Different opening (model, system prompt, or first user message) is a
+	// different conversation and must get a different id.
+	other := `{"model":"smart","messages":[` +
+		`{"role":"system","content":"you are a different agent"},` +
+		`{"role":"user","content":"add a feature to foo.go"}]}`
+	if got := bodySessionID([]byte(other)); got == id {
+		t.Errorf("a different system prompt produced the same session id %q", got)
+	}
+}
+
 // TestBodySessionIDDoesNotCopyTheConversation is the reason bodySessionID was
 // rewritten: its cost must not scale with the size of the conversation. It
 // used to decode the messages into []map[string]interface{} and re-encode
