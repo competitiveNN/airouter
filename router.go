@@ -562,7 +562,7 @@ func (r *Router) loadCooldowns() {
 	// carries a count, regardless of the expiry column (which the router no
 	// longer writes; legacy rows keep their old value and are simply ignored).
 	for k, v := range cooldowns {
-		if v.Expiry.After(now) || v.ErrorCount > 0 {
+		if v.Expiry.After(now) || v.ErrorCount > 0 || v.SuccessCount > 0 || len(v.SuccessEvents) > 0 || len(v.ErrorEvents) > 0 {
 			r.cooldowns[k] = v
 		}
 	}
@@ -624,7 +624,7 @@ func (r *Router) saveCooldowns() {
 	// Same rule as the loader at loadCooldowns: an entry is durable state while
 	// it carries an error count, with or without an expiry in the future.
 	for k, v := range r.cooldowns {
-		if v.Expiry.After(now) || v.ErrorCount > 0 {
+		if v.Expiry.After(now) || v.ErrorCount > 0 || v.SuccessCount > 0 || len(v.SuccessEvents) > 0 || len(v.ErrorEvents) > 0 {
 			currentCooldowns[k] = v
 		}
 	}
