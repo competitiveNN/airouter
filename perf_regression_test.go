@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strings"
@@ -298,6 +300,154 @@ func min64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// TestBodyHasAnyKeyMatchesTheFullWalk pins the early-exit key search against
+// the walk that collects every hit.
+//
+// The request path asks "does this body carry a tool call" once per attempt,
+// on a body that can be half a megabyte, and the answer only needs the first
+// hit. The walk that stops there has to agree with the full one, including on
+// the documents neither can parse.
+func TestBodyHasAnyKeyMatchesTheFullWalk(t *testing.T) {
+	fields := map[string]bool{"tool_calls": true}
+	cases := []string{
+		`{"model":"x","messages":[{"role":"assistant","tool_calls":[{"id":"a"}]}]}`,
+		`{"model":"x","messages":[{"role":"user","content":"no tools here"}]}`,
+		`{"tool_calls":[]}`,
+		`{"a":{"b":[{"tool_calls":[{"id":"a"}]}]}}`,
+		`{"id":"\"tool_calls\" is quoted text"}`,
+		`{"tool_calls"`,
+		`{"a":1,}`,
+		`not json at all`,
+		``,
+	}
+	for _, body := range cases {
+		fast := bodyHasAnyKey([]byte(body), fields)
+		hits, ok := findJSONKeys([]byte(body), fields)
+		slow := ok && len(hits) > 0
+		if !ok {
+			// The full walk gave up: the answer is the substring search.
+			slow = bytes.Contains([]byte(body), []byte(`"tool_calls"`))
+		}
+		if fast != slow {
+			t.Errorf("bodyHasAnyKey(%q) = %v, the full walk says %v", body, fast, slow)
+		}
+	}
+}
+
+// TestGeminiSignatureInjectionMatchesTheDecoder pins the span walker against
+// the decoder it replaced: both must produce the same document, whatever the
+// shape of the extra_content the client sent.
+//
+// The decoder was the expensive one (it read the whole conversation into
+// map[string]any and re-encoded it, on every Gemini attempt), so the walker
+// has to agree with it on every edge, not just on the happy path.
+func TestGeminiSignatureInjectionMatchesTheDecoder(t *testing.T) {
+	cases := []string{
+		toolCallBody(""),
+		toolCallBody(`,"extra_content":{"google":{"thought_signature":"real-sig"}}`),
+		toolCallBody(`,"extra_content":{"vertex":{"thought_signature":"vertex-sig"}}`),
+		toolCallBody(`,"extra_content":{"google":{}}`),
+		toolCallBody(`,"extra_content":{"google":{"thought_signature":""}}`),
+		toolCallBody(`,"extra_content":{"google":{"thought_signature":"  "}}`),
+		toolCallBody(`,"extra_content":{"google":"not-an-object"}`),
+		toolCallBody(`,"extra_content":"not-an-object"`),
+		toolCallBody(`,"extra_content":null`),
+		toolCallBody(`,"extra_content":{"other":{"x":1}}`),
+		// Two calls in one assistant message: both need the sentinel.
+		`{"model":"x","messages":[{"role":"assistant","tool_calls":[` +
+			`{"id":"a","type":"function","function":{"name":"bash","arguments":"{}"}},` +
+			`{"id":"b","type":"function","function":{"name":"ls","arguments":"{}"}}]}]}`,
+		// A user message with tool calls is not a replayed assistant call.
+		`{"model":"x","messages":[{"role":"user","tool_calls":[{"id":"a"}]}]}`,
+		// No messages at all.
+		`{"model":"x"}`,
+	}
+	for i, body := range cases {
+		fast, changed, ok := injectGeminiThoughtSignaturesFast([]byte(body))
+		if !ok {
+			t.Fatalf("case %d: the walker refused a body it should read: %s", i, body)
+		}
+		slow := injectGeminiThoughtSignaturesSlow([]byte(body), "gemini")
+		if changed != (string(fast) != body) {
+			t.Errorf("case %d: changed=%v for %s", i, changed, body)
+		}
+		if !sameJSON(t, fast, slow) {
+			t.Errorf("case %d: walker and decoder disagree:\n walker %s\n decoder %s", i, fast, slow)
+		}
+	}
+}
+
+// sameJSON reports whether two documents carry the same content, ignoring
+// member order and formatting.
+func sameJSON(t *testing.T, a, b []byte) bool {
+	t.Helper()
+	var av, bv any
+	if err := json.Unmarshal(a, &av); err != nil {
+		t.Errorf("walker output is not JSON: %v\n%s", err, a)
+		return false
+	}
+	if err := json.Unmarshal(b, &bv); err != nil {
+		t.Errorf("decoder output is not JSON: %v\n%s", err, b)
+		return false
+	}
+	ab, _ := json.Marshal(av)
+	bb, _ := json.Marshal(bv)
+	return bytes.Equal(ab, bb)
+}
+
+// TestGeminiSignatureInjectionAllocationCeiling pins the cost of the
+// injection on a body the size of a real conversation.
+//
+// The decoder read the whole document into map[string]any: on this body that
+// is hundreds of thousands of allocations and megabytes of garbage per Gemini
+// attempt, and the walk pays it once per Gemini key it tries. The walker
+// edits the bytes in place, so the only allocation is the copy of the edited
+// body.
+func TestGeminiSignatureInjectionAllocationCeiling(t *testing.T) {
+	body := largeToolCallBody(400)
+	fast, changed, ok := injectGeminiThoughtSignaturesFast(body)
+	if !ok || !changed {
+		t.Fatalf("the walker did not edit the body (ok=%v changed=%v)", ok, changed)
+	}
+	if len(fast) <= len(body) {
+		t.Fatalf("the edited body did not grow: %d bytes for %d", len(fast), len(body))
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const runs = 5
+	for i := 0; i < runs; i++ {
+		if _, _, ok := injectGeminiThoughtSignaturesFast(body); !ok {
+			t.Fatal("the walker refused the body")
+		}
+	}
+	runtime.ReadMemStats(&after)
+	perRun := (after.TotalAlloc - before.TotalAlloc) / runs
+	// The body is copied once when it is edited; nothing else may scale with
+	// the number of messages.
+	if limit := uint64(len(body)) * 3; perRun > limit {
+		t.Errorf("the signature injection allocated %d bytes for a %d-byte body (limit %d): the whole-document decode is back", perRun, len(body), limit)
+	}
+}
+
+// largeToolCallBody builds a conversation of the size a coding agent sends:
+// many messages, each with the tool calls an assistant turn replays.
+func largeToolCallBody(messages int) []byte {
+	var b strings.Builder
+	b.WriteString(`{"model":"x","messages":[`)
+	for i := 0; i < messages; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"role":"user","content":"please run the command"}`)
+		b.WriteString(`,{"role":"assistant","tool_calls":[{"id":"call_`)
+		b.WriteString(fmt.Sprint(i))
+		b.WriteString(`","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls -la /var/home\"}"}}]}`)
+	}
+	b.WriteString(`]}`)
+	return []byte(b.String())
 }
 
 func TestParseByteSize(t *testing.T) {

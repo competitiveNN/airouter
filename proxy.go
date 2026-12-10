@@ -424,47 +424,58 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens boo
 			return
 		}
 		i += j
-		switch {
-		case bytes.HasPrefix(raw[i:], needleError):
-			if needleIsJSONKey(raw[i+len(needleError):]) {
-				hasError = true
-			}
-		case bytes.HasPrefix(raw[i:], needleUsage):
-			if needleIsJSONKey(raw[i+len(needleUsage):]) {
-				hasUsage = true
-			}
-		case bytes.HasPrefix(raw[i:], needleToolCalls):
-			if needleIsJSONKey(raw[i+len(needleToolCalls):]) {
-				hasToolCalls = true
-			}
-		case bytes.HasPrefix(raw[i:], needleContent):
-			if needleIsJSONKey(raw[i+len(needleContent):]) {
-				hasTokens = true
-			}
-		case bytes.HasPrefix(raw[i:], needleReasoning):
-			if needleIsJSONKey(raw[i+len(needleReasoning):]) {
-				hasTokens = true
-			}
-		case bytes.HasPrefix(raw[i:], needleReasoningContent):
-			if needleIsJSONKey(raw[i+len(needleReasoningContent):]) {
-				hasTokens = true
-			}
-		case bytes.HasPrefix(raw[i:], needleReasoningText):
-			if needleIsJSONKey(raw[i+len(needleReasoningText):]) {
-				hasTokens = true
-			}
-		}
-		// A needle inside a string value has its quotes escaped, so the
-		// quoted form above cannot match it. The escape is the only place a
-		// quoted needle can hide, so the check is gated on it.
-		if i > 0 && raw[i-1] == '\\' {
-			switch {
-			case bytes.HasPrefix(raw[i+1:], needleErrorEsc):
-				hasError = true
-			case bytes.HasPrefix(raw[i+1:], needleUsageEsc):
-				hasUsage = true
-			case bytes.HasPrefix(raw[i+1:], needleToolCallsEsc):
-				hasToolCalls = true
+		// Every needle starts with a different letter, so the byte after the
+		// quote picks the one candidate family instead of comparing against
+		// all seven. The quoted form and the escaped form are mutually
+		// exclusive: the quoted one starts with the quote itself, the escaped
+		// one with the letter.
+		if i+1 < len(raw) {
+			switch raw[i+1] {
+			case 'e':
+				if bytes.HasPrefix(raw[i:], needleError) {
+					if needleIsJSONKey(raw[i+len(needleError):]) {
+						hasError = true
+					}
+				} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleErrorEsc) {
+					hasError = true
+				}
+			case 'u':
+				if bytes.HasPrefix(raw[i:], needleUsage) {
+					if needleIsJSONKey(raw[i+len(needleUsage):]) {
+						hasUsage = true
+					}
+				} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleUsageEsc) {
+					hasUsage = true
+				}
+			case 't':
+				if bytes.HasPrefix(raw[i:], needleToolCalls) {
+					if needleIsJSONKey(raw[i+len(needleToolCalls):]) {
+						hasToolCalls = true
+					}
+				} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleToolCallsEsc) {
+					hasToolCalls = true
+				}
+			case 'c':
+				if bytes.HasPrefix(raw[i:], needleContent) {
+					if needleIsJSONKey(raw[i+len(needleContent):]) {
+						hasTokens = true
+					}
+				}
+			case 'r':
+				switch {
+				case bytes.HasPrefix(raw[i:], needleReasoning):
+					if needleIsJSONKey(raw[i+len(needleReasoning):]) {
+						hasTokens = true
+					}
+				case bytes.HasPrefix(raw[i:], needleReasoningContent):
+					if needleIsJSONKey(raw[i+len(needleReasoningContent):]) {
+						hasTokens = true
+					}
+				case bytes.HasPrefix(raw[i:], needleReasoningText):
+					if needleIsJSONKey(raw[i+len(needleReasoningText):]) {
+						hasTokens = true
+					}
+				}
 			}
 		}
 		if hasError && hasUsage && hasToolCalls && hasTokens {
@@ -472,6 +483,12 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens boo
 		}
 		i++
 	}
+}
+
+// escapedNeedle reports whether the quote at raw[i] closes an escape sequence,
+// which is the only place a quoted needle can hide inside a string value.
+func escapedNeedle(raw []byte, i int) bool {
+	return i > 0 && raw[i-1] == '\\'
 }
 
 // needleIsJSONKey reports whether the needle occurrence is a JSON KEY rather
@@ -994,6 +1011,188 @@ func injectGeminiThoughtSignatures(body []byte, provider string) []byte {
 	if !bodyHasAnyKey(body, geminiToolCallKeys) {
 		return body
 	}
+	out, changed, ok := injectGeminiThoughtSignaturesFast(body)
+	if !ok {
+		// The document is not shaped the way the walker reads it. The
+		// decoder is the fallback: it costs a whole-body decode, but a body
+		// it cannot read is not a body the gateway would send anyway.
+		return injectGeminiThoughtSignaturesSlow(body, provider)
+	}
+	if !changed {
+		return body
+	}
+	log.Printf("[debug] provider=%s -> injected a dummy thought_signature into replayed tool calls", provider)
+	return out
+}
+
+// injectGeminiThoughtSignaturesFast attaches the sentinel to every replayed
+// assistant tool call that lacks one, editing the body in place.
+//
+// The decoder it replaces read the WHOLE conversation into map[string]any and
+// re-encoded it: on a 400 KB tool-using session that is hundreds of thousands
+// of allocations and tens of milliseconds, paid again for every Gemini key the
+// walk tries. The span walker reads the messages array and splices only the
+// missing members in, so a body that needs no signature comes back
+// byte-for-byte.
+//
+// It reports ok=false when the document is not shaped the way it reads, and
+// the caller then falls back to the decoder.
+func injectGeminiThoughtSignaturesFast(body []byte) (out []byte, changed bool, ok bool) {
+	msgsSpan, found, _, good := jsonMemberSpan(body, skipJSONSpace(body, 0), "messages")
+	if !good {
+		return body, false, false
+	}
+	if !found {
+		return body, false, true
+	}
+	var edits []jsonEdit
+	walked := jsonArrayElementSpans(body, msgsSpan.Start, func(start, end int) bool {
+		roleSpan, hasRole, _, roleOK := jsonMemberSpan(body, start, "role")
+		if !roleOK || !hasRole {
+			return true
+		}
+		if !jsonStringIs(body, roleSpan, "assistant") {
+			return true
+		}
+		callsSpan, hasCalls, _, callsOK := jsonMemberSpan(body, start, "tool_calls")
+		if !callsOK || !hasCalls {
+			return true
+		}
+		jsonArrayElementSpans(body, callsSpan.Start, func(callStart, callEnd int) bool {
+			edit, needed := geminiSignatureEdit(body, callStart, callEnd)
+			if needed {
+				edits = append(edits, edit)
+			}
+			return true
+		})
+		return true
+	})
+	if !walked {
+		return body, false, false
+	}
+	if len(edits) == 0 {
+		return body, false, true
+	}
+	out = applyJSONEdits(body, edits)
+	if bytes.Equal(out, body) {
+		return body, false, true
+	}
+	return out, true, true
+}
+
+// geminiSignatureObject is the extra_content the gateway writes onto a
+// replayed tool call. It is built once: every edit in one body carries the
+// same bytes, and the walker runs over every assistant turn of the
+// conversation.
+var (
+	geminiSignatureObject = []byte(`{"google":{"thought_signature":"` + geminiSkipThoughtSignature + `"}}`)
+	// The same member with and without the separator that precedes it.
+	geminiSignatureMember      = []byte(`"extra_content":` + string(geminiSignatureObject))
+	geminiSignatureMemberFirst = []byte("," + string(geminiSignatureMember))
+	// The signature written into an existing google object.
+	geminiSignatureValue      = []byte(`"` + geminiSkipThoughtSignature + `"`)
+	geminiSignatureMemberName = []byte(`"thought_signature":` + string(geminiSignatureValue))
+	geminiSignatureNameFirst  = []byte("," + string(geminiSignatureMemberName))
+)
+
+// geminiSignatureEdit returns the edit that puts the sentinel on one tool call,
+// and whether one is needed.
+//
+// A signature that is already there is never touched, in either namespace
+// Google uses: the real signature is the provider's, the sentinel is only a
+// placeholder for the ones that cannot be reconstructed.
+func geminiSignatureEdit(body []byte, callStart, callEnd int) (jsonEdit, bool) {
+	extraSpan, hasExtra, callObjEnd, ok := jsonMemberSpan(body, callStart, "extra_content")
+	if !ok {
+		return jsonEdit{}, false
+	}
+	if !hasExtra {
+		at, sep := jsonInsertionPoint(body, callObjEnd)
+		member := geminiSignatureMember
+		if sep != "" {
+			member = geminiSignatureMemberFirst
+		}
+		return jsonEdit{Start: at, End: at, Replacement: member}, true
+	}
+	if extraSpan.Start >= len(body) || body[extraSpan.Start] != '{' {
+		// The decoder replaced a non-object extra_content with a fresh one.
+		return jsonEdit{Start: extraSpan.Start, End: extraSpan.End, Replacement: geminiSignatureObject}, true
+	}
+	for _, ns := range []string{"google", "vertex"} {
+		nsSpan, hasNS, _, nsOK := jsonMemberSpan(body, extraSpan.Start, ns)
+		if !nsOK || !hasNS {
+			continue
+		}
+		if nsSpan.Start >= len(body) || body[nsSpan.Start] != '{' {
+			continue
+		}
+		sigSpan, hasSig, _, sigOK := jsonMemberSpan(body, nsSpan.Start, "thought_signature")
+		if !sigOK || !hasSig {
+			continue
+		}
+		sig, isString := jsonStringValue(body, sigSpan, true)
+		if isString && strings.TrimSpace(sig) != "" {
+			return jsonEdit{}, false
+		}
+	}
+	googleSpan, hasGoogle, extraObjEnd, ok := jsonMemberSpan(body, extraSpan.Start, "google")
+	if !ok {
+		return jsonEdit{}, false
+	}
+	if hasGoogle {
+		if googleSpan.Start < len(body) && body[googleSpan.Start] == '{' {
+			sigSpan, hasSig, googleObjEnd, googleOK := jsonMemberSpan(body, googleSpan.Start, "thought_signature")
+			if !googleOK {
+				return jsonEdit{}, false
+			}
+			if hasSig {
+				// The signature is there but empty: the decoder replaced its
+				// value, so the walker replaces it too rather than writing a
+				// second member with the same name.
+				return jsonEdit{Start: sigSpan.Start, End: sigSpan.End,
+					Replacement: geminiSignatureValue}, true
+			}
+			at, sep := jsonInsertionPoint(body, googleObjEnd)
+			member := geminiSignatureMemberName
+			if sep != "" {
+				member = geminiSignatureNameFirst
+			}
+			return jsonEdit{Start: at, End: at, Replacement: member}, true
+		}
+		// "google" is there but is not an object: the decoder replaced it.
+		return jsonEdit{Start: googleSpan.Start, End: googleSpan.End,
+			Replacement: []byte(`{"thought_signature":"` + geminiSkipThoughtSignature + `"}`)}, true
+	}
+	at, sep := jsonInsertionPoint(body, extraObjEnd)
+	member := []byte(`"google":{"thought_signature":"` + geminiSkipThoughtSignature + `"}`)
+	if sep != "" {
+		member = append([]byte(","), member...)
+	}
+	return jsonEdit{Start: at, End: at, Replacement: member}, true
+}
+
+// jsonInsertionPoint returns the offset at which a member can be written into
+// the object whose closing brace is at objEnd, and the separator that has to
+// precede it.
+func jsonInsertionPoint(body []byte, objEnd int) (int, string) {
+	cut := objEnd
+	for cut > 0 {
+		switch body[cut-1] {
+		case ' ', '\t', '\n', '\r':
+			cut--
+			continue
+		}
+		break
+	}
+	if cut > 0 && body[cut-1] != '{' {
+		return cut, ","
+	}
+	return cut, ""
+}
+
+// injectGeminiThoughtSignaturesSlow is the decoder-based injection, kept for
+// the documents the span walker cannot read.
+func injectGeminiThoughtSignaturesSlow(body []byte, provider string) []byte {
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return body
