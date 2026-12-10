@@ -31,7 +31,7 @@ func buildLongPrompt(wordCount int) []byte {
 
 func TestExtractPreviewSnippetsFirstAndLast30(t *testing.T) {
 	body := buildLongPrompt(100)
-	f30, l30 := extractPreviewSnippets(body)
+	f30, l30, _ := previewSnippets(body)
 	if f30 == "" || l30 == "" {
 		t.Fatalf("empty preview: first=%q last=%q", f30, l30)
 	}
@@ -41,8 +41,8 @@ func TestExtractPreviewSnippetsFirstAndLast30(t *testing.T) {
 	if wantWords := 30; len(strings.Fields(l30)) != wantWords {
 		t.Errorf("last 30 returned %d words (%q)", len(strings.Fields(l30)), l30)
 	}
-	if !strings.HasPrefix(f30, "system prompt w0 w1") {
-		t.Errorf("first 30 does not begin at the conversation opening: %q", f30)
+	if !strings.HasPrefix(f30, "w0 w1") {
+		t.Errorf("first 30 does not begin after the skipped system prompt: %q", f30)
 	}
 	if !strings.HasSuffix(l30, "tail end answer") {
 		t.Errorf("last 30 does not end at the conversation tail: %q", l30)
@@ -59,7 +59,7 @@ func TestExtractPreviewSnippetsMultimodalContentArray(t *testing.T) {
 		]},
 		{"role":"assistant","content":"final assistant answer"}
 	]}`)
-	f30, l30 := extractPreviewSnippets(body)
+	f30, l30, _ := previewSnippets(body)
 	if !strings.Contains(f30, "opening words") {
 		t.Errorf("first 30 should carry the opening text part: %q", f30)
 	}
@@ -115,8 +115,11 @@ func TestRequestPopulatesSessionPreviewMetadata(t *testing.T) {
 		t.Fatalf("session detail rows = %d, want 1", len(details))
 	}
 	f30, l30 := details[0].First30Tokens, details[0].Last30Tokens
-	if want := "be concise tok0 tok1"; !strings.HasPrefix(f30, want) {
-		t.Errorf("first 30 = %q, want prefix %q", f30, want)
+	if tags := details[0].Tags; len(tags) == 0 {
+		t.Errorf("session carried no topic tags")
+	}
+	if want := "tok0 tok1"; !strings.HasPrefix(f30, want) {
+		t.Errorf("first 30 = %q, want prefix %q (system prompt skipped)", f30, want)
 	}
 	if want := "final words"; !strings.HasSuffix(l30, want) {
 		t.Errorf("last 30 = %q, want suffix %q", l30, want)
@@ -168,10 +171,13 @@ func TestExtractPreviewSnippetsSinglePassMatchesJoinFields(t *testing.T) {
 		`{"model":"smart","stream":true}`,
 	}
 	for i, c := range cases {
-		gotFirst, gotLast := extractPreviewSnippets([]byte(c))
+		gotFirst, gotLast, gotTags := previewSnippets([]byte(c))
 		wantFirst, wantLast := previewSnippetsOracle(t, []byte(c))
 		if gotFirst != wantFirst || gotLast != wantLast {
 			t.Errorf("case %d: single pass = (%q,%q), want (%q,%q)\n body %s", i, gotFirst, gotLast, wantFirst, wantLast, c)
+		}
+		if len(gotTags) > maxPreviewTags {
+			t.Errorf("case %d: %d tags, cap is %d", i, len(gotTags), maxPreviewTags)
 		}
 	}
 }
@@ -183,6 +189,7 @@ func previewSnippetsOracle(t *testing.T, body []byte) (string, string) {
 	t.Helper()
 	var obj struct {
 		Messages []struct {
+			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
@@ -191,7 +198,7 @@ func previewSnippetsOracle(t *testing.T, body []byte) (string, string) {
 	}
 	var parts []string
 	for _, m := range obj.Messages {
-		if len(m.Content) == 0 {
+		if len(m.Content) == 0 || m.Role == "system" {
 			continue
 		}
 		if s, ok := jsonStringContent(m.Content); ok && s != "" {
@@ -263,8 +270,8 @@ func TestExtractPreviewSnippetsMalformedBodyNeverPanics(t *testing.T) {
 		`{"model":"smart","messages":[{"role":"user"}]}`,
 	}
 	for _, c := range cases {
-		f30, l30 := extractPreviewSnippets([]byte(c))
-		if f30 != "" || l30 != "" {
+		f30, l30, tags := previewSnippets([]byte(c))
+		if f30 != "" || l30 != "" || len(tags) != 0 {
 			t.Errorf("body %q: expected empty preview, got (%q,%q)", c, f30, l30)
 		}
 	}

@@ -1413,28 +1413,34 @@ func injectMaxTokens(body []byte, maxTokens int) []byte {
 	return insertJSONMemberReusing(body, obj.End, "max_tokens", val)
 }
 
-// extractPreviewSnippets returns (first30, last30) whitespace tokens from the
-// opening conversation (first system + first user message text content) in
-// the raw request body. It is best-effort and never fails the request.
-func extractPreviewSnippets(body []byte) (string, string) {
+// previewSnippets returns (first30, last30, tags) from the conversation text
+// in the raw request body. System messages are skipped: their prompt is
+// identical across sessions and would not distinguish one from another.
+// tags are the most frequent content words, to hint at the session's topic.
+// Best-effort: it never fails the request.
+func previewSnippets(body []byte) (string, string, []string) {
 	obj, ok := scanJSONObject(body)
 	if !ok {
-		return "", ""
+		return "", "", nil
 	}
 	msgsSpan, hasMessages := findJSONMember(obj, "messages")
 	if !hasMessages {
-		return "", ""
+		return "", "", nil
 	}
 	elems, ok := jsonArrayElements(body, msgsSpan)
 	if !ok {
-		return "", ""
+		return "", "", nil
 	}
-	// Collect text from all message contents (system/user first for clarity)
 	var parts []string
 	for _, elem := range elems {
 		m, ok := jsonObjectAt(body, elem)
 		if !ok {
 			continue
+		}
+		if roleSpan, found := findJSONMember(m, "role"); found {
+			if role, ok := jsonStringValue(body, roleSpan, true); ok && role == "system" {
+				continue
+			}
 		}
 		contentSpan, contentFound := findJSONMember(m, "content")
 		if !contentFound {
@@ -1445,12 +1451,10 @@ func extractPreviewSnippets(body []byte) (string, string) {
 			continue
 		}
 		if body[contentSpan.Start] == '"' {
-			// string content
 			if s, ok := jsonStringValue(body, contentSpan, true); ok && s != "" {
 				parts = append(parts, s)
 			}
 		} else if body[contentSpan.Start] == '[' {
-			// array of parts: collect text fields
 			arrElems, ok := jsonArrayElements(body, contentSpan)
 			if !ok {
 				continue
@@ -1460,12 +1464,12 @@ func extractPreviewSnippets(body []byte) (string, string) {
 				if !ok {
 					continue
 				}
-				// look for "text" or "content" string fields
+				// text parts carry "text"; some shapes use "content"
 				if tSpan, found := findJSONMember(am, "text"); found {
 					if s, ok := jsonStringValue(body, tSpan, true); ok && s != "" {
 						parts = append(parts, s)
 					}
-				} else if tSpan, found := findJSONMember(am, "content"); found && tSpan.Start < len(body) && tSpan.End <= len(body) && tSpan.Start >= 0 && body[tSpan.Start] == '"' {
+				} else if tSpan, found := findJSONMember(am, "content"); found && tSpan.Start >= 0 && tSpan.End <= len(body) && tSpan.Start < len(body) && body[tSpan.Start] == '"' {
 					if s, ok := jsonStringValue(body, tSpan, true); ok && s != "" {
 						parts = append(parts, s)
 					}
@@ -1473,12 +1477,13 @@ func extractPreviewSnippets(body []byte) (string, string) {
 			}
 		}
 	}
-	// Single pass: keep the first 30 words and a ring of the last 30.
+	// Single pass: first 30 words, a ring of the last 30, and word counts.
 	// Splitting each part on its own is equivalent to splitting the
 	// space-joined whole: no word ever spans two parts.
 	const n = 30
 	var first, last [n]string
 	firstN, lastPos, total := 0, 0, 0
+	counts := make(map[string]int)
 	for _, p := range parts {
 		for w := range strings.FieldsSeq(p) {
 			if firstN < n {
@@ -1488,10 +1493,13 @@ func extractPreviewSnippets(body []byte) (string, string) {
 			last[lastPos] = w
 			lastPos = (lastPos + 1) % n
 			total++
+			if w = strings.ToLower(w); len(w) > 2 && !previewStopWords[w] {
+				counts[w]++
+			}
 		}
 	}
 	if total == 0 {
-		return "", ""
+		return "", "", nil
 	}
 	var sb strings.Builder
 	for i := 0; i < firstN; i++ {
@@ -1516,7 +1524,54 @@ func extractPreviewSnippets(body []byte) (string, string) {
 		}
 		sb.WriteString(last[(start+i)%n])
 	}
-	return first30, sb.String()
+	return first30, sb.String(), topPreviewTags(counts, maxPreviewTags)
+}
+
+// maxPreviewTags bounds the per-session tag list.
+const maxPreviewTags = 8
+
+// previewStopWords are common English/JSON/code words that say nothing about
+// a session's topic. Kept small: a rare word is more informative than a
+// missing one.
+var previewStopWords = map[string]bool{
+	"the": true, "and": true, "for": true, "are": true, "but": true, "not": true,
+	"you": true, "all": true, "can": true, "her": true, "was": true, "one": true,
+	"our": true, "out": true, "has": true, "have": true, "this": true, "that": true,
+	"with": true, "from": true, "they": true, "will": true, "would": true,
+	"there": true, "their": true, "what": true, "when": true, "where": true,
+	"which": true, "while": true, "into": true, "than": true, "then": true,
+	"them": true, "these": true, "those": true, "your": true, "about": true,
+	"just": true, "like": true, "some": true, "such": true, "only": true,
+	"also": true, "more": true, "most": true, "very": true, "should": true,
+	"could": true, "does": true, "did": true, "how": true, "why": true,
+	"who": true, "yes": true, "let": true, "make": true, "made": true,
+	"use": true, "used": true, "using": true, "get": true, "got": true,
+	"see": true, "need": true, "want": true, "here": true, "now": true,
+	"true": true, "false": true, "null": true, "content": true, "role": true,
+	"user": true, "assistant": true, "system": true, "message": true,
+	"messages": true, "type": true, "text": true, "json": true, "model": true,
+}
+
+// topPreviewTags returns the most frequent words, ties broken by the word
+// itself so the list is a pure function of the counts.
+func topPreviewTags(counts map[string]int, limit int) []string {
+	if len(counts) == 0 {
+		return nil
+	}
+	words := make([]string, 0, len(counts))
+	for w := range counts {
+		words = append(words, w)
+	}
+	sort.Slice(words, func(i, j int) bool {
+		if counts[words[i]] != counts[words[j]] {
+			return counts[words[i]] > counts[words[j]]
+		}
+		return words[i] < words[j]
+	})
+	if len(words) > limit {
+		words = words[:limit]
+	}
+	return words
 }
 
 // appendAssistantMessage returns body with an assistant message appended to the
@@ -2383,8 +2438,8 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30 := extractPreviewSnippets(body)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30)
+	f30, l30, tags := previewSnippets(body)
+	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 
 	for {
@@ -2991,8 +3046,8 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30 := extractPreviewSnippets(body)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30)
+	f30, l30, tags := previewSnippets(body)
+	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 
 	sendDone := func() {
@@ -3467,11 +3522,12 @@ func (g *GatewayContext) HandleAdminSessions(w http.ResponseWriter, r *http.Requ
 
 	sessions := g.router.GetAllSessions()
 	type SessionInfo struct {
-		SessionID     string `json:"session_id"`
-		Provider      string `json:"provider"`
-		Model         string `json:"model"`
-		First30Tokens string `json:"first_30_tokens,omitempty"`
-		Last30Tokens  string `json:"last_30_tokens,omitempty"`
+		SessionID     string   `json:"session_id"`
+		Provider      string   `json:"provider"`
+		Model         string   `json:"model"`
+		First30Tokens string   `json:"first_30_tokens,omitempty"`
+		Last30Tokens  string   `json:"last_30_tokens,omitempty"`
+		Tags          []string `json:"tags,omitempty"`
 	}
 	result := make([]SessionInfo, 0, len(sessions))
 	for sid, ep := range sessions {
@@ -3482,9 +3538,10 @@ func (g *GatewayContext) HandleAdminSessions(w http.ResponseWriter, r *http.Requ
 		}
 		// Enrich from the inflight tracker when it remembers this session.
 		if g.inflight != nil {
-			if f30, l30 := g.inflight.GetSessionPreview(sid); f30 != "" || l30 != "" {
+			if f30, l30, tags := g.inflight.GetSessionPreview(sid); f30 != "" || l30 != "" {
 				info.First30Tokens = f30
 				info.Last30Tokens = l30
+				info.Tags = tags
 			}
 		}
 		result = append(result, info)

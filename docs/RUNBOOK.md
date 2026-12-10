@@ -325,8 +325,9 @@ for a selectable window:
 - **Inflight** — models generating tokens for live sessions and how many
   sessions each is serving. Expanding a model lists its sessions, and each row
   carries `first_30_tokens` / `last_30_tokens` — the opening and trailing 30
-  tokens of that conversation — so an operator can tell which conversation a
-  session is without correlating a body-derived hash.
+  tokens of that conversation (system prompt excluded, it is identical across
+  sessions) plus `tags`, the most frequent content words, to hint at the
+  session's topic without correlating a body-derived hash.
 - **State database** — a read-only snapshot of the persisted tables (TPS, sticky
   sessions, meta) plus the database path and on-disk size.
 

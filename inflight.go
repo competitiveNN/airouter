@@ -29,6 +29,7 @@ type inflightSession struct {
 	output   bool
 	first30  string
 	last30   string
+	tags     []string
 }
 
 // inflightTracker tracks the sessions currently alive for the dashboard,
@@ -94,11 +95,12 @@ func (t *inflightTracker) sweepLoop() {
 // a no-op: the request path must never panic because a tracker was not
 // wired.
 func (t *inflightTracker) Track(sessionID, model, endpoint string) {
-	t.TrackWithPreview(sessionID, model, endpoint, "", "")
+	t.TrackWithPreview(sessionID, model, endpoint, "", "", nil)
 }
 
-// TrackWithPreview marks a session alive and optionally stores preview snippets.
-func (t *inflightTracker) TrackWithPreview(sessionID, model, endpoint, first30, last30 string) {
+// TrackWithPreview marks a session alive and optionally stores preview
+// snippets and topic tags.
+func (t *inflightTracker) TrackWithPreview(sessionID, model, endpoint, first30, last30 string, tags []string) {
 	if t == nil || sessionID == "" || model == "" {
 		return
 	}
@@ -114,6 +116,9 @@ func (t *inflightTracker) TrackWithPreview(sessionID, model, endpoint, first30, 
 		if last30 != "" {
 			s.last30 = last30
 		}
+		if len(tags) > 0 {
+			s.tags = tags
+		}
 		return
 	}
 	t.sessions[sessionID] = &inflightSession{
@@ -123,6 +128,7 @@ func (t *inflightTracker) TrackWithPreview(sessionID, model, endpoint, first30, 
 		lastUsed: time.Now(),
 		first30:  first30,
 		last30:   last30,
+		tags:     tags,
 	}
 }
 
@@ -190,18 +196,18 @@ func (t *inflightTracker) Untrack(sessionID string) {
 	// No-op: session lifetime is managed by TTL/sweeper.
 }
 
-// GetSessionPreview returns the stored first/last preview snippets for a
-// session, or empty strings when it is unknown.
-func (t *inflightTracker) GetSessionPreview(sessionID string) (string, string) {
+// GetSessionPreview returns the stored first/last preview snippets and topic
+// tags for a session, empty when it is unknown.
+func (t *inflightTracker) GetSessionPreview(sessionID string) (string, string, []string) {
 	if t == nil || sessionID == "" {
-		return "", ""
+		return "", "", nil
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if s, ok := t.sessions[sessionID]; ok {
-		return s.first30, s.last30
+		return s.first30, s.last30, s.tags
 	}
-	return "", ""
+	return "", "", nil
 }
 
 // Sweep removes sessions that have been idle for longer than the TTL,
@@ -297,6 +303,7 @@ func (t *inflightTracker) Snapshot() []dashboardInflightModel {
 			AgeSeconds:      age.Seconds(),
 			First30Tokens:   s.first30,
 			Last30Tokens:    s.last30,
+			Tags:            s.tags,
 		})
 	}
 	out := make([]dashboardInflightModel, 0, len(byModel))
