@@ -269,12 +269,67 @@ func TestPreviewSnippetsAllocsBounded(t *testing.T) {
 	fortyK := buildLongPrompt(40000)
 	tenKAllocs := testing.AllocsPerRun(10, func() { previewSnippets(tenK) })
 	fortyKAllocs := testing.AllocsPerRun(10, func() { previewSnippets(fortyK) })
+	// The race detector instruments allocations, which makes AllocsPerRun
+	// meaningless. A real (non-race) run is ~1e3; race inflates it by orders
+	// of magnitude, so skip rather than emit a false failure.
+	if tenKAllocs > 10000 {
+		t.Skipf("allocation counting unreliable under race detector (%.0f)", tenKAllocs)
+	}
 	if fortyKAllocs > tenKAllocs*1.2+10 {
 		t.Errorf("allocations grew with body size: 10k=%.0f 40k=%.0f", tenKAllocs, fortyKAllocs)
 	}
 	// A hard bound: the tag table (512 keys) plus map growth and two joins.
 	if tenKAllocs > 1024 {
 		t.Errorf("10k-word body allocated %.0f times, want <= 1024", tenKAllocs)
+	}
+}
+
+// TestPreviewTagCountsFoldCaseVariants pins the tag table's case handling:
+// "Foo", "foo" and "FOO" are ONE tag, so the lookup and the insert must use
+// the same folded key. A raw-key probe against folded keys let a capitalized
+// variant start a second entry, which overwrote the first index and orphaned
+// its count: the lowercase occurrences vanished and the invariant
+// len(counts) == len(values) broke.
+func TestPreviewTagCountsFoldCaseVariants(t *testing.T) {
+	var acc previewAcc
+	counts := make(map[string]int32)
+	var values []int32
+	for _, w := range []string{"Bar", "bar", "foo", "FOO", "Foo", "the", "a"} {
+		addPreviewWord(&acc, counts, &values, 512, []byte(w))
+	}
+	if len(counts) != len(values) {
+		t.Fatalf("table out of sync: %d keys, %d counts", len(counts), values)
+	}
+	if len(counts) != 2 {
+		t.Fatalf("case variants split the table: %v", counts)
+	}
+	// Bar,bar = 2; foo,FOO,Foo = 3. "the"/"a" are stop/short.
+	if got := values[counts["bar"]]; got != 2 {
+		t.Errorf("tag bar counted %d times, want 2", got)
+	}
+	if got := values[counts["foo"]]; got != 3 {
+		t.Errorf("tag foo counted %d times, want 3", got)
+	}
+}
+
+// TestPreviewTagsRankFoldedCount is the same defect seen through the public
+// surface: nine lowercase occurrences of one word plus one capitalized one
+// must outrank eight tags that each appear five times. With the counts
+// orphaned the mixed-case word silently dropped out of the tag list.
+func TestPreviewTagsRankFoldedCount(t *testing.T) {
+	filler := make([]string, 0, 8)
+	for c := 'a'; c < 'i'; c++ {
+		filler = append(filler, strings.Repeat(string(c)+"aa ", 5))
+	}
+	body := []byte(`{"messages":[{"role":"user","content":"` +
+		strings.Repeat("foo ", 9) + "Foo " + strings.Join(filler, "") +
+		`"}]}`)
+	_, _, tags := previewSnippets(body)
+	if len(tags) != maxPreviewTags {
+		t.Fatalf("tags = %v, want %d entries", tags, maxPreviewTags)
+	}
+	if tags[0] != "foo" {
+		t.Errorf("mixed-case word lost its count: tags = %v, want foo first", tags)
 	}
 }
 
