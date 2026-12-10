@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -123,6 +124,133 @@ func TestRequestPopulatesSessionPreviewMetadata(t *testing.T) {
 	if len(strings.Fields(l30)) != 30 {
 		t.Errorf("last 30 carried %d words (%q), want exactly 30", len(strings.Fields(l30)), l30)
 	}
+}
+
+// TestExtractPreviewSnippetsSinglePassMatchesJoinFields pins the single-pass
+// first/last-30 window against the whole-text join it replaced: the dashboard
+// preview must be byte-identical, or the panel shows one conversation and the
+// admin surface another. The oracle joins every text part with a space and
+// splits the result, which is what the span walker short-circuits.
+func TestExtractPreviewSnippetsSinglePassMatchesJoinFields(t *testing.T) {
+	cases := []string{
+		`{"model":"smart","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"run the tests please"}]}`,
+		// Multimodal content arrays, with an image part between two text ones.
+		`{"model":"work","messages":[{"role":"user","content":[{"type":"text","text":"alpha beta"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"gamma delta"}]}]}`,
+		// content members inside array parts.
+		`{"messages":[{"role":"user","content":[{"content":"inner text here"}]}]}`,
+		// Fewer than 30 words in total: the tail is the whole conversation.
+		`{"messages":[{"role":"user","content":"one two three"}]}`,
+		`{"messages":[{"role":"user","content":"single"}]}`,
+		// Exactly 30 words.
+		`{"messages":[{"role":"user","content":"` + strings.Join(thirtyWords(), " ") + `"}]}`,
+		// Exactly 60: the first and last windows do not overlap.
+		`{"messages":[{"role":"user","content":"` + strings.Join(repeatWords(60), " ") + `"}]}`,
+		// 61: one word of overlap between the windows.
+		`{"messages":[{"role":"user","content":"` + strings.Join(repeatWords(61), " ") + `"}]}`,
+		// Many parts, few words each: no word may span a part boundary.
+		`{"messages":[` + strings.Join(func() []string {
+			parts := make([]string, 0, 12)
+			for i := 0; i < 12; i++ {
+				parts = append(parts, fmt.Sprintf(`{"role":"user","content":"p%d-1 p%d-2"}`, i, i))
+			}
+			return parts
+		}(), ",") + `]}`,
+		// A message with no content member, and one whose content is null.
+		`{"messages":[{"role":"user"},{"role":"assistant","content":null},{"role":"user","content":"tail words only"}]}`,
+		// Whitespace inside content: tabs, newlines and runs of spaces all
+		// separate words exactly as Fields did.
+		"{\"messages\":[{\"role\":\"user\",\"content\":\"a\\tb\\nc   d\\r\\ne\"}]}",
+		// Escaped characters in the content.
+		`{"messages":[{"role":"user","content":"a\"b c\\d é"}]}`,
+		// Non-message text at the top level must not contribute.
+		`{"model":"smart","temperature":1,"messages":[{"role":"user","content":"only message text"}]}`,
+		// No messages member at all.
+		`{"model":"smart","stream":true}`,
+	}
+	for i, c := range cases {
+		gotFirst, gotLast := extractPreviewSnippets([]byte(c))
+		wantFirst, wantLast := previewSnippetsOracle(t, []byte(c))
+		if gotFirst != wantFirst || gotLast != wantLast {
+			t.Errorf("case %d: single pass = (%q,%q), want (%q,%q)\n body %s", i, gotFirst, gotLast, wantFirst, wantLast, c)
+		}
+	}
+}
+
+// previewSnippetsOracle is the whole-text implementation the single pass
+// replaced: decode the message contents, join them with a space, split into
+// fields, slice the first and last 30 and join again.
+func previewSnippetsOracle(t *testing.T, body []byte) (string, string) {
+	t.Helper()
+	var obj struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return "", ""
+	}
+	var parts []string
+	for _, m := range obj.Messages {
+		if len(m.Content) == 0 {
+			continue
+		}
+		if s, ok := jsonStringContent(m.Content); ok && s != "" {
+			parts = append(parts, s)
+			continue
+		}
+		var arr []struct {
+			Text    json.RawMessage `json:"text"`
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(m.Content, &arr); err != nil {
+			continue
+		}
+		for _, p := range arr {
+			raw := p.Text
+			if len(raw) == 0 {
+				raw = p.Content
+			}
+			if s, ok := jsonStringContent(raw); ok && s != "" {
+				parts = append(parts, s)
+			}
+		}
+	}
+	joined := strings.Join(parts, " ")
+	words := strings.Fields(joined)
+	if len(words) == 0 {
+		return "", ""
+	}
+	n := 30
+	firstN := words
+	if len(firstN) > n {
+		firstN = firstN[:n]
+	}
+	lastN := words
+	if len(lastN) > n {
+		lastN = lastN[len(lastN)-n:]
+	}
+	return strings.Join(firstN, " "), strings.Join(lastN, " ")
+}
+
+func jsonStringContent(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || raw[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func thirtyWords() []string { return repeatWords(30) }
+
+func repeatWords(n int) []string {
+	words := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		words = append(words, fmt.Sprintf("w%d", i))
+	}
+	return words
 }
 
 func TestExtractPreviewSnippetsMalformedBodyNeverPanics(t *testing.T) {

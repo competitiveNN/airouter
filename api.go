@@ -1473,21 +1473,50 @@ func extractPreviewSnippets(body []byte) (string, string) {
 			}
 		}
 	}
-	joined := strings.Join(parts, " ")
-	words := strings.Fields(joined)
-	if len(words) == 0 {
+	// Single pass: keep the first 30 words and a ring of the last 30.
+	// Splitting each part on its own is equivalent to splitting the
+	// space-joined whole: no word ever spans two parts.
+	const n = 30
+	var first, last [n]string
+	firstN, lastPos, total := 0, 0, 0
+	for _, p := range parts {
+		for w := range strings.FieldsSeq(p) {
+			if firstN < n {
+				first[firstN] = w
+				firstN++
+			}
+			last[lastPos] = w
+			lastPos = (lastPos + 1) % n
+			total++
+		}
+	}
+	if total == 0 {
 		return "", ""
 	}
-	n := 30
-	firstN := words
-	if len(firstN) > n {
-		firstN = firstN[:n]
+	var sb strings.Builder
+	for i := 0; i < firstN; i++ {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(first[i])
 	}
-	lastN := words
-	if len(lastN) > n {
-		lastN = lastN[len(lastN)-n:]
+	first30 := sb.String()
+	sb.Reset()
+	nLast := total
+	if nLast > n {
+		nLast = n
 	}
-	return strings.Join(firstN, " "), strings.Join(lastN, " ")
+	start := 0
+	if total > n {
+		start = lastPos
+	}
+	for i := 0; i < nLast; i++ {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(last[(start+i)%n])
+	}
+	return first30, sb.String()
 }
 
 // appendAssistantMessage returns body with an assistant message appended to the

@@ -2711,6 +2711,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// One decode target for the whole stream: the events it is fed arrive
 	// one at a time, and reusing it keeps the decoder's slice capacity.
 	var scratch chunkDecode
+	// scratchTool decodes the same events once more for the tool-call branch,
+	// so the fold and the tool-only answer share one decode per event.
+	var scratchTool toolDecode
 	tcs := []streamToolCall{}
 	released := false
 	completionTokens := 0
@@ -3020,8 +3023,15 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// so the post-loop code can emit synthesized tool calls first
 				// and then the single terminating sentinel. Clients finalize
 				// parsing at [DONE], so a tool call after it would be dropped.
-				mergeToolCallDeltas(raw, pendingToolCalls)
-				if !sseEventIsToolDeltaOnly(raw) {
+				// The needle scan has already proved whether this event
+				// names tool_calls: without the key there is nothing to
+				// fold and the event cannot be tool-delta-only, so the
+				// common content-only event pays no decode here at all.
+				toolDeltaOnly := false
+				if hasToolCallsNeedle {
+					toolDeltaOnly = mergeToolDeltas(sseDataPayload(raw), pendingToolCalls, &scratchTool)
+				}
+				if !toolDeltaOnly {
 					accumulateDelta(&acc, &tcs, raw, reasoning, &scratch)
 					// If this content-bearing event also carries tool call
 					// deltas, strip them before forwarding. The client would
@@ -3029,7 +3039,10 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					// followed by the synthesized complete event — which
 					// produces duplicate/confusing tool call output. The
 					// accumulated deltas will be synthesized at [DONE] time.
-					forwarded := stripToolCallDeltas(raw)
+					forwarded := raw
+					if hasToolCallsNeedle {
+						forwarded = stripToolCallDeltas(raw)
+					}
 					// forwarded already ends with '\n' (from eventBuf.WriteByte('\n')),
 					// so add just one more '\n' to form the SSE blank-line delimiter.
 					// Both go out in ONE write: every write crosses the
@@ -3606,47 +3619,57 @@ func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, re
 	}
 }
 
-// mergeToolCallDeltas parses tool call deltas from an SSE event and merges
-// them into the per-index pendingToolCalls map. Returns the number of
-// individual tool-call deltas processed (one per tool call entry in the
-// event, not per event) and a slice of indices that were newly marked
-// complete (i.e. they were not complete before this call). The caller
-// decides when to forward accumulated events to the client.
-func mergeToolCallDeltas(raw []byte, pending map[int]*pendingTC) (int, []int) {
-	payload := sseDataPayload(raw)
+// toolDecode is one chat.completion.chunk decoded for the tool-call branch of
+// streamSSE. It is reused per stream (the decoder keeps the slice capacity),
+// and ONE decode answers both questions that branch used to ask with two
+// separate json.Unmarshal calls of the same payload: which tool-call deltas
+// to fold, and whether the event is a tool-only delta to suppress.
+type toolDecode struct {
+	Choices []toolChoice `json:"choices"`
+	Usage   *struct{}    `json:"usage"`
+}
+
+type toolChoice struct {
+	Delta toolDelta `json:"delta"`
+}
+
+type toolDelta struct {
+	Content   string          `json:"content"`
+	ToolCalls []chunkToolCall `json:"tool_calls"`
+}
+
+// reset zeroes the previous event's values but keeps the slice capacity: the
+// decoder does not clear a field a later event omits, so without this a chunk
+// that carries no tool calls would fold the previous one's again.
+func (t *toolDecode) reset() {
+	elems := t.Choices[:cap(t.Choices)]
+	for i := range elems {
+		elems[i] = toolChoice{}
+	}
+	t.Choices = t.Choices[:0]
+	t.Usage = nil
+}
+
+// mergeToolDeltas folds one SSE event's tool-call deltas into the per-index
+// pendingToolCalls map and reports whether the event is a tool-delta-only
+// event: it carries a tool call delta, no content, and no usage. Those events
+// are suppressed from the client (the complete call is synthesized once, at
+// [DONE] time) so the client never sees a partial delta.
+func mergeToolDeltas(payload []byte, pending map[int]*pendingTC, t *toolDecode) (toolDeltaOnly bool) {
 	if bytes.Equal(payload, []byte("[DONE]")) {
-		return 0, nil
+		return false
 	}
-	var obj struct {
-		Choices []struct {
-			Delta struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
-					Index    int    `json:"index"`
-					ID       string `json:"id"`
-					Type     string `json:"type"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-		} `json:"choices"`
+	t.reset()
+	if err := json.Unmarshal(payload, t); err != nil {
+		return false
 	}
-	if err := json.Unmarshal(payload, &obj); err != nil {
-		return 0, nil
-	}
-	count := 0
-	var newlyCompleted []int
-	for _, tc := range obj.Choices {
+	for _, tc := range t.Choices {
 		for _, d := range tc.Delta.ToolCalls {
-			count++
 			ptc, ok := pending[d.Index]
 			if !ok {
 				ptc = &pendingTC{}
 				pending[d.Index] = ptc
 			}
-			wasComplete := ptc.complete
 			if d.ID != "" {
 				ptc.id = d.ID
 			}
@@ -3664,49 +3687,25 @@ func mergeToolCallDeltas(raw []byte, pending map[int]*pendingTC) (int, []int) {
 			if ptc.name != "" && ptc.argsReceived {
 				ptc.complete = true
 			}
-			if ptc.complete && !wasComplete {
-				newlyCompleted = append(newlyCompleted, d.Index)
-			}
 		}
 	}
-	return count, newlyCompleted
-}
-
-// sseEventIsToolDeltaOnly returns true when the SSE event carries only a
-// tool_call delta and no content, usage, or other fields. These events are
-// buffered in-process until the tool call is complete and should not be
-// forwarded to the client as-is (the caller in processEvent does that).
-func sseEventIsToolDeltaOnly(raw []byte) bool {
-	payload := sseDataPayload(raw)
-	if bytes.Equal(payload, []byte("[DONE]")) {
+	if len(t.Choices) == 0 {
 		return false
 	}
-	var obj struct {
-		Choices []struct {
-			Delta struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
-					Index int `json:"index"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-		} `json:"choices"`
-		Usage *struct{} `json:"usage"`
-	}
-	if err := json.Unmarshal(payload, &obj); err != nil {
-		return false
-	}
-	if len(obj.Choices) == 0 {
-		return false
-	}
-	delta := obj.Choices[0].Delta
+	delta := t.Choices[0].Delta
 	if delta.Content != "" {
 		return false
 	}
 	if len(delta.ToolCalls) > 0 {
-		return true
+		return t.Usage == nil
 	}
 	return false
 }
+
+// toolCallsFieldSet names the one member stripToolCallDeltas removes. It is a
+// package-level value because stripToolCallDeltas runs on every released
+// content-bearing event of every tool-using stream.
+var toolCallsFieldSet = map[string]bool{"tool_calls": true}
 
 // stripToolCallDeltas removes tool_call deltas from an SSE event's JSON
 // payload. This is used when a content-bearing event also carries tool call
@@ -3714,85 +3713,26 @@ func sseEventIsToolDeltaOnly(raw []byte) bool {
 // call deltas, which will be synthesized as a complete event at [DONE] time.
 // Returns the original raw bytes unchanged if there are no tool call deltas
 // or if parsing fails (fail-open so we never drop a valid event).
+//
+// A one-pass span walk does the removal, not a decode-and-re-encode: in a
+// chat.completion.chunk the ONLY member named tool_calls lives inside
+// choices[].delta, so dropping it wherever the walk finds it is the same
+// edit the nested decoder used to make, in a single pass over the bytes.
+// The splice also leaves every other byte exactly as the upstream sent it,
+// where the map round-trip sorted each object's keys and re-escaped its
+// strings.
 func stripToolCallDeltas(raw []byte) []byte {
 	payload := sseDataPayload(raw)
-	var obj struct {
-		Choices []struct {
-			Delta *struct {
-				ToolCalls []json.RawMessage `json:"tool_calls"`
-			} `json:"delta,omitempty"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(payload, &obj); err != nil {
+	if bytes.Equal(payload, []byte("[DONE]")) {
 		return raw
 	}
-	hasToolCalls := false
-	for _, ch := range obj.Choices {
-		if ch.Delta != nil && len(ch.Delta.ToolCalls) > 0 {
-			hasToolCalls = true
-			break
-		}
-	}
-	if !hasToolCalls {
+	out, changed := stripJSONFieldsFast(payload, toolCallsFieldSet)
+	if !changed {
 		return raw
 	}
-	// Remove tool_calls from each choice's delta.
-	var out map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &out); err != nil {
-		return raw
-	}
-	var choices []json.RawMessage
-	if err := json.Unmarshal(out["choices"], &choices); err != nil {
-		return raw
-	}
-	for i, ch := range choices {
-		var chObj map[string]json.RawMessage
-		if err := json.Unmarshal(ch, &chObj); err != nil {
-			continue
-		}
-		if delta, ok := chObj["delta"]; ok {
-			var deltaObj map[string]json.RawMessage
-			if err := json.Unmarshal(delta, &deltaObj); err != nil {
-				continue
-			}
-			delete(deltaObj, "tool_calls")
-			newDelta, err := json.Marshal(deltaObj)
-			if err != nil {
-				continue
-			}
-			chObj["delta"] = newDelta
-		}
-		newCh, err := json.Marshal(chObj)
-		if err != nil {
-			continue
-		}
-		choices[i] = newCh
-	}
-	newChoices, err := json.Marshal(choices)
-	if err != nil {
-		return raw
-	}
-	out["choices"] = newChoices
-	result, err := json.Marshal(out)
-	if err != nil {
-		return raw
-	}
-	// Reconstruct the SSE event with the modified payload.
-	// raw may contain multiple lines (e.g. "data: ..." plus event/id lines).
-	var lines [][]byte
-	for _, line := range bytes.Split(raw, newlineBytes) {
-		lines = append(lines, line)
-	}
-	for i, line := range lines {
-		trimmed := bytes.TrimSpace(line)
-		if bytes.HasPrefix(trimmed, []byte("data:")) {
-			// Replace the data line with the stripped payload.
-			prefix := line[:len(line)-len(trimmed)]
-			lines[i] = append(prefix, "data: "+string(result)...)
-			break
-		}
-	}
-	return bytes.Join(lines, newlineBytes)
+	// raw may contain multiple lines (e.g. "data: ..." plus event/id lines);
+	// only the data line is replaced.
+	return rewriteSSEEventData(raw, out)
 }
 
 // ErrUpstreamSaturated is returned when the upstream concurrency cap is

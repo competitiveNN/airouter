@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -326,6 +327,245 @@ func TestStreamSSEAllocationCeiling(t *testing.T) {
 		t.Errorf("streamSSE allocated %d bytes for a %d-byte stream (limit %d): the per-event allocations are back", perRun, len(input), limit)
 	}
 }
+
+// TestMergeToolDeltasMatchesTheTwoDecoders pins the merged one-decode fold
+// against the two json.Unmarshal calls it replaced: one that folded the
+// deltas into the pending map and one that answered "is this event a
+// tool-delta only event". If the shared decode drifts from either, a stream
+// either leaks a partial tool-call delta to the client or loses the
+// coalesced call at [DONE].
+func TestMergeToolDeltasMatchesTheTwoDecoders(t *testing.T) {
+	cases := []string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"a"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"b"}}]}}]}`,
+		// No-argument call: the function field with an empty arguments string
+		// is still an arguments chunk, so the call completes.
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"g","arguments":""}}]}}]}`,
+		// Content plus a tool call: not tool-delta-only.
+		`data: {"choices":[{"delta":{"role":"assistant","content":"text","tool_calls":[{"index":0,"id":"c","function":{"name":"f"}}]}}]}`,
+		// Usage alongside the tool call: still forwarded.
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c"}]}}],"usage":{"completion_tokens":5}}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}`,
+		`data: {"choices":[{"delta":{"content":""}}]}`,
+		`data: [DONE]`,
+		`data: {"choices":[]}`,
+		`data: not json`,
+		// Whitespace between key and value.
+		"data: { \"choices\" : [ { \"delta\" : { \"tool_calls\" : [ { \"index\" : 2 } ] } } ] }",
+	}
+	var obj toolDecode
+	for _, c := range cases {
+		payload := sseDataPayload([]byte(c))
+		gotPending := map[int]*pendingTC{}
+		gotOnly := mergeToolDeltas(payload, gotPending, &obj)
+
+		wantPending := map[int]*pendingTC{}
+		foldToolCallDeltasOracle(t, payload, wantPending)
+		wantOnly := sseEventIsToolDeltaOnlyOracle(payload)
+		if gotOnly != wantOnly {
+			t.Errorf("%q: toolDeltaOnly = %v, want %v", c, gotOnly, wantOnly)
+		}
+		if !samePendingToolCalls(gotPending, wantPending) {
+			t.Errorf("%q: folded state = %s, want %s", c, dumpPendingToolCalls(gotPending), dumpPendingToolCalls(wantPending))
+		}
+	}
+}
+
+// foldToolCallDeltasOracle is the standalone fold the merged decode replaced.
+func foldToolCallDeltasOracle(t *testing.T, payload []byte, pending map[int]*pendingTC) {
+	t.Helper()
+	var obj struct {
+		Choices []struct {
+			Delta struct {
+				ToolCalls []struct {
+					Index    int    `json:"index"`
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(payload, &obj); err != nil {
+		return
+	}
+	for _, tc := range obj.Choices {
+		for _, d := range tc.Delta.ToolCalls {
+			ptc, ok := pending[d.Index]
+			if !ok {
+				ptc = &pendingTC{}
+				pending[d.Index] = ptc
+			}
+			if d.ID != "" {
+				ptc.id = d.ID
+			}
+			if d.Function.Name != "" {
+				ptc.name = d.Function.Name
+			}
+			if d.Function.Name != "" || d.Function.Arguments != "" {
+				ptc.argsReceived = true
+			}
+			ptc.args += d.Function.Arguments
+			if ptc.name != "" && ptc.argsReceived {
+				ptc.complete = true
+			}
+		}
+	}
+}
+
+// sseEventIsToolDeltaOnlyOracle is the documented contract of the second
+// decode the merged function replaced: an event is tool-delta-only when it
+// carries no content, no usage, and nothing but a tool-call delta.
+//
+// It deliberately differs from the shipped implementation on the usage
+// clause: the old function declared a Usage field and never read it, so an
+// event that combined a tool-call delta with a usage payload was suppressed
+// and a client running with include_usage never received that usage. The
+// documented behavior (forward the event, strip only the tool call) is what
+// the merged decode implements, and this oracle pins THAT.
+func sseEventIsToolDeltaOnlyOracle(payload []byte) bool {
+	var obj struct {
+		Choices []struct {
+			Delta struct {
+				Content   string `json:"content"`
+				ToolCalls []struct {
+					Index int `json:"index"`
+				} `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+		Usage *struct{} `json:"usage"`
+	}
+	if err := json.Unmarshal(payload, &obj); err != nil {
+		return false
+	}
+	if len(obj.Choices) == 0 {
+		return false
+	}
+	delta := obj.Choices[0].Delta
+	if delta.Content != "" {
+		return false
+	}
+	if len(delta.ToolCalls) > 0 {
+		return obj.Usage == nil
+	}
+	return false
+}
+
+func samePendingToolCalls(a, b map[int]*pendingTC) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || *va != *vb {
+			return false
+		}
+	}
+	return true
+}
+
+func dumpPendingToolCalls(m map[int]*pendingTC) string {
+	idx := make([]int, 0, len(m))
+	for k := range m {
+		idx = append(idx, k)
+	}
+	sort.Ints(idx)
+	var b strings.Builder
+	for _, k := range idx {
+		p := m[k]
+		fmt.Fprintf(&b, "[%d id=%s name=%q args=%q received=%v complete=%v] ", k, p.id, p.name, p.args, p.argsReceived, p.complete)
+	}
+	return b.String()
+}
+
+// TestStreamSSEToolCallsAllocationCeiling pins the per-event cost of the
+// tool-call coalescing stream. The coalescing path used to decode every
+// event three times (fold, tool-only answer, and a map round-trip to strip
+// the partial deltas it suppresses) and walked the event's bytes once per
+// needle: a 200-event stream cost ~1400 allocations where the plain path
+// costs two dozen. A content-only event carries no tool_call key, and the
+// needle scan has already proved that, so it must not pay either decode.
+func TestStreamSSEToolCallsAllocationCeiling(t *testing.T) {
+	input := buildChunkStream(200)
+	p := &Proxy{}
+	p.toolCalls.Store(true)
+	fl := benchFlusher{}
+
+	run := func(p *Proxy) error {
+		_, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil)
+		return err
+	}
+	for i := 0; i < 3; i++ {
+		if err := run(p); err != nil {
+			t.Fatalf("streamSSE: %v", err)
+		}
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const runs = 5
+	for i := 0; i < runs; i++ {
+		if err := run(p); err != nil {
+			t.Fatalf("streamSSE: %v", err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	perRun := (after.Mallocs - before.Mallocs) / runs
+	// The plain path costs 24 for the same stream (see TestStreamSSEAllocationCeiling);
+	// the coalescing path pays the fold only when the needle hits, on events
+	// that can never arrive in this stream, so the two agree.
+	if limit := uint64(64); perRun > limit {
+		t.Errorf("the tool-call stream allocated %d times for a %d-byte stream (limit %d): a per-event decode is back", perRun, len(input), limit)
+	}
+}
+
+// TestStreamSSEToolCallsStillCoalesces: the needle gates above must not
+// change the coalescing behavior. A stream of real tool-call deltas must
+// still fold, suppress the partial deltas, and emit one complete call before
+// the single [DONE].
+func TestStreamSSEToolCallsStillCoalesces(t *testing.T) {
+	input := `data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"content":"checking","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":""}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"p\":1}"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":2}"}}]}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	p := &Proxy{}
+	p.toolCalls.Store(true)
+	w := &captureWriter{}
+	_, tcs, _, err := p.streamSSE(w, w, strings.NewReader(input), "m", nil)
+	if err != nil {
+		t.Fatalf("streamSSE: %v", err)
+	}
+	if len(tcs) != 1 || tcs[0].Name != "read" {
+		t.Fatalf("accumulator = %+v, want the folded read call", tcs)
+	}
+	if want := `{"p":1}{"q":2}`; tcs[0].Arguments != want {
+		t.Errorf("folded arguments = %q, want %q", tcs[0].Arguments, want)
+	}
+	stream := w.String()
+	if strings.Count(stream, "[DONE]") != 1 {
+		t.Errorf("client stream carried %d [DONE] sentinels, want exactly 1:\n%s", strings.Count(stream, "[DONE]"), stream)
+	}
+	if strings.Count(stream, `"name":"read"`) != 1 {
+		t.Errorf("client stream emitted the coalesced call %d times, want exactly 1:\n%s", strings.Count(stream, `"name":"read"`), stream)
+	}
+	if strings.Contains(stream, `"arguments":""`) {
+		t.Errorf("a partial tool-call delta leaked to the client:\n%s", stream)
+	}
+}
+
+// captureWriter captures a streamSSE pass into a buffer while still flushes:
+// the streaming path requires an http.Flusher, and a plain bytes.Buffer is
+// not one.
+type captureWriter struct {
+	bytes.Buffer
+}
+
+func (c *captureWriter) Flush() {}
 
 // TestSelectEndpointAllocationCeiling: the selection runs under the router's
 // global lock on every attempt of every request. It used to allocate the
