@@ -735,7 +735,12 @@ run "dist-freshness-check"    bash "$REPO/scripts/dist-freshness-check.sh"
 # covers the structural half (profiles, providers, api_key_env); this covers
 # the half that needs the data. It degrades to a NOTICE, not a pass, when no
 # model list is present.
-run "config rules check"      "$PYTHON" "$REPO/scripts/check-rules.py" --config "$REPO/config.yaml"
+#
+# MODELS_JSON is the knob scripts/sync-models.sh already takes. The gate needs
+# it because /tmp is a read-only mount on the hosts this runs on, so the default
+# copy there stays frozen at whatever the last writable fetch left and judges a
+# freshly regenerated config against a list from a previous day.
+run "config rules check"      "$PYTHON" "$REPO/scripts/check-rules.py" --config "$REPO/config.yaml" --models "${MODELS_JSON:-/tmp/free-models.json}"
 
 # The Go suite itself, measured rather than run: `go test ./...` is green when a
 # third of the tests have gone missing, and was green once when a test file was
