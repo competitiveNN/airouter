@@ -44,6 +44,7 @@ var markupOpeners = []string{
 	"<function>",
 	"<invoke>",
 	"<invoke >",
+	"<invoke ",
 	"<function >",
 	"<parameter=",
 	"<parameter >",
@@ -57,6 +58,7 @@ var markupTags = []string{
 	"<function>",
 	"</function>",
 	"<invoke>",
+	"<invoke ",
 	"</invoke>",
 	"<parameter",
 }
@@ -310,12 +312,19 @@ func parseHermesCall(block string) (name string, args string) {
 	return name, hermesParamsJSON(parseHermesParams(block))
 }
 
-// hermesFunctionName finds the function name in the block's opening
-// function tag.
+// hermesFunctionName finds the function name in the block: the short
+// <function=name> or <function name> spelling, or the invoke form
+// <invoke name="name"> under a wrapper tag.
 func hermesFunctionName(block string) string {
-	for _, o := range []string{"function=", "function "} {
+	for _, o := range []string{"<function=", "<function ", "<invoke "} {
 		i := strings.Index(block, o)
 		if i < 0 {
+			continue
+		}
+		if o == "<invoke " {
+			if name, _, ok := hermesAttr(block[i+len("<invoke"):]); ok {
+				return name
+			}
 			continue
 		}
 		rest := block[i+len(o):]
@@ -323,7 +332,9 @@ func hermesFunctionName(block string) string {
 		if j < 0 {
 			continue
 		}
-		return strings.Trim(strings.TrimSpace(rest[:j]), QUOTE)
+		if name := strings.Trim(strings.TrimSpace(rest[:j]), QUOTE); name != "" {
+			return name
+		}
 	}
 	return ""
 }

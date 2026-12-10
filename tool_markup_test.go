@@ -862,3 +862,81 @@ func TestScrubMarkupStreamClosesOnTheOpenersCloser(t *testing.T) {
 		t.Errorf("tail content = %q, want nothing held back", tail.content)
 	}
 }
+
+// TestScrubMarkupStreamRescuesAnAttributeBearingInvoke: dots-style invoke
+// markup (<invoke name="..."><parameter name="...">...</parameter></invoke>)
+// reaching the plain content field used to leak through whole: no opener in
+// the vocabulary matched an attribute-bearing invoke tag, so the tag -- and
+// the call inside it -- reached the client as ordinary text.
+func TestScrubMarkupStreamRescuesAnAttributeBearingInvoke(t *testing.T) {
+	ic := "<" + "/invoke>"
+	pc := "<" + "/parameter>"
+	cases := []struct{ name, block, wantName, wantArg string }{
+		{"quoted name", `<invoke name="background"><parameter name="task">sleep` + pc + ic, "background", `"task":"sleep"`},
+		{"bare name", `<invoke name=background><parameter=task>sleep` + pc + ic, "background", `"task":"sleep"`},
+		{"parameterless", `<invoke name="list_files">` + ic, "list_files", "{}"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newMarkupStreamState()
+			got := st.scrubMarkupStream("before " + tc.block + " after")
+			if got != "before  after" {
+				t.Errorf("content = %q, want the invoke block gone", got)
+			}
+			calls := st.takeCalls()
+			if len(calls) != 1 || calls[0].Name != tc.wantName {
+				t.Fatalf("rescued %+v, want one call named %s", calls, tc.wantName)
+			}
+			if !strings.Contains(calls[0].Arguments, tc.wantArg) {
+				t.Errorf("arguments = %s, want %s", calls[0].Arguments, tc.wantArg)
+			}
+		})
+	}
+}
+
+// TestScrubMarkupStreamHoldsAnAttributeBearingInvokeAcrossChunks: a delta
+// ending inside the invoke opener must be held back until the rest of the
+// tag arrives, or its opening characters leak to the client.
+func TestScrubMarkupStreamHoldsAnAttributeBearingInvokeAcrossChunks(t *testing.T) {
+	ic := "<" + "/invoke>"
+	pc := "<" + "/parameter>"
+	st := newMarkupStreamState()
+	if got := st.scrubMarkupStream("run <invoke na"); got != "run " {
+		t.Errorf("first delta = %q, want only the settled text", got)
+	}
+	rest := `me="background"><parameter name="read">true` + pc + ic + " done"
+	if got := st.scrubMarkupStream(rest); got != " done" {
+		t.Errorf("second delta = %q, want only the prose after the block", got)
+	}
+	calls := st.takeCalls()
+	if len(calls) != 1 || calls[0].Name != "background" {
+		t.Fatalf("rescued %+v, want one call named background", calls)
+	}
+	if !strings.Contains(calls[0].Arguments, `"read":"true"`) {
+		t.Errorf("arguments = %s, want the read parameter", calls[0].Arguments)
+	}
+}
+
+// TestScrubMarkupBodyRescuesAnAttributeBearingInvoke: the completed-response
+// path rescues the same invoke shape and re-emits it on the message.
+func TestScrubMarkupBodyRescuesAnAttributeBearingInvoke(t *testing.T) {
+	ic := "<" + "/invoke>"
+	pc := "<" + "/parameter>"
+	leak := "checking " + `<invoke name="bg_status"><parameter name="read">true` + pc + ic + " now"
+	body := []byte(`{"choices":[{"message":{"role":"assistant","content":` + strconv.Quote(leak) + `}}]}`)
+	cleaned, calls := ScrubMarkupBody(body)
+	if len(calls) != 1 || calls[0].Name != "bg_status" {
+		t.Fatalf("rescued %+v, want one call named bg_status", calls)
+	}
+	content, toolCalls := messageOf(cleaned)
+	if content != "checking  now" {
+		t.Errorf("content = %q, want the invoke block gone", content)
+	}
+	if len(toolCalls) != 1 {
+		t.Fatalf("message carries %d tool_calls, want 1", len(toolCalls))
+	}
+	fn, _ := toolCalls[0]["function"].(map[string]any)
+	if fn == nil || fn["name"] != "bg_status" {
+		t.Fatalf("tool call = %v, want bg_status", toolCalls[0])
+	}
+}
