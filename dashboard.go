@@ -543,7 +543,8 @@ function renderInflight(inflight){
         sdiv.appendChild(el('span','life','age '+age.toFixed(1)+'s'));
         const f30=s.first_30_tokens||s.first30tokens||'';
         const l30=s.last_30_tokens||s.last30tokens||'';
-        if(f30||l30){
+        const tags=Array.isArray(s.tags)?s.tags:[];
+        if(f30||l30||tags.length){
           const meta=el('div','life');
           meta.style.flex='1 1 100%';
           meta.style.marginLeft='6.5rem';
@@ -551,10 +552,22 @@ function renderInflight(inflight){
           meta.style.fontSize='.72rem';
           meta.style.whiteSpace='normal';
           meta.style.wordBreak='break-word';
+          if(tags.length){
+            const tagRow=el('div','');
+            for(const tag of tags){
+              const chip=el('span','',tag);
+              chip.style.cssText='display:inline-block;margin:0 .25rem .15rem 0;padding:0 .3rem;border-radius:.6rem;background:#e2e8f0;color:#334155';
+              tagRow.appendChild(chip);
+            }
+            meta.appendChild(tagRow);
+          }
           let txt='';
           if(f30) txt+='first: '+f30;
           if(l30) txt+=(txt?' | ':'')+'last: '+l30;
-          meta.textContent=txt;
+          if(txt){
+            const line=el('div','',txt);
+            meta.appendChild(line);
+          }
           sdiv.appendChild(meta);
         }
         slist.appendChild(sdiv);

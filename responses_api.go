@@ -138,8 +138,8 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30 := extractPreviewSnippets(body)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30)
+	f30, l30, tags := previewSnippets(body)
+	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 
 	for {
@@ -505,8 +505,8 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30 := extractPreviewSnippets(body)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30)
+	f30, l30, tags := previewSnippets(body)
+	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 
 	// retryBody is the upstream body for the current attempt. After a

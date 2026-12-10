@@ -277,7 +277,7 @@ func TestInflightTrackWithPreviewSurfacesSessionSnippets(t *testing.T) {
 	tr := newInflightTracker()
 	defer tr.Stop()
 
-	tr.TrackWithPreview("sess-preview", "smart", "fake:smart-a", "first thirty tokens alpha beta", "last thirty tokens omega zeta")
+	tr.TrackWithPreview("sess-preview", "smart", "fake:smart-a", "first thirty tokens alpha beta", "last thirty tokens omega zeta", []string{"preview", "session"})
 	tr.MarkOutput("sess-preview")
 
 	snap := tr.Snapshot()
@@ -296,11 +296,11 @@ func TestInflightTrackWithPreviewSurfacesSessionSnippets(t *testing.T) {
 	}
 
 	// GetSessionPreview reads the same pair back for the admin sessions endpoint.
-	if f, l := tr.GetSessionPreview("sess-preview"); f != "first thirty tokens alpha beta" || l != "last thirty tokens omega zeta" {
-		t.Errorf("GetSessionPreview = (%q,%q)", f, l)
+	if f, l, tags := tr.GetSessionPreview("sess-preview"); f != "first thirty tokens alpha beta" || l != "last thirty tokens omega zeta" || len(tags) != 2 {
+		t.Errorf("GetSessionPreview = (%q,%q,%v)", f, l, tags)
 	}
-	if f, l := tr.GetSessionPreview("nope"); f != "" || l != "" {
-		t.Errorf("unknown session returned (%q,%q)", f, l)
+	if f, l, tags := tr.GetSessionPreview("nope"); f != "" || l != "" || len(tags) != 0 {
+		t.Errorf("unknown session returned (%q,%q,%v)", f, l, tags)
 	}
 
 	// Track refreshes a live session without erasing its snippets: every
@@ -327,8 +327,9 @@ func TestDashboardPageReadsTheInflightSessionSnippetFields(t *testing.T) {
 	var payload struct {
 		Inflight []struct {
 			SessionsDetail []struct {
-				First30Tokens string `json:"first_30_tokens"`
-				Last30Tokens  string `json:"last_30_tokens"`
+				First30Tokens string   `json:"first_30_tokens"`
+				Last30Tokens  string   `json:"last_30_tokens"`
+				Tags          []string `json:"tags"`
 			} `json:"sessions_detail"`
 		} `json:"inflight"`
 	}
