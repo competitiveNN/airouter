@@ -108,6 +108,13 @@ type ProviderConfig struct {
 	// A duration like 30s, 60s, etc. Long-running requests (large context
 	// compression, reasoning models) should raise this per provider.
 	Timeout time.Duration `yaml:"timeout,omitempty"`
+
+	// APIPort is the local TCP port on which this provider's direct API is
+	// exposed. 0 (or omitted) means the provider is not exposed directly.
+	// A provider with a positive APIPort gets its own listener on that port,
+	// serving the OpenAI-compatible direct surface for its concrete model
+	// ids (no logical-model routing).
+	APIPort int `yaml:"api_port,omitempty"`
 }
 
 // ProviderMaxInterruption returns the effective interruption ceiling for
@@ -1298,6 +1305,9 @@ func (c *Config) validate() error {
 		// can never widen it past maxSessionInterruption — that is the hard
 		// client contract and a provider that tries to exceed it is a config
 		// mistake worth failing on rather than silently reinterpreting.
+		if p.APIPort < 0 || p.APIPort > 65535 {
+			return fmt.Errorf("provider %s api_port must be 0 or between 1 and 65535, got %d", name, p.APIPort)
+		}
 		if p.MaxInterruption < 0 {
 			return fmt.Errorf("provider %s max_interruption must not be negative, got %v", name, p.MaxInterruption)
 		}

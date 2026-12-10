@@ -123,16 +123,28 @@ the standalone Command Code shim; `make airouter-proxy` compiles with the
 | `-allow-no-auth` | `false` | Run unauthenticated (insecure: every endpoint, admin included) |
 | `-warmup` | `false` | Fire test requests at each provider on startup |
 | `-tool-calls` | `false` | The one switch for all tool-call handling: synthesized tool-call events, model patches that rescue a call a model traps inside its thinking block, and the leaked-markup scrubber. Off forwards the upstream verbatim (bar `tool_calls[].index`) |
-| `-commandcode-port` | `3050` | Second listener serving the Command Code protocol as OpenAI-compatible `/v1/chat/completions` (empty disables it) |
-| `-commandcode-providers` | `commandcode,commandcode2` | Which providers that endpoint uses, in failover order |
 
 The Command Code endpoint exists because `api.commandcode.ai` is not an
 OpenAI-compatible surface. It is the built-in replacement for the separate
 `commandcode-proxy` process: clients POST normal Chat Completions bodies and
 name any Command Code model id, and the shim translates to `/alpha/generate`
 and back. It uses the same gateway key and shares the state database, so an
-attempt that failed against one key is ranked the same way on both surfaces. Stop the external proxy before
-starting the gateway on the default port.
+attempt that failed against one key is ranked the same way on both surfaces.
+
+To serve that surface on its own listener, set `api_port` on the provider in
+the config (config.yaml and config.example.yaml already do this for
+`commandcode` with `api_port: 3050`):
+
+```yaml
+providers:
+  commandcode:
+    url: https://api.commandcode.ai
+    api_key_env: COMMANDCODE_API_KEY
+    api_port: 3050
+```
+
+Stop the external `commandcode-proxy` process before starting the gateway if
+you run both; the two would fight over port 3050.
 
 Provider credentials come from the environment, named by `api_key_env`
 in the config — secrets are never written into the config file.

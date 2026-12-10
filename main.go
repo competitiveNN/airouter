@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -84,6 +85,18 @@ func main() {
 	proxy.SetMetrics(gateway.metrics)
 	proxy.SetToolCalls(*toolCalls)
 
+	// Direct API exposure: providers with api_port set get a listener on
+	// that port, serving the OpenAI-compatible direct surface.
+	directServers := directAPIServers(cfg, gateway)
+	for _, ds := range directServers {
+		go func(s *http.Server) {
+			log.Printf("Starting direct API listener on %s", s.Addr)
+			if err := s.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("Direct API listener %s error: %v", s.Addr, err)
+			}
+		}(ds)
+	}
+
 	// Hot-reload the config when the file changes on disk so fallback chains
 	// and providers can be updated without restarting the server.
 	go watchConfig(ctx, *configPath, gateway)
@@ -142,6 +155,9 @@ func main() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutdownCancel()
 		server.Shutdown(shutdownCtx)
+		for _, ds := range directServers {
+			ds.Shutdown(shutdownCtx)
+		}
 	}()
 
 	log.Printf("Starting minimal airouter on port %s", *port)
@@ -172,6 +188,45 @@ func main() {
 	gateway.Close()
 	router.Close()
 	log.Println("Server stopped")
+}
+
+// directAPIServers builds one extra HTTP server per distinct api_port in the
+// config: every provider that declares api_port <port> is grouped under that
+// port, and the group is served by a CommandCodeShim so its /v1/chat/
+// completions surface accepts any of the group's concrete model ids.
+func directAPIServers(cfg *Config, gateway *GatewayContext) []*http.Server {
+	var names []string
+	for name := range cfg.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	byPort := map[int][]string{}
+	var ports []int
+	for _, name := range names {
+		p := cfg.Providers[name]
+		if p.APIPort > 0 {
+			if _, ok := byPort[p.APIPort]; !ok {
+				ports = append(ports, p.APIPort)
+			}
+			byPort[p.APIPort] = append(byPort[p.APIPort], name)
+		}
+	}
+	var servers []*http.Server
+	for _, port := range ports {
+		shim := NewCommandCodeShim(gateway, byPort[port], 0)
+		if !shim.Enabled() {
+			continue
+		}
+		servers = append(servers, &http.Server{
+			Addr:              ":" + strconv.Itoa(port),
+			Handler:           recoveryMiddleware(shim.Handler()),
+			ReadTimeout:       5 * time.Minute,
+			ReadHeaderTimeout: 60 * time.Second,
+			WriteTimeout:      30 * time.Minute,
+			IdleTimeout:       10 * time.Minute,
+		})
+	}
+	return servers
 }
 
 func flagBool(b *bool) bool {
