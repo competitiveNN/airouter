@@ -10,8 +10,112 @@ import (
 	"time"
 )
 
+// TestSSEEventCarriesModelOutputMatchesJSON pins the byte-level rewrite of
+// sseEventCarriesModelOutput against the original JSON-based implementation,
+// so the watchdog-reset decision (which affects stall detection) cannot
+// silently drift from the decoder's notion of "has a non-empty token".
+func TestSSEEventCarriesModelOutputMatchesJSON(t *testing.T) {
+	cases := []string{
+		`data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"content":""}}]}` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"reasoning":"thinking"}}]}` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"reasoning_content":"r"}}]}` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"reasoning_text":"t"}}]}` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"tool_calls":[]}}]}` + "\n\n",
+		`data: {"id":"x","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}` + "\n\n",
+		`data: [DONE]` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"content":"a\"b"}}]}` + "\n\n",
+		`data: {"id":"x","choices":[{"index":0,"delta":{"content":null}}]}` + "\n\n",
+		// whitespace variants
+		"data: { \"choices\" : [ { \"delta\" : { \"content\" : \"x\" } } ] }\n\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+	}
+	for _, c := range cases {
+		got := sseEventCarriesModelOutput([]byte(c))
+		// oracle: original JSON-based logic
+		payload := sseDataPayload([]byte(c))
+		var obj struct {
+			Choices []struct {
+				Delta struct {
+					Content          string `json:"content"`
+					Reasoning        string `json:"reasoning"`
+					ReasoningContent string `json:"reasoning_content"`
+					ReasoningText    string `json:"reasoning_text"`
+					ToolCalls        []struct {
+						Index int `json:"index"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		oracle := false
+		if err := json.Unmarshal(payload, &obj); err == nil && len(obj.Choices) > 0 {
+			d := obj.Choices[0].Delta
+			oracle = d.Content != "" || d.Reasoning != "" || d.ReasoningContent != "" ||
+				d.ReasoningText != "" || len(d.ToolCalls) > 0
+		}
+		if got != oracle {
+			t.Fatalf("mismatch for %q: fast=%v json=%v", c, got, oracle)
+		}
+	}
+}
+
+// TestSSEEventIsReleaseMatchesJSON pins the byte-level rewrite of
+// sseEventIsRelease. The release gate decides when the held buffer is flushed
+// to the client, so its answer must match the JSON decoder's on every shape a
+// provider can emit -- including the "fail open" case (an unparseable payload
+// releases rather than stalling the stream).
+func TestSSEEventIsReleaseMatchesJSON(t *testing.T) {
+	cases := []string{
+		`data: [DONE]` + "\n\n",
+		`data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n",
+		`data: {"choices":[{"index":0,"delta":{"content":""}}]}` + "\n\n",
+		`data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n\n",
+		`data: {"choices":[{"index":0,"delta":{"reasoning":"thinking"}}]}` + "\n\n",
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0}]}}]}` + "\n\n",
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[]}}]}` + "\n\n",
+		`data: {"choices":[],"usage":{"completion_tokens":2}}` + "\n\n",
+		`data: {"choices":[{"delta":{"content":"a\"b"}}]}` + "\n\n",
+		// No choices key at all: the decoder fails (nothing to fill) and the
+		// gate fails open. The byte check must agree.
+		`data: {"id":"x","object":"chat.completion.chunk"}` + "\n\n",
+		`data: not json at all` + "\n\n",
+		`data: {"choices":[{"delta":{"content"` + "\n\n",
+		// whitespace variants
+		"data: { \"choices\" : [ { \"delta\" : { \"content\" : \"x\" } } ] }\n\n",
+		"data:{\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+	}
+	for _, c := range cases {
+		got := sseEventIsRelease([]byte(c))
+		payload := sseDataPayload([]byte(c))
+		oracle := false
+		if bytes.Equal(payload, []byte("[DONE]")) {
+			oracle = true
+		} else {
+			var obj struct {
+				Choices []struct {
+					Delta struct {
+						Content   string `json:"content"`
+						ToolCalls []struct {
+							Index int `json:"index"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal(payload, &obj); err != nil {
+				oracle = true // unparseable: fail open
+			} else if len(obj.Choices) > 0 {
+				oracle = obj.Choices[0].Delta.Content != "" || len(obj.Choices[0].Delta.ToolCalls) > 0
+			}
+		}
+		if got != oracle {
+			t.Fatalf("mismatch for %q: fast=%v json=%v", c, got, oracle)
+		}
+	}
+}
+
 // TestRecordTPSBoundsSamples pins the throughput-sample bookkeeping.
-//
 // Every answered request appends a measurement, and the list was rebuilt from
 // scratch on each append: a busy endpoint allocated a copy of its whole
 // history per request (megabytes per request after a day's traffic) and the

@@ -173,3 +173,66 @@ func BenchmarkSelectEndpoint(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkQuotaDeadFallbacks measures the CPU and allocation cost of the walk
+// the live daemon actually pays on every request: several quota-dead endpoints
+// answer 429 with a large upstream body before a live one succeeds. Each 429
+// copies the body several times (the log line, the error's message, the
+// classification), so this is where a five-amplification fallback ratio turns
+// into milliseconds of CPU per request.
+func BenchmarkQuotaDeadFallbacks(b *testing.B) {
+	deadBody := strings.Repeat(`{"error":{"message":"quota exceeded for this key on model ","code":429}}`, 8000) // ~512 KiB
+	stream := buildChunkStream(20)
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, deadBody)
+	}))
+	defer dead.Close()
+	alive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, stream)
+	}))
+	defer alive.Close()
+
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers: map[string]ProviderConfig{
+			"dead1": {URL: dead.URL},
+			"dead2": {URL: dead.URL},
+			"alive": {URL: alive.URL},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "dead1", Model: "quota-dead-a", Intelligence: float64Ptr(90)},
+				{Provider: "dead2", Model: "quota-dead-b", Intelligence: float64Ptr(89)},
+				{Provider: "alive", Model: "healthy", Intelligence: float64Ptr(50)},
+			}},
+		},
+	}
+	router := NewRouter(cfg, "")
+	defer router.Close()
+	proxy := NewProxy(cfg)
+	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// Reset the demotions each iteration: a live 429-quota-dead endpoint
+		// never recovers its rank, but a NEW request always meets the chain in
+		// the order the config declared, so every request re-pays the dead
+		// head until the walk reaches the live model.
+		router.ClearErrors("")
+		// A distinct conversation per iteration: the session id is derived
+		// from the body, so a constant body would pin the session to the live
+		// model after the first iteration and skip the dead head entirely.
+		body := `{"model":"smart","stream":true,"messages":[{"role":"user","content":"hi ` + fmt.Sprintf("%d", i) + `"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		gateway.HandleChatCompletions(rec, req)
+		if rec.Code != 200 {
+			b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+}
