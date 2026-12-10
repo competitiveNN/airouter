@@ -123,6 +123,102 @@ object:
 	return obj, true
 }
 
+// jsonMemberSpan returns the span of the member named key in the JSON object
+// that starts at body[i], together with the offset of the object's closing
+// brace.
+//
+// It allocates nothing: the members are compared as bytes and only the spans
+// are kept, so a walk over a large conversation does not build a map of every
+// member it passes. A duplicate key resolves to the LAST occurrence, which is
+// what the decoder does.
+func jsonMemberSpan(body []byte, i int, key string) (span jsonSpan, found bool, objEnd int, ok bool) {
+	if i >= len(body) || body[i] != '{' {
+		return jsonSpan{}, false, 0, false
+	}
+	j := i + 1
+	for {
+		j = skipJSONSpace(body, j)
+		if j >= len(body) {
+			return jsonSpan{}, false, 0, false
+		}
+		if body[j] == '}' {
+			return span, found, j, true
+		}
+		if body[j] != '"' {
+			return jsonSpan{}, false, 0, false
+		}
+		keyEnd, good := scanJSONString(body, j)
+		if !good {
+			return jsonSpan{}, false, 0, false
+		}
+		match := string(body[j+1:keyEnd-1]) == key
+		j = skipJSONSpace(body, keyEnd)
+		if j >= len(body) || body[j] != ':' {
+			return jsonSpan{}, false, 0, false
+		}
+		j = skipJSONSpace(body, j+1)
+		valEnd, good := scanJSONValue(body, j)
+		if !good {
+			return jsonSpan{}, false, 0, false
+		}
+		if match {
+			span = jsonSpan{Key: key, Start: j, End: valEnd}
+			found = true
+		}
+		j = skipJSONSpace(body, valEnd)
+		if j >= len(body) {
+			return jsonSpan{}, false, 0, false
+		}
+		switch body[j] {
+		case ',':
+			j++
+		case '}':
+			return span, found, j, true
+		default:
+			return jsonSpan{}, false, 0, false
+		}
+	}
+}
+
+// jsonArrayElementSpans calls fn for every element of the JSON array that
+// starts at body[i], without allocating a slice of spans for it.
+//
+// fn returns false to stop the walk.
+func jsonArrayElementSpans(body []byte, i int, fn func(start, end int) bool) bool {
+	if i >= len(body) || body[i] != '[' {
+		return false
+	}
+	// The array's end is found by scanning the value, not by looking for the
+	// next ']': a nested array or a ']' inside a string would end the search
+	// early.
+	arrayEnd, ok := scanJSONValue(body, i)
+	if !ok || arrayEnd <= i {
+		return false
+	}
+	end := arrayEnd - 1
+	j := skipJSONSpace(body, i+1)
+	if j == end {
+		return true
+	}
+	for {
+		stop, good := scanJSONValue(body, j)
+		if !good || stop > end {
+			return false
+		}
+		if !fn(j, stop) {
+			return false
+		}
+		j = skipJSONSpace(body, stop)
+		if j == end {
+			return true
+		}
+		if j > end || body[j] != ',' {
+			return false
+		}
+		j = skipJSONSpace(body, j+1)
+	}
+}
+
 // scanJSONValue returns the offset just past the JSON value that starts at
 // body[i].
 func scanJSONValue(body []byte, i int) (int, bool) {
@@ -359,6 +455,26 @@ func insertJSONMemberReusing(body []byte, objEnd int, key string, value []byte) 
 	}
 	copy(body[cut+sep:], member)
 	return body
+}
+
+// jsonStringIs reports whether the string at span is want.
+//
+// It compares the bytes in place when the string carries no escape sequence,
+// which is the case for every field the request path looks at, so a walk over
+// a large conversation does not allocate a string per field.
+func jsonStringIs(body []byte, span jsonSpan, want string) bool {
+	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 {
+		return false
+	}
+	if body[span.Start] != '"' || body[span.End-1] != '"' {
+		return false
+	}
+	raw := body[span.Start+1 : span.End-1]
+	if bytes.IndexByte(raw, '\\') >= 0 {
+		s, ok := jsonStringValue(body, span, true)
+		return ok && s == want
+	}
+	return string(raw) == want
 }
 
 // jsonStringValue decodes the string at span.
@@ -644,6 +760,10 @@ func stripJSONFieldsFast(body []byte, fields map[string]bool) ([]byte, bool) {
 // It is one pass over the bytes: the alternative, a substring search per key,
 // cost more than the parse it was meant to avoid on a multi-megabyte body.
 //
+// The walk stops at the first hit: the question is whether the key is there,
+// and the request path asks it once per attempt on a body that can be half a
+// megabyte.
+//
 // A body the walker cannot parse (which the request path has already
 // rejected) falls back to a substring search, so the answer is never a false
 // negative.
@@ -651,9 +771,8 @@ func bodyHasAnyKey(body []byte, fields map[string]bool) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	hits, ok := findJSONKeys(body, fields)
-	if ok {
-		return len(hits) > 0
+	if found, ok, _ := walkJSONForAnyKey(body, 0, fields); ok {
+		return found
 	}
 	for f := range fields {
 		if bytes.Contains(body, []byte(`"`+f+`"`)) {
@@ -661,6 +780,101 @@ func bodyHasAnyKey(body []byte, fields map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// walkJSONForAnyKey walks the JSON value at body[i] and reports whether any
+// member names one of the keys in fields. It stops at the first hit.
+//
+// It reports ok=false when the body is not one complete JSON value.
+func walkJSONForAnyKey(body []byte, i int, fields map[string]bool) (found bool, ok bool, end int) {
+	i = skipJSONSpace(body, i)
+	if i >= len(body) {
+		return false, false, 0
+	}
+	switch body[i] {
+	case '{':
+		i++
+		for {
+			i = skipJSONSpace(body, i)
+			if i >= len(body) {
+				return false, false, 0
+			}
+			if body[i] == '}' {
+				return false, true, i + 1
+			}
+			if body[i] != '"' {
+				return false, false, 0
+			}
+			keyEnd, good := scanJSONString(body, i)
+			if !good {
+				return false, false, 0
+			}
+			key, good := jsonKeyName(body[i+1 : keyEnd-1])
+			if !good {
+				return false, false, 0
+			}
+			i = skipJSONSpace(body, keyEnd)
+			if i >= len(body) || body[i] != ':' {
+				return false, false, 0
+			}
+			i = skipJSONSpace(body, i+1)
+			if fields[key] {
+				return true, true, 0
+			}
+			hit, good, valEnd := walkJSONForAnyKey(body, i, fields)
+			if !good {
+				return false, false, 0
+			}
+			if hit {
+				return true, true, 0
+			}
+			i = skipJSONSpace(body, valEnd)
+			if i >= len(body) {
+				return false, false, 0
+			}
+			switch body[i] {
+			case ',':
+				i++
+			case '}':
+				return false, true, i + 1
+			default:
+				return false, false, 0
+			}
+		}
+	case '[':
+		i++
+		for {
+			i = skipJSONSpace(body, i)
+			if i >= len(body) {
+				return false, false, 0
+			}
+			if body[i] == ']' {
+				return false, true, i + 1
+			}
+			hit, good, valEnd := walkJSONForAnyKey(body, i, fields)
+			if !good {
+				return false, false, 0
+			}
+			if hit {
+				return true, true, 0
+			}
+			i = skipJSONSpace(body, valEnd)
+			if i >= len(body) {
+				return false, false, 0
+			}
+			switch body[i] {
+			case ',':
+				i++
+			case ']':
+				return false, true, i + 1
+			default:
+				return false, false, 0
+			}
+		}
+	default:
+		valEnd, good := scanJSONValue(body, i)
+		return false, good, valEnd
+	}
 }
 
 // findJSONKeys walks the document once and returns the members whose key is
