@@ -90,7 +90,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
 .sum{color:#64748b;font-size:.85rem;margin-left:auto}
 .life{color:#475569;font-size:.8rem}
 .sessions{margin:.4rem 0 .8rem 1rem;padding-left:.75rem;border-left:2px solid #e2e8f0;display:none}
-.session{display:flex;gap:.5rem;align-items:baseline;padding:.1rem 0;font-size:.78rem}
+.session{display:flex;gap:.5rem;align-items:baseline;padding:.1rem 0;font-size:.78rem;flex-wrap:wrap}
 .session .sid{font-family:ui-monospace,monospace;color:#334155;min-width:6rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .session .ep{color:#64748b;min-width:8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:1.5rem}
@@ -541,6 +541,22 @@ function renderInflight(inflight){
         sdiv.appendChild(el('span','sid',sid));
         sdiv.appendChild(el('span','ep',sep));
         sdiv.appendChild(el('span','life','age '+age.toFixed(1)+'s'));
+        const f30=s.first_30_tokens||s.first30tokens||'';
+        const l30=s.last_30_tokens||s.last30tokens||'';
+        if(f30||l30){
+          const meta=el('div','life');
+          meta.style.flex='1 1 100%';
+          meta.style.marginLeft='6.5rem';
+          meta.style.color='#64748b';
+          meta.style.fontSize='.72rem';
+          meta.style.whiteSpace='normal';
+          meta.style.wordBreak='break-word';
+          let txt='';
+          if(f30) txt+='first: '+f30;
+          if(l30) txt+=(txt?' | ':'')+'last: '+l30;
+          meta.textContent=txt;
+          sdiv.appendChild(meta);
+        }
         slist.appendChild(sdiv);
       }
       row.appendChild(slist);

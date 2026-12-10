@@ -27,6 +27,8 @@ type inflightSession struct {
 	since    time.Time
 	lastUsed time.Time
 	output   bool
+	first30  string
+	last30   string
 }
 
 // inflightTracker tracks the sessions currently alive for the dashboard,
@@ -92,6 +94,11 @@ func (t *inflightTracker) sweepLoop() {
 // a no-op: the request path must never panic because a tracker was not
 // wired.
 func (t *inflightTracker) Track(sessionID, model, endpoint string) {
+	t.TrackWithPreview(sessionID, model, endpoint, "", "")
+}
+
+// TrackWithPreview marks a session alive and optionally stores preview snippets.
+func (t *inflightTracker) TrackWithPreview(sessionID, model, endpoint, first30, last30 string) {
 	if t == nil || sessionID == "" || model == "" {
 		return
 	}
@@ -101,6 +108,12 @@ func (t *inflightTracker) Track(sessionID, model, endpoint string) {
 		s.model = model
 		s.endpoint = endpoint
 		s.lastUsed = time.Now()
+		if first30 != "" {
+			s.first30 = first30
+		}
+		if last30 != "" {
+			s.last30 = last30
+		}
 		return
 	}
 	t.sessions[sessionID] = &inflightSession{
@@ -108,6 +121,8 @@ func (t *inflightTracker) Track(sessionID, model, endpoint string) {
 		endpoint: endpoint,
 		since:    time.Now(),
 		lastUsed: time.Now(),
+		first30:  first30,
+		last30:   last30,
 	}
 }
 
@@ -166,18 +181,27 @@ func (t *inflightTracker) UpdateServingModel(sessionID, model string) {
 }
 
 // Untrack marks one request as no longer actively streaming for a session.
-// It no longer removes the session: the conversation is alive until it has
-// been idle for sessionTTL, matching the router's session map. Calling it
-// for a session that was never tracked is a no-op rather than a panic.
-// Idempotent: the request path calls it from a defer and may call it more
-// than once.
+// Sessions remain alive for sessionTTL after their last touch (tracked in router/inflight state);
+// this is effectively a no-op to keep behavior consistent with earlier code.
 func (t *inflightTracker) Untrack(sessionID string) {
 	if t == nil || sessionID == "" {
 		return
 	}
-	// Sessions remain alive for sessionTTL after their last touch, so an
-	// active request finishing does not empty the panel. Nothing to do
-	// here — Track already recorded lastUsed.
+	// No-op: session lifetime is managed by TTL/sweeper.
+}
+
+// GetSessionPreview returns the stored first/last preview snippets for a
+// session, or empty strings when it is unknown.
+func (t *inflightTracker) GetSessionPreview(sessionID string) (string, string) {
+	if t == nil || sessionID == "" {
+		return "", ""
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if s, ok := t.sessions[sessionID]; ok {
+		return s.first30, s.last30
+	}
+	return "", ""
 }
 
 // Sweep removes sessions that have been idle for longer than the TTL,
@@ -271,6 +295,8 @@ func (t *inflightTracker) Snapshot() []dashboardInflightModel {
 			LifetimeSeconds: age.Seconds(),
 			Age:             age.Seconds(),
 			AgeSeconds:      age.Seconds(),
+			First30Tokens:   s.first30,
+			Last30Tokens:    s.last30,
 		})
 	}
 	out := make([]dashboardInflightModel, 0, len(byModel))

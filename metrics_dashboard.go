@@ -126,6 +126,8 @@ type dashboardInflightSession struct {
 	AgeSeconds      float64   `json:"age_seconds"`
 	Duration        float64   `json:"duration"`
 	DurationSeconds float64   `json:"duration_seconds"`
+	First30Tokens   string    `json:"first_30_tokens,omitempty"`
+	Last30Tokens    string    `json:"last_30_tokens,omitempty"`
 }
 
 // dashboardInflightModel is a logical model with sessions
