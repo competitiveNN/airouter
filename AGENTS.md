@@ -479,6 +479,15 @@ member stays selectable at a lower rank and no request waits for state to expire
   config and mutation stages. The registry is asserted against the printed verdicts,
   so a stage that ran without a verdict (or a verdict without a stage) fails the run.
   Run everything through it.
+- `scripts/gate.sh` has TWO PROFILES. The default `fast` profile runs the critical
+  path only (build, vet, gofmt, a curated Go subset covering the core contracts,
+  the lints, the config rules check, the suite-size check and the gate's own
+  integrity suite) and finishes in seconds; `bash scripts/gate.sh full` runs every
+  stage (~25min) and is what to run when breakage is expected. A full-only stage is
+  registered through `run_full` / `run_live_full` / `fmt_ok_full`: in the fast profile
+  it is DEFERRED, not absent — the summary names what was deferred, and the
+  accounting guard reconciles passed+failed+skipped+deferred against the registered
+  total in BOTH profiles. A stage must never quietly stop running.
 - Documentation claims are EXECUTED, not grepped: `scripts/doc-verify.sh` extracts the
   refspecs out of `dist/README.md`'s fenced `sh` blocks and runs each against a freshly
   generated bundle; `dist-freshness-check.sh` judges the bundle/patch against local

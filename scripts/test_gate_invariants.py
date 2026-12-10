@@ -392,6 +392,32 @@ def _batch_machinery_lines() -> list[str]:
     return body
 
 
+def extract_full_wrappers() -> str:
+    """gate.sh's three full-profile wrappers, verbatim.
+
+    run_full / fmt_ok_full / run_live_full are what makes the profile split
+    work: in the full profile they ARE the bare helpers, and in the fast
+    profile they record that the stage was deferred instead of running it.
+    They are extracted from the real file rather than restated here, so a test
+    that drives them is driving the code the gate actually runs.
+    """
+    lines = _gate_lines()
+    out = []
+    for name in ("run_full", "fmt_ok_full", "run_live_full"):
+        start = next(
+            (i for i, l in enumerate(lines) if l.startswith(f"{name}() {{")),
+            None,
+        )
+        assert start is not None, f"gate.sh has no {name}(); the layout changed"
+        for i in range(start + 1, len(lines)):
+            if lines[i] == "}":
+                out.append("\n".join(lines[start:i + 1]))
+                break
+        else:
+            raise AssertionError(f"{name}() is never closed in gate.sh")
+    return "\n".join(out) + "\n"
+
+
 def extract_stage_machine_parts(include_batch: bool = False) -> tuple[str, str]:
     """(prefix, summary) — the gate's arithmetic, verbatim, in two halves.
 
@@ -576,11 +602,20 @@ def test_registered_count_matches_the_helper_call_sites():
     The 27-vs-28 confusion that prompted this guard was a reviewer's grep
     matching run and run_live and forgetting fmt_ok. Comparing a computed total
     against the call sites is the version that cannot drift.
+
+    The _full variants are in the pattern too, and that is load-bearing rather
+    than cosmetic. A full-profile stage is registered through run_full(), and
+    it is registered in EVERY profile -- in the fast profile it is DEFERRED,
+    not absent, and the accounting guard reconciles the two. If the gate's
+    grep counted only the bare helpers while the registrations included the
+    _full ones, the fast profile's total would exceed the number of stages it
+    could possibly account for, and every fast run would end in an accounting
+    mismatch that has nothing to do with the code.
     """
     text = GATE.read_text()
-    counted = len(re.findall(r"^(?:run |run_live |fmt_ok )\"", text, re.M))
+    counted = len(re.findall(r"^(?:run |run_live |fmt_ok |run_full |run_live_full |fmt_ok_full )\"", text, re.M))
     proc = subprocess.run(
-        ["grep", "-cE", "^(run |run_live |fmt_ok )\"", str(GATE)],
+        ["grep", "-cE", "^(run |run_live |fmt_ok |run_full |run_live_full |fmt_ok_full )\"", str(GATE)],
         capture_output=True, text=True,
     )
     assert proc.returncode == 0, f"the gate's own stage-count grep failed: {proc.stderr}"
@@ -629,10 +664,52 @@ def test_no_test_in_this_file_is_assertion_free():
 def test_every_stage_helper_is_defined():
     """A helper that is called but never defined fails the run with 'not found'."""
     text = GATE.read_text()
-    for helper in ("run", "run_live", "fmt_ok"):
+    for helper in ("run", "run_live", "fmt_ok", "run_full", "run_live_full", "fmt_ok_full"):
         assert re.search(rf"^{helper}\(\) \{{", text, re.M), (
             f"{helper}() is called as a stage helper but is not defined"
         )
+
+
+def test_the_full_profile_helpers_defer_rather_than_skip_silently():
+    """A _full helper must DEFER in the fast profile, and RUN in the full one.
+
+    The failure this prevents is the fast profile quietly becoming a smaller
+    full profile: a stage that is neither run nor reported looks exactly like
+    a stage that does not exist, and the summary would read like a complete
+    run. So the fast profile has to leave a trace, and the full profile has to
+    actually execute the command.
+
+    Both halves are driven through the REAL helpers, extracted from the real
+    file, so this test cannot be satisfied by a paraphrase of them.
+    """
+    prefix, summary = extract_stage_machine_parts(include_batch=False)
+    wrappers = extract_full_wrappers()
+    for profile, expect_ran, expect_deferred in (("fast", False, True), ("full", True, False)):
+        script = (
+            "#!/usr/bin/env bash\n"
+            f'P="gate:"\nSTART_FP=same\nEND_FP=same\nGATE_PROFILE={profile}\n'
+            + prefix.replace("REGISTERED=__N__", "REGISTERED=1")
+            + wrappers
+            + 'run_full "a stage" true\n'
+            + summary
+        )
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0, f"the {profile} profile run failed:\n{out}"
+        if expect_ran:
+            assert "PASS  a stage" in out, (
+                f"the full profile did not RUN the full-only stage:\n{out}"
+            )
+            assert "DEFERRED" not in out, (
+                f"the full profile DEFERRED a stage it should have run:\n{out}"
+            )
+        else:
+            assert "PASS  a stage" not in out, (
+                f"the fast profile RAN a full-only stage:\n{out}"
+            )
+            assert "1 stage(s) were DEFERRED" in out, (
+                f"the fast profile did not report the deferred stage:\n{out}"
+            )
 
 
 def test_stage_machine_extracts_and_parses():
@@ -811,6 +888,11 @@ def test_shell_lint_notice_names_the_file_not_a_scratch_elsewhere(tmp_path):
 BATCH_ALLOWLIST = {
     "go vet ./...",
     "gofmt -l . is clean",
+    # The curated critical Go subset. It is the fast profile's replacement for
+    # the two full suites, and it is inside the batch because it only reads the
+    # tree: `go test` writes to the build cache and the test's own temp dirs,
+    # never into the working tree.
+    "go test -critical",
     "go test -count=1",
     "go test -race -count=1",
     "fuzz-gate-selftest",
@@ -833,6 +915,10 @@ BATCH_ALLOWLIST = {
     "dist-freshness-check",
     "config rules check",
     "test-suite-check",
+    # The gate's own integrity suite. It reads this file and drives synthetic
+    # tables out of it; the synthetic runs write into pytest's temp dir, never
+    # into the tree.
+    "gate-invariants",
     "chaos-load-stability",
 }
 
@@ -849,6 +935,33 @@ EXCLUSIVE_STAGES = {
     "mutation-check",
     "doc-verify",
     "recovery-check (full)",
+}
+
+# The stages the FAST profile defers. Every one of them is registered in every
+# profile (through run_full / run_live_full) and DEFERRED in the fast one, so
+# this list is a statement about what a fast run does NOT cover -- which is
+# the whole difference between the two profiles and therefore the thing most
+# likely to rot silently.
+#
+# It is asserted against the gate's own registrations, so a stage that is
+# moved between profiles shows up here as a failure rather than as a quiet
+# change in what a green fast run means.
+FULL_ONLY_STAGES = {
+    "go test -count=1",
+    "go test -race -count=1",
+    "chaos-load-stability",
+    "recovery-check-selftest",
+    "opencode-routing-selftest",
+    "smoke dashboard",
+    "smoke chat",
+    "doc-verify-selftest",
+    "sse-negative-check",
+    "config pytest",
+    "mutation preflight",
+    "mutation-check",
+    "doc-verify",
+    "recovery-check (full)",
+    "live opencode routing",
 }
 
 
@@ -874,8 +987,18 @@ def _batch_region() -> list[str]:
 
 
 def _stages_in(lines: list[str]) -> list[str]:
-    """The stage names registered in these lines, in order."""
-    return re.findall(r'^(?:run|run_live|fmt_ok) "([^"]+)"', "\n".join(lines), re.M)
+    """The stage names registered in these lines, in order.
+
+    The _full variants are included: a stage registered through run_full() is
+    a registered stage, and it is registered in EVERY profile (deferred, not
+    absent, in the fast one). Leaving them out would make the allowlist and
+    the exclusive-stage checks describe a different gate than the one that
+    runs.
+    """
+    return re.findall(
+        r'^(?:run|run_live|fmt_ok|run_full|run_live_full|fmt_ok_full) "([^"]+)"',
+        "\n".join(lines), re.M,
+    )
 
 
 def test_only_read_only_stages_run_inside_the_batch():
@@ -935,7 +1058,8 @@ def test_the_port_picking_stages_are_serialised_against_each_other():
     text = GATE.read_text()
     for stage in ("smoke dashboard", "smoke chat", "opencode-routing-selftest"):
         line = next(
-            (l for l in text.splitlines() if l.startswith(f'run "{stage}" ')),
+            (l for l in text.splitlines()
+             if re.match(rf'^run(_full)? "{re.escape(stage)}" ', l)),
             None,
         )
         assert line is not None, f"the stage {stage!r} is not registered"
@@ -984,6 +1108,118 @@ def run_stage_table_batched(table: list[tuple[str, str]]):
     )
     proc = _drive_batch(prefix, summary, body, len(table))
     return proc.returncode, proc.stdout + proc.stderr
+
+
+def test_the_profile_split_matches_what_the_gate_registers():
+    """The fast/full partition must be EXACTLY what gate.sh registers.
+
+    Two lists have to agree, and nothing makes them agree on its own: the
+    gate's registrations (which helper each stage was registered through) and
+    this file's FULL_ONLY_STAGES (which stages the fast profile defers).
+
+    They drift in both directions, and both directions are bad:
+      - a stage the gate defers but this list calls fast: the fast run
+        silently stops covering it, and nothing says so;
+      - a stage this list calls full that the gate registers plainly: the
+        fast profile keeps paying for a stage the operator moved out of it,
+        and the summary understates what a fast run covers.
+
+    So this asserts the partition is total and exact, in both directions.
+    """
+    text = GATE.read_text()
+    full_registered = set(re.findall(
+        r'^(?:run_full|run_live_full|fmt_ok_full) "([^"]+)"', text, re.M))
+    plain_registered = set(re.findall(
+        r'^(?:run|run_live|fmt_ok) "([^"]+)"', text, re.M))
+
+    assert full_registered == FULL_ONLY_STAGES, (
+        f"the stages gate.sh registers as full-only do not match "
+        f"FULL_ONLY_STAGES. gate.sh says {sorted(full_registered)}, this file "
+        f"says {sorted(FULL_ONLY_STAGES)}. "
+        f"only-in-gate={sorted(full_registered - FULL_ONLY_STAGES)} "
+        f"only-in-test={sorted(FULL_ONLY_STAGES - full_registered)}"
+    )
+    # Total partition: every registered stage is in exactly one of the two.
+    assert not (full_registered & plain_registered), (
+        f"these stages are registered BOTH as plain and as full-only: "
+        f"{sorted(full_registered & plain_registered)}"
+    )
+    assert full_registered | plain_registered, "gate.sh registers no stages at all"
+
+
+def test_the_fast_profile_keeps_the_checks_that_catch_a_broken_gateway():
+    """The fast profile must still run the core contract checks.
+
+    A fast profile that dropped the fallback, SSE or scoring tests would be
+    fast and useless: it would go green on a gateway that returns 500 to its
+    clients. So the critical stages are asserted by NAME here, which turns
+    "someone tidied the fast profile" into a red test.
+    """
+    text = GATE.read_text()
+    plain_registered = set(re.findall(
+        r'^(?:run|run_live|fmt_ok) "([^"]+)"', text, re.M))
+    for stage in (
+        "go build ./...",
+        "go vet ./...",
+        "gofmt -l . is clean",
+        "go test -critical",
+        "shell-lint",
+        "shell-lint-control",
+        "config rules check",
+        "test-suite-check",
+        "gate-invariants",
+    ):
+        assert stage in plain_registered, (
+            f"the fast profile no longer runs {stage!r}. The fast profile "
+            f"exists to keep the core contract checks cheap; removing one of "
+            f"them makes the fast run a smaller claim than its name suggests."
+        )
+
+    # The critical Go subset must actually name the contract tests it claims
+    # to cover. A subset that matched nothing would run in 0.1s and pass.
+    m = re.search(r"GATE_CRITICAL_TESTS='([^']+)'", text)
+    assert m, "gate.sh has no GATE_CRITICAL_TESTS pattern"
+    pattern = m.group(1)
+    for needle in (
+        "TestE2E500FallbackNeverReturns500",   # no 500, ever
+        "TestStreamSSE",                       # SSE ordering contract
+        "TestRouterScoreBreakdown",            # the routing score
+        "TestAllDeadChainCycles",              # visible failure, not empty 200
+        "TestBodySessionID",                   # session stickiness
+        "TestInitialPick",                     # top-K jitter
+    ):
+        assert needle in pattern, (
+            f"the critical Go subset no longer covers {needle!r}; the fast "
+            f"profile would go green on a regression in that contract"
+        )
+
+
+def test_the_critical_go_subset_matches_tests_that_exist():
+    """Every prefix in the critical subset must match at least one real test.
+
+    `go test -run` with a pattern that matches NOTHING exits 0 and takes no
+    time. A typo in one prefix would therefore turn the fast profile's Go
+    stage into a green no-op -- the most expensive possible silent failure,
+    because it would look exactly like a passing test run.
+
+    The check is a source-level name search rather than a `go test -list`
+    invocation, so it needs no toolchain and no build: every prefix must
+    appear as the start of a Test function somewhere in the Go sources.
+    """
+    text = GATE.read_text()
+    m = re.search(r"GATE_CRITICAL_TESTS='([^']+)'", text)
+    assert m, "gate.sh has no GATE_CRITICAL_TESTS pattern"
+    prefixes = [p for p in m.group(1).split("|") if p]
+
+    sources = "\n".join(
+        p.read_text() for p in REPO.glob("*_test.go")
+    )
+    missing = [p for p in prefixes if f"func {p}" not in sources]
+    assert not missing, (
+        f"these critical-test prefixes match no test function in the Go "
+        f"sources: {missing}. A pattern that matches nothing makes `go test "
+        f"-run` exit 0 without running a thing."
+    )
 
 
 def test_the_batch_path_and_the_inline_path_agree_on_every_verdict():
