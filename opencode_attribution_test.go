@@ -371,9 +371,14 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 			t.Fatalf("premise broken: the turns produced %d gateway session ids, want 1", len(ids))
 		}
 
-		first := buildFor(t, "opencode", nil, bodySessionID([]byte(turn1)), []byte(turn1))["x-opencode-session"]
+		// The gateway session id is DELIBERATELY different on every turn
+		// here. If the header were derived from that id, the tail would drift
+		// with it and this subtest would fail -- which is the point: the
+		// upstream id must come from the conversation's opening in the body,
+		// not from whatever session id the gateway happens to hold.
+		first := buildFor(t, "opencode", nil, "ctx:0000000000000001", []byte(turn1))["x-opencode-session"]
 		for i, b := range turns[1:] {
-			h := buildFor(t, "opencode", nil, bodySessionID([]byte(b)), []byte(b))
+			h := buildFor(t, "opencode", nil, fmt.Sprintf("ctx:%016x", i+2), []byte(b))
 			// The 12-hex prefix is minted fresh per call (the free-tier gate
 			// refuses a stale timestamp), so the identity tail is the stable
 			// component that keeps one conversation on one upstream session.

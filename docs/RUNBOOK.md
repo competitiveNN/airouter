@@ -127,6 +127,14 @@ Two details decide whether that ranking can do its job at all:
   the model that worked rather than re-tripping the one that failed. A request
   that answers on its pinned model never re-pins, so concurrent same-session
   requests still do not fight over the sticky entry.
+- **A session keeps the window class it outgrew.** Each session remembers the
+  peak prompt size it has presented (`sessions.max_prompt_tokens` in
+  `cooldowns.db`), and the context filter is applied to that peak rather than
+  to the current prompt alone. A conversation that grew past a model's window
+  therefore keeps a model that can still hold it, instead of oscillating back
+  to the small one on a later, shorter turn. The peak is clamped by the
+  largest window the requested chain advertises, so it can narrow the walk
+  but never empty it, and it never makes the current request fit.
 
 Each pass of the chain is bounded twice, by `budgetState`:
 

@@ -117,12 +117,13 @@ CREATE TABLE IF NOT EXISTS priorities (
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS sessions (
-	key         TEXT PRIMARY KEY,
-	model       TEXT NOT NULL,
-	chain       TEXT NOT NULL,
-	provider    TEXT NOT NULL,
-	model_name  TEXT NOT NULL,
-	last_used   INTEGER NOT NULL
+	key               TEXT PRIMARY KEY,
+	model             TEXT NOT NULL,
+	chain             TEXT NOT NULL,
+	provider          TEXT NOT NULL,
+	model_name        TEXT NOT NULL,
+	last_used         INTEGER NOT NULL,
+	max_prompt_tokens INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -229,6 +230,7 @@ func openCooldownStore(path string) (*cooldownStore, error) {
 		`ALTER TABLE cooldowns ADD COLUMN error_events TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE cooldowns ADD COLUMN success_count INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cooldowns ADD COLUMN success_events TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE sessions ADD COLUMN max_prompt_tokens INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := db.Exec(migration); err != nil {
 			if !strings.Contains(err.Error(), "duplicate column name") {
@@ -860,7 +862,7 @@ func (s *cooldownStore) loadSessions(now time.Time) (map[string]sessionEntry, er
 	if _, err := s.db.Exec("DELETE FROM sessions WHERE last_used < ?", unixNano(now.Add(-sessionTTL))); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query("SELECT key, model, chain, provider, model_name, last_used FROM sessions")
+	rows, err := s.db.Query("SELECT key, model, chain, provider, model_name, last_used, max_prompt_tokens FROM sessions")
 	if err != nil {
 		return nil, err
 	}
@@ -869,14 +871,16 @@ func (s *cooldownStore) loadSessions(now time.Time) (map[string]sessionEntry, er
 	for rows.Next() {
 		var key, model, chain, provider, modelName string
 		var lastUsed int64
-		if err := rows.Scan(&key, &model, &chain, &provider, &modelName, &lastUsed); err != nil {
+		var maxPromptTokens int64
+		if err := rows.Scan(&key, &model, &chain, &provider, &modelName, &lastUsed, &maxPromptTokens); err != nil {
 			return nil, err
 		}
 		se := sessionEntry{
-			model:    model,
-			chain:    chain,
-			lastUsed: timeFromUnixNano(lastUsed),
-			ep:       ModelEndpoint{Provider: provider, Model: modelName},
+			model:           model,
+			chain:           chain,
+			lastUsed:        timeFromUnixNano(lastUsed),
+			ep:              ModelEndpoint{Provider: provider, Model: modelName},
+			maxPromptTokens: int(maxPromptTokens),
 		}
 		// Double-check in-memory (should not be needed after DELETE, but harmless).
 		if now.Sub(se.lastUsed) > sessionTTL {
@@ -894,13 +898,16 @@ func (s *cooldownStore) saveSession(key string, se sessionEntry) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	// The stored floor is monotonic: a row never loses its peak, so a stale
+	// snapshot written after a newer one cannot lower it.
 	_, err := s.db.Exec(
-		`INSERT INTO sessions (key, model, chain, provider, model_name, last_used)
-		 VALUES (?, ?, ?, ?, ?, ?)
+		`INSERT INTO sessions (key, model, chain, provider, model_name, last_used, max_prompt_tokens)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(key) DO UPDATE SET
 		   model=excluded.model, chain=excluded.chain, provider=excluded.provider,
-		   model_name=excluded.model_name, last_used=excluded.last_used`,
-		key, se.model, se.chain, se.ep.Provider, se.ep.Model, unixNano(se.lastUsed))
+		   model_name=excluded.model_name, last_used=excluded.last_used,
+		   max_prompt_tokens=MAX(sessions.max_prompt_tokens, excluded.max_prompt_tokens)`,
+		key, se.model, se.chain, se.ep.Provider, se.ep.Model, unixNano(se.lastUsed), se.maxPromptTokens)
 	return err
 }
 
@@ -930,14 +937,14 @@ func (s *cooldownStore) saveSessions(sessions map[string]sessionEntry) error {
 		tx.Rollback()
 		return err
 	}
-	stmt, err := tx.Prepare(`INSERT INTO sessions (key, model, chain, provider, model_name, last_used)
-		VALUES (?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT INTO sessions (key, model, chain, provider, model_name, last_used, max_prompt_tokens)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		tx.Rollback()
 		return err
 	}
 	for key, se := range sessions {
-		if _, err := stmt.Exec(key, se.model, se.chain, se.ep.Provider, se.ep.Model, unixNano(se.lastUsed)); err != nil {
+		if _, err := stmt.Exec(key, se.model, se.chain, se.ep.Provider, se.ep.Model, unixNano(se.lastUsed), se.maxPromptTokens); err != nil {
 			stmt.Close()
 			tx.Rollback()
 			return err

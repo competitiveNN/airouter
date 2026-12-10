@@ -73,6 +73,17 @@ go vet clean, and pass `go test -race -count=1 ./...`.
   the next request from the same conversation starts on the model that
   actually worked instead of re-tripping the one that failed. A request that
   answers on its pinned model (or that never gets an answer) never re-pins.
+- A session carries a monotonic PROMPT-SIZE FLOOR: `sessionEntry.maxPromptTokens`
+  is the peak estimated prompt size the conversation has presented, and every
+  `contextFits` check in `SelectEndpointForTokens` uses
+  `max(promptTokens, floor)`. A conversation that outgrew a model's window
+  therefore cannot fall back to it on a later (smaller) turn and oscillate
+  between window classes. The floor is bounded AT READ TIME by the largest
+  window the requested chain advertises, so a stale peak can narrow the walk
+  but never empty it, and it never makes the CURRENT request fit (an
+  impossible request still finds nothing on offer). The peak only grows, is
+  raised once per turn, and is persisted in `cooldowns.db`
+  (`sessions.max_prompt_tokens`, monotonic on write).
 - Tried endpoints are tracked PER REQUEST only (`tried` map, local to the
   request goroutine). There is intentionally NO `triedKeys` on `sessionEntry`:
   a shared per-session tried set let one request's failures block another
