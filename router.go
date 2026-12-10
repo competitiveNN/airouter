@@ -134,11 +134,19 @@ func cooldownEqual(a, b CooldownEntry) bool {
 //
 // A zero `chain` means the entry was persisted before the column existed —
 // the legacy state after a hot reload — and is treated as `model`.
+//
+// `maxPromptTokens` is the conversation's prompt floor: the peak estimated
+// prompt size this session has ever presented. It only ever grows, so a
+// conversation that outgrew a model's window cannot fall back to it on a
+// later (smaller) turn and ping-pong between window classes. It is bounded
+// at read time by the largest window the requested chain advertises, so a
+// stale peak can narrow the walk but never empty it.
 type sessionEntry struct {
-	ep       ModelEndpoint
-	lastUsed time.Time
-	model    string // logical model the client requested
-	chain    string // logical chain the session is bound to
+	ep              ModelEndpoint
+	lastUsed        time.Time
+	model           string // logical model the client requested
+	chain           string // logical chain the session is bound to
+	maxPromptTokens int    // peak estimated prompt size this session has presented
 }
 
 const (
@@ -978,7 +986,29 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 		// Refresh lastUsed so an active session is not evicted by the
 		// background sweeper while it is still in use.
 		se.lastUsed = time.Now()
+		// The conversation's prompt floor grows with the conversation: the
+		// peak size this session has presented. It is raised here, before
+		// the walk, so every attempt of this request is sized against it.
+		if promptTokens > se.maxPromptTokens {
+			se.maxPromptTokens = promptTokens
+			r.persistSessionLocked(sessionID, se)
+		}
 		r.sessions[sessionID] = se
+	}
+
+	// The size the walk has to accommodate: this request's prompt, or the
+	// session's peak floor when that is larger. The floor is what stops a
+	// grown conversation from oscillating back to a smaller window.
+	//
+	// The floor is bounded by the largest window the chain advertises, so a
+	// stale peak can narrow the walk but never empty it. The CURRENT request
+	// is never clamped: an impossible request must still find nothing on
+	// offer rather than being made to fit by the floor.
+	floor := promptTokens
+	if known && se.maxPromptTokens > floor {
+		if clamped := r.clampPromptFloorLocked(cfg, logicalModel, se.maxPromptTokens); clamped > floor {
+			floor = clamped
+		}
 	}
 
 	// The chain this selection may consult: the one the client asked for. A
@@ -1022,7 +1052,7 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 			ep := se.ep
 			inChain := r.endpointInChain(endpoints, ep)
 			available := inChain
-			if available && r.visionEligible(&ep, requireVision) && contextFits(&ep, promptTokens) && !tried[ep.Key()] {
+			if available && r.visionEligible(&ep, requireVision) && contextFits(&ep, floor) && !tried[ep.Key()] {
 				// The client may have asked for a different logical model
 				// than the one this session was pinned to. Record the model
 				// it asks for now, so the dashboard reports the profile the
@@ -1036,7 +1066,7 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 			}
 			// The sticky model is out: demoted, marked no-vision, or already
 			// tried and failed in this request's fallback sequence.
-			capabilityFallback = available && (!r.visionEligible(&ep, requireVision) || !contextFits(&ep, promptTokens))
+			capabilityFallback = available && (!r.visionEligible(&ep, requireVision) || !contextFits(&ep, floor))
 		}
 
 		// A brand new session's FIRST pick is spread across the top-K of the
@@ -1047,9 +1077,9 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 		// session's first pick: a retry walks the chain in ranked order, so
 		// escalation to a better model is never delayed.
 		if !known && chainName == logicalModel {
-			if ep := r.selectInitialEndpoint(logicalModel, sessionID, &nextChain, requireVision, promptTokens); ep != nil && !tried[ep.Key()] {
+			if ep := r.selectInitialEndpoint(logicalModel, sessionID, &nextChain, requireVision, floor); ep != nil && !tried[ep.Key()] {
 				log.Printf("[debug] session=%s model=%s -> new session -> %s/%s", sessionID, logicalModel, ep.Provider, ep.Model)
-				r.bindSessionLocked(sessionID, *ep, logicalModel, chainName)
+				r.bindSessionLocked(sessionID, *ep, logicalModel, chainName, floor)
 				return ep, 0
 			}
 		}
@@ -1058,7 +1088,7 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 		// live error counts, or this request's own walk has ruled out.
 		for i := range endpoints {
 			next := endpoints[i]
-			if r.isEligibleLocked(&next, requireVision) && contextFits(&next, promptTokens) && !tried[next.Key()] {
+			if r.isEligibleLocked(&next, requireVision) && contextFits(&next, floor) && !tried[next.Key()] {
 				if capabilityFallback {
 					log.Printf("[debug] session=%s model=%s -> fallback (no vision) %s/%s -> %s/%s", sessionID, logicalModel, se.ep.Provider, se.ep.Model, next.Provider, next.Model)
 				}
@@ -1073,7 +1103,7 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 				//     every one of them would thrash the session between
 				//     depths.
 				if !known || len(tried) == 0 {
-					r.bindSessionLocked(sessionID, next, logicalModel, chainName)
+					r.bindSessionLocked(sessionID, next, logicalModel, chainName, floor)
 				}
 				return &next, 0
 			}
@@ -1229,8 +1259,11 @@ func normalizeUpstreamURL(raw string) string {
 // is possible on the requested chain at all; a low-ranked endpoint is not a
 // reason to answer 400, because the walk still reaches it.
 func (r *Router) ContextCapacity(logicalModel string, promptTokens int) (fits bool, largest int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	// Config is swapped atomically and chains are immutable after load, so a
+	// read lock suffices; the writer lock serialised every request against
+	// every concurrent selection on the router's global mutex.
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	cfg := r.config.Load()
 	for _, name := range r.chainOrderLocked(cfg, logicalModel) {
 		chain, ok := cfg.Models[name]
@@ -1304,17 +1337,58 @@ func (r *Router) ContextEligible(logicalModel string, promptTokens int) (eligibl
 // `model` as the logical model the client asked for so the dashboard reports
 // the profile the client is talking to.
 //
+// The session's prompt floor is carried over: it is a property of the
+// conversation, not of the endpoint that happens to serve it, so a re-pin
+// never lowers it.
+//
 // The caller must hold r.mu.
-func (r *Router) bindSessionLocked(sessionID string, ep ModelEndpoint, model, chain string) {
+func (r *Router) bindSessionLocked(sessionID string, ep ModelEndpoint, model, chain string, promptTokens int) {
+	peak := promptTokens
+	if prev, ok := r.sessions[sessionID]; ok && prev.maxPromptTokens > peak {
+		peak = prev.maxPromptTokens
+	}
 	se := sessionEntry{
-		ep:       ep,
-		lastUsed: time.Now(),
-		model:    model,
-		chain:    chain,
+		ep:              ep,
+		lastUsed:        time.Now(),
+		model:           model,
+		chain:           chain,
+		maxPromptTokens: peak,
 	}
 	r.sessions[sessionID] = se
 	r.persistSessionLocked(sessionID, se)
 	r.evictOverCapLocked()
+}
+
+// clampPromptFloorLocked bounds a session's prompt floor by the largest
+// context window the requested chain advertises.
+//
+// The floor exists so a grown conversation keeps a model whose window can
+// hold it (see SelectEndpointForTokens). It must never make the chain
+// unservable, so a stale or oversized peak is capped at the largest window
+// on offer: the floor can then only narrow the walk to the models that could
+// still hold the conversation, never empty it.
+//
+// The caller must hold r.mu.
+func (r *Router) clampPromptFloorLocked(cfg *Config, logicalModel string, floor int) int {
+	if floor <= 0 {
+		return 0
+	}
+	largest := 0
+	for _, name := range r.chainOrderLocked(cfg, logicalModel) {
+		chain, ok := cfg.Models[name]
+		if !ok {
+			continue
+		}
+		for i := range chain.Chain {
+			if w := chain.Chain[i].ContextWindow(); w > largest {
+				largest = w
+			}
+		}
+	}
+	if largest > 0 && floor > largest {
+		return largest
+	}
+	return floor
 }
 
 // evictOverCapLocked trims the sessions map to maxSessionEntries by evicting the
@@ -1485,7 +1559,7 @@ func (r *Router) RebindSessionOnSuccess(sessionID string, ep ModelEndpoint, trie
 	if !ok || se.ep.Key() == ep.Key() {
 		return
 	}
-	r.bindSessionLocked(sessionID, ep, se.model, se.chain)
+	r.bindSessionLocked(sessionID, ep, se.model, se.chain, 0)
 }
 
 // Config returns the current configuration snapshot. It uses atomic.Load,
@@ -1498,11 +1572,17 @@ func (r *Router) Config() *Config {
 // ellipsis if it was cut. It rounds on runes (not bytes) so multi-byte UTF-8
 // characters are never split.
 func truncateErr(msg string, maxLen int) string {
-	runes := []rune(msg)
-	if len(runes) <= maxLen {
-		return msg
+	// Rune-boundary truncation without materializing []rune(msg): this is
+	// called on the raw upstream body, which can be a megabyte, on every
+	// failed attempt.
+	runes := 0
+	for i := range msg {
+		if runes == maxLen {
+			return msg[:i] + "..."
+		}
+		runes++
 	}
-	return string(runes[:maxLen]) + "..."
+	return msg
 }
 
 // errString converts a fallback's error + body into a single string suitable
@@ -1525,9 +1605,16 @@ func summarizeError(msg string) string {
 		msg = msg[:i]
 	}
 	const max = 120
-	runes := []rune(msg)
-	if len(runes) > max {
-		return string(runes[:max]) + "..."
+	// Rune-boundary truncation without materializing []rune(msg): error bodies
+	// can be a megabyte, and []rune copies the whole string to keep 120 runes.
+	// Leading whitespace was already trimmed, so the first newline is not at
+	// position 0.
+	runes := 0
+	for i := range msg {
+		if runes == max {
+			return msg[:i] + "..."
+		}
+		runes++
 	}
 	return msg
 }

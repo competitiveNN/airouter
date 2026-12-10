@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -269,6 +270,95 @@ func TestStickySessionMovesWhenPromptOutgrowsWindow(t *testing.T) {
 	pinned, ok := r.GetSession("s")
 	if !ok || pinned.Model != "big" {
 		t.Fatalf("session still pinned to %+v (found=%v), want big", pinned, ok)
+	}
+}
+
+// A grown conversation must not fall back to a model whose window no longer
+// fits it. The floor is the peak size the session has presented: once a turn
+// grew past the small model's window, later (smaller) turns of the same
+// conversation still have to go to the big model, instead of oscillating
+// between window classes on every turn.
+func TestSessionPromptFloorPreventsReturnToSmallWindow(t *testing.T) {
+	small := ModelEndpoint{Provider: "p", Model: "small", ContextLength: 131072}
+	big := ModelEndpoint{Provider: "p", Model: "big", ContextLength: 1000000}
+	r := contextTestRouter(t, map[string][]ModelEndpoint{"smart": {small, big}})
+
+	first, _ := r.SelectEndpointForTokens("smart", "s", false, map[string]bool{}, 1000)
+	if first == nil || first.Model != "small" {
+		t.Fatalf("initial pick = %+v, want the chain head (small)", first)
+	}
+	// The conversation grows past the small window and moves to the big model.
+	grown, _ := r.SelectEndpointForTokens("smart", "s", false, map[string]bool{}, 340000)
+	if grown == nil || grown.Model != "big" {
+		t.Fatalf("grown session chose %+v, want big", grown)
+	}
+	// The next turn is SMALLER again (the client trimmed its history, or the
+	// estimate dipped). The session must stay on the big model: falling back
+	// to the small one is the oscillation the floor exists to prevent.
+	shrunk, _ := r.SelectEndpointForTokens("smart", "s", false, map[string]bool{}, 1000)
+	if shrunk == nil || shrunk.Model != "big" {
+		t.Fatalf("shrunk session chose %+v, want big (the floor holds the window class)", shrunk)
+	}
+	pinned, ok := r.GetSession("s")
+	if !ok || pinned.Model != "big" {
+		t.Fatalf("session = %+v (found=%v), want it still pinned to big", pinned, ok)
+	}
+}
+
+// The floor is bounded by the largest window the chain advertises: a peak
+// larger than every window must not make the chain unservable, it must only
+// narrow the walk to the models that could still hold the conversation.
+func TestSessionPromptFloorIsBoundedByLargestWindow(t *testing.T) {
+	small := ModelEndpoint{Provider: "p", Model: "small", ContextLength: 131072}
+	big := ModelEndpoint{Provider: "p", Model: "big", ContextLength: 1000000}
+	r := contextTestRouter(t, map[string][]ModelEndpoint{"smart": {small, big}})
+
+	// A peak past every window on offer (a stale row, or a mis-estimated
+	// turn): it is stored as-is and clamped when it is read.
+	r.mu.Lock()
+	se := r.sessions["s"]
+	se.maxPromptTokens = 5_000_000
+	r.sessions["s"] = se
+	r.mu.Unlock()
+
+	got, _ := r.SelectEndpointForTokens("smart", "s", false, map[string]bool{}, 1000)
+	if got == nil {
+		t.Fatal("no endpoint selected: a floor past every window must not empty the chain")
+	}
+	if got.Model != "big" {
+		t.Fatalf("chose %+v, want big (the only window that fits the clamped floor)", got)
+	}
+	// And the chain still serves a request that fits.
+	again, _ := r.SelectEndpointForTokens("smart", "s", false, map[string]bool{}, 1000)
+	if again == nil || again.Model != "big" {
+		t.Fatalf("second selection = %+v, want big", again)
+	}
+}
+
+// The floor is durable: a restart must not drop it, or the conversation
+// oscillates back to the small model on the first turn after the restart.
+func TestSessionPromptFloorSurvivesRestart(t *testing.T) {
+	small := ModelEndpoint{Provider: "p", Model: "small", ContextLength: 131072}
+	big := ModelEndpoint{Provider: "p", Model: "big", ContextLength: 1000000}
+	chains := map[string][]ModelEndpoint{"smart": {small, big}}
+
+	db := filepath.Join(t.TempDir(), "cooldowns.db")
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers:   map[string]ProviderConfig{"p": {URL: "http://127.0.0.1:1"}},
+		Models:      map[string]ModelConfig{"smart": {Chain: chains["smart"]}},
+	}
+	r := NewRouter(cfg, db)
+	if got, _ := r.SelectEndpointForTokens("smart", "s", false, map[string]bool{}, 340000); got == nil || got.Model != "big" {
+		t.Fatalf("first pick = %+v, want big", got)
+	}
+	r.Close()
+
+	r2 := NewRouter(cfg, db)
+	t.Cleanup(r2.Close)
+	got, _ := r2.SelectEndpointForTokens("smart", "s", false, map[string]bool{}, 1000)
+	if got == nil || got.Model != "big" {
+		t.Fatalf("after restart the session chose %+v, want big (the floor must be durable)", got)
 	}
 }
 
