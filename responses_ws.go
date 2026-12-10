@@ -199,7 +199,8 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	g.inflight.Track(sessionID, servingModel, "")
+	f30, l30 := extractPreviewSnippets(body)
+	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30)
 	defer g.inflight.Untrack(sessionID)
 
 	// wsEvents is a flushWriter that ships each Responses event to the client

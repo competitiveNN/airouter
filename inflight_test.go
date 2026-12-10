@@ -269,6 +269,88 @@ func TestHandleAdminDashboardDataServesInflight(t *testing.T) {
 
 // TestDashboardPageReadsTheInflightFieldsThePayloadEmits pins
 // the inflight section to the payload's JSON contract, the
+// TestInflightTrackWithPreviewSurfacesSessionSnippets pins the dashboard's
+// session metadata: a session tracked with its first and last 30 tokens must
+// carry both snippets into the inflight snapshot, so an operator can identify
+// which conversation a live session belongs to without grepping logs.
+func TestInflightTrackWithPreviewSurfacesSessionSnippets(t *testing.T) {
+	tr := newInflightTracker()
+	defer tr.Stop()
+
+	tr.TrackWithPreview("sess-preview", "smart", "fake:smart-a", "first thirty tokens alpha beta", "last thirty tokens omega zeta")
+	tr.MarkOutput("sess-preview")
+
+	snap := tr.Snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("snapshot rows = %d, want 1", len(snap))
+	}
+	details := snap[0].SessionsDetail
+	if len(details) != 1 {
+		t.Fatalf("session details = %d, want 1", len(details))
+	}
+	if details[0].First30Tokens != "first thirty tokens alpha beta" {
+		t.Errorf("first30 = %q", details[0].First30Tokens)
+	}
+	if details[0].Last30Tokens != "last thirty tokens omega zeta" {
+		t.Errorf("last30 = %q", details[0].Last30Tokens)
+	}
+
+	// GetSessionPreview reads the same pair back for the admin sessions endpoint.
+	if f, l := tr.GetSessionPreview("sess-preview"); f != "first thirty tokens alpha beta" || l != "last thirty tokens omega zeta" {
+		t.Errorf("GetSessionPreview = (%q,%q)", f, l)
+	}
+	if f, l := tr.GetSessionPreview("nope"); f != "" || l != "" {
+		t.Errorf("unknown session returned (%q,%q)", f, l)
+	}
+
+	// Track refreshes a live session without erasing its snippets: every
+	// re-touch of a conversation is a new turn, and the preview survives.
+	tr.Track("sess-preview", "smart", "fake:smart-a")
+	snap = tr.Snapshot()
+	if len(snap) != 1 || len(snap[0].SessionsDetail) != 1 ||
+		snap[0].SessionsDetail[0].First30Tokens != "first thirty tokens alpha beta" {
+		t.Fatalf("preview lost after Track: %+v", snap)
+	}
+}
+
+// TestDashboardPageReadsTheInflightSessionSnippetFields pins the inflight panel
+// to the two preview fields the payload emits. Without this the expanded
+// session rows would render no snippet, which is the whole point of the feature.
+func TestDashboardPageReadsTheInflightSessionSnippetFields(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{}}
+	g := dashboardTestGateway(t, cfg)
+
+	dataReq := httptest.NewRequest(http.MethodGet, "/admin/dashboard/data?window=1d", nil)
+	dataReq.Header.Set("Authorization", "Bearer secret")
+	dataW := httptest.NewRecorder()
+	g.HandleAdminDashboardData(dataW, dataReq)
+	var payload struct {
+		Inflight []struct {
+			SessionsDetail []struct {
+				First30Tokens string `json:"first_30_tokens"`
+				Last30Tokens  string `json:"last_30_tokens"`
+			} `json:"sessions_detail"`
+		} `json:"inflight"`
+	}
+	if err := json.Unmarshal(dataW.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("data payload is not JSON: %v", err)
+	}
+
+	pageReq := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	pageReq.Header.Set("Authorization", "Bearer secret")
+	pageW := httptest.NewRecorder()
+	g.HandleAdminDashboard(pageW, pageReq)
+	if pageW.Code != http.StatusOK {
+		t.Fatalf("page: status = %d, want 200", pageW.Code)
+	}
+	html := pageW.Body.String()
+	for _, want := range []string{"first_30_tokens", "last_30_tokens"} {
+		if !contains(html, want) {
+			t.Errorf("dashboard page does not read %q — the session snippet rows render empty", want)
+		}
+	}
+}
+
 // same way TestDashboardPageReadsTheFieldsThePayloadEmits
 // pins the percentile columns: the page fetches the payload
 // and renders m.model, m.sessions and e.endpoint, and a

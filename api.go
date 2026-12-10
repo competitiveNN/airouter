@@ -1413,6 +1413,83 @@ func injectMaxTokens(body []byte, maxTokens int) []byte {
 	return insertJSONMemberReusing(body, obj.End, "max_tokens", val)
 }
 
+// extractPreviewSnippets returns (first30, last30) whitespace tokens from the
+// opening conversation (first system + first user message text content) in
+// the raw request body. It is best-effort and never fails the request.
+func extractPreviewSnippets(body []byte) (string, string) {
+	obj, ok := scanJSONObject(body)
+	if !ok {
+		return "", ""
+	}
+	msgsSpan, hasMessages := findJSONMember(obj, "messages")
+	if !hasMessages {
+		return "", ""
+	}
+	elems, ok := jsonArrayElements(body, msgsSpan)
+	if !ok {
+		return "", ""
+	}
+	// Collect text from all message contents (system/user first for clarity)
+	var parts []string
+	for _, elem := range elems {
+		m, ok := jsonObjectAt(body, elem)
+		if !ok {
+			continue
+		}
+		contentSpan, contentFound := findJSONMember(m, "content")
+		if !contentFound {
+			continue
+		}
+		// content may be string or array of parts
+		if contentSpan.Start < 0 || contentSpan.End > len(body) || contentSpan.Start >= contentSpan.End {
+			continue
+		}
+		if body[contentSpan.Start] == '"' {
+			// string content
+			if s, ok := jsonStringValue(body, contentSpan, true); ok && s != "" {
+				parts = append(parts, s)
+			}
+		} else if body[contentSpan.Start] == '[' {
+			// array of parts: collect text fields
+			arrElems, ok := jsonArrayElements(body, contentSpan)
+			if !ok {
+				continue
+			}
+			for _, ae := range arrElems {
+				am, ok := jsonObjectAt(body, ae)
+				if !ok {
+					continue
+				}
+				// look for "text" or "content" string fields
+				if tSpan, found := findJSONMember(am, "text"); found {
+					if s, ok := jsonStringValue(body, tSpan, true); ok && s != "" {
+						parts = append(parts, s)
+					}
+				} else if tSpan, found := findJSONMember(am, "content"); found && tSpan.Start < len(body) && tSpan.End <= len(body) && tSpan.Start >= 0 && body[tSpan.Start] == '"' {
+					if s, ok := jsonStringValue(body, tSpan, true); ok && s != "" {
+						parts = append(parts, s)
+					}
+				}
+			}
+		}
+	}
+	joined := strings.Join(parts, " ")
+	words := strings.Fields(joined)
+	if len(words) == 0 {
+		return "", ""
+	}
+	n := 30
+	firstN := words
+	if len(firstN) > n {
+		firstN = firstN[:n]
+	}
+	lastN := words
+	if len(lastN) > n {
+		lastN = lastN[len(lastN)-n:]
+	}
+	return strings.Join(firstN, " "), strings.Join(lastN, " ")
+}
+
 // appendAssistantMessage returns body with an assistant message appended to the
 // messages array. It is used to resume a stream on the next model after the
 // previous one failed mid-generation: the partial output (and any tool calls)
@@ -2277,7 +2354,8 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	g.inflight.Track(sessionID, servingModel, "")
+	f30, l30 := extractPreviewSnippets(body)
+	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30)
 	defer g.inflight.Untrack(sessionID)
 
 	for {
@@ -2884,7 +2962,8 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	g.inflight.Track(sessionID, servingModel, "")
+	f30, l30 := extractPreviewSnippets(body)
+	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30)
 	defer g.inflight.Untrack(sessionID)
 
 	sendDone := func() {
@@ -3359,17 +3438,27 @@ func (g *GatewayContext) HandleAdminSessions(w http.ResponseWriter, r *http.Requ
 
 	sessions := g.router.GetAllSessions()
 	type SessionInfo struct {
-		SessionID string `json:"session_id"`
-		Provider  string `json:"provider"`
-		Model     string `json:"model"`
+		SessionID     string `json:"session_id"`
+		Provider      string `json:"provider"`
+		Model         string `json:"model"`
+		First30Tokens string `json:"first_30_tokens,omitempty"`
+		Last30Tokens  string `json:"last_30_tokens,omitempty"`
 	}
 	result := make([]SessionInfo, 0, len(sessions))
 	for sid, ep := range sessions {
-		result = append(result, SessionInfo{
+		info := SessionInfo{
 			SessionID: sid,
 			Provider:  ep.Provider,
 			Model:     ep.Model,
-		})
+		}
+		// Enrich from the inflight tracker when it remembers this session.
+		if g.inflight != nil {
+			if f30, l30 := g.inflight.GetSessionPreview(sid); f30 != "" || l30 != "" {
+				info.First30Tokens = f30
+				info.Last30Tokens = l30
+			}
+		}
+		result = append(result, info)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
