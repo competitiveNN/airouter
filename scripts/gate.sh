@@ -4,6 +4,38 @@
 # do not. See "WHY THE READ-ONLY STAGES RUN CONCURRENTLY" below for the
 # partition and for what it is allowed to cost.
 #
+# PROFILES
+#
+# Two profiles, because agents run this script constantly and the full suite
+# costs ~25 minutes of wall time (measured 2026-12-09 on this host: go test
+# 310s, go test -race 318s, chaos 245s, opencode-routing-selftest 268s and
+# config pytest 359s dominate; the whole thing is ~25min of wall time):
+#
+#   fast (DEFAULT) <30s  -- the critical path: tree fingerprint, build, vet,
+#                           gofmt, a curated Go subset covering the gateway's
+#                           core invariants (failover, SSE ordering, priority
+#                           scoring, cycle exhaustion, dashboard ranking), the
+#                           shell lints, config rules, and the gate's own
+#                           integrity suite (scripts/test_gate_invariants.py),
+#                           which validates this script's accounting machinery.
+#   full                 -- EVERYTHING in the fast profile plus the full Go
+#                           suites (-count=1 and -race), chaos load, the
+#                           opencode routing selftest and every exclusive
+#                           tree-writing stage (doc-verify, mutation-check,
+#                           recovery-check, config pytest, sse-negative-check),
+#                           and the live OpenCode routing check.
+#
+# Run `bash scripts/gate.sh` for fast, `bash scripts/gate.sh full` (or
+# GATE_PROFILE=full bash scripts/gate.sh) for the complete suite. The full
+# profile is what CI-grade confidence requires; fast is what a working agent
+# needs between every edit. Nothing is silently dropped: fast prints the
+# number of stages deferred to full, and the accounting guard still compares
+# what actually ran against what this profile registered.
+#
+# Exit code semantics are IDENTICAL across profiles: 0 pass, 1 fail, 2 gate
+# could not run, 3 invalid (tree changed mid-run). The only difference is
+# which stages execute — and the summary says so.
+#
 # WHY THIS EXISTS
 #
 # Verification in this repository used to be ad-hoc: a shell one-liner in a
@@ -38,6 +70,21 @@ set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 P="gate:"
 LOCK="${TMPDIR:-/tmp}/airouter-gate.lock"
+
+# ---- PROFILE ---------------------------------------------------------------
+#
+# fast (default) or full. The profile is chosen by the first argument or by
+# GATE_PROFILE in the environment; the argument wins, because an explicit
+# argument is the more immediate statement of intent. An unknown profile is a
+# refusal (exit 2), never a silent fallback to fast: a run that quietly did
+# less than the operator asked for is the same failure as a stage that quietly
+# stopped running, and this script exists to prevent exactly that.
+GATE_PROFILE="${GATE_PROFILE:-fast}"
+case "${1:-}" in
+  "") : ;;
+  fast|full) GATE_PROFILE="$1" ;;
+  *) echo "$P unknown profile '$1' (expected 'fast' or 'full')" >&2; exit 2 ;;
+esac
 # Serialises the stages that pick their OWN listening port. Not the gate: the
 # gate's own lock is held for the whole run. This one is narrower, and its only
 # job is to keep two port-picking stages from being handed the same port.
@@ -323,14 +370,36 @@ FAILED=0
 SKIPPED=0
 SKIPPED_NAMES=""
 FAILED_NAMES=""
-# Every stage is registered by one of exactly three helpers, and each of them
-# increments exactly one of the three counters above. The total is asserted at
-# the end, because a fourth helper added later without a counter bump -- or one
-# whose counter is bumped in only one of its branches -- makes stages vanish
-# from the accounting while still running. The results would read complete and
-# be short a stage, which is the same shape as a check that silently stopped
-# running.
-REGISTERED=$(grep -cE '^(run |run_live |fmt_ok )"' "$0")
+# Stages this profile did NOT run because they belong to the other one.
+#
+# This is a fourth counter, and it exists so that "not run" is a REPORTED
+# outcome rather than an absence. A fast run that ran 14 stages out of 26 must
+# not read like a run that ran 14 stages out of 14 -- the difference between
+# those two is the entire difference between a fast gate and a full one, and a
+# summary that hides it makes the fast profile indistinguishable from a gate
+# whose expensive stages had quietly stopped working.
+#
+# The accounting guard below adds DEFERRED to the three verdict counters, so
+# every registered stage is still accounted for in every profile: a stage can
+# be skipped, failed or deferred, but it cannot vanish.
+DEFERRED=0
+DEFERRED_NAMES=""
+# Every stage is registered by one of exactly three helpers (or their
+# _full-profile variants), and each of them increments exactly one of the
+# counters above. The total is asserted at the end, because a fourth helper
+# added later without a counter bump -- or one whose counter is bumped in only
+# one of its branches -- makes stages vanish from the accounting while still
+# running. The results would read complete and be short a stage, which is the
+# same shape as a check that silently stopped running.
+# Every stage is registered through one of the helpers below, and the count
+# includes the full-profile wrappers: a stage registered with run_full() is
+# registered all the same, and in the fast profile it is DEFERRED rather than
+# run. Counting only the bare helpers would make the total shrink with the
+# profile, and the accounting guard would then compare a fast run's 14
+# accounted stages against a 26-stage expectation -- an accounting mismatch
+# that is really just a profile difference, and a guard that cries wolf is a
+# guard nobody reads.
+REGISTERED=$(grep -cE '^(run |run_live |fmt_ok |run_full |run_live_full |fmt_ok_full )"' "$0")
 
 # run <name> <command...>
 run() {
@@ -422,6 +491,57 @@ run_live() {
   fi
 }
 
+# ---- FULL-PROFILE STAGE HELPERS -------------------------------------------
+#
+# A stage that belongs to the full profile is registered through one of these
+# three wrappers instead of the bare helper above. In the full profile they
+# ARE the bare helper -- same verdict, same counter, same output line -- so
+# there is only one implementation of what a verdict means.
+#
+# In the fast profile they do not run the command at all. They record that
+# the stage was deferred, and the summary names how many and which.
+#
+# WHY NOT JUST DELETE THE STAGE
+#
+# Because "this check exists and did not run" and "this check does not exist"
+# are different claims, and only one of them is true. A gate that prints
+# "12 passed, 0 failed" for a run that executed 12 of 26 checks is a gate
+# whose green line is a lie about coverage. So the fast profile says what it
+# did not run, in the summary, in the same place a reader looks for the
+# verdict.
+#
+# The wrappers deliberately share their names with the bare helpers plus a
+# suffix, because scripts/test_gate_invariants.py extracts the helper
+# definitions out of this file by name. A wrapper that does not share the
+# shape would not be extracted, and the tests would then be testing a
+# different file than the one that runs.
+run_full() {
+  if [ "$GATE_PROFILE" = "full" ]; then
+    run "$@"
+  else
+    DEFERRED=$((DEFERRED + 1))
+    DEFERRED_NAMES="$DEFERRED_NAMES $1"
+  fi
+}
+
+fmt_ok_full() {
+  if [ "$GATE_PROFILE" = "full" ]; then
+    fmt_ok "$@"
+  else
+    DEFERRED=$((DEFERRED + 1))
+    DEFERRED_NAMES="$DEFERRED_NAMES $1"
+  fi
+}
+
+run_live_full() {
+  if [ "$GATE_PROFILE" = "full" ]; then
+    run_live "$@"
+  else
+    DEFERRED=$((DEFERRED + 1))
+    DEFERRED_NAMES="$DEFERRED_NAMES $1"
+  fi
+}
+
 echo "$P repository $REPO"
 echo "$P tree $(git -C "$REPO" rev-parse --short HEAD) ($(git -C "$REPO" rev-list --count origin/master..HEAD 2>/dev/null || echo '?') unpushed)"
 echo ""
@@ -485,19 +605,63 @@ gate_batch_begin
 run "go vet ./..."           go vet ./...
 fmt_ok "gofmt -l . is clean"  gofmt -l .
 
+# ---- THE CRITICAL GO SUBSET (fast profile) -------------------------------
+#
+# The full Go suite takes ~5 minutes and its -race twin another ~5. Between
+# them they are 90% of the gate's wall time, and an agent that runs the gate
+# after every edit pays that 10 minutes per edit.
+#
+# So the fast profile runs a CURATED SUBSET instead: the tests that cover the
+# gateway's core invariants -- the fallback contract (no 500, ever), the SSE
+# ordering contract, the priority scoring and ranking, the cycle-exhaustion
+# visible failure, the dashboard's chain card, the attempt budgets and the
+# session id. Measured 2026-12-09: 76 tests, 4.8s.
+#
+# WHAT THIS SUBSET IS NOT
+#
+# It is not a random sample and it is not "the tests that were fast". It is
+# the set whose failure means the gateway is broken in a way a user would
+# notice. A failure here is a failure of the product; a failure in a stage
+# outside it is usually a failure of a harness, a fixture or a timing
+# assumption -- which is why those stay in the full profile.
+#
+# The subset is a list of TEST NAME PREFIXES, and `go test -run` matches
+# them as unanchored regular expressions. The prefixes are deliberately
+# prefix-shaped rather than exact names: a new test whose name starts with
+# one of them is INCLUDED automatically, so the subset cannot silently
+# exclude a test that was added to a covered area.
+#
+# The exclusion is the expensive part. Three tests dominate the suite
+# (TestBudgetExhaustionAnswersAVisibleFailure 121.8s,
+# TestE2EChaoticNetworkLoad 49.5s, and three 30s stall tests), and
+# `TestE2E` as a prefix would sweep them in. So the E2E entries below name
+# the individual fallback contracts instead of the family.
+#
+# Every prefix here is checked against the Go sources by
+# scripts/test_gate_invariants.py::test_the_critical_go_subset_matches_tests_that_exist,
+# because `go test -run` with a pattern matching NOTHING exits 0 and takes no
+# time -- a typo would make this stage a green no-op, which is the most
+# expensive kind of silent failure.
+GATE_CRITICAL_TESTS='TestE2E500FallbackNeverReturns500|TestE2EStreaming500FallbackNeverReturns500|TestE2EResponses500FallbackNeverReturns500|TestE2EResponsesSurfaceNeverReturns500|TestE2EResponsesSurfaceStreamingNeverReturns500|TestE2EDialRefusedNeverReturns500|TestE2EDialRefusedFailoverReasonIsTransport|TestE2EStreamingResetReplays|TestE2EFailoverReasonInstrumented|TestE2EFallbackLogLinePresent|TestE2EMidStreamFallbackLogLinePresent|TestIsRetryableForChain|TestFailoverReason|TestRouterScoreBreakdown|TestScoreNeverImproves|TestRepeatedErrorsDemoteScore|TestRecordSuccessRestoresRank|TestHostPenaltySurvives|TestDashboardChainCard|TestStreamSSE|TestSelectEndpoint|TestRouterSelectEndpoint|TestInitialPick|TestEstimateTokensFromBody|TestEstimateChatTokens|TestDefaultMaxTokens|TestBodySessionID|TestApplyAttemptTimeouts|TestFallbackBudget|TestBudgetStateAllows|TestBudgetStateScaled|TestAllDeadChainCycles|TestExhaustedSessionCycles|TestVisionChainStatus|TestUpstreamFailureMessage|TestMetricsOverflow|TestMetricsLabel|TestLabelEscape|TestHistogramInvariant|TestFullExposition|TestGoldenExpositions|TestSuccessRateIsNotPinned|TestAttemptHistoryStaysBounded|TestPersistedSaturatedRow'
+run "go test -critical" go test -run "$GATE_CRITICAL_TESTS" -count=1 ./...
+
 # `go test` without -race and with it, because the race detector changes the
 # timing and a suite that only ever runs one way has not been run both ways.
-run "go test -count=1"       go test -count=1 ./...
-run "go test -race -count=1" go test -race -count=1 ./...
+# Both are FULL-profile stages: they are the most expensive checks here, and
+# the race detector's value is in catching a race that a normal run cannot
+# see -- which is worth doing when something is EXPECTED to be broken, not on
+# every keystroke.
+run_full "go test -count=1"       go test -count=1 ./...
+run_full "go test -race -count=1" go test -race -count=1 ./...
 # Chaotic load tests are timing sensitive — the stall and mid-stream-reset
 # paths rely on per-attempt timeouts that can race with the scheduler under
 # heavy load. Run them five times so a per-run timing-dependent flake is
 # surfaced rather than being smoothed over by a single green pass.
-run "chaos-load-stability"  go test -run 'TestE2EChaotic' -count=5 -timeout=600s ./...
+run_full "chaos-load-stability"  go test -run 'TestE2EChaotic' -count=5 -timeout=600s ./...
 # ------------------------------------------------------------ self-tests ----
 run "fuzz-gate-selftest"         bash "$REPO/scripts/fuzz-gate-selftest.sh"
 run "dist-freshness-selftest"    bash "$REPO/scripts/dist-freshness-selftest.sh"
-run "recovery-check-selftest"    bash "$REPO/scripts/recovery-check-selftest.sh"
+run_full "recovery-check-selftest"    bash "$REPO/scripts/recovery-check-selftest.sh"
 run "test-suite-selftest"        bash "$REPO/scripts/test-suite-selftest.sh"
 # ---- WHY THERE ARE TWO ROUTING STAGES. DO NOT COLLAPSE THEM. ----
 #
@@ -526,7 +690,7 @@ run "test-suite-selftest"        bash "$REPO/scripts/test-suite-selftest.sh"
 # The selftest proves the LIVE check's guards can fail: it is hermetic (it stands
 # the real gateway up against a fake upstream on loopback, with a dummy key), so
 # it runs everywhere.
-run "opencode-routing-selftest"  flock -x "$PORT_LOCK" bash "$REPO/scripts/opencode-routing-selftest.sh"
+run_full "opencode-routing-selftest"  flock -x "$PORT_LOCK" bash "$REPO/scripts/opencode-routing-selftest.sh"
 run "shell-lint"                 bash "$REPO/scripts/shell-lint.sh"
 run "shell-lint-control"         bash "$REPO/scripts/shell-lint-control.sh"
 
@@ -544,7 +708,7 @@ run "shell-lint-control"         bash "$REPO/scripts/shell-lint-control.sh"
 # at the end of this script is what would catch it if that ever stopped being
 # true — a log file inside the repo would show up as an untracked path and turn
 # every subsequent run into INVALID RUN (exit 3).
-run "smoke dashboard" flock -x "$PORT_LOCK" bash "$REPO/scripts/smoke_dashboard.sh"
+run_full "smoke dashboard" flock -x "$PORT_LOCK" bash "$REPO/scripts/smoke_dashboard.sh"
 
 # The chat page is the other surface the Go suite cannot reach. Every chat
 # assertion in chat_test.go is a string pin on the chatHTML constant, which
@@ -558,7 +722,7 @@ run "smoke dashboard" flock -x "$PORT_LOCK" bash "$REPO/scripts/smoke_dashboard.
 # Same hygiene as the dashboard stage: it picks its own ports, so it takes
 # $PORT_LOCK, and it writes nothing into the tree (config, built binary and
 # log all live in a mktemp dir), so the fingerprint stays clean.
-run "smoke chat" flock -x "$PORT_LOCK" bash "$REPO/scripts/smoke_chat.sh"
+run_full "smoke chat" flock -x "$PORT_LOCK" bash "$REPO/scripts/smoke_chat.sh"
 
 # ------------------------------------------------------------------ dist ----
 # Stale-artifact detection for the generated handoff. The audit findings
@@ -578,6 +742,19 @@ run "config rules check"      "$PYTHON" "$REPO/scripts/check-rules.py" --config 
 # truncated. This is the only place the SUITE has a contract, so it is the only
 # place losing a test is a failure rather than a smaller success.
 run "test-suite-check" "$PYTHON" "$REPO/scripts/test-suite-check.py"
+
+# The gate's OWN integrity suite, in the fast profile. This is the one stage
+# that validates the machinery every other stage is reported through: the
+# stage-accounting guard, the batch's verdict equivalence, the port-lock
+# discipline and the allowlist that keeps tree-writing stages out of the
+# concurrent batch. It is cheap (1.2s) and it is the reason a change to this
+# file cannot quietly disarm the gate.
+#
+# It runs in-process through pytest's API rather than `python3 -m pytest`,
+# for the reason scripts/run-config-tests.py documents: the shell layer
+# rewrites pytest's output into a one-line summary, and a file that failed to
+# COLLECT comes back as "No tests collected" with exit status 0.
+run "gate-invariants" "$PYTHON" -m pytest -q --no-header -p no:cacheprovider "$REPO/scripts/test_gate_invariants.py"
 
 # Every concurrent stage has finished. The verdicts are replayed here, in
 # registration order, so the output below reads exactly like a serial run.
@@ -603,7 +780,7 @@ gate_batch_end
 #   recovery-check        READS those artifacts, so it must be after doc-verify.
 #
 # doc-verify-selftest
-run "doc-verify-selftest"        bash "$REPO/scripts/doc-verify-selftest.sh"
+run_full "doc-verify-selftest"        bash "$REPO/scripts/doc-verify-selftest.sh"
 
 # -------------------------------------------------------------- security ----
 # secret-scan is NOT run here (removed 2026-10-04). It is still the right check
@@ -625,14 +802,14 @@ run "doc-verify-selftest"        bash "$REPO/scripts/doc-verify-selftest.sh"
 # The token itself still needs rotating; that is an owner action, and removing a
 # detector is not the same as removing the credential.
 
-run "sse-negative-check" bash "$REPO/scripts/sse-negative-check.sh"
+run_full "sse-negative-check" bash "$REPO/scripts/sse-negative-check.sh"
 
 # scripts/run-config-tests.py rather than `python3 -m pytest`: the shell layer
 # rewrites that output into a one-line summary, and a suite that failed to
 # COLLECT came back as "No tests collected" with exit status 0. The runner
 # asserts a collection floor, so "the suites passed" here means they ran.
 
-run "config pytest"           "$PYTHON" "$REPO/scripts/run-config-tests.py"
+run_full "config pytest"           "$PYTHON" "$REPO/scripts/run-config-tests.py"
 
 # The tests above are only worth their runtime if they can fail. This plants a
 # defect in the sync chain, proves the suite goes red, restores the tree and
@@ -643,18 +820,18 @@ run "config pytest"           "$PYTHON" "$REPO/scripts/run-config-tests.py"
 # killed mid-mutation (SIGKILL/OOM — the paths a finally cannot cover) makes
 # every later result untrustworthy, and the only thing that notices is this.
 
-run "mutation preflight"     "$PYTHON" "$REPO/scripts/mutation-check.py" --preflight
-run "mutation-check"         "$PYTHON" "$REPO/scripts/mutation-check.py"
+run_full "mutation preflight"     "$PYTHON" "$REPO/scripts/mutation-check.py" --preflight
+run_full "mutation-check"         "$PYTHON" "$REPO/scripts/mutation-check.py"
 
 # The handoff document, executed rather than grepped; see the file for why that
 # distinction is the whole point of it.
 
-run "doc-verify" bash "$REPO/scripts/doc-verify.sh"
+run_full "doc-verify" bash "$REPO/scripts/doc-verify.sh"
 
 # The expensive one, last: it builds and tests a recovered tree, which is the
 # claim the whole handoff rests on and the one no other check makes.
 
-run "recovery-check (full)" bash "$REPO/scripts/recovery-check.sh"
+run_full "recovery-check (full)" bash "$REPO/scripts/recovery-check.sh"
 
 # -------------------------------------------------------------------- live ----
 # NOT hermetic. Needs OPENCODE_API_KEY from .envrc and network access, and it
@@ -675,7 +852,7 @@ run "recovery-check (full)" bash "$REPO/scripts/recovery-check.sh"
 # above. Read that comment before changing either one: the two are not
 # interchangeable, and the live half is the only stage here that can skip
 # (exit 77) rather than pass or fail.
-run_live "live opencode routing" bash "$REPO/scripts/opencode-routing-check.sh"
+run_live_full "live opencode routing" bash "$REPO/scripts/opencode-routing-check.sh"
 
 # --------------------------------------------------------------- summary ----
 END_FP=$(tree_fingerprint)
@@ -690,7 +867,14 @@ printf ' (%d stages registered)\n' "$REGISTERED"
 
 # Accounting before verdicts: a mismatch here means a stage ran and was not
 # counted, so the pass/fail numbers below do not describe the whole run.
-ACCOUNTED=$((PASSED + FAILED + SKIPPED))
+#
+# DEFERRED is in this sum, and that is the point of it. A stage the fast
+# profile did not run is accounted for as DEFERRED, not as absent: the total
+# still reconciles against REGISTERED in every profile, so the guard keeps
+# catching a stage that ran without counting itself, and the fast profile
+# cannot quietly stop running a check -- it can only report that it deferred
+# it.
+ACCOUNTED=$((PASSED + FAILED + SKIPPED + ${DEFERRED:-0}))
 
 # REGISTERED == 0 first, because it is the case the mismatch test cannot see:
 # 0 + 0 + 0 == 0, so a zero total would sail through and the gate would report
@@ -704,9 +888,9 @@ if [ "$REGISTERED" -eq 0 ]; then
   echo "$P NO STAGES REGISTERED -- the stage-count pattern matched nothing, so"
   echo "$P every check below was skipped while the summary would read 0 passed"
   echo "$P and not failed. The pattern is"
-  echo "$P     $(grep -nE '^(run |run_live |fmt_ok )"' "$0" | head -1 || true)"
+  echo "$P     $(grep -nE '^(run |run_live |fmt_ok |run_full |run_live_full |fmt_ok_full )"' "$0" | head -1 || true)"
   echo "$P an empty match; check that every stage is still registered through"
-  echo "$P run / run_live / fmt_ok at the start of a line."
+  echo "$P run / run_live / fmt_ok (or their _full variants) at the start of a line."
   exit 1
 fi
 
@@ -714,11 +898,23 @@ if [ "$ACCOUNTED" -ne "$REGISTERED" ]; then
   echo ""
   echo "$P ACCOUNTING MISMATCH -- $REGISTERED stages are registered but only"
   echo "$P $ACCOUNTED were accounted for ($PASSED passed, $FAILED failed, $SKIPPED"
-  echo "$P skipped). A stage ran and was not counted, so the results above are"
-  echo "$P incomplete and this run is not a pass. Check that every stage is"
-  echo "$P registered through run / run_live / fmt_ok and that each of them"
-  echo "$P increments its counter on every path."
+  echo "$P skipped, ${DEFERRED:-0} deferred). A stage ran and was not counted, so"
+  echo "$P the results above are incomplete and this run is not a pass. Check that"
+  echo "$P every stage is registered through run / run_live / fmt_ok (or their"
+  echo "$P _full variants) and that each of them increments its counter on every"
+  echo "$P path."
   exit 1
+fi
+
+# What the fast profile did NOT run. This line is the difference between a
+# fast gate and a full one, and it is printed on every fast run so that a
+# reader who trusts a green line knows exactly how much of the suite it came
+# from. A gate that hides this teaches its readers to over-trust it.
+if [ "${DEFERRED:-0}" -ne 0 ]; then
+  echo "$P $DEFERRED stage(s) were DEFERRED to the full profile and did not run:"
+  echo "$P   $DEFERRED_NAMES"
+  echo "$P This was the FAST profile. Run the complete suite with:"
+  echo "$P   bash scripts/gate.sh full"
 fi
 
 if [ "$SKIPPED" -ne 0 ]; then

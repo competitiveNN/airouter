@@ -522,7 +522,8 @@ process table of every push. Use a credential helper, or let git prompt.
 ## Development
 
 ```sh
-bash scripts/gate.sh                # the full serialized gate (flock + tree fingerprint)
+bash scripts/gate.sh                # FAST gate: the critical path, <30s (default)
+bash scripts/gate.sh full           # FULL gate: every stage, ~25min; run it when breakage is expected
 go test -race -count=1 ./...        # the Go suite; run it before committing
 gofmt -l .                          # must print nothing
 go vet ./...
@@ -532,6 +533,24 @@ python3 scripts/mutation-check.py   # plants defects, proves the suites go red
 python3 scripts/validate-config.py config.yaml
 bash scripts/secret-scan.sh         # manual: scans local .git/config too, so it is not a gate stage
 ```
+
+**Two gate profiles.** `scripts/gate.sh` runs the FAST profile by default:
+build, vet, gofmt, a curated Go subset covering the core contracts (no-500
+fallback, SSE ordering, routing score, cycle exhaustion, session stickiness,
+top-K jitter), the shell lints, the config rules check, the suite-size check
+and the gate's own integrity suite. It finishes in a few seconds, which is
+what makes it usable between every edit.
+
+`scripts/gate.sh full` runs everything: both complete Go suites (`-count=1`
+and `-race`), the chaos load test, the OpenCode routing self-test, the smoke
+tests, every tree-writing stage (doc-verify, mutation-check, recovery-check,
+config pytest, sse-negative-check) and the live OpenCode routing check. Run
+it when breakage is expected, before committing, and whenever the fast
+profile's scope is not enough.
+
+Nothing is dropped silently: a fast run prints the number of stages it
+deferred to the full profile and names them, and the stage-accounting guard
+still reconciles every registered stage in both profiles.
 
 `scripts/sse-negative-check.sh` mutates the SSE ordering logic and asserts
 the tests fail, then restores it — a guard that passes both ways guards
