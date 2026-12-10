@@ -1580,13 +1580,30 @@ func addPreviewWord(acc *previewAcc, counts map[string]int32, values *[]int32, m
 	acc.last[acc.lastPos] = w
 	acc.lastPos = (acc.lastPos + 1) % len(acc.last)
 	acc.total++
-	if len(w) > 2 && !previewStopWord(w) {
-		if idx, ok := counts[string(w)]; ok {
+	if len(w) <= 2 || previewStopWord(w) {
+		return
+	}
+	// The lookup and the insert must use the same folded key. A raw-key probe
+	// against folded keys split mixed-case variants ("Foo"/"foo") into two
+	// entries and orphaned the first's count. The common case (all-lowercase
+	// ASCII, which is what w0..wN prompt bodies are) takes the no-alloc map
+	// lookup path: Go elides the string conversion in a direct map index.
+	if hasASCIIUpper(w) {
+		key := lowerASCII(w)
+		if idx, ok := counts[key]; ok {
 			(*values)[idx]++
 		} else if len(counts) < maxTagWords {
-			counts[lowerASCII(w)] = int32(len(*values))
+			counts[key] = int32(len(*values))
 			*values = append(*values, 1)
 		}
+		return
+	}
+	if idx, ok := counts[string(w)]; ok {
+		(*values)[idx]++
+	} else if len(counts) < maxTagWords {
+		// First sighting: allocate the key once. Bounded by maxTagWords.
+		counts[string(w)] = int32(len(*values))
+		*values = append(*values, 1)
 	}
 }
 
@@ -1647,6 +1664,27 @@ func foldCompare(ref string, w []byte) int {
 		}
 	}
 	return len(ref) - len(w)
+}
+
+// previewFoldKey is w lowercased, for use as the tag table's key. The
+// all-lowercase path is allocation-free (Go does not allocate a string
+// conversion used only as a map key).
+func previewFoldKey(w []byte) string {
+	for _, c := range w {
+		if c >= 'A' && c <= 'Z' {
+			return lowerASCII(w)
+		}
+	}
+	return string(w)
+}
+
+func hasASCIIUpper(w []byte) bool {
+	for _, c := range w {
+		if c >= 'A' && c <= 'Z' {
+			return true
+		}
+	}
+	return false
 }
 
 // lowerASCII lowercases ASCII letters and copies the rest; it allocates one
