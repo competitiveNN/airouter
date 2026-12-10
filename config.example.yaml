@@ -161,6 +161,7 @@ providers:
   commandcode:
     url: https://api.commandcode.ai
     api_key_env: COMMANDCODE_API_KEY   # set this in .envrc
+    api_port: 3050
 
 preferences:
   newest_first_on_tie: true

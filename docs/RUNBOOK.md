@@ -63,15 +63,15 @@ through the translation in `commandcode.go`.
 
 The same translation is also exposed as a standalone OpenAI-compatible surface
 on its own port, for clients that want a Command Code model directly rather
-than one of the four logical models:
+than one of the four logical models. A provider is directly exposed on the
+port named by its `api_port` entry in the config:
 
-```sh
-# Built into the gateway (second listener on 3050):
-./airouter -commandcode-port 3050 -commandcode-providers commandcode,commandcode2
-
-# Or as a standalone binary that serves only the shim:
-make commandcode-proxy
-./commandcode-proxy -config config.yaml -port 3050 -providers commandcode,commandcode2
+```yaml
+providers:
+  commandcode:
+    url: https://api.commandcode.ai
+    api_key_env: COMMANDCODE_API_KEY
+    api_port: 3050
 ```
 
 - It is the built-in replacement for the separate `commandcode-proxy` process.
@@ -82,7 +82,7 @@ make commandcode-proxy
   rewriting — so any model id the upstream accepts works, listed in `/v1/models`
   or not.
 - It authenticates with the same gateway key.
-- The providers in `-commandcode-providers` are the failover order: each is a
+- The providers sharing an `api_port` are the failover order: each is a
   different API key on the same upstream, so a rate-limited first key falls
   through to the next. A session sticks to the key it started on.
 - Ranking state is shared with the main gateway: an attempt that failed here

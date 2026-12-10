@@ -10,12 +10,13 @@ package main
 // endpoint in its fallback chain, and the far end must speak Chat Completions.
 //
 // This file exposes the same protocol support as a standalone OpenAI-compatible
-// endpoint on its own listener, which is what the separate commandcode-proxy
-// process used to do (the `http://127.0.0.1:3050/v1` provider in
-// config.example.yaml). Clients POST ordinary Chat Completions bodies and name
-// ANY Command Code model id; the shim does not map the name through a logical
-// model, does not reorder a chain and does not rewrite the request, because the
-// caller here is already talking about the concrete model it wants.
+// endpoint on its own listener. The gateway starts that listener for a
+// provider that sets `api_port` in the config (config.example.yaml sets
+// `api_port: 3050` on commandcode). Clients POST ordinary Chat Completions
+// bodies and name ANY Command Code model id; the shim does not map the name
+// through a logical model, does not reorder a chain and does not rewrite the
+// request, because the caller here is already talking about the concrete
+// model it wants.
 //
 // What it does share with the gateway proper is everything that makes failure
 // invisible: the same request budget (requestTimeout), the same stream
