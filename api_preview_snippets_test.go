@@ -260,6 +260,24 @@ func repeatWords(n int) []string {
 	return words
 }
 
+// TestPreviewSnippetsAllocsBounded pins the cost contract: once the bounded
+// tag table is saturated, a 4x longer conversation must not allocate more.
+// The windows are fixed-size and hold sub-slices of the body, so the only
+// growth is the tag table, which is capped.
+func TestPreviewSnippetsAllocsBounded(t *testing.T) {
+	tenK := buildLongPrompt(10000)
+	fortyK := buildLongPrompt(40000)
+	tenKAllocs := testing.AllocsPerRun(10, func() { previewSnippets(tenK) })
+	fortyKAllocs := testing.AllocsPerRun(10, func() { previewSnippets(fortyK) })
+	if fortyKAllocs > tenKAllocs*1.2+10 {
+		t.Errorf("allocations grew with body size: 10k=%.0f 40k=%.0f", tenKAllocs, fortyKAllocs)
+	}
+	// A hard bound: the tag table (512 keys) plus map growth and two joins.
+	if tenKAllocs > 1024 {
+		t.Errorf("10k-word body allocated %.0f times, want <= 1024", tenKAllocs)
+	}
+}
+
 func TestExtractPreviewSnippetsMalformedBodyNeverPanics(t *testing.T) {
 	cases := []string{
 		``,

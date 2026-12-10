@@ -1418,6 +1418,11 @@ func injectMaxTokens(body []byte, maxTokens int) []byte {
 // identical across sessions and would not distinguish one from another.
 // tags are the most frequent content words, to hint at the session's topic.
 // Best-effort: it never fails the request.
+//
+// Allocation-light by design: the body is walked in place (no per-message
+// decoded strings), the first/last windows live in fixed arrays, and the tag
+// table is pre-sized and bounded so a huge conversation cannot grow it
+// without limit.
 func previewSnippets(body []byte) (string, string, []string) {
 	obj, ok := scanJSONObject(body)
 	if !ok {
@@ -1431,14 +1436,24 @@ func previewSnippets(body []byte) (string, string, []string) {
 	if !ok {
 		return "", "", nil
 	}
-	var parts []string
+	// Single pass: first 30 words, a ring of the last 30, and word counts.
+	// Every content part is fed through addPreviewWords as it is found, so
+	// nothing is accumulated per message.
+	const n = 30
+	var acc previewAcc
+	// A bounded tag table: at most maxPreviewTagWords distinct words are
+	// tracked, which caps both the map and the sort. Past that, new words
+	// are ignored (a very long conversation's long tail is noise anyway).
+	const maxPreviewTagWords = 512
+	counts := make(map[string]int32, maxPreviewTagWords)
+	countValues := make([]int32, 0, maxPreviewTagWords)
 	for _, elem := range elems {
 		m, ok := jsonObjectAt(body, elem)
 		if !ok {
 			continue
 		}
 		if roleSpan, found := findJSONMember(m, "role"); found {
-			if role, ok := jsonStringValue(body, roleSpan, true); ok && role == "system" {
+			if jsonStringIs(body, roleSpan, "system") {
 				continue
 			}
 		}
@@ -1450,11 +1465,10 @@ func previewSnippets(body []byte) (string, string, []string) {
 		if contentSpan.Start < 0 || contentSpan.End > len(body) || contentSpan.Start >= contentSpan.End {
 			continue
 		}
-		if body[contentSpan.Start] == '"' {
-			if s, ok := jsonStringValue(body, contentSpan, true); ok && s != "" {
-				parts = append(parts, s)
-			}
-		} else if body[contentSpan.Start] == '[' {
+		switch body[contentSpan.Start] {
+		case '"':
+			addPreviewWords(body, contentSpan, &acc, counts, &countValues, maxPreviewTagWords)
+		case '[':
 			arrElems, ok := jsonArrayElements(body, contentSpan)
 			if !ok {
 				continue
@@ -1466,112 +1480,232 @@ func previewSnippets(body []byte) (string, string, []string) {
 				}
 				// text parts carry "text"; some shapes use "content"
 				if tSpan, found := findJSONMember(am, "text"); found {
-					if s, ok := jsonStringValue(body, tSpan, true); ok && s != "" {
-						parts = append(parts, s)
-					}
-				} else if tSpan, found := findJSONMember(am, "content"); found && tSpan.Start >= 0 && tSpan.End <= len(body) && tSpan.Start < len(body) && body[tSpan.Start] == '"' {
-					if s, ok := jsonStringValue(body, tSpan, true); ok && s != "" {
-						parts = append(parts, s)
+					addPreviewWords(body, tSpan, &acc, counts, &countValues, maxPreviewTagWords)
+				} else if tSpan, found := findJSONMember(am, "content"); found {
+					if tSpan.Start >= 0 && tSpan.End <= len(body) && tSpan.Start < tSpan.End && body[tSpan.Start] == '"' {
+						addPreviewWords(body, tSpan, &acc, counts, &countValues, maxPreviewTagWords)
 					}
 				}
 			}
 		}
 	}
-	// Single pass: first 30 words, a ring of the last 30, and word counts.
-	// Splitting each part on its own is equivalent to splitting the
-	// space-joined whole: no word ever spans two parts.
-	const n = 30
-	var first, last [n]string
-	firstN, lastPos, total := 0, 0, 0
-	counts := make(map[string]int)
-	for _, p := range parts {
-		for w := range strings.FieldsSeq(p) {
-			if firstN < n {
-				first[firstN] = w
-				firstN++
-			}
-			last[lastPos] = w
-			lastPos = (lastPos + 1) % n
-			total++
-			if w = strings.ToLower(w); len(w) > 2 && !previewStopWords[w] {
-				counts[w]++
-			}
-		}
-	}
-	if total == 0 {
+	if acc.total == 0 {
 		return "", "", nil
 	}
-	var sb strings.Builder
-	for i := 0; i < firstN; i++ {
-		if i > 0 {
-			sb.WriteByte(' ')
-		}
-		sb.WriteString(first[i])
-	}
-	first30 := sb.String()
-	sb.Reset()
-	nLast := total
+	first30 := joinPreviewWindow(acc.first[:acc.firstN])
+	sb := make([]byte, 0, 256)
+	nLast := acc.total
 	if nLast > n {
 		nLast = n
 	}
 	start := 0
-	if total > n {
-		start = lastPos
+	if acc.total > n {
+		start = acc.lastPos
 	}
 	for i := 0; i < nLast; i++ {
 		if i > 0 {
-			sb.WriteByte(' ')
+			sb = append(sb, ' ')
 		}
-		sb.WriteString(last[(start+i)%n])
+		sb = append(sb, acc.last[(start+i)%n]...)
 	}
-	return first30, sb.String(), topPreviewTags(counts, maxPreviewTags)
+	return first30, string(sb), topPreviewTags(counts, countValues, maxPreviewTags)
+}
+
+// previewAcc is the streaming first/last window state. The words are
+// sub-slices of the request body, not copies: the windows cost no allocation
+// and the body outlives them.
+type previewAcc struct {
+	first   [30][]byte
+	last    [30][]byte
+	firstN  int
+	lastPos int
+	total   int
+}
+
+// addPreviewWords feeds the JSON string at span through the window and the
+// tag counts. The string is decoded in place and split on whitespace without
+// allocating a decoded copy of the whole part.
+func addPreviewWords(body []byte, span jsonSpan, acc *previewAcc, counts map[string]int32, values *[]int32, maxTagWords int) {
+	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 || body[span.Start] != '"' {
+		return
+	}
+	raw := body[span.Start+1 : span.End-1]
+	for i := 0; i < len(raw); {
+		// skip whitespace
+		for i < len(raw) && isPreviewSpace(raw[i]) {
+			i++
+		}
+		start := i
+		for i < len(raw) && !isPreviewSpace(raw[i]) {
+			i++
+		}
+		if start == i {
+			break
+		}
+		w := raw[start:i]
+		// Escaped words are rare in prose; unescaping one is the price of a
+		// correct tag, so decode just that word. A decoded word may contain
+		// whitespace (\t, \n, ...), which Fields treats as a separator.
+		if bytes.IndexByte(w, '\\') >= 0 {
+			var s string
+			if err := json.Unmarshal(append(append([]byte{'"'}, w...), '"'), &s); err != nil {
+				continue
+			}
+			// A decoded word may contain whitespace (\t, \n, ...): feed
+			// each field of it separately, exactly as Fields would.
+			for sub := range strings.FieldsSeq(s) {
+				addPreviewWord(acc, counts, values, maxTagWords, []byte(sub))
+			}
+			continue
+		}
+		addPreviewWord(acc, counts, values, maxTagWords, w)
+	}
+}
+
+// addPreviewWord records one whitespace-delimited word in the window and, when
+// it is a content word, in the bounded tag table. Counting a repeated word is
+// one non-allocating map lookup plus an increment of its slab entry; only a
+// first sighting allocates its folded key.
+func addPreviewWord(acc *previewAcc, counts map[string]int32, values *[]int32, maxTagWords int, w []byte) {
+	if len(w) == 0 {
+		return
+	}
+	if acc.firstN < len(acc.first) {
+		acc.first[acc.firstN] = w
+		acc.firstN++
+	}
+	acc.last[acc.lastPos] = w
+	acc.lastPos = (acc.lastPos + 1) % len(acc.last)
+	acc.total++
+	if len(w) > 2 && !previewStopWord(w) {
+		if idx, ok := counts[string(w)]; ok {
+			(*values)[idx]++
+		} else if len(counts) < maxTagWords {
+			counts[lowerASCII(w)] = int32(len(*values))
+			*values = append(*values, 1)
+		}
+	}
+}
+
+// isPreviewSpace matches the whitespace JSON strings can carry unescaped.
+func isPreviewSpace(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r':
+		return true
+	}
+	return false
+}
+
+// previewStopWords are common English/JSON/code words that say nothing about
+// a session's topic. Sorted for a binary search: a map would be a heap hash
+// per word, and this table never changes.
+var previewStopWords = []string{
+	"about", "all", "also", "and", "are", "assistant", "but", "can", "content",
+	"could", "did", "does", "false", "for", "from", "get", "got", "has", "have",
+	"her", "here", "how", "into", "json", "just", "let", "like", "made", "make",
+	"message", "messages", "model", "more", "most", "need", "not", "now",
+	"null", "one", "only", "our", "out", "role", "see", "should", "some",
+	"such", "system", "text", "than", "that", "the", "their", "them", "then",
+	"there", "these", "they", "this", "those", "true", "type", "use", "used",
+	"user", "using", "very", "want", "was", "what", "when", "where", "which",
+	"while", "who", "why", "will", "with", "would", "yes", "you", "your",
+}
+
+// previewStopWord reports whether w (any case) is a stop word. The compare
+// folds case on the fly, so it allocates nothing.
+func previewStopWord(w []byte) bool {
+	i, j := 0, len(previewStopWords)
+	for i < j {
+		k := (i + j) / 2
+		switch c := foldCompare(previewStopWords[k], w); {
+		case c < 0:
+			i = k + 1
+		case c > 0:
+			j = k
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// foldCompare compares an ASCII-lowercase reference to w, folding w's case.
+func foldCompare(ref string, w []byte) int {
+	for i := 0; i < len(ref) && i < len(w); i++ {
+		c := w[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if ref[i] != c {
+			if ref[i] < c {
+				return -1
+			}
+			return 1
+		}
+	}
+	return len(ref) - len(w)
+}
+
+// lowerASCII lowercases ASCII letters and copies the rest; it allocates one
+// short string per candidate word only.
+func lowerASCII(w []byte) string {
+	b := make([]byte, len(w))
+	for i, c := range w {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
 }
 
 // maxPreviewTags bounds the per-session tag list.
 const maxPreviewTags = 8
 
-// previewStopWords are common English/JSON/code words that say nothing about
-// a session's topic. Kept small: a rare word is more informative than a
-// missing one.
-var previewStopWords = map[string]bool{
-	"the": true, "and": true, "for": true, "are": true, "but": true, "not": true,
-	"you": true, "all": true, "can": true, "her": true, "was": true, "one": true,
-	"our": true, "out": true, "has": true, "have": true, "this": true, "that": true,
-	"with": true, "from": true, "they": true, "will": true, "would": true,
-	"there": true, "their": true, "what": true, "when": true, "where": true,
-	"which": true, "while": true, "into": true, "than": true, "then": true,
-	"them": true, "these": true, "those": true, "your": true, "about": true,
-	"just": true, "like": true, "some": true, "such": true, "only": true,
-	"also": true, "more": true, "most": true, "very": true, "should": true,
-	"could": true, "does": true, "did": true, "how": true, "why": true,
-	"who": true, "yes": true, "let": true, "make": true, "made": true,
-	"use": true, "used": true, "using": true, "get": true, "got": true,
-	"see": true, "need": true, "want": true, "here": true, "now": true,
-	"true": true, "false": true, "null": true, "content": true, "role": true,
-	"user": true, "assistant": true, "system": true, "message": true,
-	"messages": true, "type": true, "text": true, "json": true, "model": true,
-}
-
 // topPreviewTags returns the most frequent words, ties broken by the word
 // itself so the list is a pure function of the counts.
-func topPreviewTags(counts map[string]int, limit int) []string {
+func topPreviewTags(counts map[string]int32, values []int32, limit int) []string {
 	if len(counts) == 0 {
 		return nil
 	}
-	words := make([]string, 0, len(counts))
-	for w := range counts {
-		words = append(words, w)
+	type tag struct {
+		word  string
+		count int32
 	}
-	sort.Slice(words, func(i, j int) bool {
-		if counts[words[i]] != counts[words[j]] {
-			return counts[words[i]] > counts[words[j]]
+	tags := make([]tag, 0, len(counts))
+	for w, idx := range counts {
+		tags = append(tags, tag{w, values[idx]})
+	}
+	sort.Slice(tags, func(i, j int) bool {
+		if tags[i].count != tags[j].count {
+			return tags[i].count > tags[j].count
 		}
-		return words[i] < words[j]
+		return tags[i].word < tags[j].word
 	})
-	if len(words) > limit {
-		words = words[:limit]
+	if len(tags) > limit {
+		tags = tags[:limit]
+	}
+	words := make([]string, len(tags))
+	for i, tg := range tags {
+		words[i] = tg.word
 	}
 	return words
+}
+
+// joinPreviewWindow joins the collected words with single spaces.
+func joinPreviewWindow(words [][]byte) string {
+	size := 0
+	for _, w := range words {
+		size += len(w) + 1
+	}
+	b := make([]byte, 0, size)
+	for i, w := range words {
+		if i > 0 {
+			b = append(b, ' ')
+		}
+		b = append(b, w...)
+	}
+	return string(b)
 }
 
 // appendAssistantMessage returns body with an assistant message appended to the
