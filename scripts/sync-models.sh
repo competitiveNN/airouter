@@ -8,7 +8,26 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-MODELS_JSON="${MODELS_JSON:-/tmp/free-models.json}"
+# Where the fetched list lands. /tmp is the documented default, but this host
+# mounts it read-only, so a nightly sync that cannot write there needs a place
+# that exists: the first writable directory wins, and MODELS_JSON always wins
+# over all of them. Never the repository: the list is a build artifact, not
+# source. The regeneration step below is handed the same path, because reading
+# a stale /tmp copy while the fetch wrote elsewhere is how a config ends up
+# describing models that ended weeks ago.
+MODELS_JSON="${MODELS_JSON:-}"
+if [ -z "$MODELS_JSON" ]; then
+  for d in /tmp "${TMPDIR:-}" "$HOME/.cache"; do
+    if mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then
+      MODELS_JSON="$d/free-models.json"
+      break
+    fi
+  done
+fi
+if [ -z "$MODELS_JSON" ]; then
+  echo "[sync] ERROR: no writable directory for the fetched model list; set MODELS_JSON" >&2
+  exit 1
+fi
 BACKUP1="$PROJECT_DIR/config.yaml.bak"
 BACKUP2="$PROJECT_DIR/config.yaml.bak2"
 
@@ -125,7 +144,7 @@ echo "[sync] regenerating config.yaml..."
 # provider API reports that class of failure. It is recorded in cooldowns.db,
 # which the daemon owns and acts on at request time -- the cooldown is the
 # backoff, and the sync does not second-guess it.
-if ! "$PYTHON" "$PROJECT_DIR/regenerate_config.py" --write; then
+if ! "$PYTHON" "$PROJECT_DIR/regenerate_config.py" --write --models "$MODELS_JSON"; then
     echo "[sync] ERROR: regeneration failed, restoring previous config" >&2
     cp "$BACKUP1" "$PROJECT_DIR/config.yaml"
     exit 1

@@ -22,6 +22,7 @@ import io
 import json
 import re
 import sys
+import tempfile
 import urllib.error
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -327,7 +328,10 @@ def test_probe_survives_an_unexpected_error_type(monkeypatch):
 def test_json_output_round_trips_with_the_extra_fields():
     """The record shape the generator loads must survive a save/load cycle."""
     models = [_record(verified=True, auto_probe={"verdict": "live", "status": 200})]
-    tmp = Path("/tmp/probe-roundtrip.json")
+    # A temp dir, not a hardcoded /tmp path: hosts that mount /tmp read-only
+    # (this one does) turned the round trip into an OSError before it started,
+    # and every test green-dependent downstream of it went red with it.
+    tmp = Path(tempfile.mkdtemp()) / "probe-roundtrip.json"
     ff.output_json(models, str(tmp))
     try:
         loaded = json.loads(tmp.read_text())

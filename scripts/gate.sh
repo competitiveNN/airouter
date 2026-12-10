@@ -69,7 +69,44 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 P="gate:"
-LOCK="${TMPDIR:-/tmp}/airouter-gate.lock"
+
+# ---- A WRITABLE SCRATCH AND GO BUILD CACHE --------------------------------
+#
+# Every stage writes: the gate's own locks and batch dirs, go build's cache and
+# temp files, the smoke stages' sockets. This host mounts /tmp read-only and
+# $HOME/.cache (where `go env GOCACHE` and GOTMPDIR point) with it, so a bare
+# run dies at "creating work dir" and at mktemp -- a gate that cannot run says
+# nothing about the code. Fall back to /dev/shm, never to the repository: a
+# build cache inside the worktree changes the tree the fingerprint at the end
+# of this run has to hold still, and a tree that moved voids the whole run.
+# The operator may still override any of these; the fallback only fires when
+# the inherited value is unwritable.
+_gate_scratch() {
+  for d in /dev/shm "${TMPDIR:-}" "$HOME/.cache"; do
+    [ -n "$d" ] || continue
+    if mkdir -p "$d/airouter-gate" 2>/dev/null && [ -w "$d/airouter-gate" ]; then
+      printf '%s\n' "$d/airouter-gate"
+      return 0
+    fi
+  done
+  return 1
+}
+if ! SCRATCH="$(_gate_scratch)"; then
+  echo "$P cannot find a writable temp directory; set TMPDIR" >&2
+  exit 2
+fi
+export TMPDIR="$SCRATCH"
+GO_CACHE=""
+if command -v go >/dev/null 2>&1; then
+  GO_CACHE="$(go env GOCACHE 2>/dev/null || true)"
+fi
+if [ -z "$GO_CACHE" ] || ! mkdir -p "$GO_CACHE" 2>/dev/null || [ ! -w "$GO_CACHE" ]; then
+  export GOCACHE="$TMPDIR/go-cache"
+  mkdir -p "$GOCACHE" 2>/dev/null || true
+fi
+export GOTMPDIR="${GOTMPDIR:-$TMPDIR}"
+
+LOCK="${TMPDIR}/airouter-gate.lock"
 
 # ---- PROFILE ---------------------------------------------------------------
 #
@@ -88,7 +125,7 @@ esac
 # Serialises the stages that pick their OWN listening port. Not the gate: the
 # gate's own lock is held for the whole run. This one is narrower, and its only
 # job is to keep two port-picking stages from being handed the same port.
-PORT_LOCK="${TMPDIR:-/tmp}/airouter-gate-ports.lock"
+PORT_LOCK="${TMPDIR}/airouter-gate-ports.lock"
 
 # Go is not always on PATH by default here; /usr/bin/go has been the wrong one.
 if ! command -v go >/dev/null 2>&1 && [ -x /usr/lib/golang/bin/go ]; then
@@ -177,7 +214,7 @@ START_FP=$(tree_fingerprint)
 # paths were rewritten, which is the difference between a triage that starts at
 # the right file and one that starts by guessing. Written to $TMPDIR, never into
 # the repository, for the reason the routing log is out of tree.
-MTIME_SNAP="${TMPDIR:-/tmp}/airouter-gate-mtimes.$$"
+MTIME_SNAP="${TMPDIR}/airouter-gate-mtimes.$$"
 tracked_mtimes() {
   # The `cd` is load-bearing, not decoration. `git -C "$REPO" ls-files` emits
   # paths RELATIVE to $REPO, but `xargs stat` resolves them against the current
@@ -255,7 +292,7 @@ gate_defer() {
 }
 
 gate_batch_begin() {
-  GATE_BATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/airouter-gate-batch.XXXXXX")" || {
+  GATE_BATCH_DIR="$(mktemp -d "${TMPDIR}/airouter-gate-batch.XXXXXX")" || {
     echo "$P cannot create a batch directory; running serially" >&2
     GATE_BATCH_DIR=""
     return 1
@@ -739,8 +776,22 @@ run "dist-freshness-check"    bash "$REPO/scripts/dist-freshness-check.sh"
 # MODELS_JSON is the knob scripts/sync-models.sh already takes. The gate needs
 # it because /tmp is a read-only mount on the hosts this runs on, so the default
 # copy there stays frozen at whatever the last writable fetch left and judges a
-# freshly regenerated config against a list from a previous day.
-run "config rules check"      "$PYTHON" "$REPO/scripts/check-rules.py" --config "$REPO/config.yaml" --models "${MODELS_JSON:-/tmp/free-models.json}"
+# freshly regenerated config against a list from a previous day. With no override
+# the newest list found in /tmp or the gate's scratch dir wins, and when neither
+# exists check-rules degrades to a NOTICE rather than a pass.
+resolve_models_json() {
+  [ -n "${MODELS_JSON:-}" ] && { printf '%s' "$MODELS_JSON"; return 0; }
+  newest=""
+  for d in /tmp "$TMPDIR"; do
+    f="$d/free-models.json"
+    [ -f "$f" ] || continue
+    if [ -z "$newest" ] || [ "$f" -nt "$newest" ]; then
+      newest="$f"
+    fi
+  done
+  printf '%s' "${newest:-/tmp/free-models.json}"
+}
+run "config rules check"      "$PYTHON" "$REPO/scripts/check-rules.py" --config "$REPO/config.yaml" --models "$(resolve_models_json)"
 
 # The Go suite itself, measured rather than run: `go test ./...` is green when a
 # third of the tests have gone missing, and was green once when a test file was
