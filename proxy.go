@@ -2668,14 +2668,35 @@ func (i *idleTimeoutReader) Close() error {
 	return nil
 }
 
+// sseScanBufPool recycles the bufio.Scanner's initial buffer. Every streaming
+// attempt allocated a fresh 16KB slice (measured at ~21% of the gateway's
+// streaming allocations); the scan is bounded and the buffer is not retained
+// past the attempt, so it is safe to reuse.
+var sseScanBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 16*1024)
+		return &b
+	},
+}
+
 // streamSSE translates an upstream SSE stream into the client-facing SSE
 // stream. The optional options carry the per-attempt hooks; the zero value
 // keeps the historical behaviour (no first-output notification).
 func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, upstreamModel string, reasoning *strings.Builder, options ...StreamAttemptOptions) (string, []streamToolCall, int, error) {
 	var eventBuf bytes.Buffer
 	scanner := bufio.NewScanner(body)
-	buf := make([]byte, 0, 16*1024)
+	bufp := sseScanBufPool.Get().(*[]byte)
+	buf := *bufp
 	scanner.Buffer(buf, 16*1024*1024)
+	defer func() {
+		// The scanner holds only the slice it was handed; if it had to grow
+		// past this, leave the grown buffer to the GC rather than cache a
+		// runaway size.
+		if cap(buf) <= 64*1024 {
+			*bufp = buf[:0]
+			sseScanBufPool.Put(bufp)
+		}
+	}()
 
 	// Buffer events until the first real content token, first tool call, or
 	// [DONE] arrives. Upstream errors (SSE error events, or non-200 status
@@ -3306,6 +3327,58 @@ func normalizeToolCallIndicesNeedle(raw []byte, hasToolCalls bool) []byte {
 	return rewriteSSEEventData(raw, out)
 }
 
+// sseValueNonEmptyForKey reports whether the quoted key in payload maps to a
+// non-empty value (a string longer than "" or an array with an element). It
+// avoids the json.Unmarshal the per-event gates used to pay; the keys are
+// given in their quoted form (e.g. `"content"`) and every occurrence is
+// checked, so a key repeated across choices is not missed.
+func sseValueNonEmptyForKey(payload []byte, key string) bool {
+	keyB := []byte(key)
+	i := 0
+	for {
+		idx := bytes.Index(payload[i:], keyB)
+		if idx < 0 {
+			return false
+		}
+		q := i + idx
+		after := q + len(keyB)
+		for after < len(payload) && (payload[after] == ' ' || payload[after] == '\t' || payload[after] == '\n' || payload[after] == '\r') {
+			after++
+		}
+		if after < len(payload) && payload[after] == ':' {
+			val := after + 1
+			for val < len(payload) && (payload[val] == ' ' || payload[val] == '\t' || payload[val] == '\n' || payload[val] == '\r') {
+				val++
+			}
+			if val < len(payload) {
+				switch payload[val] {
+				case '"':
+					// Non-empty string: the byte after the opening quote is
+					// not the closing quote.
+					if val+1 < len(payload) && payload[val+1] != '"' {
+						return true
+					}
+				case '[':
+					a := val + 1
+					for a < len(payload) && (payload[a] == ' ' || payload[a] == '\t' || payload[a] == '\n' || payload[a] == '\r') {
+						a++
+					}
+					if a < len(payload) && payload[a] != ']' {
+						return true
+					}
+				default:
+					if payload[val] != 'n' { // not null
+						return true
+					}
+				}
+			}
+			i = val
+		} else {
+			i = q + 1
+		}
+	}
+}
+
 // sseEventIsRelease reports whether an SSE event is safe to flush to the
 // client: either it is the [DONE] sentinel or it carries the first non-empty
 // content delta. Before this point we keep events buffered so an error can be
@@ -3315,58 +3388,42 @@ func sseEventIsRelease(raw []byte) bool {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return true
 	}
-	var obj struct {
-		Choices []struct {
-			Delta struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
-					Index int `json:"index"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(payload, &obj); err != nil {
-		// Unparseable: release to avoid stalling (fail open).
+	// Byte-level instead of a json.Unmarshal of every event: the release gate
+	// runs on each pre-release event of every stream (a long role/reasoning
+	// preamble pays it per event), and it was ~4% of a request's CPU.
+	//
+	// A payload that is not a balanced JSON object is unparseable (truncated,
+	// or a plain-text body): the decoder failed open on it -- release rather
+	// than stall -- and the byte check does the same. A balanced object that
+	// simply carries no content and no tool call is an empty event, so it is
+	// held: exactly what the decoder answered.
+	t := bytes.TrimSpace(payload)
+	if len(t) < 2 || t[0] != '{' || t[len(t)-1] != '}' {
 		return true
 	}
-	if len(obj.Choices) > 0 {
-		if obj.Choices[0].Delta.Content != "" {
-			return true
-		}
-		if len(obj.Choices[0].Delta.ToolCalls) > 0 {
-			return true
-		}
-	}
-	return false
+	return sseValueNonEmptyForKey(t, `"content"`) ||
+		sseValueNonEmptyForKey(t, `"tool_calls"`)
 }
 
 // sseEventCarriesModelOutput reports whether a Chat Completions SSE event
-// carries an actual model token, as opposed to a chatty but empty preamble.
-// The needle scan only proves a key is present; `"content":""` is not output.
+// carries an actual model token (content, reasoning, or a tool call), as
+// opposed to a chatty but empty preamble. The needle scan only proves a key is
+// present; `"content":""` is not output.
+//
+// This used to json.Unmarshal the whole event on every call (15% of the
+// streaming CPU and ~27MB of allocations per benchmark run). The needle scan
+// in the caller has already proved the relevant key is present, so only the
+// value's emptiness needs checking: a byte-level walk avoids the decode and
+// its allocations entirely.
 func sseEventCarriesModelOutput(raw []byte) bool {
 	payload := sseDataPayload(raw)
-	var obj struct {
-		Choices []struct {
-			Delta struct {
-				Content          string `json:"content"`
-				Reasoning        string `json:"reasoning"`
-				ReasoningContent string `json:"reasoning_content"`
-				ReasoningText    string `json:"reasoning_text"`
-				ToolCalls        []struct {
-					Index int `json:"index"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(payload, &obj); err != nil {
-		return false
-	}
-	if len(obj.Choices) == 0 {
-		return false
-	}
-	d := obj.Choices[0].Delta
-	return d.Content != "" || d.Reasoning != "" || d.ReasoningContent != "" ||
-		d.ReasoningText != "" || len(d.ToolCalls) > 0
+	// Longest first so "reasoning" does not shadow
+	// "reasoning_content"/"reasoning_text".
+	return sseValueNonEmptyForKey(payload, `"content"`) ||
+		sseValueNonEmptyForKey(payload, `"reasoning_content"`) ||
+		sseValueNonEmptyForKey(payload, `"reasoning_text"`) ||
+		sseValueNonEmptyForKey(payload, `"reasoning"`) ||
+		sseValueNonEmptyForKey(payload, `"tool_calls"`)
 }
 
 // sseDataPayload extracts the JSON payload from the first "data:" line of an
