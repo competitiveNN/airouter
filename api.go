@@ -1445,7 +1445,10 @@ func previewSnippets(body []byte) (string, string, []string) {
 	// tracked, which caps both the map and the sort. Past that, new words
 	// are ignored (a very long conversation's long tail is noise anyway).
 	const maxPreviewTagWords = 512
-	counts := make(map[string]int32, maxPreviewTagWords)
+	// The map starts empty and grows to maxPreviewTagWords. A 512-bucket
+	// hint cost ~3KB of eagerly-allocated buckets per call on top of the
+	// map's own footprint, paid on every tracked request.
+	counts := make(map[string]int32, 16)
 	countValues := make([]int32, 0, maxPreviewTagWords)
 	for _, elem := range elems {
 		m, ok := jsonObjectAt(body, elem)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 )
 
 // TestExpandChainWithAPIKeys verifies that expandChainWithAPIKeys correctly
@@ -317,5 +318,57 @@ func TestSelectEndpointSkipsTriedAPIKeyPerRequest(t *testing.T) {
 	}
 	if ep2b.APIKeyIndex != 1 {
 		t.Errorf("Request 2 fallback should go to index 1, got %d", ep2b.APIKeyIndex)
+	}
+}
+
+// TestStickyFastPathServesPinnedMultiKeyEndpoint pins the raw-chain sticky
+// fast path: a session pinned to a multi-key provider's endpoint at key
+// index 2 (not the expansion's first copy) must be served that exact
+// endpoint without walking the expanded chain. Membership is by
+// provider+model; the pinned key index is what the endpoint carries.
+func TestStickyFastPathServesPinnedMultiKeyEndpoint(t *testing.T) {
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"multi":  {URL: "https://multi", APIKeyEnvs: []string{"K1", "K2", "K3"}},
+			"single": {URL: "https://single", APIKeyEnvs: []string{"K1"}},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "single", Model: "m1", Intelligence: floatPtr(10)},
+				{Provider: "multi", Model: "m2", Intelligence: floatPtr(20)},
+			}},
+		},
+	}
+
+	r := NewRouter(cfg, "")
+	defer r.Close()
+
+	pinned := ModelEndpoint{Provider: "multi", Model: "m2", APIKeyIndex: 2, Intelligence: floatPtr(20)}
+	r.mu.Lock()
+	r.sessions["sess-sticky"] = sessionEntry{
+		ep:       pinned,
+		model:    "smart",
+		chain:    "smart",
+		lastUsed: time.Now(),
+	}
+	r.mu.Unlock()
+
+	ep, _ := r.SelectEndpointForTokens("smart", "sess-sticky", false, map[string]bool{}, 0)
+	if ep == nil {
+		t.Fatal("sticky fast path returned nil for a pinned multi-key endpoint")
+	}
+	if ep.Provider != "multi" || ep.Model != "m2" || ep.APIKeyIndex != 2 {
+		t.Fatalf("sticky pick = %+v, want the pinned multi/m2 key index 2", *ep)
+	}
+
+	// A pinned endpoint removed from the chain must NOT be served: the raw
+	// membership check is what keeps a hot-reload removal from routing.
+	cfg.Models["smart"] = ModelConfig{Chain: []ModelEndpoint{
+		{Provider: "single", Model: "m1", Intelligence: floatPtr(10)},
+	}}
+	r.config.Store(cfg)
+	ep, _ = r.SelectEndpointForTokens("smart", "sess-sticky", false, map[string]bool{}, 0)
+	if ep != nil && ep.Provider == "multi" {
+		t.Fatalf("removed endpoint still served: %+v", *ep)
 	}
 }

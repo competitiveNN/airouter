@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // entire fallback chain.
@@ -1020,23 +1021,6 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 		if !hasChain || len(nextChain.Chain) == 0 {
 			continue
 		}
-		// Expand the chain to include all API key indices for multi-key providers
-		// The buffer is reused across selections: the expansion is rebuilt on
-		// every attempt of every request, and a fresh slice per attempt put
-		// kilobytes of garbage through the collector on a long chain.
-		r.expandBuf = appendExpandedChain(r.expandBuf, cfg, nextChain.Chain)
-		endpoints := r.expandBuf
-
-		// Rank endpoints by live priority score (intelligence * tps * success
-		// ratio, host-penalized) so the fallback walk always reaches
-		// for the best currently-scoring model. The sort is stable, so equal
-		// scores keep configured order and multi-key providers keep their
-		// key-index grouping.
-		r.rankEndpointsLocked(endpoints)
-
-		// The chain this session is pinned to. The session's sticky endpoint
-		// is only valid while it is still a member of this chain.
-		serving := known && chainName == se.chain
 
 		// The sticky endpoint: only valid while it is still a member of THIS
 		// chain. A hot-reload (the nightly model sync rewrites the chains and
@@ -1047,11 +1031,19 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 		// permanently available and keep receiving this session's traffic
 		// until the session TTL expires. Falling through re-pins the session
 		// to a current endpoint below.
+		//
+		// The membership test runs against the RAW chain rather than the
+		// expanded one, and before the expansion and ranking below: a sticky
+		// hit serves the pinned endpoint without rebuilding a 40-130 entry
+		// expansion or re-sorting the chain under the global lock, which was
+		// the dominant selection cost on the steady-state path. Raw-chain
+		// membership (provider + model) still implies expanded membership,
+		// and the capability check below re-checks the pinned endpoint
+		// itself, so behavior is unchanged.
 		capabilityFallback := false
-		if serving {
+		if known && chainName == se.chain {
 			ep := se.ep
-			inChain := r.endpointInChain(endpoints, ep)
-			available := inChain
+			available := r.endpointInRawChainLocked(nextChain.Chain, ep)
 			if available && r.visionEligible(&ep, requireVision) && contextFits(&ep, floor) && !tried[ep.Key()] {
 				// The client may have asked for a different logical model
 				// than the one this session was pinned to. Record the model
@@ -1070,12 +1062,11 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 		}
 
 		// A brand new session's FIRST pick is spread across the top-K of the
-		// ranked chain (see selectInitialEndpoint and pickTopKJitteredLocked):
-		// a hash of the session id decides which member of the elite tier is
-		// taken, so fresh traffic spreads over the top of the chain instead of
-		// piling onto depth 0. The jitter applies only to a brand-new
-		// session's first pick: a retry walks the chain in ranked order, so
-		// escalation to a better model is never delayed.
+		// ranked chain (see selectInitialEndpoint): a hash of the session id
+		// decides which member of the elite tier is taken, so fresh traffic
+		// spreads over the top of the chain instead of piling onto depth 0.
+		// Applies only to a brand-new session's first pick on the requested
+		// chain; retries walk the ranked chain in order.
 		if !known && chainName == logicalModel {
 			if ep := r.selectInitialEndpoint(logicalModel, sessionID, &nextChain, requireVision, floor); ep != nil && !tried[ep.Key()] {
 				log.Printf("[debug] session=%s model=%s -> new session -> %s/%s", sessionID, logicalModel, ep.Provider, ep.Model)
@@ -1083,6 +1074,20 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 				return ep, 0
 			}
 		}
+
+		// Expand the chain to include all API key indices for multi-key providers
+		// The buffer is reused across selections: the expansion is rebuilt on
+		// every attempt of every request, and a fresh slice per attempt put
+		// kilobytes of garbage through the collector on a long chain.
+		r.expandBuf = appendExpandedChain(r.expandBuf, cfg, nextChain.Chain)
+		endpoints := r.expandBuf
+
+		// Rank endpoints by live priority score (intelligence * tps * success
+		// ratio, host-penalized) so the fallback walk always reaches
+		// for the best currently-scoring model. The sort is stable, so equal
+		// scores keep configured order and multi-key providers keep their
+		// key-index grouping.
+		r.rankEndpointsLocked(endpoints)
 
 		// Walk this chain in ranked order, skipping everything the config, the
 		// live error counts, or this request's own walk has ruled out.
@@ -1425,9 +1430,13 @@ func (r *Router) evictOverCapLocked() {
 //
 // The caller must hold r.mu only for consistency with the other chain walkers;
 // this function itself only reads its argument.
-func (r *Router) endpointInChain(chain []ModelEndpoint, ep ModelEndpoint) bool {
+// endpointInRawChainLocked reports whether ep's provider+model pair appears
+// in the unexpanded chain. The pinned endpoint's key index is irrelevant to
+// membership: expansion only adds key-index copies of a member. Caller holds
+// r.mu.
+func (r *Router) endpointInRawChainLocked(chain []ModelEndpoint, ep ModelEndpoint) bool {
 	for i := range chain {
-		if chain[i].Key() == ep.Key() {
+		if chain[i].Provider == ep.Provider && chain[i].Model == ep.Model {
 			return true
 		}
 	}
@@ -1583,6 +1592,22 @@ func truncateErr(msg string, maxLen int) string {
 		runes++
 	}
 	return msg
+}
+
+// truncateErrBytes is truncateErr for a raw error body: it truncates to at
+// most maxLen runes without copying the (possibly megabyte) body into a
+// string first.
+func truncateErrBytes(body []byte, maxLen int) string {
+	n := 0
+	for i := 0; i < len(body); {
+		if n == maxLen {
+			return string(body[:i]) + "..."
+		}
+		_, size := utf8.DecodeRune(body[i:])
+		i += size
+		n++
+	}
+	return string(body)
 }
 
 // errString converts a fallback's error + body into a single string suitable

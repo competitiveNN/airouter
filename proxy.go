@@ -1821,7 +1821,7 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 			keyPrefix = k[:1] + "..."
 		}
 		log.Printf("[debug] upstream error provider=%s model=%s key=%d apikey=%s status=%d proxy=%s body=%s",
-			endpoint.Provider, endpoint.Model, endpoint.APIKeyIndex, keyPrefix, resp.StatusCode, proxyTag, truncateErr(string(respBody), 600))
+			endpoint.Provider, endpoint.Model, endpoint.APIKeyIndex, keyPrefix, resp.StatusCode, proxyTag, truncateErrBytes(respBody, 600))
 	}
 	return resp, respBody, cancel, nil
 }
@@ -2294,7 +2294,7 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 			keyPrefix = k[:1] + "..."
 		}
 		log.Printf("[debug] upstream error provider=%s model=%s key=%d apikey=%s status=%d proxy=%s body=%s",
-			endpoint.Provider, endpoint.Model, endpoint.APIKeyIndex, keyPrefix, resp.StatusCode, proxyTag, truncateErr(string(bodyBytes), 600))
+			endpoint.Provider, endpoint.Model, endpoint.APIKeyIndex, keyPrefix, resp.StatusCode, proxyTag, truncateErrBytes(bodyBytes, 600))
 		// Command Code error statuses go through the same CC_STATUS_MAP
 		// the non-streaming path applies (api.go), so the cooldown
 		// classifier sees the OpenAI-equivalent status on streaming
@@ -2802,6 +2802,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		flusher.Flush()
 		return nil
 	}
+	// buffered is the pre-release prefix. flushBuffered folds it into the
+	// accumulator and writes it, in that order, so the fallback replay sees
+	// exactly what the client received.
 
 	// synthesizeToolCallEvent builds a single SSE event that represents a
 	// complete tool call, ready to be flushed to the client. It mirrors the
@@ -2874,6 +2877,12 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// blank line). It extracts errors, decides whether the stream is now
 	// "released" (safe to flush), and either flushes or buffers the event.
 	processEvent := func(raw []byte) error {
+		// loggedRaw is the event as it arrived; raw may be rewritten by the
+		// patch and scrubber below, which re-derive the payload each time they
+		// change it. finalPayload is the payload of the event as processEvent
+		// finally forwards it, and every check below reads it instead of
+		// re-walking the framing to find the data line.
+		finalPayload := sseDataPayload(raw)
 		// A model patch rewrites the event before anything else
 		// sees it: tags are stripped from the thinking fields and
 		// any tool call the event completes is registered like an
@@ -2904,6 +2913,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			}
 			if !bytes.Equal(cleaned, payload) {
 				raw = rewriteSSEEventData(raw, cleaned)
+				finalPayload = cleaned
 			}
 		}
 		// Leaked Hermes-style tool markup in the content field is garbage
@@ -2920,6 +2930,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						tcs = append(tcs, streamToolCall{Index: idx, ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
 					}
 					raw = rewriteSSEEventData(raw, cleaned)
+					finalPayload = cleaned
 				}
 			}
 		}
@@ -2933,7 +2944,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// the watchdog exists to catch, so the cheap hit is confirmed against
 		// the actual delta before it resets the window.
 		if markUpstreamActivity != nil && (hasTokens || hasToolCallsNeedle) &&
-			sseEventCarriesModelOutput(raw) {
+			sseEventCarriesModelOutputPayload(finalPayload) {
 			// The upstream is producing output, so the model is working even
 			// though this event may be buffered (a pre-release reasoning
 			// block) or suppressed (a tool-call delta held until complete).
@@ -2970,7 +2981,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		//     out AND the post-loop one followed: two sentinels.
 		//
 		// Flush the pending buffer first so ordering is preserved, then stop.
-		if bytes.Equal(sseDataPayload(raw), []byte("[DONE]")) {
+		if bytes.Equal(finalPayload, []byte("[DONE]")) {
 			return flushBuffered()
 		}
 		// An event that satisfies sseEventIsRelease ends the hold-and-discard
@@ -2985,7 +2996,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// inverts SSE delta ordering and breaks clients that treat a late role
 		// marker as the start of a new message, so the output looked like two
 		// responses.
-		if !released && sseEventIsRelease(raw) {
+		if !released && sseEventIsReleasePayload(finalPayload) {
 			released = true
 			// The first token of this attempt is on its way to the client.
 			markFirstOutput()
@@ -2995,7 +3006,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		}
 		// Capture completion token usage from SSE usage events emitted before
 		// [DONE] so we can report TPS for streaming requests.
-		if ct := extractStreamUsage(raw, hasUsageNeedle); ct > 0 {
+		if ct := extractStreamUsage(finalPayload, hasUsageNeedle); ct > 0 {
 			completionTokens = ct
 		}
 		// Capture the model name from the first chunk that carries it, so
@@ -3004,7 +3015,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			var mv struct {
 				Model string `json:"model"`
 			}
-			if err := json.Unmarshal(sseDataPayload(raw), &mv); err == nil && mv.Model != "" {
+			if err := json.Unmarshal(finalPayload, &mv); err == nil && mv.Model != "" {
 				streamModel = mv.Model
 			}
 		}
@@ -3029,10 +3040,10 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// common content-only event pays no decode here at all.
 				toolDeltaOnly := false
 				if hasToolCallsNeedle {
-					toolDeltaOnly = mergeToolDeltas(sseDataPayload(raw), pendingToolCalls, &scratchTool)
+					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, &scratchTool)
 				}
 				if !toolDeltaOnly {
-					accumulateDelta(&acc, &tcs, raw, reasoning, &scratch)
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch)
 					// If this content-bearing event also carries tool call
 					// deltas, strip them before forwarding. The client would
 					// otherwise see a partial delta (e.g. empty arguments)
@@ -3056,14 +3067,21 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					}
 					flusher.Flush()
 				} else {
-					accumulateDelta(&acc, &tcs, raw, reasoning, &scratch)
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch)
 				}
 			} else {
 				// Tool calls disabled: forward all events verbatim to the client.
 				// "Verbatim" still normalizes the one field strict clients
 				// require and some upstreams omit (tool_calls[].index).
-				forwarded := normalizeToolCallIndicesNeedle(raw, hasToolCallsNeedle)
-				accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch)
+				forwarded := raw
+				if hasToolCallsNeedle {
+					forwarded = normalizeToolCallIndicesPayload(raw, finalPayload)
+				}
+				if bytes.Equal(forwarded, raw) {
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch)
+				} else {
+					accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch)
+				}
 				// One write per event: see the tool-call branch above.
 				out.Reset()
 				out.Write(forwarded)
@@ -3093,7 +3111,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// real chunks — gets flushed at a moment dictated by a comment. It also
 		// inflates the buffer with bytes the client has no use for. Observed live
 		// 2026-09-29: commandcode2 relays emit ": keepalive" between chunks.
-		if len(bytes.TrimSpace(line)) > 0 && bytes.HasPrefix(bytes.TrimSpace(line), colonBytes) {
+		if len(line) > 0 && bytes.HasPrefix(bytes.TrimSpace(line), colonBytes) {
 			sseComments++
 			continue
 		}
@@ -3296,7 +3314,12 @@ func normalizeToolCallIndicesNeedle(raw []byte, hasToolCalls bool) []byte {
 	if !hasToolCalls {
 		return raw
 	}
-	payload := sseDataPayload(raw)
+	return normalizeToolCallIndicesPayload(raw, sseDataPayload(raw))
+}
+
+// normalizeToolCallIndicesPayload is normalizeToolCallIndicesNeedle for a
+// caller that already holds the event's payload.
+func normalizeToolCallIndicesPayload(raw, payload []byte) []byte {
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err != nil {
 		return raw
@@ -3397,7 +3420,10 @@ func sseValueNonEmptyForKey(payload []byte, key string) bool {
 // content delta. Before this point we keep events buffered so an error can be
 // swallowed without the client noticing.
 func sseEventIsRelease(raw []byte) bool {
-	payload := sseDataPayload(raw)
+	return sseEventIsReleasePayload(sseDataPayload(raw))
+}
+
+func sseEventIsReleasePayload(payload []byte) bool {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return true
 	}
@@ -3429,7 +3455,10 @@ func sseEventIsRelease(raw []byte) bool {
 // value's emptiness needs checking: a byte-level walk avoids the decode and
 // its allocations entirely.
 func sseEventCarriesModelOutput(raw []byte) bool {
-	payload := sseDataPayload(raw)
+	return sseEventCarriesModelOutputPayload(sseDataPayload(raw))
+}
+
+func sseEventCarriesModelOutputPayload(payload []byte) bool {
 	// Longest first so "reasoning" does not shadow
 	// "reasoning_content"/"reasoning_text".
 	return sseValueNonEmptyForKey(payload, `"content"`) ||
@@ -3467,11 +3496,10 @@ func sseDataPayload(raw []byte) []byte {
 // so we can measure TPS for streaming requests. The needle presence must be
 // precomputed by the caller (scanKeyNeedles), which is what keeps the per-event
 // path memchr-cheap.
-func extractStreamUsage(raw []byte, hasUsageNeedle bool) int {
+func extractStreamUsage(payload []byte, hasUsageNeedle bool) int {
 	if !hasUsageNeedle {
 		return 0
 	}
-	payload := sseDataPayload(raw)
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return 0
 	}
@@ -3553,6 +3581,61 @@ func (c *chunkDecode) reset() {
 	c.Choices = c.Choices[:0]
 }
 
+// accumulateDeltaPayload folds one already-framed event's payload into the
+// replay accumulator without re-walking the event framing. streamSSE knows
+// the payload of the event it is holding, so the accumulator does not walk
+// the bytes a second time to find it.
+func accumulateDeltaPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode) {
+	if bytes.Equal(payload, []byte("[DONE]")) {
+		return
+	}
+	accumulateChunkPayload(acc, tcs, payload, reasoning, obj)
+}
+
+// accumulateChunkPayload is the per-event body of accumulateDelta.
+func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode) {
+	if fastChunkContent(payload, acc, reasoning) {
+		return
+	}
+	obj.reset()
+	if err := json.Unmarshal(payload, obj); err != nil {
+		return
+	}
+	for _, ch := range obj.Choices {
+		if ch.Delta.Content != "" {
+			acc.WriteString(ch.Delta.Content)
+		}
+		if reasoning != nil {
+			reasoning.WriteString(rawReasoningText(ch.Delta.ReasoningContent))
+			reasoning.WriteString(rawReasoningText(ch.Delta.Reasoning))
+			reasoning.WriteString(rawReasoningText(ch.Delta.ReasoningText))
+		}
+		for _, tc := range ch.Delta.ToolCalls {
+			var target *streamToolCall
+			for i := range *tcs {
+				if (*tcs)[i].Index == tc.Index {
+					target = &(*tcs)[i]
+					break
+				}
+			}
+			if target == nil {
+				*tcs = append(*tcs, streamToolCall{Index: tc.Index})
+				target = &(*tcs)[len(*tcs)-1]
+			}
+			if tc.ID != "" {
+				target.ID = tc.ID
+			}
+			if tc.Type != "" {
+				target.Type = tc.Type
+			}
+			if tc.Function.Name != "" {
+				target.Name = tc.Function.Name
+			}
+			target.Arguments += tc.Function.Arguments
+		}
+	}
+}
+
 // accumulateDelta extracts content and tool_call deltas from already-flushed SSE
 // events and appends them to acc / tcs, so a mid-stream fallback can resume on
 // the next model by replaying what the client already received as an assistant
@@ -3572,50 +3655,7 @@ func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, re
 		if len(bytes.TrimSpace(ev)) == 0 {
 			continue
 		}
-		payload := sseDataPayload(ev)
-		if bytes.Equal(payload, []byte("[DONE]")) {
-			continue
-		}
-		if fastChunkContent(payload, acc, reasoning) {
-			continue
-		}
-		obj.reset()
-		if err := json.Unmarshal(payload, obj); err != nil {
-			continue
-		}
-		for _, ch := range obj.Choices {
-			if ch.Delta.Content != "" {
-				acc.WriteString(ch.Delta.Content)
-			}
-			if reasoning != nil {
-				reasoning.WriteString(rawReasoningText(ch.Delta.ReasoningContent))
-				reasoning.WriteString(rawReasoningText(ch.Delta.Reasoning))
-				reasoning.WriteString(rawReasoningText(ch.Delta.ReasoningText))
-			}
-			for _, tc := range ch.Delta.ToolCalls {
-				var target *streamToolCall
-				for i := range *tcs {
-					if (*tcs)[i].Index == tc.Index {
-						target = &(*tcs)[i]
-						break
-					}
-				}
-				if target == nil {
-					*tcs = append(*tcs, streamToolCall{Index: tc.Index})
-					target = &(*tcs)[len(*tcs)-1]
-				}
-				if tc.ID != "" {
-					target.ID = tc.ID
-				}
-				if tc.Type != "" {
-					target.Type = tc.Type
-				}
-				if tc.Function.Name != "" {
-					target.Name = tc.Function.Name
-				}
-				target.Arguments += tc.Function.Arguments
-			}
-		}
+		accumulateDeltaPayload(acc, tcs, sseDataPayload(ev), reasoning, obj)
 	}
 }
 
