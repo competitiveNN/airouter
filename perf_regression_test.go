@@ -816,3 +816,209 @@ func TestParseByteSize(t *testing.T) {
 		}
 	}
 }
+
+// payloadHoistCorpus is the event shapes streamSSE's per-event pipeline must
+// read identically whether it walks the framing each time (the raw helpers)
+// or threads one precomputed payload through (the payload helpers).
+var payloadHoistCorpus = []string{
+	`data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n",
+	`data: {"id":"x","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n\n",
+	`data: {"id":"x","choices":[{"index":0,"delta":{"content":""}}]}` + "\n\n",
+	`data: {"id":"x","choices":[{"index":0,"delta":{"reasoning":"thinking"}}]}` + "\n\n",
+	`data: {"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}` + "\n\n",
+	`data: {"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}` + "\n\n",
+	`data: {"id":"x","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":9,"total_tokens":10}}` + "\n\n",
+	`data: [DONE]` + "\n\n",
+	`: keepalive` + "\n\n",
+	`event: message` + "\n" + `data: {"id":"x","choices":[{"index":0,"delta":{"content":"a\nb"}}]}` + "\n\n",
+	`data:  {"id":"x","choices":[{"index":0,"delta":{"content":" "}}]}` + "\n\n",
+	`data: {"error":{"message":"boom","code":500}}` + "\n\n",
+	`data: {"truncated":` + "\n\n",
+	`` + "\n\n",
+	`data: {"id":"x","choices":[{"index":0,"delta":{"content":null}}]}` + "\n\n",
+}
+
+// TestPayloadHelpersMatchTheFramingWalk pins the payload-threaded helpers
+// streamSSE uses per event against the helpers that re-derive the payload
+// from the framed event: the hoist must not change any decision. It also pins
+// accumulateDeltaPayload against accumulateDelta, whose framing walk it
+// replaces on the hot path.
+func TestPayloadHelpersMatchTheFramingWalk(t *testing.T) {
+	for _, c := range payloadHoistCorpus {
+		raw := []byte(c)
+		payload := sseDataPayload(raw)
+		if got, want := sseEventIsReleasePayload(payload), sseEventIsRelease(raw); got != want {
+			t.Errorf("sseEventIsReleasePayload(%q) = %v, want %v", c, got, want)
+		}
+		if got, want := sseEventCarriesModelOutputPayload(payload), sseEventCarriesModelOutput(raw); got != want {
+			t.Errorf("sseEventCarriesModelOutputPayload(%q) = %v, want %v", c, got, want)
+		}
+		// Oracle: the payload's own usage member. (The pre-hoist form
+		// unmarshaled the framed event and answered 0 for every framed
+		// event; the payload form above is the intended behavior.)
+		wantUsage := func() int {
+			var out struct {
+				Usage *struct {
+					CompletionTokens int `json:"completion_tokens"`
+				} `json:"usage"`
+			}
+			if err := json.Unmarshal(payload, &out); err != nil || out.Usage == nil {
+				return 0
+			}
+			return out.Usage.CompletionTokens
+		}()
+		if got := extractStreamUsage(payload, true); got != wantUsage {
+			t.Errorf("extractStreamUsage(%q) = %d, want %d", c, got, wantUsage)
+		}
+
+		var accF, accP strings.Builder
+		var tcsF, tcsP []streamToolCall
+		var scratchF, scratchP chunkDecode
+		accumulateDelta(&accF, &tcsF, raw, nil, &scratchF)
+		accumulateDeltaPayload(&accP, &tcsP, payload, nil, &scratchP)
+		if accF.String() != accP.String() {
+			t.Errorf("accumulate mismatch for %q: %q vs %q", c, accF.String(), accP.String())
+		}
+		if len(tcsF) != len(tcsP) {
+			t.Fatalf("toolcall count mismatch for %q: %d vs %d", c, len(tcsF), len(tcsP))
+		}
+		for i := range tcsF {
+			if tcsF[i] != tcsP[i] {
+				t.Errorf("toolcall[%d] mismatch for %q: %+v vs %+v", i, c, tcsF[i], tcsP[i])
+			}
+		}
+
+		if got, want := normalizeToolCallIndicesPayload(raw, payload), normalizeToolCallIndicesNeedle(raw, true); !bytes.Equal(got, want) {
+			t.Errorf("normalize mismatch for %q:\n got %q\nwant %q", c, got, want)
+		}
+	}
+}
+
+// TestStickySelectionAllocationCeiling pins the steady-state selection path:
+// a sticky hit must not allocate more than a handful of objects. Before the
+// raw-chain fast path it rebuilt the expanded chain and re-sorted the full
+// ranking under the router lock on every attempt, which dominated CPU on
+// long chains.
+func TestStickySelectionAllocationCeiling(t *testing.T) {
+	chain := make([]ModelEndpoint, 0, 48)
+	for i := 0; i < 48; i++ {
+		chain = append(chain, ModelEndpoint{Provider: fmt.Sprintf("p%d", i), Model: fmt.Sprintf("m%d", i)})
+	}
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: chain},
+		},
+	}
+	for i := range chain {
+		cfg.Providers[chain[i].Provider] = ProviderConfig{URL: "https://example.invalid"}
+	}
+	router := NewRouter(cfg, "")
+	defer router.Close()
+
+	// Pin the session to the LAST chain member: membership must still be
+	// found by the raw scan, and the pick must be that member.
+	pinned := chain[len(chain)-1]
+	router.mu.Lock()
+	router.sessions["sess-sticky"] = sessionEntry{ep: pinned, model: "smart", chain: "smart", lastUsed: time.Now()}
+	router.mu.Unlock()
+
+	ep, _ := router.SelectEndpoint("smart", "sess-sticky", false, nil)
+	if ep == nil || ep.Key() != pinned.Key() {
+		t.Fatalf("sticky pick = %v, want %s", ep, pinned.Key())
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if ep, _ := router.SelectEndpoint("smart", "sess-sticky", false, nil); ep == nil {
+			t.Fatal("no endpoint")
+		}
+	})
+	if allocs > 8 {
+		t.Fatalf("sticky selection allocated %.0f objects/run, want <= 8", allocs)
+	}
+}
+
+// TestTruncateErrBytesMatchesStringForm pins the zero-copy truncation used
+// by the upstream-error log sites against truncateErr on a corpus including
+// multi-byte runes and invalid UTF-8.
+func TestTruncateErrBytesMatchesStringForm(t *testing.T) {
+	cases := [][]byte{
+		[]byte(""),
+		[]byte("short"),
+		[]byte(strings.Repeat("a", 601)),
+		[]byte(strings.Repeat("é", 700)), // 2-byte runes
+		[]byte(strings.Repeat("界", 700)), // 3-byte runes
+		[]byte("prefix \xff\xfe invalid then " + strings.Repeat("b", 700)),
+		[]byte(strings.Repeat("x", 599) + "é" + strings.Repeat("y", 10)),
+	}
+	for _, c := range cases {
+		for _, max := range []int{0, 1, 10, 600} {
+			got := truncateErrBytes(c, max)
+			want := truncateErr(string(c), max)
+			if got != want {
+				t.Errorf("truncateErrBytes(len=%d, max=%d) = %q..., want %q...", len(c), max, got[:min(len(got), 20)], want[:min(len(want), 20)])
+			}
+		}
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// TestPreviewSnippetsBoundedTags pins the tag table's memory contract: the
+// 512-word cap is a bound, not a per-call preallocation. A long
+// conversation must still be capped at maxPreviewTagWords distinct words,
+// and the bytes allocated per call must stay flat as the conversation grows
+// (a make(map, 512) eager hint would leak the cap into every request).
+func TestPreviewSnippetsBoundedTags(t *testing.T) {
+	small := []byte(`{"model":"smart","messages":[{"role":"user","content":"hello gateway world this is a small conversation about routing models and fallbacks"},{"role":"assistant","content":"sure thing routing is handled by priority score"}]}`)
+	long := []byte(`{"model":"smart","messages":[{"role":"user","content":"` +
+		strings.Repeat("alpha beta gamma delta epsilon zeta unique word here ", 400) +
+		`"}]}`)
+
+	previewSnippets(small)
+	previewSnippets(long)
+
+	// The tag list stays within the published cap.
+	_, _, tags := previewSnippets(long)
+	if len(tags) > maxPreviewTags {
+		t.Fatalf("tag list = %d, want <= %d", len(tags), maxPreviewTags)
+	}
+
+	smallAllocs := testing.AllocsPerRun(50, func() { previewSnippets(small) })
+	longAllocs := testing.AllocsPerRun(50, func() { previewSnippets(long) })
+	// A bounded table means the long conversation does not allocate a
+	// per-word dictionary: the word count grows 20x while the allocations
+	// stay within 3x.
+	if longAllocs > smallAllocs*3+8 {
+		t.Fatalf("previewSnippets allocations grew with content: %.0f vs %.0f", longAllocs, smallAllocs)
+	}
+
+	// The tag map must not eagerly allocate its cap: the quota-dead
+	// benchmark showed a 64-bucket hint costing 3KB per call on every
+	// tracked request. Measured floor today is ~4.5KB for the whole call;
+	// a hint back at the 512 cap costs ~1.6x that.
+	before := new(runtime.MemStats)
+	runtime.ReadMemStats(before)
+	previewSnippets(small)
+	after := new(runtime.MemStats)
+	runtime.ReadMemStats(after)
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 6144 {
+		t.Fatalf("previewSnippets allocated %d bytes for a small conversation, want <= 6144", grew)
+	}
+
+	// The same ceiling must hold for a long conversation: the bounded
+	// table means bytes, not words, drive cost.
+	before2 := new(runtime.MemStats)
+	runtime.ReadMemStats(before2)
+	previewSnippets(long)
+	after2 := new(runtime.MemStats)
+	runtime.ReadMemStats(after2)
+	if grew := after2.TotalAlloc - before2.TotalAlloc; grew > 6144 {
+		t.Fatalf("previewSnippets allocated %d bytes for a long conversation, want <= 6144", grew)
+	}
+}
