@@ -1,0 +1,260 @@
+package main
+
+import (
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// modifierConfig is the two-provider chain the priority_modifier tests rank:
+// pplain and pmod carry the SAME intelligence, so only the static modifier
+// can separate them -- which is the whole point of the knob.
+func modifierConfig(mod float64) *Config {
+	return &Config{
+		Providers: map[string]ProviderConfig{
+			"pplain": {URL: "https://plain", APIKeyEnv: "K"},
+			"pmod":   {URL: "https://mod", APIKeyEnv: "K", PriorityModifier: mod},
+		},
+		Models: map[string]ModelConfig{
+			"work": {Chain: []ModelEndpoint{
+				{Provider: "pplain", Model: "m", Intelligence: floatPtr(100)},
+				{Provider: "pmod", Model: "m", Intelligence: floatPtr(100)},
+			}},
+		},
+	}
+}
+
+func modifierEP(provider string) *ModelEndpoint {
+	return &ModelEndpoint{Provider: provider, Model: "m", Intelligence: floatPtr(100)}
+}
+
+// A modifier below 1 demotes its provider under an equal peer, one above 1
+// promotes it above one, and either way it scales the score exactly.
+func TestPriorityModifierScalesTheScore(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mod  float64
+		want float64 // pmod score relative to pplain
+	}{
+		{"demote", 0.5, 0.5},
+		{"neutral", 1, 1},
+		{"promote", 2, 2},
+		{"promote hard", 10, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRouter(modifierConfig(tc.mod), "")
+			defer r.Close()
+			plain := r.PriorityScore(modifierEP("pplain"))
+			modded := r.PriorityScore(modifierEP("pmod"))
+			if plain == 0 {
+				t.Fatal("plain provider scored zero; the fixture is broken")
+			}
+			if modded != plain*tc.want {
+				t.Fatalf("modifier %v: score = %v, want %v (plain %v scaled)",
+					tc.mod, modded, plain*tc.want, plain)
+			}
+			if got := r.ScoreBreakdown(modifierEP("pmod")).PriorityModifier; got != tc.mod {
+				t.Fatalf("breakdown priority_modifier = %v, want %v", got, tc.mod)
+			}
+			if got := r.ScoreBreakdown(modifierEP("pplain")).PriorityModifier; got != 1 {
+				t.Fatalf("unconfigured provider's priority_modifier = %v, want neutral 1", got)
+			}
+		})
+	}
+}
+
+// The modifier moves the SELECTION, not just the published number: with
+// top_k_jitter 1 the first pick is strictly best-first, so a promoted peer
+// must win and a demoted one must lose against an equal-intelligence chain.
+func TestPriorityModifierDecidesTheFirstPick(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mod  float64
+		want string
+	}{
+		{"promoted peer wins", 2, "pmod"},
+		{"demoted peer loses", 0.5, "pplain"},
+		{"unset keeps configured order", 0, "pplain"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := modifierConfig(tc.mod)
+			cfg.Preferences = &Preferences{TopKJitter: intPtr(1)}
+			r := NewRouter(cfg, "")
+			defer r.Close()
+			ep, _ := r.SelectEndpoint("work", "brand-new-session", false, map[string]bool{})
+			if ep == nil {
+				t.Fatal("selection returned nil")
+			}
+			if ep.Provider != tc.want {
+				t.Fatalf("first pick = %v, want %v (modifier %v)", ep.Provider, tc.want, tc.mod)
+			}
+		})
+	}
+}
+
+// The modifier composes with the live factors instead of replacing them: a
+// promoted provider whose success rate collapses must still sink below the
+// plain peer it was promoted above -- it is a standing multiplier, never a
+// shield against observed failure.
+func TestPriorityModifierDoesNotShieldFailures(t *testing.T) {
+	r := NewRouter(modifierConfig(10), "")
+	defer r.Close()
+	boosted := modifierEP("pmod")
+	plain := modifierEP("pplain")
+	if r.PriorityScore(boosted) <= r.PriorityScore(plain) {
+		t.Fatal("fixture broken: a 10x modifier must outscore the plain peer")
+	}
+	for i := 0; i < 19; i++ {
+		r.RecordError(boosted, 500, "boom")
+	}
+	r.RecordSuccess(boosted) // 1/20 = 0.05 success ratio, the floor
+	if got, want := r.PriorityScore(boosted), r.PriorityScore(plain); got >= want {
+		t.Fatalf("boosted-but-failing score = %v, want below plain %v: "+
+			"the modifier must not shield an endpoint from its own failures", got, want)
+	}
+}
+
+// An unset modifier leaves the score exactly where it was: byte-for-byte the
+// pre-knob arithmetic, host penalty included.
+func TestPriorityModifierUnsetIsNeutral(t *testing.T) {
+	r := NewRouter(modifierConfig(0), "")
+	defer r.Close()
+	ep := modifierEP("pmod")
+	want := endpointPriorityScore(*ep, 3, 1, defaultTPS, 0.8, 1.0)
+	if got := endpointPriorityScore(*ep, 3, 1, defaultTPS, 0.8, 0); got != want {
+		t.Fatalf("score with modifier 0 = %v, want neutral %v", got, want)
+	}
+	for i := 0; i < 3; i++ {
+		r.RecordError(ep, 500, "boom")
+	}
+	r.RecordSuccess(ep)
+	r.RecordSuccess(ep)
+	r.RecordSuccess(ep)
+	if got := r.PriorityScore(ep); got != endpointPriorityScore(*ep, 3, 3, defaultTPS, 1.0, 1.0) {
+		t.Fatalf("live score = %v, want the unmodified arithmetic", got)
+	}
+}
+
+// The resolver is total: it runs inside the ranking on every selection, so
+// no config shape -- nil, missing provider, unset, zero, negative, NaN --
+// may poison a score or take the router down. Only validate() may refuse a
+// config, and it does so for the negative/non-finite/oversized cases.
+func TestProviderPriorityModifierResolution(t *testing.T) {
+	cfg := func(mod float64) *Config {
+		return &Config{Providers: map[string]ProviderConfig{
+			"p": {URL: "https://x", APIKeyEnv: "K", PriorityModifier: mod},
+		}}
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  *Config
+		prov string
+		want float64
+	}{
+		{"nil config", nil, "p", 1},
+		{"missing provider", cfg(2), "nope", 1},
+		{"unset", cfg(0), "p", 1},
+		{"negative", cfg(-3), "p", 1},
+		{"NaN", cfg(math.NaN()), "p", 1},
+		{"+Inf", cfg(math.Inf(1)), "p", 1},
+		{"-Inf", cfg(math.Inf(-1)), "p", 1},
+		{"at bound", cfg(maxPriorityModifier), "p", maxPriorityModifier},
+		{"past bound clamps", cfg(500), "p", maxPriorityModifier},
+		{"demote", cfg(0.25), "p", 0.25},
+		{"promote", cfg(2.5), "p", 2.5},
+	} {
+		if got := ProviderPriorityModifier(tc.cfg, tc.prov); got != tc.want {
+			t.Errorf("%s: ProviderPriorityModifier = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestPriorityModifierValidation(t *testing.T) {
+	base := func(mod float64) *Config {
+		return &Config{
+			Providers: map[string]ProviderConfig{
+				"p": {URL: "https://x", APIKeyEnv: "K", PriorityModifier: mod},
+			},
+			Models: map[string]ModelConfig{
+				"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m"}}},
+			},
+		}
+	}
+	for _, mod := range []float64{0, 0.5, 1, 2.5, maxPriorityModifier} {
+		if err := base(mod).validate(); err != nil {
+			t.Errorf("modifier %v: validate() = %v, want nil", mod, err)
+		}
+	}
+	for _, mod := range []float64{-1, -0.001, math.NaN(), math.Inf(1), math.Inf(-1),
+		maxPriorityModifier + 0.001, 1e9} {
+		err := base(mod).validate()
+		if err == nil {
+			t.Errorf("modifier %v: validate() accepted it, want an error", mod)
+		} else if !strings.Contains(err.Error(), "priority_modifier") {
+			t.Errorf("modifier %v: error %q must name priority_modifier", mod, err)
+		}
+	}
+}
+
+// The knob survives the file: it parses from YAML, is not dropped by a
+// load/validate/marshal round trip, and an explicit 1 is the neutral value
+// the resolver reports for an unset provider.
+func TestPriorityModifierYamlRoundTrip(t *testing.T) {
+	raw := `
+providers:
+  p:
+    url: https://x
+    api_key_env: K
+    priority_modifier: 1.75
+models:
+  smart:
+    chain:
+      - provider: p
+        model: m
+`
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	if got := ProviderPriorityModifier(&cfg, "p"); got != 1.75 {
+		t.Fatalf("loaded priority_modifier resolves to %v, want 1.75", got)
+	}
+	data, err := yaml.Marshal(&cfg)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(data), "priority_modifier: 1.75") {
+		t.Fatalf("marshalled config lost priority_modifier:\n%s", data)
+	}
+
+	// LoadConfig refuses a config whose modifier is out of range, the same
+	// as any other invalid provider field.
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(bad, []byte(`
+providers:
+  p:
+    url: https://x
+    api_key_env: K
+    priority_modifier: -2
+models:
+  smart:
+    chain:
+      - provider: p
+        model: m
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(bad); err == nil {
+		t.Fatal("LoadConfig accepted a negative priority_modifier")
+	} else if !strings.Contains(err.Error(), "priority_modifier") {
+		t.Errorf("LoadConfig error = %v, want it to name priority_modifier", err)
+	}
+}

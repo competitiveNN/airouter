@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -115,6 +116,19 @@ type ProviderConfig struct {
 	// serving the OpenAI-compatible direct surface for its concrete model
 	// ids (no logical-model routing).
 	APIPort int `yaml:"api_port,omitempty"`
+
+	// PriorityModifier is a static multiplier on the priority score of every
+	// endpoint from this provider, applied exactly like the live host
+	// penalty but set by the operator and never decaying, aging out or
+	// clearing on success: below 1 demotes the provider below its
+	// equal-intelligence peers ("this free tier is flaky, reach for it
+	// seldom"), above 1 promotes it ("this metered endpoint is worth its
+	// cost, reach for it first"). The live factors -- the success rate and
+	// the host penalty -- still multiply on top of it, so a boosted
+	// provider that starts failing still sinks. 0 (or omitted) is neutral
+	// and leaves the score unchanged, which is what every existing config
+	// reads. See ProviderPriorityModifier.
+	PriorityModifier float64 `yaml:"priority_modifier,omitempty"`
 }
 
 // ProviderMaxInterruption returns the effective interruption ceiling for
@@ -138,6 +152,39 @@ func ProviderMaxInterruption(cfg *Config, provider string) time.Duration {
 		}
 	}
 	return maxSessionInterruption
+}
+
+// maxPriorityModifier bounds a provider's static priority multiplier. Ten
+// times the score of an equal-intelligence peer is far past any
+// "prefer this one" intent, and past it the number is a typo (100 typed
+// for 1.0) that would silently route a whole profile at one provider.
+const maxPriorityModifier = 10.0
+
+// ProviderPriorityModifier returns the static score multiplier configured
+// for provider: its priority_modifier when set, else 1.0 (neutral). The
+// resolution is deliberately total -- a missing provider, a nil config, an
+// unset or zero value, and (for a config that never went through validate)
+// a negative or non-finite one all read as neutral, and a value past
+// maxPriorityModifier reads as the maximum -- because this runs inside
+// the ranking on every selection, where a NaN would poison the score it
+// multiplies and an unvalidated config must never take the router down.
+// A validated config can only carry a value in (0, maxPriorityModifier].
+func ProviderPriorityModifier(cfg *Config, provider string) float64 {
+	if cfg == nil {
+		return 1.0
+	}
+	p, ok := cfg.Providers[provider]
+	if !ok {
+		return 1.0
+	}
+	m := p.PriorityModifier
+	if m <= 0 || math.IsNaN(m) || math.IsInf(m, 0) {
+		return 1.0
+	}
+	if m > maxPriorityModifier {
+		return maxPriorityModifier
+	}
+	return m
 }
 
 // opencodeProviderPrefixes lists provider names whose upstream endpoint is an
@@ -1328,6 +1375,19 @@ func (c *Config) validate() error {
 		case "", authStyleBearer, authStyleRaw:
 		default:
 			return fmt.Errorf("provider %s auth_style %q must be %q or %q", name, p.AuthStyle, authStyleBearer, authStyleRaw)
+		}
+		// priority_modifier is a standing score multiplier: 0 means unset
+		// (neutral), and any other value must be a positive finite number
+		// in (0, maxPriorityModifier]. A negative or non-finite value, or
+		// one past the bound, is a config mistake worth failing on rather
+		// than silently reinterpreting -- the same call max_interruption
+		// makes above. NaN needs its own check: every comparison with it
+		// is false, so the range test alone would wave it through.
+		if p.PriorityModifier < 0 || math.IsNaN(p.PriorityModifier) || math.IsInf(p.PriorityModifier, 0) {
+			return fmt.Errorf("provider %s priority_modifier must be a positive finite number, got %v", name, p.PriorityModifier)
+		}
+		if p.PriorityModifier > maxPriorityModifier {
+			return fmt.Errorf("provider %s priority_modifier %v exceeds the maximum %v", name, p.PriorityModifier, maxPriorityModifier)
 		}
 	}
 	for name, model := range c.Models {

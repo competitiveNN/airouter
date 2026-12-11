@@ -59,6 +59,17 @@ providers:
   #                leave a client without new output during a fallback walk.
   #                0 or omitted uses the global 60s ceiling. Cannot exceed 60s.
   #
+  #   priority_modifier: <number>   Static multiplier on this provider's
+  #                priority score (alongside the live success rate and host
+  #                penalty the router ranks by): below 1 demotes every
+  #                endpoint from this provider under equal-intelligence
+  #                peers (e.g. 0.5 for a flaky free tier), above 1 promotes
+  #                them (e.g. 2.0 for a metered endpoint worth preferring).
+  #                0 or omitted = neutral (1.0). The live factors still
+  #                apply on top, so a promoted provider that starts failing
+  #                still sinks. Range (0, 10]; anything else is refused at
+  #                load.
+  #
   #   proxies:   Nested provider-wide proxy configuration:
   #     mandatory_index: <N>   Index (1-based) in the api_key_envs list at
   #                which proxying becomes mandatory. 0 or omitted = never

@@ -324,6 +324,15 @@ MUTATIONS: list[Mutation] = [
         "so the file would claim a shape the router never uses.",
     ),
     Mutation(
+        "junk priority_modifier accepted by validate-config",
+        "scripts/validate-config.py",
+        "        elif not math.isfinite(pm) or pm < 0:",
+        "        elif False:",
+        "An out-of-range `priority_modifier` would pass the sync gate even "
+        "though config.go refuses it at load, so the gate could ship a "
+        "config the daemon will not start on.",
+    ),
+    Mutation(
         "protocol rule not enforced",
         "scripts/check-rules.py",
         '            src_proto = getattr(src, "protocol", None)',
@@ -653,7 +662,12 @@ SUITE_TEST_FLOORS = {
     # 85 -- the 84 above plus 1 for the gemini-flash-lite-latest large-only
     # routing rule: it is dropped from smart/work/fast and admitted into large
     # (2026-12-09).
-    "scripts/test_regenerate_config.py": 85,
+    # 86 -- the 85 above plus 1 (8 parametrized cases) for the
+    # priority_modifier mirror in validate-config.py: demote/neutral/
+    # promote/at-bound accepted, negative, oversized, non-numeric and
+    # non-finite refused, exactly as config.go refuses them at load
+    # (2026-12-10).
+    "scripts/test_regenerate_config.py": 86,
     # EXACT, matching every other floor in this table (66/66, 65/65, 19/19, 16/16).
     # An earlier version of this entry sat at 14 against 22 functions on the
     # theory that a floor should have slack so that adding tests needs no edit.

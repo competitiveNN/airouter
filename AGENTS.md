@@ -270,12 +270,21 @@ jitter (`pickTopKJitteredLocked`). Nothing is ever time-parked, so every chain
 member stays selectable at a lower rank and no request waits for state to expire.
 
 - Score formula (`endpointPriorityScore`):
-  `score = intelligence * tps * (successes / (successes + failures)) * hostPenalty`.
+  `score = intelligence * tps * (successes / (successes + failures)) * hostPenalty * priorityModifier`.
   `successes`/`failures` are the attempt events inside the 24h rolling window
   (`errorDecayWindow`), `tps` its observed tokens-per-second
   (`defaultTPS = 20.0` when never measured, otherwise every fresh endpoint would
   score zero and rank last), and `hostPenalty` is a factor in `(0, 1)` applied
-  while the endpoint's HOST is penalized. A nil `intelligence` scores zero and
+  while the endpoint's HOST is penalized. `priorityModifier` is the provider's
+  STATIC `priority_modifier` (`ProviderConfig.PriorityModifier`, resolved by
+  `ProviderPriorityModifier`): an operator-set multiplier modeled on the host
+  penalty but bidirectional — below 1 demotes the provider, above 1 promotes
+  it — valid in `(0, 10]` (0 = unset = neutral 1.0, refused by `validate()`
+  otherwise, and mirrored by `scripts/validate-config.py`). It never decays
+  or clears, and the live factors still multiply on top, so a promoted
+  provider that starts failing still sinks; it is published in the breakdown
+  as its own `priority_modifier` field, never folded into `host_penalty`. A
+  nil `intelligence` scores zero and
   ranks last — still in the chain, just below everything scored.
 - Ranking sorts a chain by descending score with a STABLE sort, so equal scores
   keep configured order, the retry walk stays deterministic, and multi-key

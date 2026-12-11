@@ -1815,6 +1815,50 @@ def test_validate_config_accepts_both_real_protocols(tmp_path):
         assert run.returncode == 0, f"{value}: " + run.stdout
 
 
+def _inject_priority_modifier(config_text, value):
+    """Return config_text with `priority_modifier: <value>` under the first
+    provider, everything else byte-identical.
+
+    The providers block is hand-maintained verbatim (regenerate_config.py
+    preserves the header), so a text injection is the same shape the shipped
+    file takes. The value is rendered as yaml would spell it, so the test
+    drives the real parser rather than a python-only shortcut.
+    """
+    lines = config_text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if line.startswith("    url:"):
+            lines.insert(i + 1, f"    priority_modifier: {value}\n")
+            return "".join(lines)
+    raise AssertionError("fixture has no provider url line to anchor on")
+
+
+@pytest.mark.parametrize("value,accepted", [
+    ("0.5", True),    # demote
+    ("1", True),      # explicit neutral
+    ("2.5", True),    # promote
+    ("10", True),     # the bound itself
+    ("-1", False),    # negative: the daemon refuses it at load
+    ("10.5", False),  # past maxPriorityModifier: a typo, not an intent
+    ("fast", False),  # not a number at all
+    (".inf", False),  # YAML non-finite
+])
+def test_validate_config_priority_modifier_mirrors_the_daemon(tmp_path, value, accepted):
+    """config.go validates priority_modifier in (0, 10] (0 = unset); the sync
+    gate must refuse the same file for the same reason, so a config the
+    daemon will not start on never ships."""
+    injected = _inject_priority_modifier(CONFIG.read_text(), value)
+    parsed = yaml.safe_load(injected)["providers"]
+    # The injection must be real before it is asserted against.
+    first = next(iter(parsed.values()))
+    assert "priority_modifier" in first, "priority_modifier was not injected; this would pass vacuously"
+    run = _validate_config(tmp_path, injected)
+    if accepted:
+        assert run.returncode == 0, f"{value}: " + run.stdout
+    else:
+        assert run.returncode == 1, run.stdout
+        assert "priority_modifier" in run.stdout, run.stdout
+
+
 def _a_commandcode_config():
     """A synthetic config whose four chains each carry a commandcode key pair.
 
