@@ -1417,7 +1417,9 @@ func injectMaxTokens(body []byte, maxTokens int) []byte {
 // in the raw request body. System messages are skipped: their prompt is
 // identical across sessions and would not distinguish one from another.
 // tags are the most frequent content words, to hint at the session's topic.
-// Best-effort: it never fails the request.
+// Edge punctuation is trimmed from each tag and punctuation-only tokens are
+// excluded entirely, so a tag always carries a letters/digits core. Best-
+// effort: it never fails the request.
 //
 // Allocation-light by design: the body is walked in place (no per-message
 // decoded strings), the first/last windows live in fixed arrays, and the tag
@@ -1565,10 +1567,12 @@ func addPreviewWords(body []byte, span jsonSpan, acc *previewAcc, counts map[str
 	}
 }
 
-// addPreviewWord records one whitespace-delimited word in the window and, when
-// it is a content word, in the bounded tag table. Counting a repeated word is
-// one non-allocating map lookup plus an increment of its slab entry; only a
-// first sighting allocates its folded key.
+// addPreviewWord records one whitespace-delimited word in the window, and
+// when the word carries a letters/digits core (after trimming edge
+// punctuation) that is neither a stop word nor trivially short, in the
+// bounded tag table too. Counting a repeated word is one non-allocating map
+// lookup plus an increment of its slab entry; only a first sighting
+// allocates its folded key.
 func addPreviewWord(acc *previewAcc, counts map[string]int32, values *[]int32, maxTagWords int, w []byte) {
 	if len(w) == 0 {
 		return
@@ -1580,7 +1584,19 @@ func addPreviewWord(acc *previewAcc, counts map[string]int32, values *[]int32, m
 	acc.last[acc.lastPos] = w
 	acc.lastPos = (acc.lastPos + 1) % len(acc.last)
 	acc.total++
-	if len(w) <= 2 || previewStopWord(w) {
+	// Tags exclude special characters and punctuation: a token that is
+	// punctuation alone (`---`, `***`, `...`) says nothing about the topic,
+	// and edge punctuation is noise (`hello,`/`"quoted"` tag as `hello`).
+	// Interior punctuation stays (`don't`, `state-of-the-art`): it is part
+	// of the word, and non-ASCII bytes pass through the trim untouched.
+	core := w
+	for len(core) > 0 && isPreviewEdgePunct(core[0]) {
+		core = core[1:]
+	}
+	for len(core) > 0 && isPreviewEdgePunct(core[len(core)-1]) {
+		core = core[:len(core)-1]
+	}
+	if len(core) <= 2 || previewStopWord(core) {
 		return
 	}
 	// The lookup and the insert must use the same folded key. A raw-key probe
@@ -1588,8 +1604,10 @@ func addPreviewWord(acc *previewAcc, counts map[string]int32, values *[]int32, m
 	// entries and orphaned the first's count. The common case (all-lowercase
 	// ASCII, which is what w0..wN prompt bodies are) takes the no-alloc map
 	// lookup path: Go elides the string conversion in a direct map index.
-	if hasASCIIUpper(w) {
-		key := lowerASCII(w)
+	// The trimmed core, not the raw word, is the key, so "Foo," and "foo"
+	// are one tag and count together.
+	if hasASCIIUpper(core) {
+		key := lowerASCII(core)
 		if idx, ok := counts[key]; ok {
 			(*values)[idx]++
 		} else if len(counts) < maxTagWords {
@@ -1598,13 +1616,26 @@ func addPreviewWord(acc *previewAcc, counts map[string]int32, values *[]int32, m
 		}
 		return
 	}
-	if idx, ok := counts[string(w)]; ok {
+	if idx, ok := counts[string(core)]; ok {
 		(*values)[idx]++
 	} else if len(counts) < maxTagWords {
 		// First sighting: allocate the key once. Bounded by maxTagWords.
-		counts[string(w)] = int32(len(*values))
+		counts[string(core)] = int32(len(*values))
 		*values = append(*values, 1)
 	}
+}
+
+// isPreviewEdgePunct reports whether c is an ASCII special character or
+// punctuation byte stripped from a tag's edges. The set is printable ASCII
+// minus letters and digits: anything else (space, control, non-ASCII bytes)
+// is not punctuation here and stays in the tag. The windows are not trimmed:
+// only the tag key is.
+func isPreviewEdgePunct(c byte) bool {
+	if c >= 0x21 && c <= 0x2f || c >= 0x3a && c <= 0x40 ||
+		c >= 0x5b && c <= 0x60 || c >= 0x7b && c <= 0x7e {
+		return true
+	}
+	return false
 }
 
 // isPreviewSpace matches the whitespace JSON strings can carry unescaped.

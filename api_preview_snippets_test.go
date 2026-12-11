@@ -349,3 +349,67 @@ func TestExtractPreviewSnippetsMalformedBodyNeverPanics(t *testing.T) {
 		}
 	}
 }
+
+// TestPreviewTagsExcludePunctuationOnlyTokens pins the dashboard-tag
+// contract: a token that is nothing but special characters or punctuation
+// (`---`, `***`, `...`, `;;;`, `!!!`) carries no meaning, so it must never
+// become a tag -- however often it repeats. The first-30/last-30 windows are
+// untouched: they keep the client's words verbatim.
+func TestPreviewTagsExcludePunctuationOnlyTokens(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":"--- *** ... ;;; !!! ??? --- *** ... ;;; !!! ??? --- *** ... ;;; !!! ???"}]}`)
+	f30, _, tags := previewSnippets(body)
+	if len(tags) != 0 {
+		t.Errorf("punctuation-only conversation produced tags %v, want none", tags)
+	}
+	if len(strings.Fields(f30)) != 18 {
+		t.Errorf("first-30 window changed: %q, want the 18 punctuation tokens verbatim", f30)
+	}
+}
+
+// TestPreviewTagsTrimEdgePunctuation pins the other half of the contract:
+// edge punctuation is stripped so `\"hello,\"`, `(world).` and `---rocket---`
+// tag as their letter cores, punctuation splits no longer split one word
+// into two tags (`Foo,` and `FOO!` fold into one), and a stop word hiding
+// behind punctuation (`\"the\"`) stays excluded. Interior punctuation is not
+// touched (`don't`, `state-of-the-art`, `http://example.com` keep their
+// shape). A token whose core is one or two letters (`c++` -> `c`) is
+// excluded by the short-core rule, exactly as a bare `a` always was.
+func TestPreviewTagsTrimEdgePunctuation(t *testing.T) {
+	var acc previewAcc
+	counts := make(map[string]int32)
+	var values []int32
+	for _, w := range []string{
+		`"hello,",`, `(world).`, `---rocket---`, `Foo,`, `FOO!`, `"the"`,
+		`don't`, `state-of-the-art`, `c++`, `...!?!`, `++`, `@@@`,
+		`[bracket]`, `http://example.com`, `café`,
+	} {
+		addPreviewWord(&acc, counts, &values, 512, []byte(w))
+	}
+	if len(counts) != len(values) {
+		t.Fatalf("table out of sync: %d keys, %d counts", len(counts), values)
+	}
+	want := map[string]int32{
+		"hello":              1,
+		"world":              1,
+		"rocket":             1,
+		"foo":                2,
+		"don't":              1,
+		"state-of-the-art":   1,
+		"bracket":            1,
+		"http://example.com": 1,
+		"café":               1,
+	}
+	if len(counts) != len(want) {
+		t.Fatalf("tag table = %v, want keys %v", counts, want)
+	}
+	for word, wantCount := range want {
+		idx, ok := counts[word]
+		if !ok {
+			t.Errorf("tag %q missing (table has %v)", word, counts)
+			continue
+		}
+		if got := values[idx]; got != wantCount {
+			t.Errorf("tag %q counted %d times, want %d", word, got, wantCount)
+		}
+	}
+}
