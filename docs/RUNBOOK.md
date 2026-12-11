@@ -327,6 +327,9 @@ for a selectable window:
   carries `first_30_tokens` / `last_30_tokens` — the opening and trailing 30
   tokens of that conversation (system prompt excluded, it is identical across
   sessions) plus `tags`, the most frequent content words, to hint at the
+  topic. Edge punctuation is trimmed from each tag and punctuation-only
+  tokens are excluded entirely, so a tag always carries a letters/digits
+  core; the preview windows themselves keep the client's words verbatim.
   session's topic without correlating a body-derived hash.
 - **State database** — a read-only snapshot of the persisted tables (TPS, sticky
   sessions, meta) plus the database path and on-disk size.
