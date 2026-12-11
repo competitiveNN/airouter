@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Validate airouter config.yaml structure after a model sync."""
 
+import math
+import re
 import sys
 
 import yaml
@@ -242,9 +244,7 @@ def main() -> int:
     # value is an explicit operator ceiling ("give up on this provider
     # quickly"), it ends ONE attempt, and that attempt's deadline is never
     # shown to the client. Values are Go durations ("10s", "5m", ...).
-    import re as _re
-
-    _DUR = _re.compile(r"^(\d+)(\.\d+)?(ns|us|µs|ms|s|m|h)$")
+    _DUR = re.compile(r"^(\d+)(\.\d+)?(ns|us|µs|ms|s|m|h)$")
     MAX_INTER_SECONDS = 60.0
 
 
@@ -278,6 +278,34 @@ def main() -> int:
             problems.append(
                 f"providers.{pname}.max_interruption {mi!r} exceeds the gateway "
                 f"ceiling {MAX_INTER_SECONDS}s (maxSessionInterruption)"
+            )
+
+    # providers[].priority_modifier is the static multiplier on a provider's
+    # priority score (config.go ProviderConfig.PriorityModifier): below 1
+    # demotes, above 1 promotes, 0 or omitted is neutral. The daemon refuses
+    # a negative, non-finite or oversized value at load (config.go validate,
+    # maxPriorityModifier = 10); this mirrors it so the sync gate refuses the
+    # same file for the same reason instead of shipping a config the daemon
+    # will not start on. A string is a mistake, not a duration: the value is
+    # a plain number.
+    MAX_PRIORITY_MODIFIER = 10.0
+    for pname, p in providers.items():
+        pm = p.get("priority_modifier")
+        if pm is None:
+            continue
+        if isinstance(pm, bool) or not isinstance(pm, (int, float)):
+            problems.append(
+                f"providers.{pname}.priority_modifier must be a number, got {pm!r}"
+            )
+        elif not math.isfinite(pm) or pm < 0:
+            problems.append(
+                f"providers.{pname}.priority_modifier must be a positive "
+                f"finite number, got {pm!r}"
+            )
+        elif pm > MAX_PRIORITY_MODIFIER:
+            problems.append(
+                f"providers.{pname}.priority_modifier {pm!r} exceeds the "
+                f"maximum {MAX_PRIORITY_MODIFIER}"
             )
 
     if problems:

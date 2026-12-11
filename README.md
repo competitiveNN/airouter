@@ -408,14 +408,19 @@ There are no cooldowns and no circuit breakers. Every endpoint carries a live
 priority score, recomputed before each selection:
 
 ```text
-score = intelligence * tps * (successes / (successes + failures)) * hostPenalty
+score = intelligence * tps * (successes / (successes + failures)) * hostPenalty * priorityModifier
 ```
 
 `tps` is the endpoint's observed tokens-per-second (default 20 when it has never
 been measured, so a fresh endpoint does not score zero); `hostPenalty` is a
 factor below 1 while the endpoint's whole upstream host is penalized — a host
 that answered with no HTTP response at all, e.g. a dial/TLS failure, when every
-sibling key would otherwise burn its own attempt timeout.
+sibling key would otherwise burn its own attempt timeout. `priorityModifier`
+is the provider's static `priority_modifier` (see `providers:` in
+`config.yaml`): set by the operator, never decaying, below 1 to demote a
+provider under its equal-intelligence peers or above 1 to promote one — the
+live success rate and host penalty still multiply on top of it, so a promoted
+provider that starts failing still sinks.
 
 The chain is sorted by score with a stable sort, so equal scores keep configured
 order. A failure (`RecordError` / `RecordErrorFromError`) records one failure
@@ -476,6 +481,7 @@ breakdown of every sub-value behind it:
 | `tps` | Observed tokens per second, and the effective value the score used (`defaultTPS` = 20 for an endpoint that was never measured). |
 | `success_count` / `error_count` / `success_ratio` | The successes and failures inside the 24h rolling window, and the rate the score is multiplied by. A floored ratio keeps a never-succeeded endpoint above zero. |
 | `host_penalty` | The multiplier applied while the endpoint's upstream host answered with no HTTP response at all (1 when the host is healthy). |
+| `priority_modifier` | The provider's static, operator-set multiplier (`providers.<name>.priority_modifier`, 1 when unset): below 1 demotes, above 1 promotes. Published separately from `host_penalty` so a standing preference never reads as a live penalty. |
 | `base` | `intelligence × effective tps`, the score before the success rate and the penalty. |
 
 The numbers are the selector's arithmetic, not a second opinion about it: the

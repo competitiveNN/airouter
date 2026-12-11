@@ -2019,7 +2019,7 @@ func (r *Router) GetAllEndpointState() []EndpointErrorState {
 				if effectiveTPS <= 0 {
 					effectiveTPS = r.tps[key]
 				}
-				return endpointPriorityScore(eps[key], successCount, errCount, effectiveTPS, hostPenalty)
+				return endpointPriorityScore(eps[key], successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(eps[key]))
 			}(),
 		})
 	}

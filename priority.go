@@ -11,7 +11,7 @@ import (
 // Routing is priority-scored instead of cooldown-gated. Every endpoint in a
 // chain carries a live score
 //
-//	score = intelligence * tps * successRatio * hostPenalty
+// score = intelligence * tps * successRatio * hostPenalty * priorityModifier
 //
 // and selection always takes the best-scoring eligible endpoint. Failures only
 // lower the endpoint's success ratio (successes lift it back), so there is no
@@ -56,7 +56,7 @@ const (
 	// Component weights for the priority score.
 	//
 	//	score = intelligence * intelligenceWeight * (1 + tps * tpsWeight)
-	//	            * successRatio * hostPenalty
+	//	            * successRatio * hostPenalty * priorityModifier
 	//
 	intelligenceWeight = 1.0
 	tpsWeight          = 0.0025 // per token per second; 100 tps adds 0.25
@@ -162,6 +162,13 @@ func trimAttemptEvents(cd *CooldownEntry) {
 	cd.SuccessCount = len(cd.SuccessEvents)
 }
 
+// priorityModifierOf resolves an endpoint's static provider multiplier
+// from the router's live config. Kept in priority.go so every scoring call
+// site resolves it the same way rather than re-deriving it.
+func (r *Router) priorityModifierOf(ep ModelEndpoint) float64 {
+	return ProviderPriorityModifier(r.config.Load(), ep.Provider)
+}
+
 // endpointPriorityScore is the live routing score for one endpoint.
 // Intelligence raises the score linearly (weight 1.0); observed TPS nudges it
 // higher (weight 0.001 per tps); the endpoint's success RATE multiplies it —
@@ -170,7 +177,15 @@ func trimAttemptEvents(cd *CooldownEntry) {
 // zero intelligence (nil field) scores zero and ranks last, which keeps
 // quality-ranked models ahead of unknowns while still leaving the endpoint in
 // the chain as a fallback.
-func endpointPriorityScore(ep ModelEndpoint, successCount, errCount int, tps float64, hostPenalty float64) float64 {
+//
+// priorityModifier is the provider's static, operator-set multiplier
+// (ProviderConfig.PriorityModifier): like the host penalty it multiplies the
+// whole score, but it is configured rather than observed, it never decays or
+// clears, and unlike the host penalty it may exceed 1, promoting a provider
+// the operator prefers above its equal-intelligence peers. A value <= 0 is
+// neutral here; callers pass the resolved value from
+// ProviderPriorityModifier, which already maps unset to 1.0.
+func endpointPriorityScore(ep ModelEndpoint, successCount, errCount int, tps float64, hostPenalty, priorityModifier float64) float64 {
 	intelligence := 0.0
 	if ep.Intelligence != nil {
 		intelligence = *ep.Intelligence
@@ -182,6 +197,9 @@ func endpointPriorityScore(ep ModelEndpoint, successCount, errCount int, tps flo
 	score := intelligence * intelligenceWeight * (1.0 + effectiveTPS*tpsWeight) * successRatio(successCount, errCount)
 	if hostPenalty > 0 && hostPenalty < 1 {
 		score *= hostPenalty
+	}
+	if priorityModifier > 0 && priorityModifier != 1.0 {
+		score *= priorityModifier
 	}
 	return score
 }
@@ -213,20 +231,27 @@ type EndpointScoreBreakdown struct {
 	// HostPenalty is the multiplier applied while the endpoint's upstream
 	// host is penalized (1 when the host is healthy).
 	HostPenalty float64 `json:"host_penalty"`
+	// PriorityModifier is the endpoint's provider's static, operator-set
+	// score multiplier (1 when priority_modifier is unset): below 1 the
+	// operator demoted the provider, above 1 promoted it. It is published
+	// separately from HostPenalty so the card never reads a standing
+	// preference as a live penalty, or vice versa.
+	PriorityModifier float64 `json:"priority_modifier"`
 	// Base is Intelligence * (1 + EffectiveTPS * tpsWeight): the score
-	// before the success ratio and the host penalty.
+	// before the success ratio, the host penalty and the priority modifier.
 	Base float64 `json:"base"`
 }
 
 // endpointScoreBreakdown computes the breakdown of one endpoint's live score.
 // It is the single source of the score's inputs, so the dashboard's numbers
 // and the selector's ranking can never drift apart.
-func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps float64, hostPenalty float64) EndpointScoreBreakdown {
+func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps float64, hostPenalty, priorityModifier float64) EndpointScoreBreakdown {
 	b := EndpointScoreBreakdown{
-		SuccessCount: successCount,
-		ErrorCount:   errCount,
-		TPS:          tps,
-		HostPenalty:  hostPenalty,
+		SuccessCount:     successCount,
+		ErrorCount:       errCount,
+		TPS:              tps,
+		HostPenalty:      hostPenalty,
+		PriorityModifier: priorityModifier,
 	}
 	if ep.Intelligence != nil {
 		b.Intelligence = *ep.Intelligence
@@ -238,7 +263,7 @@ func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps fl
 	}
 	b.SuccessRatio = successRatio(successCount, errCount)
 	b.Base = b.Intelligence * intelligenceWeight * (1.0 + b.EffectiveTPS*tpsWeight)
-	b.Score = endpointPriorityScore(ep, successCount, errCount, tps, hostPenalty)
+	b.Score = endpointPriorityScore(ep, successCount, errCount, tps, hostPenalty, priorityModifier)
 	return b
 }
 
@@ -279,7 +304,7 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 		if hk := r.hostKeyForProviderLocked(endpoints[i].Provider); hk != "" {
 			hostPenalty = r.hostPenaltyLocked(hk)
 		}
-		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, hostPenalty)
+		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(endpoints[i]))
 	}
 	r.rankKeyBuf = keyBuf
 	order := r.rankOrder
@@ -495,7 +520,7 @@ func (r *Router) PriorityScore(ep *ModelEndpoint) float64 {
 	if hk := r.hostKeyForProviderLocked(ep.Provider); hk != "" {
 		hostPenalty = r.hostPenaltyLocked(hk)
 	}
-	return endpointPriorityScore(*ep, successCount, errCount, effectiveTPS, hostPenalty)
+	return endpointPriorityScore(*ep, successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(*ep))
 }
 
 // ScoreBreakdown reports the live priority score of an endpoint together with
@@ -524,5 +549,5 @@ func (r *Router) ScoreBreakdown(ep *ModelEndpoint) EndpointScoreBreakdown {
 	if hk := r.hostKeyForProviderLocked(ep.Provider); hk != "" {
 		hostPenalty = r.hostPenaltyLocked(hk)
 	}
-	return endpointScoreBreakdown(*ep, successCount, errCount, effectiveTPS, hostPenalty)
+	return endpointScoreBreakdown(*ep, successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(*ep))
 }

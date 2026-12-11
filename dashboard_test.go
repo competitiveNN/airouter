@@ -425,7 +425,7 @@ func TestDashboardChainCardTiesKeepConfiguredOrder(t *testing.T) {
 		}},
 	}}
 	status := func(ep ModelEndpoint) ChainEndpointStatus {
-		breakdown := endpointScoreBreakdown(ep, 0, 0, 0, 1.0)
+		breakdown := endpointScoreBreakdown(ep, 0, 0, 0, 1.0, 1.0)
 		return ChainEndpointStatus{Eligible: true, Score: &breakdown}
 	}
 	chains := DashboardChainStatus(cfg, status)
@@ -490,7 +490,7 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	if b.Score != wantScore {
 		t.Fatalf("breakdown score = %v, want %v", b.Score, wantScore)
 	}
-	if b.Score != endpointPriorityScore(*ep1, b.SuccessCount, b.ErrorCount, defaultTPS, 1.0) {
+	if b.Score != endpointPriorityScore(*ep1, b.SuccessCount, b.ErrorCount, defaultTPS, 1.0, 1.0) {
 		t.Fatal("breakdown score must equal the score the selector ranks by")
 	}
 	if !b.KnownIntelligence || b.Intelligence != 900 {
@@ -812,7 +812,7 @@ func TestDashboardChainCardRendersTheScoreBreakdown(t *testing.T) {
 	for _, want := range []string{
 		"chainlist", "chainrow", "ep.priority", "ep.rank",
 		"known_intelligence", "effective_tps", "success_ratio", "success_count",
-		"host_penalty", "intelligence", "tps", "success", "base",
+		"host_penalty", "priority_modifier", "intelligence", "tps", "success", "base",
 	} {
 		if !contains(body, want) {
 			t.Errorf("dashboard page missing %q — the chain card lost the score breakdown", want)

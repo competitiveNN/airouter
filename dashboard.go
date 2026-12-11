@@ -346,7 +346,8 @@ function relGood(v,max){
   return Math.max(0,Math.min(1,v/max));
 }
 // The formula the router ranked by, spelled out: intelligence × tps × the
-// success rate, multiplied by the host penalty when the host is penalized.
+// success rate, multiplied by the host penalty when the host is penalized
+// and by the provider's static priority_modifier when the operator set one.
 function formulaText(p){
   if(!p) return '';
   const intel=scoreNum(p.intelligence);
@@ -356,6 +357,7 @@ function formulaText(p){
   const suc=scoreNum(p.success_count)||0;
   const err=scoreNum(p.error_count)||0;
   const host=scoreNum(p.host_penalty);
+  const mod=scoreNum(p.priority_modifier);
   const parts=[];
   // An endpoint with no recorded quality index has no product to show: it
   // scores zero because the first factor is unknown, not because it is bad.
@@ -364,6 +366,7 @@ function formulaText(p){
   parts.push('× '+fmtTps(eff));
   parts.push('× '+fmtRatio(ratio)+' '+suc+'/'+(suc+err));
   if(host!==null && host<1) parts.push('× '+fmtScore(host));
+  if(mod!==null && mod!==1) parts.push('× '+fmtScore(mod));
   parts.push('= '+fmtScore(scoreNum(p.score)));
   return parts.join(' ');
 }
@@ -384,6 +387,7 @@ function buildBreakdown(ep, scale){
   const sucCount=scoreNum(p.success_count)||0;
   const ratio=scoreNum(p.success_ratio);
   const host=scoreNum(p.host_penalty);
+  const mod=scoreNum(p.priority_modifier);
   const base=scoreNum(p.base);
   const sc=scale||{intel:0,eff:0,base:0};
   const metric=(label,value,title,good)=>{
@@ -410,9 +414,14 @@ function buildBreakdown(ep, scale){
       'The upstream host answered with no HTTP response at all, so every endpoint on that host is multiplied down.',
       Math.max(0,Math.min(1,host)));
   }
+  if(mod!==null && mod!==1){
+    metric('priority ×'+fmtScore(mod),'×'+fmtScore(mod),
+      'The provider\'s static priority_modifier: set by the operator, it multiplies the score down (below 1) or up (above 1) and never decays. The live success rate and host penalty still apply on top of it.',
+      Math.max(0,Math.min(1,mod)));
+  }
   if(base!==null){
     metric('base',fmtScore(base),
-      'intelligence × effective tps: the score before the success rate and the host penalty.',
+      'intelligence × effective tps: the score before the success rate, the host penalty and the priority modifier.',
       relGood(base,sc.base));
   }
   wrap.appendChild(el('div','formula',formulaText(p)));

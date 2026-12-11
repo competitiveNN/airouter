@@ -210,7 +210,7 @@ shipping unbounded, bound only by a loose 10-minute timeout.
 There are no cooldowns and no circuit breakers. The router keeps one live map of
 endpoint attempt events (successes and failures, each with a timestamp) in memory
 and a matching one for hosts, ranks each chain by
-`intelligence * tps * (successes / (successes + failures)) * hostPenalty` before
+`intelligence * tps * (successes / (successes + failures)) * hostPenalty * priorityModifier` before
 every selection, and flushes state to `cooldowns.db` (SQLite, WAL mode) next to
 the config file.
 
