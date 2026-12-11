@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"runtime"
 	"sort"
 	"strings"
@@ -1214,5 +1216,168 @@ func TestConsumePayloadMatchesLegacyPair(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("event %q:\n consumePayload=%q\n legacy      =%q", e, got, want)
 		}
+	}
+}
+
+// scanKeyNeedlesOracle is the pre-optimization per-quote walk, kept as the
+// test oracle: it tests every quote in the event. The production walk skips
+// string interiors; it must agree on every shape the oracle sees.
+func scanKeyNeedlesOracle(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens bool) {
+	for i := 0; i < len(raw); {
+		j := bytes.IndexByte(raw[i:], '"')
+		if j < 0 {
+			return
+		}
+		i += j
+		if i+1 < len(raw) {
+			switch raw[i+1] {
+			case 'e':
+				if !hasError {
+					if bytes.HasPrefix(raw[i:], needleError) {
+						if needleIsJSONKey(raw[i+len(needleError):]) {
+							hasError = true
+						}
+					} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleErrorEsc) {
+						hasError = true
+					}
+				}
+			case 'u':
+				if !hasUsage {
+					if bytes.HasPrefix(raw[i:], needleUsage) {
+						if needleIsJSONKey(raw[i+len(needleUsage):]) {
+							hasUsage = true
+						}
+					} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleUsageEsc) {
+						hasUsage = true
+					}
+				}
+			case 't':
+				if !hasToolCalls {
+					if bytes.HasPrefix(raw[i:], needleToolCalls) {
+						if needleIsJSONKey(raw[i+len(needleToolCalls):]) {
+							hasToolCalls = true
+						}
+					} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleToolCallsEsc) {
+						hasToolCalls = true
+					}
+				}
+			case 'c':
+				if !hasTokens {
+					if bytes.HasPrefix(raw[i:], needleContent) {
+						if needleIsJSONKey(raw[i+len(needleContent):]) {
+							hasTokens = true
+						}
+					}
+				}
+			case 'r':
+				if !hasTokens {
+					switch {
+					case bytes.HasPrefix(raw[i:], needleReasoning):
+						if needleIsJSONKey(raw[i+len(needleReasoning):]) {
+							hasTokens = true
+						}
+					case bytes.HasPrefix(raw[i:], needleReasoningContent):
+						if needleIsJSONKey(raw[i+len(needleReasoningContent):]) {
+							hasTokens = true
+						}
+					case bytes.HasPrefix(raw[i:], needleReasoningText):
+						if needleIsJSONKey(raw[i+len(needleReasoningText):]) {
+							hasTokens = true
+						}
+					}
+				}
+			}
+		}
+		if hasError && hasUsage && hasToolCalls && hasTokens {
+			return
+		}
+		i++
+	}
+	return
+}
+
+func TestScanKeyNeedlesMatchesPerQuoteOracle(t *testing.T) {
+	cases := []string{
+		`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"The quick brown fox"}}]}`,
+		`data: {"id":"\"error\" is quoted text"}`,
+		`data: {"id":"error"}`,
+		`data: {"a": "error", "b": "usage"}`, // whitespace before keys
+		`data: {"choices":[{"delta":{"content":"he said \"usage\" loudly"}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_content":"thinking \"tool_calls\" hard"}}]}`,
+		`data: {"id":"x","choices":[]}`,
+		`data: {"error":{"message":"boom \"usage\" now"}}`,
+		`data: {"choices":[{"delta":{"role":"assistant","content":""}}]}`,
+		`data: {"strings":["alpha","beta","error","usage"]}`,
+		`data: {"nested":{"deep":{"content":"word "}},"usage":{}}`,
+		``,
+		`data: [DONE]`,
+		`{"error":null}`,
+		`data: {"content": " spaced value "}`,
+		`data: {"id":"a\"b","usage":{"x":1}}`, // escaped quote mid-string, then a real key
+	}
+	for _, raw := range cases {
+		gotE, gotU, gotT, gotTok := scanKeyNeedles([]byte(raw))
+		wantE, wantU, wantT, wantTok := scanKeyNeedlesOracle([]byte(raw))
+		if gotE != wantE || gotU != wantU || gotT != wantT || gotTok != wantTok {
+			t.Errorf("scanKeyNeedles(%q) = (%v,%v,%v,%v), oracle (%v,%v,%v,%v)",
+				raw, gotE, gotU, gotT, gotTok, wantE, wantU, wantT, wantTok)
+		}
+	}
+}
+
+// dribbleReader returns (0, nil) a fixed number of times before delivering
+// its byte, then EOF. firstByteReader must neither release early nor spawn
+// a goroutine per attempt.
+type dribbleReader struct {
+	empty int
+	done  bool
+}
+
+func (d *dribbleReader) Read(p []byte) (int, error) {
+	if d.empty > 0 {
+		d.empty--
+		return 0, nil
+	}
+	if !d.done {
+		d.done = true
+		if len(p) > 0 {
+			p[0] = 'x'
+			return 1, nil
+		}
+		return 0, nil
+	}
+	return 0, io.EOF
+}
+
+func (d *dribbleReader) Close() error { return nil }
+
+func TestFirstByteReaderDribbleNoPerReadGoroutine(t *testing.T) {
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f := &firstByteReader{r: &dribbleReader{empty: 50}, firstCtx: ctx}
+	buf := make([]byte, 4)
+	for i := 0; i < 50; i++ {
+		n, err := f.Read(buf)
+		if n != 0 || err != nil {
+			t.Fatalf("read %d = (%d,%v), want (0,nil) dribble-passthrough", i, n, err)
+		}
+	}
+	n, err := f.Read(buf)
+	if n != 1 || err != nil {
+		t.Fatalf("first-byte read = (%d,%v), want (1,nil)", n, err)
+	}
+	// Released now: further reads go straight through, goroutine exited.
+	n, err = f.Read(buf)
+	if n != 0 || err != io.EOF {
+		t.Fatalf("post-release read = (%d,%v), want (0,EOF)", n, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && runtime.NumGoroutine() > before+1 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > before+1 {
+		t.Errorf("firstByteReader goroutines leaked: before=%d after=%d", before, after)
 	}
 }
