@@ -465,10 +465,13 @@ GOOGLE_AI_STUDIO_PAID_PATTERNS: tuple[str, ...] = (
 # never 0 in the table.
 
 # OpenCode models that are free but do NOT carry the "-free" suffix.
-# The listing exposes free-ness via its `cost` field (zero price on text
-# input and output), so these need not be enumerated: `big-pickle` is now
-# detected by `opencode_is_free_candidate()` below rather than curated.
-# Anything with a nonzero price is treated as METERED.
+# `big-pickle` is the sole exception: the chain terminator is free but
+# unsuffixed. It is enumerated in META_ROUTER_MODELS (below), which
+# opencode_is_free_candidate() consults.
+# Anything else without the suffix is treated as METERED -- in particular a
+# zero/missing `cost.text` price is NOT a free signal: non-chat models
+# (seedance-2.5, veo-3.1) carry no text block at all, and reading the absent
+# price as 0 admitted them as candidates.
 OPENCODE_FREE_MODELS: set[str] = set()
 
 # Context-length marklist.  OpenCode's /models now exposes `limit.context`
@@ -490,27 +493,32 @@ OPENCODE_FREE_MODELS_CTX: dict[str, int] = {
 def opencode_is_free_candidate(model: dict[str, Any]) -> bool:
     """Whether an OpenCode listing entry advertises a free deal.
 
-    Two ways an id advertises a free deal, and either is enough:
+    One signal only: the provider's own free-suffix naming convention —
+    `-free` or `:free` (deepseek-v4.1-flash-free, reflection/beam:free) —
+    plus the enumerated exceptions. `big-pickle` (the chain terminator) is
+    the one free model with no suffix; it is in META_ROUTER_MODELS.
 
-      * the free suffix — `-free` or `:free` (deepseek-v4.1-flash-free,
-        reflection/beam:free). That is the provider's naming convention for a
-        live free deal.
-      * a zero price on both text input and output in the listing's `cost`
-        field. `big-pickle` (the chain terminator) is not suffixed `-free` but
-        is free, so this catches it via cost rather than enumeration.
+    The listing's `cost` field is deliberately NOT consulted. Entries with
+    no `text` cost block at all (the video/image/audio generation models:
+    seedance-2.5, veo-3.1, seedream-5.5) read as price 0 through a
+    `.get("price", 0)` default, which admitted non-chat models as candidates
+    despite their nonzero per-second/per-image prices (2026-12-09) — and
+    a genuinely zero-priced chat model without the suffix would be
+    indistinguishable from them here. The suffix is the provider's free
+    declaration: cost is not.
 
     This is a CANDIDATE filter. Being a candidate is not being free; only
     opencode_probe() decides that.
     """
     model_id = model.get("id", "")
     name = model_id.rsplit("/", 1)[-1].lower()
-    if name.endswith("-free") or name.endswith(":free") or model_id in OPENCODE_FREE_MODELS:
-        return True
-    cost = model.get("cost") or {}
-    text = cost.get("text") or {}
-    inp = text.get("input") or {}
-    out = text.get("output") or {}
-    return inp.get("price", 0) == 0 and out.get("price", 0) == 0
+    bare = name[:-5] if name.endswith(":free") else name
+    return (
+        name.endswith("-free")
+        or name.endswith(":free")
+        or model_id in OPENCODE_FREE_MODELS
+        or bare in META_ROUTER_MODELS
+    )
 
 GOOGLE_AI_STUDIO_FREE_MODELS_CTX: dict[str, int] = {
     "gemini-flash-lite-latest":   1_048_576,
@@ -1874,8 +1882,8 @@ def _commandcode_probe_enabled() -> bool:
     return _common_probe_enabled()
 
 def fetch_opencode() -> list[dict[str, Any]]:
-    """Fetch OpenCode models; free ones are detected by a zero price on text
-    input and output in the listing's `cost` field (see opencode_is_free_candidate).
+    """Fetch OpenCode models; free ones carry the provider's `-free` suffix
+    (plus the enumerated big-pickle exception — see opencode_is_free_candidate).
 
     Every candidate is then verified with a real call that satisfies the
     gateway's free-tier gate (see the OPENCODE gate notes above), so we only
@@ -1903,10 +1911,10 @@ def fetch_opencode() -> list[dict[str, Any]]:
     candidates = []
     for model in data.get("data", []):
         model_id = model.get("id", "")
-        # big-pickle is advertised nowhere as free (no suffix), but the cost
-        # field marks it free. opencode_is_free_candidate catches it there,
-        # so we rely solely on the provider's cost signal rather than a
-        # hardcoded id list or the -free suffix.
+        # big-pickle is advertised nowhere as free (no suffix, no zero cost);
+        # it is the enumerated exception in META_ROUTER_MODELS, which
+        # opencode_is_free_candidate consults. Zero cost alone never admits
+        # a listing entry -- see that function's docstring.
         if opencode_is_free_candidate(model):
             candidates.append(model)
 

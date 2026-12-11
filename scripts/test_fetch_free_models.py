@@ -146,6 +146,48 @@ def test_video_generation_families_do_not_swallow_lm_names():
         assert not ff.is_blacklisted_model(model_id), model_id
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        {"id": "deepseek-v4.1-flash-free"},
+        {"id": "reflection/beam:free"},
+        {"id": "big-pickle"},
+        {"id": "opencode/big-pickle"},
+        {"id": "big-pickle:free"},
+    ],
+)
+def test_opencode_free_suffix_models_are_candidates(model):
+    assert ff.opencode_is_free_candidate(model), model
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        # No text cost block at all: the pre-2026-12-09 default read these as
+        # price 0 and admitted video generation as candidates.
+        {"id": "seedance-2.5", "cost": {"video": {"output": {"price": 10.7}}}},
+        {"id": "veo-3.1", "cost": {"video": {"output": {"price": 0.4}}}},
+        {"id": "seedream-5.5", "cost": {"image": {"output": {"price": 0.02}}}},
+        # Explicit zero text price without the suffix: cost is not the
+        # provider's free declaration, the suffix is.
+        {"id": "some-unsuffixed-model",
+         "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}},
+        {"id": "claude-sonnet-5",
+         "cost": {"text": {"input": {"price": 2}, "output": {"price": 10}}}},
+    ],
+)
+def test_opencode_non_suffix_models_are_not_candidates(model):
+    assert not ff.opencode_is_free_candidate(model), model
+
+
+def test_suffixed_video_model_is_candidate_but_blacklisted():
+    """Two-layer defense: the suffix admits `seedance-…-free` as a candidate;
+    the regex blacklist is what drops it from the output."""
+    entry = {"id": "seedance-2.5-flash-free"}
+    assert ff.opencode_is_free_candidate(entry)
+    assert ff.is_blacklisted_model(entry["id"])
+
+
 def _record(**over):
     """An opencode/big-pickle record as the ordinary opencode pass would emit it.
 
