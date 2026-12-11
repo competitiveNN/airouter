@@ -348,8 +348,17 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 	}
 
 	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
+	// Recycle the scanner's initial buffer like streamSSE does: this surface
+	// allocated a fresh 64 KiB buffer per attempt for its whole lifetime.
+	bufp := sseScanBufPool.Get().(*[]byte)
+	buf := *bufp
 	scanner.Buffer(buf, 16*1024*1024)
+	defer func() {
+		if cap(buf) <= 64*1024 {
+			*bufp = buf[:0]
+			sseScanBufPool.Put(bufp)
+		}
+	}()
 
 	for scanner.Scan() {
 		line := scanner.Bytes()

@@ -7,6 +7,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Outbound Responses-API support.
@@ -598,6 +599,22 @@ func (t *responsesStreamTranslator) consume(event string, payload []byte) []byte
 			return nil
 		}
 	}
+	return t.consumeEvent(event, &e)
+}
+
+// consumePayload is consume for the streaming reader, which has no separate
+// event discriminator: the payload's own `type` is authoritative. It decodes
+// the payload ONCE (the reader used to unmarshal a type-only struct and then
+// the whole event per line).
+func (t *responsesStreamTranslator) consumePayload(payload []byte) []byte {
+	var e responsesSSSEvent
+	if err := json.Unmarshal(payload, &e); err != nil {
+		return nil
+	}
+	return t.consumeEvent(e.Type, &e)
+}
+
+func (t *responsesStreamTranslator) consumeEvent(event string, e *responsesSSSEvent) []byte {
 
 	switch event {
 	// response.reasoning_text.delta is intentionally NOT handled. See above.
@@ -704,6 +721,17 @@ func (t *responsesStreamTranslator) toolArguments(index int, frag string) chatCh
 	return d
 }
 
+// pumpBufPool recycles the 32 KiB read scratch of the stream translators
+// below. A pump allocated a fresh buffer per upstream read — with a slow
+// drip-feed upstream that is one 32 KiB allocation per network chunk for
+// the life of the stream.
+var pumpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // responsesSSEToChatReader adapts a Responses SSE stream to the Chat
 // Completions SSE the rest of the proxy already speaks.
 //
@@ -749,8 +777,10 @@ func (r *responsesSSEToChatReader) Read(p []byte) (int, error) {
 // content, and emitting it untranslated feeds a raw Responses event into the
 // Chat Completions stream that streamSSE is parsing.
 func (r *responsesSSEToChatReader) pump() error {
-	buf := make([]byte, 32*1024)
+	bufp := pumpBufPool.Get().(*[]byte)
+	buf := *bufp
 	n, err := r.src.Read(buf)
+	pumpBufPool.Put(bufp)
 
 	if n > 0 {
 		r.carry = append(r.carry, buf[:n]...)
@@ -810,7 +840,7 @@ func (r *responsesSSEToChatReader) translateLine(line []byte) []byte {
 	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
 		return nil
 	}
-	return r.tr.consume(responsesEventType(payload), payload)
+	return r.tr.consumePayload(payload)
 }
 
 // responsesEventType pulls the `type` discriminator out of a Responses SSE

@@ -1094,3 +1094,125 @@ func TestExpandedChainLockedHandsOutIndependentCopies(t *testing.T) {
 		}
 	}
 }
+
+func TestScannedBodyHelpersMatchLegacy(t *testing.T) {
+	bodies := [][]byte{
+		largeChatBody(),
+		[]byte(`{"model":"smart","messages":[{"role":"system","content":"be terse"},{"role":"user","content":"hello world"}]}`),
+		[]byte(`{"model":"work","stream":true,"max_tokens":17,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`),
+		[]byte(`not json at all`),
+		[]byte(`{"model":"fast","messages":[]}`),
+		[]byte(`{"messages":[{"role":"user","content":"no model here"}]}`),
+	}
+	for i, body := range bodies {
+		bs := scanRequestBody(body)
+		if got, want := bodySessionIDScanned(body, bs), bodySessionID(body); got != want {
+			t.Fatalf("body %d: session scanned=%q legacy=%q", i, got, want)
+		}
+		if got, want := estimateTokensScanned(body, bs), estimateTokensFromBody(body); got != want {
+			t.Fatalf("body %d: tokens scanned=%d legacy=%d", i, got, want)
+		}
+		gf, gl, gt := previewSnippetsScanned(body, bs)
+		wf, wl, wt := previewSnippets(body)
+		if gf != wf || gl != wl || strings.Join(gt, "\x00") != strings.Join(wt, "\x00") {
+			t.Fatalf("body %d: preview scanned=(%q,%q,%v) legacy=(%q,%q,%v)", i, gf, gl, gt, wf, wl, wt)
+		}
+		gh, gok := chatHeadFromScan(body, bs)
+		wh, wok := scanChatHead(body)
+		if gok != wok || gh.Model != wh.Model || gh.Stream != wh.Stream || (gh.MaxTokens == nil) != (wh.MaxTokens == nil) {
+			t.Fatalf("body %d: head scanned=(%+v,%v) legacy=(%+v,%v)", i, gh, gok, wh, wok)
+		}
+		if gok && wok && gh.MaxTokens != nil && *gh.MaxTokens != *wh.MaxTokens {
+			t.Fatalf("body %d: head max_tokens scanned=%d legacy=%d", i, *gh.MaxTokens, *wh.MaxTokens)
+		}
+		// Injection against the cached scan must byte-match legacy injection,
+		// and the scan must stay valid for the injected body (the insert is
+		// at the end of the top-level object; existing spans do not move).
+		// Independent copies: the reusing insert mutates the buffer in its
+		// headroom, so the two calls must not share a backing array.
+		gi, gs := injectMaxTokensScanned(bytes.Clone(body), scanRequestBody(bytes.Clone(body)), 512)
+		wi := injectMaxTokens(bytes.Clone(body), 512)
+		if !bytes.Equal(gi, wi) {
+			t.Fatalf("body %d: injected scanned=%q legacy=%q", i, gi, wi)
+		}
+		if got, want := bodySessionIDScanned(gi, gs), bodySessionID(wi); got != want {
+			t.Fatalf("body %d: session after injection scanned=%q legacy=%q", i, got, want)
+		}
+		if got, want := estimateTokensScanned(gi, gs), estimateTokensFromBody(wi); got != want {
+			t.Fatalf("body %d: tokens after injection scanned=%d legacy=%d", i, got, want)
+		}
+	}
+}
+
+// The request pre-route must not rescan: with a cached scan the helpers
+// below do materially less work than the legacy five-scan sequence. This
+// is the allocation-shape guard paired with BenchmarkLargeBodyPreprocess
+// (allocs stay ~flat, so the win is CPU; these tests pin equivalence, the
+// benchmark pins speed).
+func TestScannedHelpersEquivalenceOnLargeBody(t *testing.T) {
+	body := largeChatBody()
+	bs := scanRequestBody(body)
+	if bodySessionIDScanned(body, bs) != bodySessionID(body) {
+		t.Fatal("session mismatch on large body")
+	}
+	if estimateTokensScanned(body, bs) != estimateTokensFromBody(body) {
+		t.Fatal("token mismatch on large body")
+	}
+}
+
+// scanJSONString's SWAR pre-check must agree with the escape-aware walk on
+// every shape: plain long strings, escapes near the 8-byte chunk boundary,
+// escaped quotes, control bytes (invalid JSON -> not ok), and unterminated
+// strings.
+func TestScanJSONStringSWAR(t *testing.T) {
+	cases := []struct {
+		in   string
+		end  int
+		want bool
+	}{
+		{`"abc"`, 5, true},
+		{`"abcdefghijklmnop"`, 18, true},
+		{`"abcdefg\h"`, 11, true},
+		{`"abcdef\gh"`, 11, true},
+		{`"abc\"def"`, 10, true},
+		// Escaped control byte: the escape-aware walk consumes it as the
+		// escaped char (the legacy byte loop did the same), so ok with the
+		// quote after it as the end.
+		{`"abc\` + "\n" + `"`, 7, true},
+		{"\"a\x01b\"", 0, false},
+		{`"unterminated`, 0, false},
+		{`""`, 2, true},
+		{`"\\\\"`, 6, true},
+	}
+	for _, c := range cases {
+		got, ok := scanJSONString([]byte(c.in), 0)
+		if ok != c.want || (ok && got != c.end) {
+			t.Errorf("scanJSONString(%q) = (%d,%v), want (%d,%v)", c.in, got, ok, c.end, c.want)
+		}
+	}
+	// Property sweep: random-ish plain strings of every length 0..64 scan
+	// to exactly len+2, exercising every SWAR tail remainder.
+	for n := 0; n <= 64; n++ {
+		s := `"` + strings.Repeat("x", n) + `"`
+		got, ok := scanJSONString([]byte(s), 0)
+		if !ok || got != len(s) {
+			t.Fatalf("len %d: got (%d,%v), want (%d,true)", n, got, ok, len(s))
+		}
+	}
+}
+
+// translateLine used to decode each Responses payload twice (a type-only
+// struct, then the full event). consumePayload decodes once; its output
+// must be byte-identical to the legacy pair on the captured fixtures.
+func TestConsumePayloadMatchesLegacyPair(t *testing.T) {
+	events := []string{fxCreated, fxReasoningDelta, fxReasoningDelta2, fxTextDelta, fxToolItemAdded, fxToolArgsDelta, fxCompleted, `{"garbage":true}`, `not json`, ``}
+	for _, e := range events {
+		tr1 := newResponsesStreamTranslator()
+		tr2 := newResponsesStreamTranslator()
+		got := tr1.consumePayload([]byte(e))
+		want := tr2.consume(responsesEventType([]byte(e)), []byte(e))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("event %q:\n consumePayload=%q\n legacy      =%q", e, got, want)
+		}
+	}
+}

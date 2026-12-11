@@ -45,6 +45,38 @@ type jsonObject struct {
 	End   int // offset of the closing '}'
 }
 
+// bodyScan caches the one top-level scan of a request body. The chat
+// pre-route used to scan the whole document five times (head, injection,
+// session anchor, token estimate, preview because each helper re-ran
+// scanJSONObject); the span walk costs a full pass over every message byte,
+// so doing it five times per request was the preprocess CPU. Body version
+// discipline: a scan is valid only for the exact bytes it was built from.
+// The one sanctioned mutation is injectMaxTokens, an end-of-object insert
+// that leaves every existing member span (and the messages span) at the
+// same offsets, so the cached scan is threaded through it via
+// injectMaxTokensScanned and the caller adopts the returned body.
+//
+// A nil *bodyScan, or one whose ok is false, means "no scan was usable"
+// and every consumer falls back to the legacy per-helper scan.
+type bodyScan struct {
+	obj      jsonObject
+	ok       bool
+	messages jsonSpan
+	hasMsgs  bool
+}
+
+func scanRequestBody(body []byte) *bodyScan {
+	obj, ok := scanJSONObject(body)
+	if !ok {
+		return &bodyScan{}
+	}
+	s := &bodyScan{obj: obj, ok: true}
+	if span, found := findJSONMember(obj, "messages"); found {
+		s.messages, s.hasMsgs = span, true
+	}
+	return s
+}
+
 // scanJSONObject scans the JSON object at the start of body. The object must
 // be the whole document: a rewrite that spliced into one object of a
 // multi-value body would forward something the upstream cannot parse as a
@@ -281,6 +313,31 @@ func scanJSONValue(body []byte, i int) (int, bool) {
 	}
 }
 
+// segHasEscapeOrControl reports whether b holds a backslash byte or a control
+// byte (< 0x20). Eight bytes at a time: subtracting 0x20 borrows into the high
+// bit exactly on bytes below 0x20, and the classic haszero test catches '\\'.
+func segHasEscapeOrControl(b []byte) bool {
+	const ones = 0x0101010101010101
+	const highs = 0x8080808080808080
+	for len(b) >= 8 {
+		v := binary.LittleEndian.Uint64(b)
+		if (v-0x20*ones)&^v&highs != 0 {
+			return true
+		}
+		x := v ^ (0x5c * ones)
+		if (x-ones)&^x&highs != 0 {
+			return true
+		}
+		b = b[8:]
+	}
+	for _, c := range b {
+		if c == '\\' || c < 0x20 {
+			return true
+		}
+	}
+	return false
+}
+
 // scanJSONString returns the offset just past the closing quote of the JSON
 // string that starts at body[i].
 func scanJSONString(body []byte, i int) (int, bool) {
@@ -299,29 +356,24 @@ func scanJSONString(body []byte, i int) (int, bool) {
 		}
 		q += j
 		// A backslash may escape the quote just found, and a control byte
-		// (< 0x20) is not allowed in a JSON string. The byte loop handles
-		// both and returns the same offsets, so one pass replaces the
-		// separate IndexByte scans on long strings.
-		for k := j; k < q; k++ {
-			if body[k] == '\\' || body[k] < 0x20 {
-				// Fall back to the escape-aware walk from the start of the
-				// string: the segment found one closing quote, but a
-				// backslash earlier in it may escape it.
-				for m := j; m < len(body); {
-					switch body[m] {
-					case '\\':
-						m += 2
-					case '"':
-						return m + 1, true
-					default:
-						if body[m] < 0x20 {
-							return 0, false
-						}
-						m++
+		// (< 0x20) is not allowed in a JSON string. A SWAR pass over 8-byte
+		// chunks answers both questions without a byte loop; on a hit the
+		// escape-aware walk from the string start returns the same offsets.
+		if segHasEscapeOrControl(body[j:q]) {
+			for m := j; m < len(body); {
+				switch body[m] {
+				case '\\':
+					m += 2
+				case '"':
+					return m + 1, true
+				default:
+					if body[m] < 0x20 {
+						return 0, false
 					}
+					m++
 				}
-				return 0, false
 			}
+			return 0, false
 		}
 		return q + 1, true
 	}
@@ -408,10 +460,20 @@ type chatHead struct {
 // messages are malformed still scans: the upstream answers that, and the
 // gateway's own validation is the routing knobs only.
 func scanChatHead(body []byte) (head chatHead, ok bool) {
-	obj, good := scanJSONObject(body)
-	if !good {
+	s := scanRequestBody(body)
+	if !s.ok {
 		return chatHead{}, false
 	}
+	return chatHeadFromScan(body, s)
+}
+
+// chatHeadFromScan reads the routing head from a cached scan. ok=false has
+// the same meaning (and the same decode fallback) as scanChatHead.
+func chatHeadFromScan(body []byte, s *bodyScan) (head chatHead, ok bool) {
+	if s == nil || !s.ok {
+		return chatHead{}, false
+	}
+	obj := s.obj
 	if span, found := findJSONMember(obj, "model"); found {
 		s, isStr := jsonStringValue(body, span, true)
 		if !isStr {
