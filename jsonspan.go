@@ -421,6 +421,174 @@ func findJSONMember(obj jsonObject, key string) (jsonSpan, bool) {
 	return found, ok
 }
 
+// skipJSONStringFast finds the end of the string at body[i] without the
+// full validation scanJSONString performs: one memchr pass for the closing
+// quote, with backslash-parity handling so an escaped quote does not end
+// the string. It does not reject control bytes. It serves the per-attempt
+// model-name splice, whose bodies the chat handlers have already validated
+// once (scanRequestBody / encoder output); the exact-validation paths keep
+// using scanJSONString.
+func skipJSONStringFast(body []byte, i int) (int, bool) {
+	j := i + 1
+	for {
+		q := bytes.IndexByte(body[j:], '"')
+		if q < 0 {
+			return 0, false
+		}
+		q += j
+		bs := 0
+		for k := q - 1; k > i && body[k] == '\\'; k-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			return q + 1, true
+		}
+		j = q + 1
+		if j >= len(body) {
+			return 0, false
+		}
+	}
+}
+
+// skipJSONValueFast is scanJSONValue with the cheap string skipper for
+// container interiors: it finds the same end offset on every well-formed
+// value at a third of the passes (one memchr per string instead of quote +
+// backslash + control). Literals run to the next structural character,
+// exactly as scanJSONValue.
+func skipJSONValueFast(body []byte, i int) (int, bool) {
+	if i >= len(body) {
+		return 0, false
+	}
+	switch body[i] {
+	case '"':
+		return skipJSONStringFast(body, i)
+	case '{', '[':
+		depth := 0
+		for j := i; j < len(body); {
+			switch body[j] {
+			case '"':
+				end, ok := skipJSONStringFast(body, j)
+				if !ok {
+					return 0, false
+				}
+				j = end
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return j + 1, true
+				}
+			}
+			j++
+		}
+		return 0, false
+	default:
+		// A number, true, false or null: it runs to the next structural
+		// character. The first byte must be able to start one (mirrors
+		// scanJSONValue: a `}` here is a missing value, not a literal).
+		if c := body[i]; c != '-' && (c < '0' || c > '9') && c != 't' && c != 'f' && c != 'n' {
+			return 0, false
+		}
+		j := i
+		for j < len(body) {
+			switch body[j] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return j, true
+			}
+			j++
+		}
+		return j, true
+	}
+}
+
+// scanTopLevelMember walks the top-level members of the object at the start
+// of body and reports the span of the LAST member named key (what decoding
+// the body into a map resolves a duplicated key to), the offset of the
+// closing brace, and whether the whole document is one well-formed object.
+// It is the per-attempt counterpart of scanJSONObject + findJSONMember for
+// ReplaceModelName, which runs on the original client body for every
+// fallback attempt: the full span scan walked -- and triple-pass
+// string-scanned -- the entire messages array on every attempt merely to
+// reach a "model" member near the front. Values are skipped with the cheap
+// skipper; keys keep the exact scanner. Independence from the handler's
+// one-time validation is preserved where it is structural: unbalanced
+// containers, a missing colon, a trailing comma and trailing bytes after
+// the object all report ok=false, and the caller falls back to the decoder,
+// which answers the same error the full scan used to.
+func scanTopLevelMember(body []byte, key string) (span jsonSpan, objEnd int, found, ok bool) {
+	i := skipJSONSpace(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return jsonSpan{}, 0, false, false
+	}
+	i++
+	keyB := []byte(key)
+	for {
+		i = skipJSONSpace(body, i)
+		if i >= len(body) {
+			return jsonSpan{}, 0, false, false
+		}
+		if body[i] == '}' {
+			objEnd = i
+			if skipJSONSpace(body, objEnd+1) != len(body) {
+				return jsonSpan{}, 0, false, false
+			}
+			return span, objEnd, found, true
+		}
+		if body[i] != '"' {
+			return jsonSpan{}, 0, false, false
+		}
+		keyStart := i
+		keyEnd, kok := scanJSONString(body, i)
+		if !kok {
+			return jsonSpan{}, 0, false, false
+		}
+		i = skipJSONSpace(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			return jsonSpan{}, 0, false, false
+		}
+		i = skipJSONSpace(body, i+1)
+		valStart := i
+		valEnd, vok := skipJSONValueFast(body, i)
+		if !vok {
+			return jsonSpan{}, 0, false, false
+		}
+		rawKey := body[keyStart+1 : keyEnd-1]
+		if bytes.IndexByte(rawKey, '\\') >= 0 {
+			decoded, good := jsonKeyName(rawKey)
+			if !good {
+				return jsonSpan{}, 0, false, false
+			}
+			rawKey = []byte(decoded)
+		}
+		if bytes.Equal(rawKey, keyB) {
+			span = jsonSpan{Key: rawKey, Start: valStart, End: valEnd}
+			found = true
+		}
+		i = skipJSONSpace(body, valEnd)
+		if i >= len(body) {
+			return jsonSpan{}, 0, false, false
+		}
+		switch body[i] {
+		case ',':
+			i = skipJSONSpace(body, i+1)
+			if i < len(body) && body[i] == '}' {
+				// A trailing comma is not JSON.
+				return jsonSpan{}, 0, false, false
+			}
+			continue
+		case '}':
+			objEnd = i
+			if skipJSONSpace(body, objEnd+1) != len(body) {
+				return jsonSpan{}, 0, false, false
+			}
+			return span, objEnd, found, true
+		}
+		return jsonSpan{}, 0, false, false
+	}
+}
+
 // chatHead is the routing head of a chat-completions body: the only members
 // the handlers read before routing.
 type chatHead struct {
@@ -485,6 +653,24 @@ func replaceJSONValue(body []byte, span jsonSpan, value []byte) []byte {
 	out = append(out, value...)
 	out = append(out, body[span.End:]...)
 	return out
+}
+
+// replaceJSONValuePooled is replaceJSONValue into a buffer from
+// requestBodyBufPool. The caller owns the returned slice's backing array and
+// recycles it with putRequestBodyBuf once the request is done with it.
+func replaceJSONValuePooled(body []byte, span jsonSpan, value []byte) []byte {
+	want := len(body) - (span.End - span.Start) + len(value)
+	bp := requestBodyBufPool.Get().(*[]byte)
+	buf := *bp
+	if cap(buf) < want {
+		buf = make([]byte, 0, want)
+	}
+	buf = buf[:0]
+	buf = append(buf, body[:span.Start]...)
+	buf = append(buf, value...)
+	buf = append(buf, body[span.End:]...)
+	*bp = buf
+	return buf
 }
 
 // insertJSONMember adds a top-level member to the JSON object in body. The

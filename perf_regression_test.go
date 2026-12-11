@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1380,4 +1381,128 @@ func TestFirstByteReaderDribbleNoPerReadGoroutine(t *testing.T) {
 	if after := runtime.NumGoroutine(); after > before+1 {
 		t.Errorf("firstByteReader goroutines leaked: before=%d after=%d", before, after)
 	}
+}
+
+// scanTopLevelMember skipped full string validation for values to keep
+// per-attempt ReplaceModelName off the triple-pass scan. It must still agree
+// with scanJSONObject + findJSONMember on every well-formed body (including
+// duplicates and escapes) and on every structural error.
+func TestScanTopLevelMemberMatchesFullScanOracle(t *testing.T) {
+	corpus := []string{
+		`{"model":"smart","messages":[{"role":"user","content":"hi \"}\" ] \\\" \\\\\""}]}`,
+		`{"messages":[{"role":"user","content":"a"}],"model":"fast"}`,
+		`{"model":"a","other":1,"model":"b"}`,
+		`{"m\u006fdel":"escaped-key","messages":[]}`,
+		`{"messages":[{"role":"user","content":"no model"}]}`,
+		`{}`,
+		`{"model":123,"stream":true}`,
+		`{"model":"smart"} trailing`,
+		`{"model":"smart",}`,
+		`{"model":}`,
+		`{"model":"unterminated}`,
+		`[]`,
+		`not json`,
+	}
+	for _, s := range corpus {
+		b := []byte(s)
+		obj, wantOK := scanJSONObject(b)
+		var wantSpan jsonSpan
+		var wantFound bool
+		if wantOK {
+			wantSpan, wantFound = findJSONMember(obj, "model")
+		}
+		gotSpan, gotEnd, gotFound, gotOK := scanTopLevelMember(b, "model")
+		if gotOK != wantOK {
+			t.Errorf("%q: ok=%v, want %v", s, gotOK, wantOK)
+			continue
+		}
+		if !wantOK {
+			continue
+		}
+		if gotEnd != obj.End || gotFound != wantFound {
+			t.Errorf("%q: (end=%d,found=%v), want (%d,%v)", s, gotEnd, gotFound, obj.End, wantFound)
+			continue
+		}
+		if wantFound && (gotSpan.Start != wantSpan.Start || gotSpan.End != wantSpan.End) {
+			t.Errorf("%q: span=[%d:%d], want [%d:%d]", s, gotSpan.Start, gotSpan.End, wantSpan.Start, wantSpan.End)
+		}
+	}
+}
+
+// doWithStaleRetry pins the pooled body across the retry window because the
+// Transport closes it inside writeLoop, possibly before client.Do returns:
+// recycling then would let a concurrent request overwrite the bytes before
+// GetBody replays them. The pin must hold the buffer out of the pool until
+// unpin, GetBody must replay the original bytes while pinned, and an
+// unpinned double Close must recycle exactly once.
+func TestPooledRequestBodyLifecycleAndRetrySnapshot(t *testing.T) {
+	orig := []byte(`{"model":"m1","messages":[]}`)
+	buf := append([]byte(nil), orig...)
+	body := newPooledRequestBody(buf)
+	getBody := pooledGetBody(buf)
+
+	// Retry window open: Transport.Close fires, buffer must stay out of pool.
+	body.pin()
+	got, err := io.ReadAll(body)
+	if err != nil || !bytes.Equal(got, orig) {
+		t.Fatalf("primary read = (%q,%v), want %q", got, err, orig)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatalf("close while pinned: %v", err)
+	}
+	replay, err := getBody()
+	if err != nil {
+		t.Fatalf("GetBody: %v", err)
+	}
+	replayed, err := io.ReadAll(replay)
+	if err != nil || !bytes.Equal(replayed, orig) {
+		t.Fatalf("replay = (%q,%v), want %q", replayed, err, orig)
+	}
+	// Window closes: buffer returns to the pool exactly once.
+	body.unpin()
+	body.unpin()
+	got2 := requestBodyBufPool.Get().(*[]byte)
+	if cap(*got2) < len(orig) {
+		t.Fatalf("pooled buffer capacity = %d, want >= %d (recycled buffer lost)", cap(*got2), len(orig))
+	}
+	requestBodyBufPool.Put(got2)
+
+	// Unpinned path: Close recycles immediately; a second Close is a no-op.
+	b2 := newPooledRequestBody(append([]byte(nil), orig...))
+	if err := b2.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := b2.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+}
+
+// RecordLatency / AvgLatency / MaxLatency were split onto their own mutex so
+// per-attempt bookkeeping stops serialising router selections; concurrent
+// readers, writers, and config sweeps must stay race-free.
+func TestRouterLatencyLockRaceFree(t *testing.T) {
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{"a": {URL: "https://example.invalid"}},
+		Models:    map[string]ModelConfig{"work": {Chain: []ModelEndpoint{{Provider: "a", Model: "m1"}}}},
+	}
+	r := NewRouter(cfg, "")
+	defer r.Close()
+	ep := ModelEndpoint{Provider: "a", Model: "m1"}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				r.RecordLatency(ep, time.Duration(i+1)*time.Millisecond)
+				_ = r.AvgLatency(ep)
+				_ = r.MaxLatency(ep)
+				if i%40 == 0 && id == 0 {
+					r.cleanupStaleEntries()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

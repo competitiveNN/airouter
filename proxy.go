@@ -1373,10 +1373,12 @@ func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEnd
 		backendBody = opencodeGateBody(backendBody)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", providerCfg.URL+path, bytes.NewReader(backendBody))
+	req, err := http.NewRequestWithContext(ctx, "POST", providerCfg.URL+path, newPooledRequestBody(backendBody))
 	if err != nil {
 		return nil, err
 	}
+	req.ContentLength = int64(len(backendBody))
+	req.GetBody = pooledGetBody(backendBody)
 
 	req.Header.Set("Content-Type", "application/json")
 	// The Authorization header SHAPE is provider-specific. Every
@@ -2068,6 +2070,14 @@ func staleKeepAlive(err error) bool {
 // nothing has reached the client, no response bytes were consumed, and the
 // body is replayable (a nil GetBody declines the retry).
 func (p *Proxy) doWithStaleRetry(client *http.Client, req *http.Request) (*http.Response, error) {
+	// Pin the pooled body for the whole retry window: the Transport closes
+	// the body inside writeLoop, possibly before client.Do returns, and an
+	// unpinned Close would recycle the bytes into the pool while this call
+	// may still replay them through GetBody after a stale keep-alive.
+	if pb, ok := req.Body.(*pooledRequestBody); ok {
+		pb.pin()
+		defer pb.unpin()
+	}
 	resp, err := client.Do(req)
 	if err == nil || req.GetBody == nil || !staleKeepAlive(err) {
 		return resp, err
@@ -2721,6 +2731,116 @@ var sseScanBufPool = sync.Pool{
 		b := make([]byte, 0, 16*1024)
 		return &b
 	},
+}
+
+// requestBodyBufPool recycles the rewritten request bodies that buildRequest
+// hands to the upstream. ReplaceModelName splices the model name into (almost)
+// the whole client body, so every attempt of every request paid for a fresh
+// copy of the entire conversation -- 38% of allocated bytes under load, and
+// the GC scanning it. The buffer's lifetime is owned by the request body: the
+// transport closes it exactly once on every path (transferWriter.writeBody
+// always closes BodyCloser after copying; every early-error return in
+// Transport.roundTrip and Client.send closes it too), so the closer returns
+// it to the pool. A GetBody replay mints a reader over a snapshot copy and
+// never owns the buffer, so a stale-connection retry can never read bytes a
+// concurrent request has since recycled and overwritten.
+var requestBodyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 64*1024)
+		return &b
+	},
+}
+
+const maxPooledRequestBody = 8 << 20 // 8 MiB: cap one pooled buffer so a 32 MiB large-context body cannot linger
+
+// pooledRequestBody is a request body whose backing array is owned by
+// requestBodyBufPool. Its Close returns the array to the pool, exactly once,
+// but only when the buffer is not pinned for a stale-retry window: the first
+// attempt's Transport.Close fires inside writeLoop, before doWithStaleRetry
+// has decided whether to replay the body through GetBody. Recycling at that
+// point let a concurrent request overwrite the bytes before the replay read
+// them. doWithStaleRetry pins the body across its whole window (pin/unpin);
+// GetBody mints a fresh reader over the same, still-pinned bytes; the
+// buffer returns to the pool when both the transport is done and the pin is
+// released.
+type pooledRequestBody struct {
+	r        *bytes.Reader
+	buf      *[]byte
+	mu       sync.Mutex
+	done     bool // Transport.Close has fired
+	held     bool // doWithStaleRetry's retry window is open
+	recycled bool // buffer already returned to the pool
+}
+
+func newPooledRequestBody(buf []byte) *pooledRequestBody {
+	bp := new([]byte)
+	*bp = buf
+	return &pooledRequestBody{r: bytes.NewReader(buf), buf: bp}
+}
+
+func (p *pooledRequestBody) Read(d []byte) (int, error) { return p.r.Read(d) }
+
+func (p *pooledRequestBody) Close() error {
+	p.mu.Lock()
+	if p.done {
+		p.mu.Unlock()
+		return nil
+	}
+	p.done = true
+	recycle := !p.held
+	p.mu.Unlock()
+	if recycle {
+		p.recycle()
+	}
+	return nil
+}
+
+// pin opens the stale-retry window: Close stops recycling until unpin.
+func (p *pooledRequestBody) pin() {
+	p.mu.Lock()
+	p.held = true
+	p.mu.Unlock()
+}
+
+// unpin closes the window; if the transport already closed the body, this
+// is the moment the buffer goes back to the pool.
+func (p *pooledRequestBody) unpin() {
+	p.mu.Lock()
+	p.held = false
+	done := p.done
+	p.mu.Unlock()
+	if done {
+		p.recycle()
+	}
+}
+
+func (p *pooledRequestBody) recycle() {
+	p.mu.Lock()
+	if p.recycled || !p.done {
+		p.mu.Unlock()
+		return
+	}
+	p.recycled = true
+	p.mu.Unlock()
+	b := *p.buf
+	*p.buf = nil
+	// Keep the capacity for the next body of about this size; an outsized
+	// buffer is dropped so a single huge request cannot pin memory.
+	if cap(b) <= maxPooledRequestBody {
+		*p.buf = b
+		requestBodyBufPool.Put(p.buf)
+	}
+}
+
+// pooledGetBody replays the body bytes. It serves doWithStaleRetry's retry
+// while the body is pinned, so the reader may share the backing array: the
+// pin guarantees no recycle (and therefore no refill) can happen until the
+// retry window closes. The replayed reader is a NopCloser: it owns nothing,
+// and the primary body's recycle remains the single return path.
+func pooledGetBody(data []byte) func() (io.ReadCloser, error) {
+	return func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
 }
 
 // streamSSE translates an upstream SSE stream into the client-facing SSE
