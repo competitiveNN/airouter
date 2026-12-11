@@ -1339,8 +1339,8 @@ func (r *ccStreamToChatReader) Read(p []byte) (int, error) {
 func (r *ccStreamToChatReader) pump() error {
 	bufp := pumpBufPool.Get().(*[]byte)
 	buf := *bufp
+	defer pumpBufPool.Put(bufp)
 	n, err := r.src.Read(buf)
-	pumpBufPool.Put(bufp)
 	if n > 0 {
 		r.carry = append(r.carry, buf[:n]...)
 		var out []byte
