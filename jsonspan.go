@@ -298,28 +298,32 @@ func scanJSONString(body []byte, i int) (int, bool) {
 			return 0, false
 		}
 		q += j
-		seg := body[j:q]
-		// A backslash means the quote may be escaped, and a control byte
-		// (< 0x20) is not allowed in a JSON string. Both are rare, so the
-		// fast path checks them with vectorized scans and only falls back to
-		// the byte loop when one is actually present.
-		if bytes.IndexByte(seg, '\\') < 0 && !hasControlByte(seg) {
-			return q + 1, true
-		}
-		for k := j; k < len(body); {
-			switch body[k] {
-			case '\\':
-				k += 2
-			case '"':
-				return k + 1, true
-			default:
-				if body[k] < 0x20 {
-					return 0, false
+		// A backslash may escape the quote just found, and a control byte
+		// (< 0x20) is not allowed in a JSON string. The byte loop handles
+		// both and returns the same offsets, so one pass replaces the
+		// separate IndexByte scans on long strings.
+		for k := j; k < q; k++ {
+			if body[k] == '\\' || body[k] < 0x20 {
+				// Fall back to the escape-aware walk from the start of the
+				// string: the segment found one closing quote, but a
+				// backslash earlier in it may escape it.
+				for m := j; m < len(body); {
+					switch body[m] {
+					case '\\':
+						m += 2
+					case '"':
+						return m + 1, true
+					default:
+						if body[m] < 0x20 {
+							return 0, false
+						}
+						m++
+					}
 				}
-				k++
+				return 0, false
 			}
 		}
-		return 0, false
+		return q + 1, true
 	}
 	return 0, false
 }
@@ -688,6 +692,69 @@ func jsonArrayElements(body []byte, span jsonSpan) ([]jsonSpan, bool) {
 		}
 		i = skipJSONSpace(body, i+1)
 	}
+}
+
+// jsonArrayLastElementSpans walks the elements of the array at span in array
+// order, calling fn for each of the last maxWalk elements. fn returning false
+// stops the walk. It reports whether every element was walked (nothing was
+// dropped by the bound).
+//
+// The walk exists for previewSnippets' last window: a long conversation's
+// newest turns are the only ones the window can contain, and finding them by
+// materializing every element span (or feeding every message) cost a
+// whole-body scan per request.
+func jsonArrayLastElementSpans(body []byte, span jsonSpan, maxWalk int, fn func(start, end int) bool) (walkedAll bool) {
+	if span.Start < 0 || span.End > len(body) || span.Start >= span.End || body[span.Start] != '[' {
+		return false
+	}
+	if maxWalk <= 0 {
+		return true
+	}
+	end := span.End - 1
+	if body[end] != ']' {
+		return false
+	}
+	// First pass: record the starts of the last maxWalk elements. Starts are
+	// cheap (each element's end is the next start's neighbour), so the worst
+	// case is one scan of the array's separators and values either way.
+	i := skipJSONSpace(body, span.Start+1)
+	if i == end {
+		return true
+	}
+	walkedAll = true
+	var starts []int
+	for {
+		stop, ok := scanJSONValue(body, i)
+		if !ok || stop > end {
+			return false
+		}
+		starts = append(starts, i)
+		if len(starts) > maxWalk {
+			// Drop everything but the last maxWalk starts: keep the ring.
+			starts = append(starts[:0], starts[len(starts)-maxWalk:]...)
+			walkedAll = false
+		}
+		i = skipJSONSpace(body, stop)
+		if i == end {
+			break
+		}
+		if i > end || body[i] != ',' {
+			return false
+		}
+		i = skipJSONSpace(body, i+1)
+	}
+	// Second pass: feed the kept elements in array order. Each element's end
+	// is found by the same value scan used above.
+	for _, s := range starts {
+		stop, ok := scanJSONValue(body, s)
+		if !ok || stop > end {
+			return false
+		}
+		if !fn(s, stop) {
+			return false
+		}
+	}
+	return walkedAll
 }
 
 // jsonArrayInsertion returns the offset at which another element can be

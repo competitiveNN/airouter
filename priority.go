@@ -310,6 +310,7 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 			delete(r.rankPenaltyMemo, k)
 		}
 	}
+	r.rankPenaltyLastProvider = ""
 	for i := range endpoints {
 		// The key is built into a reusable buffer and used straight in the
 		// map lookups: a map read with a string(bytes) conversion does not
@@ -361,7 +362,12 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 // provider repeated across keys and models pays one lookup per pass.
 // Caller holds r.mu; the memo is reset at the top of every pass.
 func (r *Router) rankPenaltyLocked(cfg *Config, provider string) (penalty, modifier float64) {
+	if provider == r.rankPenaltyLastProvider {
+		return r.rankPenaltyLast.penalty, r.rankPenaltyLast.modifier
+	}
 	if pair, ok := r.rankPenaltyMemo[provider]; ok {
+		r.rankPenaltyLastProvider = provider
+		r.rankPenaltyLast = pair
 		return pair.penalty, pair.modifier
 	}
 	modifier = ProviderPriorityModifier(cfg, provider)
@@ -372,7 +378,10 @@ func (r *Router) rankPenaltyLocked(cfg *Config, provider string) (penalty, modif
 	if r.rankPenaltyMemo == nil {
 		r.rankPenaltyMemo = make(map[string]rankPenaltyPair, 16)
 	}
-	r.rankPenaltyMemo[provider] = rankPenaltyPair{penalty: penalty, modifier: modifier}
+	pair := rankPenaltyPair{penalty: penalty, modifier: modifier}
+	r.rankPenaltyMemo[provider] = pair
+	r.rankPenaltyLastProvider = provider
+	r.rankPenaltyLast = pair
 	return penalty, modifier
 }
 
