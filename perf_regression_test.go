@@ -1022,3 +1022,75 @@ func TestPreviewSnippetsBoundedTags(t *testing.T) {
 		t.Fatalf("previewSnippets allocated %d bytes for a long conversation, want <= 6144", grew)
 	}
 }
+
+// TestSelectOldestSessionsPicksTheOldestK pins the quickselect used by the
+// session-map trim: it must return exactly the k oldest entries, in any
+// order, for every k in [0, len].
+func TestSelectOldestSessionsPicksTheOldestK(t *testing.T) {
+	base := time.Now()
+	mk := func(seed int) []sessionEvictItem {
+		items := make([]sessionEvictItem, 0, 64)
+		// Deterministic pseudo-random order without importing math/rand.
+		s := uint64(seed)*2862933555777941757 + 3037000493
+		for i := 0; i < 64; i++ {
+			s = s*6364136223846793005 + 1442695040888963407
+			items = append(items, sessionEvictItem{id: fmt.Sprintf("s%d", i), lastUsed: base.Add(time.Duration(s>>33) * time.Millisecond)})
+		}
+		return items
+	}
+	for _, seed := range []int{1, 2, 3} {
+		for _, k := range []int{0, 1, 5, 17, 63, 64} {
+			items := mk(seed)
+			sorted := append([]sessionEvictItem(nil), items...)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i].lastUsed.Before(sorted[j].lastUsed) })
+			selectOldestSessions(items, k)
+			got := append([]sessionEvictItem(nil), items[:k]...)
+			sort.Slice(got, func(i, j int) bool { return got[i].lastUsed.Before(got[j].lastUsed) })
+			for i := 0; i < k; i++ {
+				if got[i].id != sorted[i].id {
+					t.Fatalf("seed %d k %d index %d: got %s, want %s", seed, k, i, got[i].id, sorted[i].id)
+				}
+			}
+		}
+	}
+}
+
+// TestExpandedChainLockedHandsOutIndependentCopies pins the contract of the
+// per-config expansion memo: the cached expansion is never aliased to a
+// caller's slice, even after the caller sorts and truncates it in place
+// (ranking does both), so a later selection cannot observe a corrupted
+// "pristine" cache.
+func TestExpandedChainLockedHandsOutIndependentCopies(t *testing.T) {
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"p": {URL: "https://p.example.com", APIKeyEnv: "K"},
+		},
+		Models: map[string]ModelConfig{
+			"m": {Chain: []ModelEndpoint{
+				{Provider: "p", Model: "a"},
+				{Provider: "p", Model: "b"},
+				{Provider: "p", Model: "c"},
+			}},
+		},
+	}
+	r := &Router{}
+	chain := cfg.Models["m"].Chain
+
+	scratch := r.expandedChainLocked(cfg, "m", chain, nil)
+	// Rank-style mutation: reverse in place and truncate, mimicking the
+	// sort + eligibility filtering the selection path applies to its copy.
+	for i, j := 0, len(scratch)-1; i < j; i, j = i+1, j-1 {
+		scratch[i], scratch[j] = scratch[j], scratch[i]
+	}
+	scratch = scratch[:1]
+
+	fresh := r.expandedChainLocked(cfg, "m", chain, nil)
+	if len(fresh) != 3 {
+		t.Fatalf("cached expansion corrupted: len %d, want 3", len(fresh))
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		if fresh[i].Model != want {
+			t.Fatalf("cached expansion corrupted at %d: got %q, want %q", i, fresh[i].Model, want)
+		}
+	}
+}

@@ -6121,8 +6121,8 @@ func TestScanJSONObjectSpans(t *testing.T) {
 	}
 	for _, span := range obj.Spans {
 		raw := string(body[span.Start:span.End])
-		if want[span.Key] != raw {
-			t.Errorf("key %q: span holds %q, want %q", span.Key, raw, want[span.Key])
+		if want[string(span.Key)] != raw {
+			t.Errorf("key %q: span holds %q, want %q", span.Key, raw, want[string(span.Key)])
 		}
 	}
 	if obj.End >= len(body) || body[obj.End] != '}' {

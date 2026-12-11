@@ -418,7 +418,12 @@ var (
 // that may carry model output. Presence alone is only a cheap pre-filter; an
 // empty content field is not output (see sseEventCarriesModelOutput).
 func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens bool) {
-	for i := 0; ; {
+	// A single memchr pass over every '"' in the event. The common case is a
+	// content chunk whose keys are all benign; the walk below only ever
+	// descends into the needle check when the byte after a quote names a
+	// suspicious family, so a content-only event costs quote positions, not
+	// comparisons.
+	for i := 0; i < len(raw); {
 		j := bytes.IndexByte(raw[i:], '"')
 		if j < 0 {
 			return
@@ -429,51 +434,67 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens boo
 		// all seven. The quoted form and the escaped form are mutually
 		// exclusive: the quoted one starts with the quote itself, the escaped
 		// one with the letter.
+		//
+		// Once a family is proven present its flag is set and never cleared,
+		// so later hits of the same family cost nothing: skip the prefix
+		// compare entirely. The early return already fired when all four
+		// are known, so this only saves work in the common "everything but
+		// one flag" tail.
 		if i+1 < len(raw) {
 			switch raw[i+1] {
 			case 'e':
-				if bytes.HasPrefix(raw[i:], needleError) {
-					if needleIsJSONKey(raw[i+len(needleError):]) {
+				if !hasError {
+					if bytes.HasPrefix(raw[i:], needleError) {
+						if needleIsJSONKey(raw[i+len(needleError):]) {
+							hasError = true
+						}
+					} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleErrorEsc) {
 						hasError = true
 					}
-				} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleErrorEsc) {
-					hasError = true
 				}
 			case 'u':
-				if bytes.HasPrefix(raw[i:], needleUsage) {
-					if needleIsJSONKey(raw[i+len(needleUsage):]) {
+				if !hasUsage {
+					if bytes.HasPrefix(raw[i:], needleUsage) {
+						if needleIsJSONKey(raw[i+len(needleUsage):]) {
+							hasUsage = true
+						}
+					} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleUsageEsc) {
 						hasUsage = true
 					}
-				} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleUsageEsc) {
-					hasUsage = true
 				}
 			case 't':
-				if bytes.HasPrefix(raw[i:], needleToolCalls) {
-					if needleIsJSONKey(raw[i+len(needleToolCalls):]) {
+				if !hasToolCalls {
+					if bytes.HasPrefix(raw[i:], needleToolCalls) {
+						if needleIsJSONKey(raw[i+len(needleToolCalls):]) {
+							hasToolCalls = true
+						}
+					} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleToolCallsEsc) {
 						hasToolCalls = true
 					}
-				} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleToolCallsEsc) {
-					hasToolCalls = true
 				}
 			case 'c':
-				if bytes.HasPrefix(raw[i:], needleContent) {
-					if needleIsJSONKey(raw[i+len(needleContent):]) {
-						hasTokens = true
+				if !hasTokens {
+					if bytes.HasPrefix(raw[i:], needleContent) {
+						if needleIsJSONKey(raw[i+len(needleContent):]) {
+							hasTokens = true
+						}
 					}
 				}
 			case 'r':
-				switch {
-				case bytes.HasPrefix(raw[i:], needleReasoning):
-					if needleIsJSONKey(raw[i+len(needleReasoning):]) {
-						hasTokens = true
-					}
-				case bytes.HasPrefix(raw[i:], needleReasoningContent):
-					if needleIsJSONKey(raw[i+len(needleReasoningContent):]) {
-						hasTokens = true
-					}
-				case bytes.HasPrefix(raw[i:], needleReasoningText):
-					if needleIsJSONKey(raw[i+len(needleReasoningText):]) {
-						hasTokens = true
+				if !hasTokens {
+					switch {
+					case bytes.HasPrefix(raw[i:], needleReasoning):
+						if needleIsJSONKey(raw[i+len(needleReasoning):]) {
+							hasTokens = true
+						}
+					case bytes.HasPrefix(raw[i:], needleReasoningContent):
+						if needleIsJSONKey(raw[i+len(needleReasoningContent):]) {
+							hasTokens = true
+						}
+					case bytes.HasPrefix(raw[i:], needleReasoningText):
+						if needleIsJSONKey(raw[i+len(needleReasoningText):]) {
+							hasTokens = true
+						}
 					}
 				}
 			}
@@ -483,6 +504,7 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens boo
 		}
 		i++
 	}
+	return
 }
 
 // escapedNeedle reports whether the quote at raw[i] closes an escape sequence,
@@ -3369,7 +3391,13 @@ func normalizeToolCallIndicesPayload(raw, payload []byte) []byte {
 // given in their quoted form (e.g. `"content"`) and every occurrence is
 // checked, so a key repeated across choices is not missed.
 func sseValueNonEmptyForKey(payload []byte, key string) bool {
-	keyB := []byte(key)
+	// The keys are package constants ("content", "tool_calls", ...). Passing
+	// them as []byte avoids one []byte(key) allocation per call, which runs
+	// several times per streamed event.
+	return sseValueNonEmptyForKeyBytes(payload, []byte(key))
+}
+
+func sseValueNonEmptyForKeyBytes(payload, keyB []byte) bool {
 	i := 0
 	for {
 		idx := bytes.Index(payload[i:], keyB)
@@ -3440,8 +3468,8 @@ func sseEventIsReleasePayload(payload []byte) bool {
 	if len(t) < 2 || t[0] != '{' || t[len(t)-1] != '}' {
 		return true
 	}
-	return sseValueNonEmptyForKey(t, `"content"`) ||
-		sseValueNonEmptyForKey(t, `"tool_calls"`)
+	return sseValueNonEmptyForKeyBytes(t, needleContent) ||
+		sseValueNonEmptyForKeyBytes(t, needleToolCalls)
 }
 
 // sseEventCarriesModelOutput reports whether a Chat Completions SSE event
@@ -3461,11 +3489,11 @@ func sseEventCarriesModelOutput(raw []byte) bool {
 func sseEventCarriesModelOutputPayload(payload []byte) bool {
 	// Longest first so "reasoning" does not shadow
 	// "reasoning_content"/"reasoning_text".
-	return sseValueNonEmptyForKey(payload, `"content"`) ||
-		sseValueNonEmptyForKey(payload, `"reasoning_content"`) ||
-		sseValueNonEmptyForKey(payload, `"reasoning_text"`) ||
-		sseValueNonEmptyForKey(payload, `"reasoning"`) ||
-		sseValueNonEmptyForKey(payload, `"tool_calls"`)
+	return sseValueNonEmptyForKeyBytes(payload, needleContent) ||
+		sseValueNonEmptyForKeyBytes(payload, needleReasoningContent) ||
+		sseValueNonEmptyForKeyBytes(payload, needleReasoningText) ||
+		sseValueNonEmptyForKeyBytes(payload, needleReasoning) ||
+		sseValueNonEmptyForKeyBytes(payload, needleToolCalls)
 }
 
 // sseDataPayload extracts the JSON payload from the first "data:" line of an

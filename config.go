@@ -441,25 +441,25 @@ func opencodeConversationID(body []byte) string {
 	if !found {
 		return ""
 	}
-	elems, ok := jsonArrayElements(body, msgsSpan)
-	if !ok {
-		return ""
-	}
-
 	var system, user []byte
 	var haveSystem, haveUser bool
-	for _, elem := range elems {
-		m, ok := jsonObjectAt(body, elem)
+	aborted := false
+	// Stream the elements instead of materializing 160 spans: this walk
+	// stops at the first system+user pair, which is near the head.
+	jsonArrayElementSpans(body, msgsSpan.Start, func(start, end int) bool {
+		m, ok := jsonObjectAt(body, jsonSpan{Start: start, End: end})
 		if !ok {
 			// The decoder this replaced rejected any non-object message, and
 			// with it the whole body.
-			return ""
+			aborted = true
+			return false
 		}
 		role := ""
 		if roleSpan, found := findJSONMember(m, "role"); found {
 			r, ok := jsonStringValue(body, roleSpan, found)
 			if !ok {
-				return ""
+				aborted = true
+				return false
 			}
 			role = r
 		}
@@ -475,6 +475,10 @@ func opencodeConversationID(body []byte) string {
 				user, haveUser = content, true
 			}
 		}
+		return !(haveSystem && haveUser)
+	})
+	if aborted {
+		return ""
 	}
 
 	h := sha256.New()

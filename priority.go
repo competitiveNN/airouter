@@ -87,21 +87,32 @@ type tpsSample struct {
 	Value     float64
 }
 
+// rankPenaltyPair is one provider's contribution to the score that does not
+// vary between its endpoints: the static priority modifier and the live
+// host penalty. rankEndpointsLocked memoizes it per provider per pass.
+type rankPenaltyPair struct {
+	penalty  float64
+	modifier float64
+}
+
 // attemptWindowCounts counts the successes and failures still inside the
 // rolling window. Both kinds age out symmetrically, so the ratio is a 24-hour
 // success rate rather than a lifetime one.
 func attemptWindowCounts(cd CooldownEntry, now time.Time) (successes, failures int) {
 	cutoff := now.Add(-errorDecayWindow)
-	for _, ev := range cd.SuccessEvents {
-		if ev.Timestamp.After(cutoff) {
-			successes++
-		}
+	// Events are appended in time order and only ever dropped from the
+	// front (trimAttemptEvents), so each list is sorted ascending: the
+	// in-window entries are a suffix. A binary search for the first entry
+	// after the cutoff replaces a linear scan of up to maxErrorCount
+	// timestamps per endpoint per ranking pass.
+	suffix := func(events []attemptEvent) int {
+		i := sort.Search(len(events), func(i int) bool {
+			return events[i].Timestamp.After(cutoff)
+		})
+		return len(events) - i
 	}
-	for _, ev := range cd.ErrorEvents {
-		if ev.Timestamp.After(cutoff) {
-			failures++
-		}
-	}
+	successes = suffix(cd.SuccessEvents)
+	failures = suffix(cd.ErrorEvents)
 	return successes, failures
 }
 
@@ -277,6 +288,7 @@ func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps fl
 // global lock on every selection of every request.
 func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	now := time.Now()
+	cfg := r.config.Load()
 	n := len(endpoints)
 	scores := r.rankScores
 	if cap(scores) < n {
@@ -285,6 +297,19 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	}
 	scores = scores[:n]
 	keyBuf := r.rankKeyBuf[:0]
+	// One penalty resolution per distinct provider in this pass: a long
+	// chain repeats a provider across its keys and models, and each
+	// resolution is two map lookups. The static half (modifier, host key)
+	// is config state pinned to this generation; the live host penalty is
+	// recomputed per pass below, never across passes.
+	if r.rankProviderMemoCfg != cfg {
+		r.rankPenaltyMemo = make(map[string]rankPenaltyPair, 16)
+		r.rankProviderMemoCfg = cfg
+	} else {
+		for k := range r.rankPenaltyMemo {
+			delete(r.rankPenaltyMemo, k)
+		}
+	}
 	for i := range endpoints {
 		// The key is built into a reusable buffer and used straight in the
 		// map lookups: a map read with a string(bytes) conversion does not
@@ -300,11 +325,8 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 		if effectiveTPS <= 0 {
 			effectiveTPS = r.tps[string(keyBuf)]
 		}
-		hostPenalty := 1.0
-		if hk := r.hostKeyForProviderLocked(endpoints[i].Provider); hk != "" {
-			hostPenalty = r.hostPenaltyLocked(hk)
-		}
-		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(endpoints[i]))
+		penalty, modifier := r.rankPenaltyLocked(cfg, endpoints[i].Provider)
+		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, penalty, modifier)
 	}
 	r.rankKeyBuf = keyBuf
 	order := r.rankOrder
@@ -332,6 +354,26 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 		sorted[i] = endpoints[idx]
 	}
 	copy(endpoints, sorted)
+}
+
+// rankPenaltyLocked resolves one provider's (host penalty, priority
+// modifier) pair for the current ranking pass, memoizing the result so a
+// provider repeated across keys and models pays one lookup per pass.
+// Caller holds r.mu; the memo is reset at the top of every pass.
+func (r *Router) rankPenaltyLocked(cfg *Config, provider string) (penalty, modifier float64) {
+	if pair, ok := r.rankPenaltyMemo[provider]; ok {
+		return pair.penalty, pair.modifier
+	}
+	modifier = ProviderPriorityModifier(cfg, provider)
+	penalty = 1.0
+	if hk := r.hostKeyLocked(cfg, provider); hk != "" {
+		penalty = r.hostPenaltyLocked(hk)
+	}
+	if r.rankPenaltyMemo == nil {
+		r.rankPenaltyMemo = make(map[string]rankPenaltyPair, 16)
+	}
+	r.rankPenaltyMemo[provider] = rankPenaltyPair{penalty: penalty, modifier: modifier}
+	return penalty, modifier
 }
 
 // effectiveTPSFromSamples returns the 24h rolling average of TPS samples, or

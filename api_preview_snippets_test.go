@@ -292,23 +292,23 @@ func TestPreviewSnippetsAllocsBounded(t *testing.T) {
 // len(counts) == len(values) broke.
 func TestPreviewTagCountsFoldCaseVariants(t *testing.T) {
 	var acc previewAcc
-	counts := make(map[string]int32)
-	var values []int32
 	for _, w := range []string{"Bar", "bar", "foo", "FOO", "Foo", "the", "a"} {
-		addPreviewWord(&acc, counts, &values, 512, []byte(w))
+		addPreviewWord(&acc, []byte(w))
 	}
-	if len(counts) != len(values) {
-		t.Fatalf("table out of sync: %d keys, %d counts", len(counts), values)
+	tags := previewTags(&acc)
+	byWord := make(map[string]bool, len(tags))
+	for _, tg := range tags {
+		byWord[tg] = true
 	}
-	if len(counts) != 2 {
-		t.Fatalf("case variants split the table: %v", counts)
+	if !byWord["bar"] || !byWord["foo"] {
+		t.Fatalf("case variants split the table: %v", tags)
 	}
-	// Bar,bar = 2; foo,FOO,Foo = 3. "the"/"a" are stop/short.
-	if got := values[counts["bar"]]; got != 2 {
-		t.Errorf("tag bar counted %d times, want 2", got)
+	if len(tags) != 2 {
+		t.Fatalf("want exactly bar+foo tags, got %v", tags)
 	}
-	if got := values[counts["foo"]]; got != 3 {
-		t.Errorf("tag foo counted %d times, want 3", got)
+	// foo(3) must outrank bar(2): tags are count-sorted.
+	if tags[0] != "foo" || tags[1] != "bar" {
+		t.Fatalf("tags = %v, want [foo bar] by folded count", tags)
 	}
 }
 
@@ -317,6 +317,10 @@ func TestPreviewTagCountsFoldCaseVariants(t *testing.T) {
 // must outrank eight tags that each appear five times. With the counts
 // orphaned the mixed-case word silently dropped out of the tag list.
 func TestPreviewTagsRankFoldedCount(t *testing.T) {
+	// Tags are sampled from the retained first/last windows (see
+	// previewTags), so the fixture must keep the contenders inside a
+	// 60-word window: foo x10 (9 lower + 1 capitalized) vs eight fillers
+	// x5 each = 50 words total, all retained.
 	filler := make([]string, 0, 8)
 	for c := 'a'; c < 'i'; c++ {
 		filler = append(filler, strings.Repeat(string(c)+"aa ", 5))
@@ -376,40 +380,41 @@ func TestPreviewTagsExcludePunctuationOnlyTokens(t *testing.T) {
 // excluded by the short-core rule, exactly as a bare `a` always was.
 func TestPreviewTagsTrimEdgePunctuation(t *testing.T) {
 	var acc previewAcc
-	counts := make(map[string]int32)
-	var values []int32
 	for _, w := range []string{
 		`"hello,",`, `(world).`, `---rocket---`, `Foo,`, `FOO!`, `"the"`,
 		`don't`, `state-of-the-art`, `c++`, `...!?!`, `++`, `@@@`,
 		`[bracket]`, `http://example.com`, `café`,
 	} {
-		addPreviewWord(&acc, counts, &values, 512, []byte(w))
+		addPreviewWord(&acc, []byte(w))
 	}
-	if len(counts) != len(values) {
-		t.Fatalf("table out of sync: %d keys, %d counts", len(counts), values)
+	tags := previewTags(&acc)
+	got := make(map[string]bool, len(tags))
+	for _, tg := range tags {
+		got[tg] = true
 	}
-	want := map[string]int32{
-		"hello":              1,
-		"world":              1,
-		"rocket":             1,
-		"foo":                2,
-		"don't":              1,
-		"state-of-the-art":   1,
-		"bracket":            1,
-		"http://example.com": 1,
-		"café":               1,
+	// Nine distinct cores, but the tag list is capped at maxPreviewTags (8):
+	// the count-1 ties break alphabetically, so "world" sorts last and is
+	// the one dropped. The other eight must all be present.
+	want := []string{
+		"hello",
+		"rocket",
+		"foo",
+		"don't",
+		"state-of-the-art",
+		"bracket",
+		"http://example.com",
+		"café",
 	}
-	if len(counts) != len(want) {
-		t.Fatalf("tag table = %v, want keys %v", counts, want)
+	if len(tags) != maxPreviewTags {
+		t.Fatalf("tags = %v, want %d entries", tags, maxPreviewTags)
 	}
-	for word, wantCount := range want {
-		idx, ok := counts[word]
-		if !ok {
-			t.Errorf("tag %q missing (table has %v)", word, counts)
-			continue
+	for _, word := range want {
+		if !got[word] {
+			t.Errorf("tag %q missing (tags %v)", word, tags)
 		}
-		if got := values[idx]; got != wantCount {
-			t.Errorf("tag %q counted %d times, want %d", word, got, wantCount)
-		}
+	}
+	// foo appears twice (Foo, + FOO!) and must lead the count-sorted list.
+	if tags[0] != "foo" {
+		t.Errorf("tags = %v, want foo first (count 2)", tags)
 	}
 }

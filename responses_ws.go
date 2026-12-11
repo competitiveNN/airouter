@@ -202,6 +202,8 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	f30, l30, tags := previewSnippets(body)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
+	// One vision scan per request, not per attempt (see handleCompletion).
+	needsVision := requestHasVision(body)
 
 	// wsEvents is a flushWriter that ships each Responses event to the client
 	// as a single WebSocket text message, tagged with the correlation id.
@@ -242,7 +244,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		}
 		walk.next()
 
-		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, needsVision, tried, tokens)
 		if ep == nil {
 			if chainLen == 0 {
 				// A genuinely empty chain: nothing to cycle.

@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -262,6 +261,15 @@ type Router struct {
 	rankOrder  []int
 	rankSorted []ModelEndpoint
 	rankKeyBuf []byte
+	// rankPenaltyMemo caches the per-provider static modifier and host
+	// penalty for ONE ranking pass. A long chain repeats a provider across
+	// every key and model it carries; the memo turns that many pairs of map
+	// lookups into one lookup per distinct provider per pass.
+	rankPenaltyMemo map[string]rankPenaltyPair
+	// rankProviderMemoCfg pins the memo to one config generation: the
+	// static modifier is config state, so a hot reload must not read the
+	// previous generation's values.
+	rankProviderMemoCfg *Config
 	// Selection scratch buffers. The expanded chain and the eligible list are
 	// rebuilt on every selection; allocating them per call put ~18 KB of
 	// garbage through the collector on every attempt of a long chain. The
@@ -271,6 +279,12 @@ type Router struct {
 	initialExpandBuf []ModelEndpoint
 	initialEligible  []ModelEndpoint
 	dedupeSeen       map[modelPair]bool
+	evictionItems    []sessionEvictItem
+	// expandCache memoizes config-generation-scoped API-key expansions. The
+	// cached slices are never handed out: callers receive a copy in their own
+	// scratch buffer, because ranking sorts the slice in place.
+	expandCache    map[string][]ModelEndpoint
+	expandCacheCfg *Config
 	// hostKeys caches the provider -> upstream host key mapping for the
 	// config currently loaded. The ranking asks for it once per endpoint,
 	// and building the key allocated a string every time.
@@ -933,6 +947,25 @@ func (r *Router) expandChainWithAPIKeys(cfg *Config, chain []ModelEndpoint) []Mo
 	return appendExpandedChain(nil, cfg, chain)
 }
 
+// expandedChainLocked returns the key expansion of the named chain, memoized
+// per config generation. The cached slice is pristine and is never returned:
+// callers sort and truncate in place, so each caller gets a fresh copy in
+// its own scratch buffer. The memo exists because expansion re-walks the
+// config and re-allocates the key entries on every attempt of every request,
+// and the config only changes on hot reload.
+func (r *Router) expandedChainLocked(cfg *Config, name string, chain []ModelEndpoint, scratch []ModelEndpoint) []ModelEndpoint {
+	if r.expandCacheCfg != cfg {
+		r.expandCache = make(map[string][]ModelEndpoint)
+		r.expandCacheCfg = cfg
+	}
+	cached, ok := r.expandCache[name]
+	if !ok {
+		cached = appendExpandedChain(nil, cfg, chain)
+		r.expandCache[name] = cached
+	}
+	return append(scratch[:0], cached...)
+}
+
 // appendExpandedChain writes the API-key expansion of chain into dst and
 // returns it. Passing a reusable buffer keeps the selection off the
 // allocator: the expansion is rebuilt on every attempt of every request.
@@ -1075,11 +1108,11 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 			}
 		}
 
-		// Expand the chain to include all API key indices for multi-key providers
-		// The buffer is reused across selections: the expansion is rebuilt on
-		// every attempt of every request, and a fresh slice per attempt put
-		// kilobytes of garbage through the collector on a long chain.
-		r.expandBuf = appendExpandedChain(r.expandBuf, cfg, nextChain.Chain)
+		// Expand the chain to include all API key indices for multi-key providers.
+		// The expansion is memoized per config generation and copied into the
+		// reused scratch buffer: the caller sorts it in place, so the cached
+		// slice is never handed out.
+		r.expandBuf = r.expandedChainLocked(cfg, chainName, nextChain.Chain, r.expandBuf)
 		endpoints := r.expandBuf
 
 		// Rank endpoints by live priority score (intelligence * tps * success
@@ -1211,6 +1244,16 @@ func (r *Router) hostKeyForEndpointKeyLocked(modelKey string) string {
 // configured). Callers hold r.mu (or accept the atomic config read).
 func (r *Router) hostKeyForProviderLocked(provider string) string {
 	cfg := r.config.Load()
+	if cfg == nil {
+		return ""
+	}
+	return r.hostKeyLocked(cfg, provider)
+}
+
+// hostKeyLocked is hostKeyForProviderLocked with the config already in hand,
+// so a ranking pass loads the atomic config pointer once instead of once per
+// endpoint.
+func (r *Router) hostKeyLocked(cfg *Config, provider string) string {
 	if cfg == nil {
 		return ""
 	}
@@ -1399,30 +1442,58 @@ func (r *Router) clampPromptFloorLocked(cfg *Config, logicalModel string, floor 
 // evictOverCapLocked trims the sessions map to maxSessionEntries by evicting the
 // least-recently-used entries. Caller must hold r.mu (write).
 //
-// The trim runs in batches: the LRU order is an O(n log n) sort over EVERY
-// session, and running it on every new session past the cap made the cost of a
-// new conversation grow with the size of the map while the router's write lock
-// was held. Trimming to a lower watermark amortises the sort over the sessions
-// that filled the batch, and the map still never exceeds the cap.
+// The trim runs in batches: the LRU order is found with an O(n) average
+// quickselect rather than a full sort, and the trim drops the map to a lower
+// watermark so the cost is amortised over the sessions that filled the batch.
 func (r *Router) evictOverCapLocked() {
 	if len(r.sessions) <= maxSessionEntries {
 		return
 	}
 	target := maxSessionEntries * 9 / 10
-	type item struct {
-		id       string
-		lastUsed time.Time
-	}
-	items := make([]item, 0, len(r.sessions))
+	items := r.evictionItems[:0]
 	for sid, se := range r.sessions {
-		items = append(items, item{id: sid, lastUsed: se.lastUsed})
+		items = append(items, sessionEvictItem{id: sid, lastUsed: se.lastUsed})
 	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].lastUsed.Before(items[j].lastUsed)
-	})
 	excess := len(r.sessions) - target
+	selectOldestSessions(items, excess)
 	for i := 0; i < excess; i++ {
 		delete(r.sessions, items[i].id)
+	}
+	r.evictionItems = items[:0]
+}
+
+type sessionEvictItem struct {
+	id       string
+	lastUsed time.Time
+}
+
+// selectOldestSessions rearranges items so that the k entries with the oldest
+// lastUsed occupy items[:k], in any order. Average O(n) via quickselect.
+func selectOldestSessions(items []sessionEvictItem, k int) {
+	if k <= 0 {
+		return
+	}
+	lo, hi := 0, len(items)-1
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		pivot := items[mid].lastUsed
+		items[mid], items[hi] = items[hi], items[mid]
+		i := lo
+		for j := lo; j < hi; j++ {
+			if items[j].lastUsed.Before(pivot) {
+				items[i], items[j] = items[j], items[i]
+				i++
+			}
+		}
+		items[i], items[hi] = items[hi], items[i]
+		switch {
+		case i == k:
+			return
+		case i < k:
+			lo = i + 1
+		default:
+			hi = i - 1
+		}
 	}
 }
 
@@ -1502,7 +1573,8 @@ type modelPair struct {
 func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *ModelConfig, requireVision bool, promptTokens int) *ModelEndpoint {
 	// This runs INSIDE a selection, so it uses its own buffers: the caller's
 	// expanded chain must survive this call.
-	r.initialExpandBuf = appendExpandedChain(r.initialExpandBuf, r.config.Load(), chain.Chain)
+	cfgInit := r.config.Load()
+	r.initialExpandBuf = r.expandedChainLocked(cfgInit, logicalModel, chain.Chain, r.initialExpandBuf)
 	endpoints := r.initialExpandBuf
 
 	// eligible is the tier's filter: usable right now, able to accept the
