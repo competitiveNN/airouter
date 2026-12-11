@@ -266,6 +266,11 @@ type Router struct {
 	// every key and model it carries; the memo turns that many pairs of map
 	// lookups into one lookup per distinct provider per pass.
 	rankPenaltyMemo map[string]rankPenaltyPair
+	// rankPenaltyLast is a one-entry probe in front of the memo: chains group
+	// a provider's keys and models adjacently, so most repeat lookups hit the
+	// immediately preceding provider and never touch the map at all.
+	rankPenaltyLastProvider string
+	rankPenaltyLast         rankPenaltyPair
 	// rankProviderMemoCfg pins the memo to one config generation: the
 	// static modifier is config state, so a hot reload must not read the
 	// previous generation's values.

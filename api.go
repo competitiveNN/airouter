@@ -1431,72 +1431,72 @@ func injectMaxTokens(body []byte, maxTokens int) []byte {
 // excluded entirely, so a tag always carries a letters/digits core. Best-
 // effort: it never fails the request.
 //
-// Allocation-light by design: the body is walked in place (no per-message
-// decoded strings), the first/last windows live in fixed arrays, and the tag
-// table is pre-sized and bounded so a huge conversation cannot grow it
-// without limit.
+// Cost is bounded by the preview windows, not by the body: the first pass
+// stops at the head of the conversation once the first 30 words are retained,
+// and the last window is collected from a bounded tail of messages walked
+// backwards from the end of the messages array. A long conversation is never
+// scanned word by word -- only its opening and its closing turns are. An
+// abnormally large single trailing message could in principle hide a window
+// worth of older words behind the tail bound; the preview is a dashboard hint
+// and degrades to the newest turns rather than paying a whole-body scan.
 func previewSnippets(body []byte) (string, string, []string) {
 	obj, ok := scanJSONObject(body)
 	if !ok {
 		return "", "", nil
 	}
 	msgsSpan, hasMessages := findJSONMember(obj, "messages")
-	if !hasMessages {
+	if !hasMessages || msgsSpan.Start < 0 || msgsSpan.End > len(body) || msgsSpan.Start >= msgsSpan.End || body[msgsSpan.Start] != '[' {
 		return "", "", nil
 	}
-	elems, ok := jsonArrayElements(body, msgsSpan)
-	if !ok {
-		return "", "", nil
-	}
-	// Single pass: first 30 words and a ring of the last 30. Tags are built
-	// afterwards from the retained windows only (see previewTags), so a long
-	// conversation pays a whitespace scan, not a per-word map hash.
 	const n = 30
 	var acc previewAcc
-	for _, elem := range elems {
-		m, ok := jsonObjectAt(body, elem)
-		if !ok {
-			continue
-		}
-		if roleSpan, found := findJSONMember(m, "role"); found {
-			if jsonStringIs(body, roleSpan, "system") {
-				continue
-			}
-		}
-		contentSpan, contentFound := findJSONMember(m, "content")
-		if !contentFound {
-			continue
-		}
-		// content may be string or array of parts
-		if contentSpan.Start < 0 || contentSpan.End > len(body) || contentSpan.Start >= contentSpan.End {
-			continue
-		}
-		switch body[contentSpan.Start] {
-		case '"':
-			addPreviewWords(body, contentSpan, &acc)
-		case '[':
-			arrElems, ok := jsonArrayElements(body, contentSpan)
-			if !ok {
-				continue
-			}
-			for _, ae := range arrElems {
-				am, ok := jsonObjectAt(body, ae)
-				if !ok {
-					continue
-				}
-				// text parts carry "text"; some shapes use "content"
-				if tSpan, found := findJSONMember(am, "text"); found {
-					addPreviewWords(body, tSpan, &acc)
-				} else if tSpan, found := findJSONMember(am, "content"); found {
-					if tSpan.Start >= 0 && tSpan.End <= len(body) && tSpan.Start < tSpan.End && body[tSpan.Start] == '"' {
-						addPreviewWords(body, tSpan, &acc)
-					}
-				}
-			}
-		}
-	}
+	// First window: stream the elements and stop as soon as 30 words are
+	// retained. jsonArrayElementSpans reports false for both "stopped" and
+	// "malformed"; the window collected so far is kept either way, which is
+	// the best-effort contract this function has always had.
+	jsonArrayElementSpans(body, msgsSpan.Start, func(start, end int) bool {
+		feedPreviewMessage(body, jsonSpan{Start: start, End: end}, &acc)
+		return acc.firstN < n
+	})
 	if acc.total == 0 {
 		return "", "", nil
+	}
+	// Last window: a fresh accumulator, fed with the trailing messages in
+	// array order until its ring is full (or the tail bound is reached).
+	// Its `first` window is not used; its `last` ring holds exactly the last
+	// min(total, 30) words of the walked tail, in order. The tail bound (30
+	// messages) keeps the walk off the middle of a long conversation; a
+	// single trailing message that alone cannot fill the ring simply leaves
+	// the window short, which is the documented best-effort contract.
+	var tail previewAcc
+	tailWalkedAll := jsonArrayLastElementSpans(body, msgsSpan, 30, func(start, end int) bool {
+		feedPreviewMessage(body, jsonSpan{Start: start, End: end}, &tail)
+		// Never stop on ring fill: a huge trailing message fills the ring
+		// before later (newer) messages are fed, and the window must end at
+		// the conversation's actual tail. The ring keeps only the newest 30
+		// words, so feeding everything kept is still bounded.
+		return true
+	})
+	if tail.total > 0 {
+		copy(acc.last[:], tail.last[:])
+		acc.lastPos = tail.lastPos
+		// acc.total must be the conversation's true word count whenever it is
+		// known, or previewTags (which decides window overlap from it) double-
+		// counts or drops words. It is known when either pass walked to the
+		// end of the array:
+		switch {
+		case acc.firstN < n:
+			// The head pass retained every word it fed and stopped short of
+			// 30, so it reached the end: acc.total already counts them all.
+		case tailWalkedAll:
+			// The head stopped early but the tail fed every message, so its
+			// total is the conversation's.
+			acc.total = tail.total
+		default:
+			// Long conversation: neither pass saw the middle. The windows are
+			// disjoint (>60 words exist), which is all previewTags needs.
+			acc.total = 2*n + 1
+		}
 	}
 	first30 := joinPreviewWindow(acc.first[:acc.firstN])
 	sb := make([]byte, 0, 256)
@@ -1515,6 +1515,52 @@ func previewSnippets(body []byte) (string, string, []string) {
 		sb = append(sb, acc.last[(start+i)%n]...)
 	}
 	return first30, string(sb), previewTags(&acc)
+}
+
+// feedPreviewMessage feeds one message element's text parts into acc. System
+// messages are skipped by the caller-visible contract of previewSnippets (the
+// system prompt is identical across sessions); a message whose object cannot
+// be scanned contributes nothing.
+func feedPreviewMessage(body []byte, elem jsonSpan, acc *previewAcc) {
+	m, ok := jsonObjectAt(body, elem)
+	if !ok {
+		return
+	}
+	if roleSpan, found := findJSONMember(m, "role"); found {
+		if jsonStringIs(body, roleSpan, "system") {
+			return
+		}
+	}
+	contentSpan, contentFound := findJSONMember(m, "content")
+	if !contentFound {
+		return
+	}
+	if contentSpan.Start < 0 || contentSpan.End > len(body) || contentSpan.Start >= contentSpan.End {
+		return
+	}
+	switch body[contentSpan.Start] {
+	case '"':
+		addPreviewWords(body, contentSpan, acc)
+	case '[':
+		arrElems, ok := jsonArrayElements(body, contentSpan)
+		if !ok {
+			return
+		}
+		for _, ae := range arrElems {
+			am, ok := jsonObjectAt(body, ae)
+			if !ok {
+				continue
+			}
+			// text parts carry "text"; some shapes use "content"
+			if tSpan, found := findJSONMember(am, "text"); found {
+				addPreviewWords(body, tSpan, acc)
+			} else if tSpan, found := findJSONMember(am, "content"); found {
+				if tSpan.Start >= 0 && tSpan.End <= len(body) && tSpan.Start < tSpan.End && body[tSpan.Start] == '"' {
+					addPreviewWords(body, tSpan, acc)
+				}
+			}
+		}
+	}
 }
 
 // previewTags derives the topic tags from the words the windows retained:
