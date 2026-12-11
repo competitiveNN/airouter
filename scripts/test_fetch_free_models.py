@@ -110,6 +110,18 @@ def test_unreadable_body_is_unknown_not_live():
         "nvidia/gliner-PII",
         "grok-imagine-image-2.0",
         "opencode/gpt-live-1",
+        # Video/image generation families the OpenCode listing advertises as
+        # free (zero text price) but which cannot answer a chat completion.
+        # They reached the output on 2026-12-09 because only the (unused)
+        # Google-AI-Studio paid-patterns list excluded `veo`, and nothing
+        # excluded Seedance at all.
+        "seedance-2.5",
+        "seedance-2.5-flash",
+        "seedream-5.5",
+        "veo-3.1",
+        "veo-3.1-fast",
+        "bytedance/seedance-2.5/text-to-video",
+        "google/veo-3.1-generate-001",
     ],
 )
 def test_specialized_task_specific_models_are_blacklisted(model_id):
@@ -125,6 +137,12 @@ def test_specialized_task_specific_models_are_blacklisted(model_id):
 def test_generalist_models_are_not_blacklisted():
     """The specialized blacklist must not swallow real generalist models."""
     for model_id in ("gpt-4o", "gemini-2.5-pro", "particle-ai/particle-1"):
+        assert not ff.is_blacklisted_model(model_id), model_id
+
+
+def test_video_generation_families_do_not_swallow_lm_names():
+    """`veo-` must not match the substring inside unrelated names."""
+    for model_id in ("deepseek-v4.1-flash-free", "love2-veo"):
         assert not ff.is_blacklisted_model(model_id), model_id
 
 

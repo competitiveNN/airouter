@@ -365,6 +365,16 @@ BLACKLISTED_MODEL_PATTERNS: tuple[str, ...] = (
     "text-to-image",
     "text2image",
     "imagegen",
+    "seedance",  # Bytedance text/image-to-video generation (opencode listing)
+    "seedream",  # Bytedance text-to-image generation
+    "veo-",  # Google Veo video generation (opencode listing: veo-3.1*)
+    "sora",  # OpenAI text-to-video generation
+    "kling",  # Kuaishou text-to-video generation
+    "pika",  # Pika text-to-video generation
+    "runway",  # Runway gen-* text/image-to-video generation
+    "luma",  # Luma Dream Machine video generation
+    "wan2",  # Wan text/image-to-video generation (wan2.x)
+    "text-to-video",
     "tts",
     "speech",
     "audio",
