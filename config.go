@@ -1453,11 +1453,16 @@ func ReplaceModelName(body []byte, modelName string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if obj, ok := scanJSONObject(body); ok {
-		if span, found := findJSONMember(obj, "model"); found {
-			return replaceJSONValue(body, span, modelJSON), nil
+	// Structure-only member walk: finds the model span, the object end and
+	// the whole-document shape without triple-pass string-scanning the
+	// conversation on every attempt (the handlers already validated the
+	// body once; this keeps the structural rejections the decoder oracle
+	// pins). Only the insert path needs the object's end.
+	if span, objEnd, found, ok := scanTopLevelMember(body, "model"); ok {
+		if found {
+			return replaceJSONValuePooled(body, span, modelJSON), nil
 		}
-		return insertJSONMember(body, obj.End, "model", modelJSON), nil
+		return insertJSONMember(body, objEnd, "model", modelJSON), nil
 	}
 	// A body the scanner does not understand: fall back to the decoder.
 	var data map[string]json.RawMessage
