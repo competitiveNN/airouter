@@ -935,42 +935,41 @@ func bodySessionID(body []byte) string {
 			var systemSpan, userSpan jsonSpan
 			var sawSystem, sawUser bool
 			if hasMessages {
-				elems, ok := jsonArrayElements(body, msgsSpan)
-				if ok {
-					for _, elem := range elems {
-						m, ok := jsonObjectAt(body, elem)
+				// Stream the elements: the anchor is the opening turns, so
+				// the walk stops after a handful of messages instead of
+				// materializing every span of a long conversation. A
+				// malformed element aborts the walk (the slice version set
+				// elems=nil and fell through to the whole-array hash with
+				// whatever anchor was already found).
+				jsonArrayElementSpans(body, msgsSpan.Start, func(start, end int) bool {
+					m, ok := jsonObjectAt(body, jsonSpan{Start: start, End: end})
+					if !ok {
+						return false
+					}
+					role := ""
+					if roleSpan, found := findJSONMember(m, "role"); found {
+						r, ok := jsonStringValue(body, roleSpan, found)
 						if !ok {
-							elems = nil
-							break
+							return false
 						}
-						role := ""
-						if roleSpan, found := findJSONMember(m, "role"); found {
-							r, ok := jsonStringValue(body, roleSpan, found)
-							if !ok {
-								elems = nil
-								break
-							}
-							role = r
+						role = r
+					}
+					contentSpan, contentFound := findJSONMember(m, "content")
+					if !contentFound {
+						return true
+					}
+					switch role {
+					case "system":
+						if !sawSystem {
+							systemSpan, sawSystem = contentSpan, true
 						}
-						contentSpan, contentFound := findJSONMember(m, "content")
-						if !contentFound {
-							continue
-						}
-						switch role {
-						case "system":
-							if !sawSystem {
-								systemSpan, sawSystem = contentSpan, true
-							}
-						case "user":
-							if !sawUser {
-								userSpan, sawUser = contentSpan, true
-							}
-						}
-						if sawSystem && sawUser {
-							break
+					case "user":
+						if !sawUser {
+							userSpan, sawUser = contentSpan, true
 						}
 					}
-				}
+					return !(sawSystem && sawUser)
+				})
 			}
 
 			if sawSystem || sawUser {
@@ -1200,15 +1199,26 @@ func (g *GatewayContext) HandleChatCompletions(w http.ResponseWriter, r *http.Re
 	// estimate could measure it -- about a megabyte of garbage per request on
 	// a long conversation. The estimate is taken from the raw bytes instead
 	// (see estimateTokensFromBody) and the body is forwarded as it arrived.
-	var head struct {
-		Model     string `json:"model"`
-		Stream    bool   `json:"stream"`
-		MaxTokens *int   `json:"max_tokens"`
-	}
-	if err := json.Unmarshal(body, &head); err != nil {
-		writeAPIError(w, 400, "Invalid JSON", "invalid_request_error", "bad_json")
-		g.recordRequest("", 400, time.Since(start))
-		return
+	// The head is read from spans: a whole-document decode validated every
+	// byte of a 550 KB conversation just to read model/stream/max_tokens,
+	// and encoding/json's checkValid was the single largest CPU cost in
+	// the end-to-end profile. Anything the span scanner cannot read falls
+	// back to the decode, which validates and answers the same 400.
+	var head chatHead
+	if scanned, ok := scanChatHead(body); ok {
+		head = scanned
+	} else {
+		var decoded struct {
+			Model     string `json:"model"`
+			Stream    bool   `json:"stream"`
+			MaxTokens *int   `json:"max_tokens"`
+		}
+		if err := json.Unmarshal(body, &decoded); err != nil {
+			writeAPIError(w, 400, "Invalid JSON", "invalid_request_error", "bad_json")
+			g.recordRequest("", 400, time.Since(start))
+			return
+		}
+		head = chatHead(decoded)
 	}
 	req := &ChatCompletionRequest{Model: head.Model, Stream: head.Stream, MaxTokens: head.MaxTokens}
 
@@ -1438,20 +1448,11 @@ func previewSnippets(body []byte) (string, string, []string) {
 	if !ok {
 		return "", "", nil
 	}
-	// Single pass: first 30 words, a ring of the last 30, and word counts.
-	// Every content part is fed through addPreviewWords as it is found, so
-	// nothing is accumulated per message.
+	// Single pass: first 30 words and a ring of the last 30. Tags are built
+	// afterwards from the retained windows only (see previewTags), so a long
+	// conversation pays a whitespace scan, not a per-word map hash.
 	const n = 30
 	var acc previewAcc
-	// A bounded tag table: at most maxPreviewTagWords distinct words are
-	// tracked, which caps both the map and the sort. Past that, new words
-	// are ignored (a very long conversation's long tail is noise anyway).
-	const maxPreviewTagWords = 512
-	// The map starts empty and grows to maxPreviewTagWords. A 512-bucket
-	// hint cost ~3KB of eagerly-allocated buckets per call on top of the
-	// map's own footprint, paid on every tracked request.
-	counts := make(map[string]int32, 16)
-	countValues := make([]int32, 0, maxPreviewTagWords)
 	for _, elem := range elems {
 		m, ok := jsonObjectAt(body, elem)
 		if !ok {
@@ -1472,7 +1473,7 @@ func previewSnippets(body []byte) (string, string, []string) {
 		}
 		switch body[contentSpan.Start] {
 		case '"':
-			addPreviewWords(body, contentSpan, &acc, counts, &countValues, maxPreviewTagWords)
+			addPreviewWords(body, contentSpan, &acc)
 		case '[':
 			arrElems, ok := jsonArrayElements(body, contentSpan)
 			if !ok {
@@ -1485,10 +1486,10 @@ func previewSnippets(body []byte) (string, string, []string) {
 				}
 				// text parts carry "text"; some shapes use "content"
 				if tSpan, found := findJSONMember(am, "text"); found {
-					addPreviewWords(body, tSpan, &acc, counts, &countValues, maxPreviewTagWords)
+					addPreviewWords(body, tSpan, &acc)
 				} else if tSpan, found := findJSONMember(am, "content"); found {
 					if tSpan.Start >= 0 && tSpan.End <= len(body) && tSpan.Start < tSpan.End && body[tSpan.Start] == '"' {
-						addPreviewWords(body, tSpan, &acc, counts, &countValues, maxPreviewTagWords)
+						addPreviewWords(body, tSpan, &acc)
 					}
 				}
 			}
@@ -1513,7 +1514,70 @@ func previewSnippets(body []byte) (string, string, []string) {
 		}
 		sb = append(sb, acc.last[(start+i)%n]...)
 	}
-	return first30, string(sb), topPreviewTags(counts, countValues, maxPreviewTags)
+	return first30, string(sb), previewTags(&acc)
+}
+
+// previewTags derives the topic tags from the words the windows retained:
+// the first 30 and the last 30 of the conversation. Counting every word of
+// a long body for a dashboard hint cost a map hash and a stop-word binary
+// search per word (80% of previewSnippets on a 550 KB body); the retained
+// windows are the opening and the newest turn, which is what the panel
+// shows, so the tags describe the same text. A short conversation's words
+// are all retained, so its tags are unchanged.
+func previewTags(acc *previewAcc) []string {
+	const maxTagWords = 60
+	const n = 30
+	counts := make(map[string]int32, 16)
+	values := make([]int32, 0, maxTagWords)
+	var feed func(w []byte)
+	feed = func(w []byte) {
+		if len(w) == 0 {
+			return
+		}
+		core := w
+		for len(core) > 0 && isPreviewEdgePunct(core[0]) {
+			core = core[1:]
+		}
+		for len(core) > 0 && isPreviewEdgePunct(core[len(core)-1]) {
+			core = core[:len(core)-1]
+		}
+		if len(core) <= 2 || previewStopWord(core) {
+			return
+		}
+		if hasASCIIUpper(core) {
+			key := lowerASCII(core)
+			if idx, ok := counts[key]; ok {
+				values[idx]++
+			} else if len(counts) < maxTagWords {
+				counts[key] = int32(len(values))
+				values = append(values, 1)
+			}
+			return
+		}
+		if idx, ok := counts[string(core)]; ok {
+			values[idx]++
+		} else if len(counts) < maxTagWords {
+			counts[string(core)] = int32(len(values))
+			values = append(values, 1)
+		}
+	}
+	for _, w := range acc.first[:acc.firstN] {
+		feed(w)
+	}
+	// The last ring overlaps the first window when the conversation is
+	// short (total <= 60): those words are already counted once above, so
+	// only the tail beyond the first window is fed. When the conversation
+	// is long the windows are disjoint and the whole last ring counts.
+	if acc.total > n {
+		overlap := 0
+		if acc.total < 2*n {
+			overlap = 2*n - acc.total
+		}
+		for i := overlap; i < n; i++ {
+			feed(acc.last[(acc.lastPos+i)%n])
+		}
+	}
+	return topPreviewTags(counts, values, maxPreviewTags)
 }
 
 // previewAcc is the streaming first/last window state. The words are
@@ -1527,10 +1591,12 @@ type previewAcc struct {
 	total   int
 }
 
-// addPreviewWords feeds the JSON string at span through the window and the
-// tag counts. The string is decoded in place and split on whitespace without
-// allocating a decoded copy of the whole part.
-func addPreviewWords(body []byte, span jsonSpan, acc *previewAcc, counts map[string]int32, values *[]int32, maxTagWords int) {
+// addPreviewWords feeds the JSON string at span through the first/last word
+// windows. The string is decoded in place and split on whitespace without
+// allocating a decoded copy of the whole part. Tags are NOT counted here:
+// they are derived from the retained windows afterwards (previewTags), so
+// the per-word cost is a ring write, not a map hash.
+func addPreviewWords(body []byte, span jsonSpan, acc *previewAcc) {
 	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 || body[span.Start] != '"' {
 		return
 	}
@@ -1548,8 +1614,8 @@ func addPreviewWords(body []byte, span jsonSpan, acc *previewAcc, counts map[str
 			break
 		}
 		w := raw[start:i]
-		// Escaped words are rare in prose; unescaping one is the price of a
-		// correct tag, so decode just that word. A decoded word may contain
+		// Escaped words are rare in prose; unescaping one is needed so the
+		// window carries the decoded text. A decoded word may contain
 		// whitespace (\t, \n, ...), which Fields treats as a separator.
 		if bytes.IndexByte(w, '\\') >= 0 {
 			var s string
@@ -1559,21 +1625,18 @@ func addPreviewWords(body []byte, span jsonSpan, acc *previewAcc, counts map[str
 			// A decoded word may contain whitespace (\t, \n, ...): feed
 			// each field of it separately, exactly as Fields would.
 			for sub := range strings.FieldsSeq(s) {
-				addPreviewWord(acc, counts, values, maxTagWords, []byte(sub))
+				addPreviewWord(acc, []byte(sub))
 			}
 			continue
 		}
-		addPreviewWord(acc, counts, values, maxTagWords, w)
+		addPreviewWord(acc, w)
 	}
 }
 
-// addPreviewWord records one whitespace-delimited word in the window, and
-// when the word carries a letters/digits core (after trimming edge
-// punctuation) that is neither a stop word nor trivially short, in the
-// bounded tag table too. Counting a repeated word is one non-allocating map
-// lookup plus an increment of its slab entry; only a first sighting
-// allocates its folded key.
-func addPreviewWord(acc *previewAcc, counts map[string]int32, values *[]int32, maxTagWords int, w []byte) {
+// addPreviewWord records one whitespace-delimited word in the first window
+// (until it fills) and in the last-words ring. It does no tag bookkeeping:
+// previewTags derives tags from the retained windows once the walk ends.
+func addPreviewWord(acc *previewAcc, w []byte) {
 	if len(w) == 0 {
 		return
 	}
@@ -1584,45 +1647,6 @@ func addPreviewWord(acc *previewAcc, counts map[string]int32, values *[]int32, m
 	acc.last[acc.lastPos] = w
 	acc.lastPos = (acc.lastPos + 1) % len(acc.last)
 	acc.total++
-	// Tags exclude special characters and punctuation: a token that is
-	// punctuation alone (`---`, `***`, `...`) says nothing about the topic,
-	// and edge punctuation is noise (`hello,`/`"quoted"` tag as `hello`).
-	// Interior punctuation stays (`don't`, `state-of-the-art`): it is part
-	// of the word, and non-ASCII bytes pass through the trim untouched.
-	core := w
-	for len(core) > 0 && isPreviewEdgePunct(core[0]) {
-		core = core[1:]
-	}
-	for len(core) > 0 && isPreviewEdgePunct(core[len(core)-1]) {
-		core = core[:len(core)-1]
-	}
-	if len(core) <= 2 || previewStopWord(core) {
-		return
-	}
-	// The lookup and the insert must use the same folded key. A raw-key probe
-	// against folded keys split mixed-case variants ("Foo"/"foo") into two
-	// entries and orphaned the first's count. The common case (all-lowercase
-	// ASCII, which is what w0..wN prompt bodies are) takes the no-alloc map
-	// lookup path: Go elides the string conversion in a direct map index.
-	// The trimmed core, not the raw word, is the key, so "Foo," and "foo"
-	// are one tag and count together.
-	if hasASCIIUpper(core) {
-		key := lowerASCII(core)
-		if idx, ok := counts[key]; ok {
-			(*values)[idx]++
-		} else if len(counts) < maxTagWords {
-			counts[key] = int32(len(*values))
-			*values = append(*values, 1)
-		}
-		return
-	}
-	if idx, ok := counts[string(core)]; ok {
-		(*values)[idx]++
-	} else if len(counts) < maxTagWords {
-		// First sighting: allocate the key once. Bounded by maxTagWords.
-		counts[string(core)] = int32(len(*values))
-		*values = append(*values, 1)
-	}
 }
 
 // isPreviewEdgePunct reports whether c is an ASCII special character or
@@ -2632,6 +2656,10 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	// between them forever inside the fallback budget.
 	protocolFlips := map[string]bool{}
 	nonRetryableAdvanced := false
+	// The vision substring scan walks the whole body; a long fallback walk
+	// re-ran it per attempt. Compute it once: bodies here are immutable
+	// until the walk ends (mid-stream replay appends text, never images).
+	needsVision := requestHasVision(body)
 
 	// The session is inflight for the lifetime of the request:
 	// the dashboard counts the sessions each model is serving
@@ -2677,7 +2705,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if walk.attempts >= maxAttempts {
-			if requestHasVision(body) {
+			if needsVision {
 				state, _ := g.router.VisionChainStatus(req.Model, sessionID)
 				switch state {
 				case VisionUnsupported:
@@ -2715,9 +2743,9 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		}
 		walk.next()
 
-		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, needsVision, tried, tokens)
 		if ep == nil {
-			requireVision := requestHasVision(body)
+			requireVision := needsVision
 			if requireVision {
 				state, _ := g.router.VisionChainStatus(req.Model, sessionID)
 				switch state {
@@ -3228,6 +3256,9 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	// between them forever inside the fallback budget.
 	protocolFlips := map[string]bool{}
 
+	// See handleCompletion: one vision scan per request, not per attempt.
+	needsVision := requestHasVision(body)
+
 	// doneSent tracks whether we've already written the [DONE] sentinel to
 	// the client. We must always send it before returning so the client
 	// parser doesn't hang waiting for stream termination.
@@ -3297,7 +3328,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 			return
 		}
 		if walk.attempts >= maxAttempts {
-			if requestHasVision(body) {
+			if needsVision {
 				state, _ := g.router.VisionChainStatus(req.Model, sessionID)
 				switch state {
 				case VisionUnsupported:
@@ -3333,9 +3364,9 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 		}
 		walk.next()
 
-		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, needsVision, tried, tokens)
 		if ep == nil {
-			requireVision := requestHasVision(body)
+			requireVision := needsVision
 			if requireVision {
 				state, _ := g.router.VisionChainStatus(req.Model, sessionID)
 				var msg string

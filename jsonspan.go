@@ -27,9 +27,13 @@ import (
 // -- and reports failure on anything else, so a caller can fall back to
 // encoding/json instead of guessing.
 
-// jsonSpan is the byte range of a top-level member's value inside a body.
+// jsonSpan is the byte range of a member's value inside a body. Key is the
+// raw key bytes (no surrounding quotes, escapes verbatim): a sub-slice of
+// the body, never a copy, so scanning a large conversation allocates no
+// string per member. An empty Key means "not an object member" (array
+// elements); such spans are matched positionally, never by key.
 type jsonSpan struct {
-	Key   string
+	Key   []byte
 	Start int // offset of the value's first byte
 	End   int // offset just past the value's last byte
 }
@@ -83,13 +87,22 @@ object:
 		if body[i] != '"' {
 			return jsonObject{}, false
 		}
+		keyStart := i
 		keyEnd, ok := scanJSONString(body, i)
 		if !ok {
 			return jsonObject{}, false
 		}
-		key, ok := jsonKeyName(body[i+1 : keyEnd-1])
-		if !ok {
-			return jsonObject{}, false
+		rawKey := body[keyStart+1 : keyEnd-1]
+		// A key carrying escapes must decode to compare equal to a plain
+		// name; such keys are rare (member names are ASCII identifiers), so
+		// only they pay the decode. The decoded bytes live in a small owned
+		// buffer the span keeps.
+		if bytes.IndexByte(rawKey, '\\') >= 0 {
+			decoded, good := jsonKeyName(rawKey)
+			if !good {
+				return jsonObject{}, false
+			}
+			rawKey = []byte(decoded)
 		}
 		i = skipJSONSpace(body, keyEnd)
 		if i >= len(body) || body[i] != ':' {
@@ -100,7 +113,7 @@ object:
 		if !ok {
 			return jsonObject{}, false
 		}
-		obj.Spans = append(obj.Spans, jsonSpan{Key: key, Start: i, End: valEnd})
+		obj.Spans = append(obj.Spans, jsonSpan{Key: rawKey, Start: i, End: valEnd})
 		i = skipJSONSpace(body, valEnd)
 		if i >= len(body) {
 			return jsonObject{}, false
@@ -151,7 +164,7 @@ func jsonMemberSpan(body []byte, i int, key string) (span jsonSpan, found bool, 
 		if !good {
 			return jsonSpan{}, false, 0, false
 		}
-		match := string(body[j+1:keyEnd-1]) == key
+		match := bytes.Equal(body[j+1:keyEnd-1], []byte(key))
 		j = skipJSONSpace(body, keyEnd)
 		if j >= len(body) || body[j] != ':' {
 			return jsonSpan{}, false, 0, false
@@ -162,7 +175,7 @@ func jsonMemberSpan(body []byte, i int, key string) (span jsonSpan, found bool, 
 			return jsonSpan{}, false, 0, false
 		}
 		if match {
-			span = jsonSpan{Key: key, Start: j, End: valEnd}
+			span = jsonSpan{Key: []byte(key), Start: j, End: valEnd}
 			found = true
 		}
 		j = skipJSONSpace(body, valEnd)
@@ -365,13 +378,61 @@ func jsonKeyName(raw []byte) (string, bool) {
 func findJSONMember(obj jsonObject, key string) (jsonSpan, bool) {
 	var found jsonSpan
 	ok := false
+	keyB := []byte(key)
 	for _, s := range obj.Spans {
-		if s.Key == key {
+		if bytes.Equal(s.Key, keyB) {
 			found = s
 			ok = true
 		}
 	}
 	return found, ok
+}
+
+// chatHead is the routing head of a chat-completions body: the only members
+// the handlers read before routing.
+type chatHead struct {
+	Model     string
+	Stream    bool
+	MaxTokens *int
+}
+
+// scanChatHead reads model/stream/max_tokens from the top-level spans of
+// body without a whole-document decode. ok=false means the body is not one
+// JSON object the span scanner understands (or a head member carries the
+// wrong type), and the caller falls back to encoding/json, which both
+// validates and reports the same 400 the decode used to. A valid body whose
+// messages are malformed still scans: the upstream answers that, and the
+// gateway's own validation is the routing knobs only.
+func scanChatHead(body []byte) (head chatHead, ok bool) {
+	obj, good := scanJSONObject(body)
+	if !good {
+		return chatHead{}, false
+	}
+	if span, found := findJSONMember(obj, "model"); found {
+		s, isStr := jsonStringValue(body, span, true)
+		if !isStr {
+			return chatHead{}, false
+		}
+		head.Model = s
+	}
+	if span, found := findJSONMember(obj, "stream"); found {
+		v := jsonLiteralValue(body, span, true)
+		switch {
+		case bytes.Equal(v, []byte("true")):
+			head.Stream = true
+		case bytes.Equal(v, []byte("false")):
+		default:
+			return chatHead{}, false
+		}
+	}
+	if span, found := findJSONMember(obj, "max_tokens"); found {
+		var n int
+		if err := json.Unmarshal(jsonLiteralValue(body, span, true), &n); err != nil {
+			return chatHead{}, false
+		}
+		head.MaxTokens = &n
+	}
+	return head, true
 }
 
 // replaceJSONValue returns body with the value at span replaced by value.

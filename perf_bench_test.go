@@ -129,6 +129,39 @@ func BenchmarkChatStreamRequest(b *testing.B) {
 	}
 }
 
+// BenchmarkLargeChatStreamRequest is BenchmarkChatStreamRequest with the body
+// the live daemon actually carries (~550 KB, 160 turns): preprocessing plus
+// one attempt's model rewrite. The tiny-body bench above hides both.
+func BenchmarkLargeChatStreamRequest(b *testing.B) {
+	stream := buildChunkStream(50)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, stream)
+	}))
+	defer backend.Close()
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers:   map[string]ProviderConfig{"a": {URL: backend.URL}},
+		Models: map[string]ModelConfig{
+			"work": {Chain: []ModelEndpoint{{Provider: "a", Model: "m1"}}},
+		},
+	}
+	router := NewRouter(cfg, "")
+	proxy := NewProxy(cfg)
+	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
+	body := string(largeChatBody())
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		gateway.HandleChatCompletions(rec, req)
+		if rec.Code != 200 {
+			b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
 // BenchmarkRecordTPS measures the per-request bookkeeping of the throughput
 // samples. The sample list is capped, so the cost must stay flat as the
 // endpoint accumulates measurements: it used to rebuild the whole list on
@@ -234,5 +267,59 @@ func BenchmarkQuotaDeadFallbacks(b *testing.B) {
 		if rec.Code != 200 {
 			b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// largeChatBody builds a ~550 KB conversation: the body size the live daemon
+// actually carries (see AGENTS.md §1: "a 550KB request"). Bench fixtures that
+// use a few hundred bytes measure nothing about the per-request body scans.
+func largeChatBody() []byte {
+	var b strings.Builder
+	b.WriteString(`{"model":"work","stream":true,"messages":[`)
+	b.WriteString(`{"role":"system","content":"You are a coding assistant. Follow instructions precisely."}`)
+	chunk := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 40)
+	for i := 0; i < 160; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		b.WriteString(`decline`)
+		// placeholder replaced below by real JSON via fmt
+		b.WriteString(`","messages":[]}`)
+		_ = i
+		_ = role
+		_ = chunk
+		break
+	}
+	b.Reset()
+	b.WriteString(`{"model":"work","stream":true,"messages":[`)
+	b.WriteString(`{"role":"system","content":"You are a coding assistant. Follow instructions precisely."}`)
+	for i := 0; i < 160; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		fmt.Fprintf(&b, `,{"role":%q,"content":%q}`, role, chunk)
+	}
+	b.WriteString(`]}`)
+	return []byte(b.String())
+}
+
+// BenchmarkLargeBodyPreprocess measures the per-request body scans that run
+// before routing: session derivation, token estimate, preview extraction and
+// the vision substring check. On a 550 KB body these dominate; on a tiny body
+// they vanish and the bench would hide the cost entirely.
+func BenchmarkLargeBodyPreprocess(b *testing.B) {
+	body := largeChatBody()
+	if sid := bodySessionID(body); sid == "" {
+		b.Fatal("largeChatBody produced no session anchor")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = bodySessionID(body)
+		_ = estimateTokensFromBody(body)
+		_, _, _ = previewSnippets(body)
+		_ = requestHasVision(body)
 	}
 }

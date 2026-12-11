@@ -141,6 +141,8 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 	f30, l30, tags := previewSnippets(body)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
+	// One vision scan per request, not per attempt (see handleCompletion).
+	needsVision := requestHasVision(body)
 
 	for {
 		if ctx.Err() != nil {
@@ -190,7 +192,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		}
 		walk.next()
 
-		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(body), tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, needsVision, tried, tokens)
 		if ep == nil {
 			if chainLen == 0 {
 				// A genuinely empty chain: nothing to cycle.
@@ -508,6 +510,8 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	f30, l30, tags := previewSnippets(body)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
+	// One vision scan per request, not per attempt (see handleCompletion).
+	needsVision := requestHasVision(body)
 
 	// retryBody is the upstream body for the current attempt. After a
 	// mid-stream failure it is rebuilt with the partial assistant output
@@ -555,7 +559,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		}
 		walk.next()
 
-		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, requestHasVision(retryBody), tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, needsVision, tried, tokens)
 		if ep == nil {
 			if chainLen == 0 {
 				// A genuinely empty chain: nothing to cycle.
