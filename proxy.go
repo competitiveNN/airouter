@@ -2410,34 +2410,56 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 }
 
 // firstByteReader applies firstCtx (the size-based timeout) to only the first
-// Read call. After the first byte arrives, subsequent reads use the underlying
-// reader directly so the rest of a long stream is not bounded by the timeout.
+// byte(s) of the stream. One background goroutine serves every Read until
+// the first byte arrives (or the context expires); after that, reads go
+// straight to the underlying reader with no goroutine and no channel. The
+// previous shape spawned a goroutine per Read attempt, so a provider that
+// dribbles (0, nil) replies paid a goroutine + channel per call.
 type firstByteReader struct {
 	r        io.Reader
 	firstCtx context.Context
 	once     sync.Once
 	released bool
+	// startOnce launches the single reader goroutine; reqCh carries the
+	// caller's buffer per attempt and resCh its result. The goroutine exits
+	// once the first byte (or a terminal error) has been delivered.
+	startOnce sync.Once
+	reqCh     chan []byte
+	resCh     chan firstByteResult
+}
+
+type firstByteResult struct {
+	n   int
+	err error
+}
+
+func (f *firstByteReader) start() {
+	f.startOnce.Do(func() {
+		f.reqCh = make(chan []byte, 1)
+		f.resCh = make(chan firstByteResult, 1)
+		go func() {
+			for p := range f.reqCh {
+				n, err := f.r.Read(p)
+				f.resCh <- firstByteResult{n, err}
+				if n > 0 || err != nil {
+					return
+				}
+			}
+		}()
+	})
 }
 
 func (f *firstByteReader) Read(p []byte) (int, error) {
 	if f.released {
 		return f.r.Read(p)
 	}
-	type result struct {
-		n   int
-		err error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		n, err := f.r.Read(p)
-		// Even if the caller has given up (context done), we must complete
-		// the send on ch to avoid a goroutine leak. The channel is buffered
-		// (cap 1) so this send never blocks once the read returns.
-		ch <- result{n, err}
-	}()
+	f.start()
+	// Hand the caller's buffer to the goroutine. It is not touched again
+	// until the matching result arrives below, so the handoff is safe.
+	f.reqCh <- p
 	select {
 	case <-f.firstCtx.Done():
-		// The goroutine spawned above may still be blocked in f.r.Read. Close the
+		// The goroutine may still be blocked in f.r.Read. Close the
 		// underlying reader so that Read returns and the goroutine can exit,
 		// avoiding a leak. The deferred idle.Close()/resp.Body.Close() will close
 		// it again (idempotent for a net/http body).
@@ -2450,12 +2472,12 @@ func (f *firstByteReader) Read(p []byte) (int, error) {
 		if c, ok := f.r.(io.Closer); ok {
 			c.Close()
 		}
-		// Wait for the background read to finish and send on ch before returning.
-		// This ensures the goroutine completes and the channel is drained, avoiding
-		// a leak if the caller abandons this Read call.
-		res := <-ch
+		// Wait for the background read to finish and send on resCh before
+		// returning, so the caller's buffer is no longer being written when
+		// Read returns.
+		res := <-f.resCh
 		return res.n, f.firstCtx.Err()
-	case res := <-ch:
+	case res := <-f.resCh:
 		// Only release the first-byte timeout once we actually received data.
 		// An io.Reader may return (0, nil) which doesn't count as "first byte".
 		if res.n > 0 || res.err != nil {
