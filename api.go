@@ -920,13 +920,23 @@ func apiKeysEqual(want, got string) bool {
 // The hash is content-addressed, so there's no risk of an unauthenticated
 // client injecting a chosen ID to manipulate routing.
 func bodySessionID(body []byte) string {
+	return bodySessionIDScanned(body, nil)
+}
+
+// bodySessionIDScanned is bodySessionID against a cached scan; a nil or
+// unusable scan scans here, so every legacy caller keeps its behavior.
+func bodySessionIDScanned(body []byte, s *bodyScan) string {
 	// Only look at fields that identify the conversation: model + messages.
 	// Both are hashed where they lie in the raw body, so the fingerprint
 	// costs one pass over the bytes instead of a decode-and-re-encode round
 	// trip that copied the whole conversation twice. That round trip was
 	// the single biggest source of garbage in the gateway: every request
 	// paid it, and a long body paid it again for every fallback attempt.
-	if obj, ok := scanJSONObject(body); ok {
+	if s == nil || !s.ok {
+		s = scanRequestBody(body)
+	}
+	if s.ok {
+		obj := s.obj
 		modelSpan, hasModel := findJSONMember(obj, "model")
 		model, isString := jsonStringValue(body, modelSpan, hasModel)
 		if isString && model != "" {
@@ -1205,7 +1215,8 @@ func (g *GatewayContext) HandleChatCompletions(w http.ResponseWriter, r *http.Re
 	// the end-to-end profile. Anything the span scanner cannot read falls
 	// back to the decode, which validates and answers the same 400.
 	var head chatHead
-	if scanned, ok := scanChatHead(body); ok {
+	bs := scanRequestBody(body)
+	if scanned, ok := chatHeadFromScan(body, bs); ok {
 		head = scanned
 	} else {
 		var decoded struct {
@@ -1243,13 +1254,13 @@ func (g *GatewayContext) HandleChatCompletions(w http.ResponseWriter, r *http.Re
 	// since that also handles the Responses API's max_output_tokens.
 	if req.MaxTokens == nil {
 		if def := g.defaultMaxTokensForModel(req.Model); def > 0 {
-			body = injectMaxTokens(body, def)
+			body, bs = injectMaxTokensScanned(body, bs, def)
 		}
 	}
 
-	sessionID := bodySessionID(body)
+	sessionID := bodySessionIDScanned(body, bs)
 
-	tokens := estimateTokensFromBody(body)
+	tokens := estimateTokensScanned(body, bs)
 
 	// A prompt larger than every reachable model's context window cannot be
 	// served by any walk: the upstreams accept the connection and then produce
@@ -1267,9 +1278,9 @@ func (g *GatewayContext) HandleChatCompletions(w http.ResponseWriter, r *http.Re
 	g.logContextSubset(sessionID, req.Model, tokens)
 
 	if req.Stream {
-		g.handleStream(w, r, body, req, sessionID, tokens)
+		g.handleStream(w, r, body, req, sessionID, tokens, bs)
 	} else {
-		g.handleCompletion(w, r, body, req, sessionID, tokens)
+		g.handleCompletion(w, r, body, req, sessionID, tokens, bs)
 	}
 }
 
@@ -1353,11 +1364,17 @@ func estimateTokens(req *ChatCompletionRequest) int {
 // is counted too, which can only raise the estimate -- and with it the
 // timeout -- never shrink it below the text it encloses.
 func estimateTokensFromBody(body []byte) int {
+	return estimateTokensScanned(body, nil)
+}
+
+// estimateTokensScanned is estimateTokensFromBody against a cached scan.
+func estimateTokensScanned(body []byte, s *bodyScan) int {
 	chars := len(body)
-	if obj, ok := scanJSONObject(body); ok {
-		if span, found := findJSONMember(obj, "messages"); found {
-			chars = span.End - span.Start
-		}
+	if s == nil || !s.ok {
+		s = scanRequestBody(body)
+	}
+	if s.ok && s.hasMsgs {
+		chars = s.messages.End - s.messages.Start
 	}
 	tokens := chars / charsPerToken
 	if tokens < 1 {
@@ -1409,18 +1426,29 @@ func (g *GatewayContext) defaultMaxTokensForModel(model string) int {
 // other fields and their ordering, and returns the original body unchanged
 // on any parse failure (fail-open so a request is never dropped).
 func injectMaxTokens(body []byte, maxTokens int) []byte {
-	obj, ok := scanJSONObject(body)
-	if !ok {
-		return body
+	out, _ := injectMaxTokensScanned(body, nil, maxTokens)
+	return out
+}
+
+// injectMaxTokensScanned is injectMaxTokens against a cached scan: the
+// member lands at the end of the top-level object, which shifts no existing
+// member span, so s stays valid for the returned body. When s does not
+// cover this body (nil or not ok) it scans as the legacy helper did.
+func injectMaxTokensScanned(body []byte, s *bodyScan, maxTokens int) ([]byte, *bodyScan) {
+	if s == nil || !s.ok {
+		s = scanRequestBody(body)
 	}
-	if _, found := findJSONMember(obj, "max_tokens"); found {
-		return body
+	if !s.ok {
+		return body, s
+	}
+	if _, found := findJSONMember(s.obj, "max_tokens"); found {
+		return body, s
 	}
 	val, err := json.Marshal(maxTokens)
 	if err != nil {
-		return body
+		return body, s
 	}
-	return insertJSONMemberReusing(body, obj.End, "max_tokens", val)
+	return insertJSONMemberReusing(body, s.obj.End, "max_tokens", val), s
 }
 
 // previewSnippets returns (first30, last30, tags) from the conversation text
@@ -1440,12 +1468,19 @@ func injectMaxTokens(body []byte, maxTokens int) []byte {
 // worth of older words behind the tail bound; the preview is a dashboard hint
 // and degrades to the newest turns rather than paying a whole-body scan.
 func previewSnippets(body []byte) (string, string, []string) {
-	obj, ok := scanJSONObject(body)
-	if !ok {
+	return previewSnippetsScanned(body, nil)
+}
+
+// previewSnippetsScanned is previewSnippets against a cached scan.
+func previewSnippetsScanned(body []byte, s *bodyScan) (string, string, []string) {
+	if s == nil || !s.ok {
+		s = scanRequestBody(body)
+	}
+	if !s.ok || !s.hasMsgs {
 		return "", "", nil
 	}
-	msgsSpan, hasMessages := findJSONMember(obj, "messages")
-	if !hasMessages || msgsSpan.Start < 0 || msgsSpan.End > len(body) || msgsSpan.Start >= msgsSpan.End || body[msgsSpan.Start] != '[' {
+	msgsSpan := s.messages
+	if msgsSpan.Start < 0 || msgsSpan.End > len(body) || msgsSpan.Start >= msgsSpan.End || body[msgsSpan.Start] != '[' {
 		return "", "", nil
 	}
 	const n = 30
@@ -2680,7 +2715,7 @@ func isValidCompletion(body string) bool {
 	return hasChoices || hasID
 }
 
-func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string, tokens int) {
+func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string, tokens int, bs *bodyScan) {
 	start := time.Now()
 	ctx := r.Context()
 	timeout := requestAttemptTimeout(tokens)
@@ -2718,7 +2753,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30, tags := previewSnippets(body)
+	f30, l30, tags := previewSnippetsScanned(body, bs)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 
@@ -3242,7 +3277,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	}
 }
 
-func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string, tokens int) {
+func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string, tokens int, bs *bodyScan) {
 	start := time.Now()
 	ctx := r.Context()
 	timeout := requestAttemptTimeout(tokens)
@@ -3329,7 +3364,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30, tags := previewSnippets(body)
+	f30, l30, tags := previewSnippetsScanned(body, bs)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 

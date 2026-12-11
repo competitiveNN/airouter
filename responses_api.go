@@ -81,16 +81,17 @@ func (g *GatewayContext) HandleResponses(w http.ResponseWriter, r *http.Request)
 	// Default max_tokens if the client omitted it (same rule as chat
 	// completions). chatReq.MaxTokens mirrors req.MaxOutputTokens, so the
 	// parsed check is correct for the Responses surface too.
+	bs := scanRequestBody(body)
 	if chatReq.MaxTokens == nil {
 		if def := g.defaultMaxTokensForModel(req.Model); def > 0 {
-			body = injectMaxTokens(body, def)
+			body, bs = injectMaxTokensScanned(body, bs, def)
 		}
 	}
 
 	// Vision is detected on the translated chat body, since that is what the
 	// provider will see. The Responses input form (input_image) is translated
 	// to an image_url chat part, so the standard chat marker is present.
-	sessionID := bodySessionID(body)
+	sessionID := bodySessionIDScanned(body, bs)
 
 	// Same up-front context check as the chat surface: a prompt no reachable
 	// model can hold would otherwise spend the whole interruption budget on
@@ -105,16 +106,16 @@ func (g *GatewayContext) HandleResponses(w http.ResponseWriter, r *http.Request)
 	}
 
 	if req.Stream {
-		g.handleResponsesStream(w, r, body, chatReq, sessionID)
+		g.handleResponsesStream(w, r, body, chatReq, sessionID, bs)
 		return
 	}
-	g.handleResponsesCompletion(w, r, body, chatReq, sessionID)
+	g.handleResponsesCompletion(w, r, body, chatReq, sessionID, bs)
 }
 
 // handleResponsesCompletion drives the non-streaming /v1/responses fallback
 // loop. It mirrors handleCompletion: select an endpoint, forward, and on
 // failure mark it tried, record an error, and move to the next in the chain.
-func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string) {
+func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string, bs *bodyScan) {
 	start := time.Now()
 	ctx := r.Context()
 	tokens := estimateTokens(req)
@@ -138,7 +139,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30, tags := previewSnippets(body)
+	f30, l30, tags := previewSnippetsScanned(body, bs)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
@@ -450,7 +451,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 // response. Any text already emitted to the client is carried into the
 // retry as prior assistant context so the new model continues rather than
 // restarting.
-func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string) {
+func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Request, body []byte, req *ChatCompletionRequest, sessionID string, bs *bodyScan) {
 	start := time.Now()
 	ctx := r.Context()
 
@@ -507,7 +508,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30, tags := previewSnippets(body)
+	f30, l30, tags := previewSnippetsScanned(body, bs)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).

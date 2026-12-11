@@ -158,12 +158,13 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 
 	// Default max_tokens if the client omitted it (same rule as the HTTP
 	// surfaces). chatReq.MaxTokens mirrors req.MaxOutputTokens.
+	bs := scanRequestBody(body)
 	if chatReq.MaxTokens == nil {
 		if def := g.defaultMaxTokensForModel(req.Model); def > 0 {
-			body = injectMaxTokens(body, def)
+			body, bs = injectMaxTokensScanned(body, bs, def)
 		}
 	}
-	sessionID := bodySessionID(body)
+	sessionID := bodySessionIDScanned(body, bs)
 
 	// A WebSocket turn is always streamed: the socket is a persistent
 	// transport and the client expects incremental events.
@@ -199,7 +200,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	if servingModel == "" {
 		servingModel = req.Model
 	}
-	f30, l30, tags := previewSnippets(body)
+	f30, l30, tags := previewSnippetsScanned(body, bs)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
