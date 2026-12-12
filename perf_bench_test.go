@@ -366,3 +366,42 @@ func BenchmarkPreviewSnippets(b *testing.B) {
 		_, _, _ = previewSnippetsScanned(body, bs)
 	}
 }
+
+// largeToolBody extends largeChatBody with a tools array, the shape that
+// pays for schema parsing.
+func largeToolBody() []byte {
+	base := largeChatBody()
+	out := make([]byte, 0, len(base)+256)
+	out = append(out, base[:len(base)-1]...) // drop the trailing '}'
+	out = append(out, `,"tools":[{"type":"function","function":{"name":"edit",`...)
+	out = append(out, `"parameters":{"properties":{"path":{"type":"string"},"line":{"type":"integer"},`...)
+	out = append(out, `"data":{"type":"string"},"dry":{"type":"boolean"}}}}}]}`...)
+	return out
+}
+
+// BenchmarkLargeBodyToolSchemas measures schema extraction on a 550 KB
+// body that carries tools: the whole-body parse decoded every message to
+// reach the tools array, and the handlers called it once per fallback
+// attempt. Both variants run so the A/B is visible in one output.
+func BenchmarkLargeBodyToolSchemas(b *testing.B) {
+	body := largeToolBody()
+	bs := scanRequestBody(body)
+	if got := parseToolSchemasScanned(body, bs); got == nil {
+		b.Fatal("largeToolBody produced no typed schemas")
+	}
+	if got := parseToolSchemas(body); got == nil {
+		b.Fatal("largeToolBody produced no typed schemas (whole-body)")
+	}
+	b.Run("WholeBody", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = parseToolSchemas(body)
+		}
+	})
+	b.Run("Scanned", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = parseToolSchemasScanned(body, bs)
+		}
+	})
+}

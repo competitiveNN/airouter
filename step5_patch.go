@@ -106,29 +106,24 @@ func patchWithSchemas(p ModelPatch, s *toolSchemaSet) ModelPatch {
 // ("integer", "number", "boolean", "object", "array", "string", ...).
 type toolSchemaSet map[string]map[string]string
 
-// parseToolSchemas extracts declared parameter types from a chat
-// request body's tools array. It returns nil when the body carries no
-// tools or does not parse; argument coercion then keeps strings.
-func parseToolSchemas(body []byte) *toolSchemaSet {
-	if !bytes.Contains(body, []byte(`"tools"`)) {
-		return nil
-	}
-	var doc struct {
-		Tools []struct {
-			Function struct {
-				Name       string `json:"name"`
-				Parameters struct {
-					Properties map[string]json.RawMessage `json:"properties"`
-				} `json:"parameters"`
-			} `json:"function"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil
-	}
-	out := make(toolSchemaSet, len(doc.Tools))
+// toolDoc is one entry of a tools array: name plus its parameter
+// properties, kept raw so schemaTypeName resolves each declared type.
+type toolDoc struct {
+	Function struct {
+		Name       string `json:"name"`
+		Parameters struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		} `json:"parameters"`
+	} `json:"function"`
+}
+
+// toolSchemaSetFrom builds the schema set from a decoded tools array. It
+// returns nil when no parameter carries a typed declaration, which is
+// the signal the coercion path keeps strings.
+func toolSchemaSetFrom(tools []toolDoc) *toolSchemaSet {
+	out := make(toolSchemaSet, len(tools))
 	any := false
-	for _, t := range doc.Tools {
+	for _, t := range tools {
 		name := t.Function.Name
 		if name == "" {
 			continue
@@ -146,6 +141,45 @@ func parseToolSchemas(body []byte) *toolSchemaSet {
 		return nil
 	}
 	return &out
+}
+
+// parseToolSchemas extracts declared parameter types from a chat
+// request body's tools array. It returns nil when the body carries no
+// tools or does not parse; argument coercion then keeps strings.
+func parseToolSchemas(body []byte) *toolSchemaSet {
+	if !bytes.Contains(body, []byte(`"tools"`)) {
+		return nil
+	}
+	var doc struct {
+		Tools []toolDoc `json:"tools"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil
+	}
+	return toolSchemaSetFrom(doc.Tools)
+}
+
+// parseToolSchemasScanned is parseToolSchemas against a cached top-level
+// scan: the tools member is located by span and only its own bytes are
+// unmarshaled, instead of decoding every message in the body. A request
+// without a tools member answers nil without touching the conversation,
+// and a missing/unusable scan falls back to the whole-body parse.
+func parseToolSchemasScanned(body []byte, s *bodyScan) *toolSchemaSet {
+	if s == nil || !s.ok {
+		return parseToolSchemas(body)
+	}
+	span, found := findJSONMember(s.obj, "tools")
+	if !found {
+		return nil
+	}
+	if span.Start < 0 || span.End > len(body) || span.Start >= span.End {
+		return parseToolSchemas(body)
+	}
+	var tools []toolDoc
+	if err := json.Unmarshal(body[span.Start:span.End], &tools); err != nil {
+		return nil
+	}
+	return toolSchemaSetFrom(tools)
 }
 
 // schemaTypeName resolves a whole property schema to its first

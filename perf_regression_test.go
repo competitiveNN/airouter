@@ -1886,3 +1886,67 @@ func TestRouterLatencyLockRaceFree(t *testing.T) {
 		t.Errorf("MaxLatency = %v, want >= the 42ms sample just recorded", max)
 	}
 }
+
+// TestParseToolSchemasScannedEquivalence pins the span-scoped schema parse
+// against the whole-body parse it replaces: identical sets on tools
+// arrays (typed, untyped, multi, anyOf), nil on absent tools, a prose
+// mention of the field, a null array, and a member after a long
+// conversation. The one deliberate divergence is a JSON-escaped key
+// ("tool\u0073"): the scan decodes member names, which is the correct
+// reading of the same bytes.
+func TestParseToolSchemasScannedEquivalence(t *testing.T) {
+	longMsg := strings.Repeat("word ", 200)
+	cases := map[string][]byte{
+		"typed": []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],` +
+			`"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"integer"},"b":{"type":["string","null"]}}}}}]}`),
+		"untyped": []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],` +
+			`"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"string"}}}}}]}`),
+		"no props": []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],` +
+			`"tools":[{"type":"function","function":{"name":"f"}}]}`),
+		"multi": []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],` +
+			`"tools":[{"type":"function","function":{"name":"f1","parameters":{"properties":{"a":{"type":"boolean"}}}}},` +
+			`{"type":"function","function":{"name":"f2","parameters":{"properties":{"b":{"type":"number"}}}}}]}`),
+		"anyof": []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],` +
+			`"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"anyOf":[{"type":"null"},{"type":"integer"}]}}}}}]}`),
+		"null tools":  []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],"tools":null}`),
+		"empty tools": []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],"tools":[]}`),
+		"prose mention": []byte(`{"model":"work","messages":[{"role":"user","content":` +
+			`"the tools array and "tools" appear in prose only"}]}`),
+		"absent": []byte(`{"model":"work","messages":[{"role":"user","content":"` + longMsg + `"}]}`),
+		"after long": []byte(`{"model":"work","messages":[{"role":"user","content":"` + longMsg + `"}],` +
+			`"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"integer"}}}}}]}`),
+		"no messages": []byte(`{"model":"work",` +
+			`"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"integer"}}}}}]}`),
+	}
+	for name, body := range cases {
+		bs := scanRequestBody(body)
+		want := parseToolSchemas(body)
+		got := parseToolSchemasScanned(body, bs)
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s: scanned %v != whole-body %v", name, got, want)
+		}
+		// A nil/unusable scan falls back to the whole-body parse.
+		if loose := parseToolSchemasScanned(body, nil); fmt.Sprint(loose) != fmt.Sprint(want) {
+			t.Errorf("%s: nil-scan %v != whole-body %v", name, loose, want)
+		}
+		if bs2 := scanRequestBody(body); fmt.Sprint(parseToolSchemasScanned(body, bs2)) != fmt.Sprint(want) {
+			t.Errorf("%s: second scan disagrees", name)
+		}
+	}
+}
+
+// TestParseToolSchemasScannedBodyVersion pins scan discipline: the span is
+// only valid for the bytes it was built from, so a scan of another body
+// answers through the span guard, never garbage.
+func TestParseToolSchemasScannedBodyVersion(t *testing.T) {
+	withTools := []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"integer"}}}}}]}`)
+	noTools := []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}]}`)
+	bs := scanRequestBody(noTools)
+	if got := parseToolSchemasScanned(withTools, bs); got != nil {
+		t.Errorf("stale scan (built from a tools-free body) returned %v, want nil", got)
+	}
+	bs2 := scanRequestBody(withTools)
+	if got := parseToolSchemasScanned(noTools, bs2); got != nil {
+		t.Errorf("stale scan (built from a tools body) returned %v on a tools-free body, want nil", got)
+	}
+}
