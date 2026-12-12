@@ -652,15 +652,18 @@ func opencodeGateBody(body []byte) []byte {
 	}
 
 	messagesSpan, hasMessages := findJSONMember(obj, "messages")
-	var msgElems []jsonSpan
-	messagesIsArray := false
-	if hasMessages {
-		msgElems, messagesIsArray = jsonArrayElements(body, messagesSpan)
-	}
 	officialSystem := opencodeCLISystemMessage()
+	// Only the first message decides needSystem, so the walk stops there:
+	// materializing every message span of a long conversation was a second
+	// full pass over the body on each attempt. The walk reports a non-array
+	// exactly as before, so needSystem still defaults to true for one, and
+	// the rewrite path below re-walks the array when it has to splice.
 	needSystem := true
-	if messagesIsArray && len(msgElems) > 0 {
-		needSystem = !opencodeMessageIsOfficial(body[msgElems[0].Start:msgElems[0].End])
+	if hasMessages {
+		jsonArrayElementSpans(body, messagesSpan, func(start, end int) bool {
+			needSystem = !opencodeMessageIsOfficial(body[start:end])
+			return false
+		})
 	}
 
 	if streamOn && streamOptsOn && !needSystem && hasTools && toolsIsArray && len(elems) == 12 && !hasClientTools(body, elems, officialNames) {
@@ -700,6 +703,7 @@ func opencodeGateBody(body []byte) []byte {
 	// The official system prompt is the first message; the client's own
 	// messages follow it untouched.
 	if needSystem {
+		messagesIsArray, messagesNonEmpty := opencodeMessagesArray(body, messagesSpan, hasMessages)
 		switch {
 		case messagesIsArray:
 			if messagesSpan.Start < 0 || messagesSpan.Start >= len(body) || body[messagesSpan.Start] != '[' {
@@ -707,7 +711,7 @@ func opencodeGateBody(body []byte) []byte {
 			}
 			at := messagesSpan.Start + 1
 			repl := append([]byte{}, officialSystem...)
-			if len(msgElems) > 0 {
+			if messagesNonEmpty {
 				repl = append(repl, ',')
 			}
 			edits = append(edits, jsonEdit{Start: at, End: at, Replacement: repl})
@@ -746,6 +750,22 @@ func opencodeGateBody(body []byte) []byte {
 	}
 
 	return applyJSONEdits(body, edits)
+}
+
+// opencodeMessagesArray reports whether the messages member is an array the
+// span walker reads end to end, and whether it carries an element. It runs
+// only on the rewrite path, whose splice decision needs the whole array.
+func opencodeMessagesArray(body []byte, span jsonSpan, has bool) (isArray, nonEmpty bool) {
+	if !has {
+		return false, false
+	}
+	if !jsonArrayElementSpans(body, span, func(start, end int) bool {
+		nonEmpty = true
+		return true
+	}) {
+		return false, false
+	}
+	return true, nonEmpty
 }
 
 // hasClientTools reports whether any of elems is a tool the official CLI does

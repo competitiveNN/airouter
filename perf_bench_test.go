@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -425,5 +426,31 @@ func BenchmarkCompletionTransforms(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = p.TransformCompletion(body)
 		_, _ = ScrubMarkupBody(body)
+	}
+}
+
+// BenchmarkOpencodeGateBody measures the per-attempt opencode gate on the
+// body shape the official CLI actually sends: a long conversation that
+// already satisfies the gate. Only the first message is read now; every
+// message span used to be materialized on each of the chain's attempts.
+func BenchmarkOpencodeGateBody(b *testing.B) {
+	if len(opencodeCLIToolset()) == 0 || len(opencodeCLIToolsBytes) == 0 {
+		b.Fatal("official toolset unavailable")
+	}
+	filler := strings.Repeat(`{"role":"user","content":"`+strings.Repeat("x", 900)+`"},`, 300)
+	body := []byte(`{"model":"m","stream":true,"stream_options":{"include_usage":true},` +
+		`"tools":` + string(opencodeCLIToolsBytes) +
+		`,"messages":[` + string(opencodeCLISystemMessage()) + `,` + filler +
+		`{"role":"user","content":"tail"}]}`)
+	if got := opencodeGateBody(body); !bytes.Equal(got, body) {
+		b.Fatal("fixture body does not satisfy the gate fast path")
+	}
+	if !bytes.Contains(body, []byte("\"model\":\"m\"")) {
+		b.Fatal("fixture lost its model member")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = opencodeGateBody(body)
 	}
 }
