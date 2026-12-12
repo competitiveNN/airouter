@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2026-12-11T05:07:48.323144Z",
+  "fetched_at": "2026-12-11T15:37:53.575403Z",
   "first_seen": {
     "ai21labs/jamba-1.5-large-instruct": "2026-11-06",
     "beam-free": "2026-10-16",
@@ -45,6 +45,7 @@
     "seaglass-alpha-free": "2026-11-26",
     "seedance-2.5": "2026-12-09",
     "seedance-2.5-flash": "2026-12-09",
+    "seedream-5.5": "2026-12-11",
     "stealth/crux-alpha:free": "2026-12-08",
     "stealth/glyph-cluster:free": "2026-10-08",
     "stealth/tinsel-alpha:free": "2026-12-05",
@@ -68,6 +69,8 @@
     "flint-40b-free": "2026-12-10",
     "gemma4:31b": "2026-12-04",
     "glm-5.3-flash-free": "2026-11-19",
+    "gpt-live-1": "2026-12-11",
+    "grok-imagine-image-2.0": "2026-12-11",
     "ibm/granite-3.0-3b-a800m-instruct": "2026-11-16",
     "ibm/granite-3.0-8b-instruct": "2026-11-16",
     "longcat-2.5-free": "2026-11-23",
@@ -76,8 +79,13 @@
     "nemotron-3-super": "2026-12-04",
     "nemotron-3-ultra": "2026-12-04",
     "recursive/flint-v1.0:free": "2026-12-04",
+    "seedance-2.5": "2026-12-11",
+    "seedance-2.5-flash": "2026-12-11",
+    "seedream-5.5": "2026-12-11",
     "stealth/tinsel-alpha:free": "2026-12-09",
     "tidepool-alpha-free": "2026-11-25",
-    "tinsel-alpha-free": "2026-12-08"
+    "tinsel-alpha-free": "2026-12-08",
+    "veo-3.1": "2026-12-11",
+    "veo-3.1-fast": "2026-12-11"
   }
 }
