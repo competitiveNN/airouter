@@ -1,8 +1,6 @@
 package main
 
 import (
-	"hash/fnv"
-	"io"
 	"log"
 	"slices"
 	"sort"
@@ -437,15 +435,28 @@ func pickTopKJitteredLocked(endpoints []ModelEndpoint, logicalModel, sessionID s
 		return &ep
 	}
 	candidates := endpoints[:k]
-	h := fnv.New64a()
-	_, _ = io.WriteString(h, logicalModel)
-	_, _ = io.WriteString(h, "\x00")
-	_, _ = io.WriteString(h, sessionID)
-	for i := range candidates {
-		_, _ = io.WriteString(h, "\x00")
-		_, _ = io.WriteString(h, candidates[i].Key())
+	// FNV-1a over the same byte stream fnv.New64a consumed (logicalModel,
+	// sessionID, then each candidate key, NUL-separated), inlined so the
+	// hash state does not allocate a hash.Hash64 per pick.
+	const fnvOffset64 = 14695981039346656037
+	const fnvPrime64 = 1099511628211
+	h := uint64(fnvOffset64)
+	mix := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= fnvPrime64
+		}
 	}
-	idx := int(h.Sum64() % uint64(len(candidates)))
+	mix(logicalModel)
+	h ^= 0
+	h *= fnvPrime64
+	mix(sessionID)
+	for i := range candidates {
+		h ^= 0
+		h *= fnvPrime64
+		mix(candidates[i].Key())
+	}
+	idx := int(h % uint64(len(candidates)))
 	ep := candidates[idx]
 	return &ep
 }

@@ -243,6 +243,26 @@ func TestModelEndpointKey(t *testing.T) {
 	if ep.Key() != "openai:gpt-4" {
 		t.Errorf("expected openai:gpt-4, got %s", ep.Key())
 	}
+	ep.setKeyIndex(2)
+	if ep.Key() != "openai:gpt-4:2" {
+		t.Errorf("expected openai:gpt-4:2 after setKeyIndex(2), got %s", ep.Key())
+	}
+	ep.setKeyIndex(0)
+	if ep.Key() != "openai:gpt-4" {
+		t.Errorf("expected openai:gpt-4 after setKeyIndex(0), got %s", ep.Key())
+	}
+	// A prepared endpoint retargeted by hand (no setKeyIndex) must miss
+	// the cache, not collide onto the index-0 identity.
+	prep := ModelEndpoint{Provider: "openai", Model: "gpt-4", key: "openai:gpt-4", keyIdx: 0, modelKey: "openai:gpt-4"}
+	prep.APIKeyIndex = 3
+	if prep.Key() != "openai:gpt-4:3" {
+		t.Errorf("expected openai:gpt-4:3 for hand-retargeted copy, got %s", prep.Key())
+	}
+	// The cached form itself is served verbatim when the index matches.
+	prep.setKeyIndex(3)
+	if prep.Key() != "openai:gpt-4:3" {
+		t.Errorf("expected cached openai:gpt-4:3, got %s", prep.Key())
+	}
 }
 
 func TestModelEndpointEqual(t *testing.T) {
