@@ -494,3 +494,51 @@ func BenchmarkCCEnvelopePrepared(b *testing.B) {
 		}
 	}
 }
+
+// toolBearingChunkStream is a stream where every chunk carries both
+// content and a tool-call delta: the shape that exercises the
+// -tool-calls coalescing branch (merge, accumulate, strip) hardest.
+func toolBearingChunkStream(n int) string {
+	var b strings.Builder
+	b.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n")
+	for i := 0; i < n; i++ {
+		b.WriteString(fmt.Sprintf(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"w%d","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"f%d\"}"}}]}}]}`+"\n\n", i, i))
+	}
+	b.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1234,"total_tokens":1244}}` + "\n\n")
+	b.WriteString("data: [DONE]\n\n")
+	return b.String()
+}
+
+// BenchmarkStreamSSEToolBearingOn measures the -tool-calls ON path on a
+// tool-bearing stream: the span-scoped merge, the replay accumulator's
+// decode fallback, and the delta strip. Before the span merge this was
+// 2.86ms / ~10.5k allocs per 200-event stream.
+func BenchmarkStreamSSEToolBearingOn(b *testing.B) {
+	input := toolBearingChunkStream(200)
+	p := &Proxy{}
+	p.toolCalls.Store(true)
+	fl := benchFlusher{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkStreamSSEToolBearingOff is the same stream with the flag off:
+// verbatim forwarding plus the index normalizer. The A/B against On is
+// the point of running both.
+func BenchmarkStreamSSEToolBearingOff(b *testing.B) {
+	input := toolBearingChunkStream(200)
+	p := &Proxy{}
+	fl := benchFlusher{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

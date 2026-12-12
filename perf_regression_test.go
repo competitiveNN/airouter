@@ -2263,3 +2263,46 @@ func TestCCPartsForBodyScanInvalidation(t *testing.T) {
 		t.Errorf("re-prepared envelope lost the partial assistant message:\n%s", env)
 	}
 }
+
+// TestStreamSSEContentBeforeToolCallsNotDuplicated pins the fix for a
+// latent duplication on the -tool-calls path: fastChunkDelta writes the
+// delta's content as it walks, then bails to the json.Unmarshal fallback
+// on seeing tool_calls -- and the fallback wrote the same content again.
+// A chunk whose content member precedes its tool_calls member therefore
+// replayed HELLOHELLO into the fallback accumulator (and the resumed
+// answer's prefix). Both memorders must accumulate exactly once.
+func TestStreamSSEContentBeforeToolCallsNotDuplicated(t *testing.T) {
+	for name, delta := range map[string]string{
+		"content-first":   `{"role":"assistant","content":"HELLO","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}`,
+		"toolcalls-first": `{"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}],"content":"HELLO"}`,
+	} {
+		input := `data: {"id":"x","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":` + delta + `,"finish_reason":null}]}` + "\n\n" +
+			`data: {"id":"x","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n" +
+			"data: [DONE]\n\n"
+		p := &Proxy{}
+		p.toolCalls.Store(true)
+		fl := benchFlusher{}
+		acc, tcs, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil)
+		if err != nil {
+			t.Fatalf("%s: streamSSE: %v", name, err)
+		}
+		if acc != "HELLO" {
+			t.Errorf("%s: acc = %q, want exactly %q (duplicated content)", name, acc, "HELLO")
+		}
+		if len(tcs) != 1 || tcs[0].Name != "f" || tcs[0].Arguments != "{}" {
+			t.Errorf("%s: tcs = %+v, want one f/{} call", name, tcs)
+		}
+	}
+	// And with tool-calls off the verbatim path must not duplicate either.
+	input := `data: {"id":"x","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"HELLO","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":null}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	p := &Proxy{}
+	fl := benchFlusher{}
+	acc, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil)
+	if err != nil {
+		t.Fatalf("off: streamSSE: %v", err)
+	}
+	if acc != "HELLO" {
+		t.Errorf("off: acc = %q, want exactly %q", acc, "HELLO")
+	}
+}
