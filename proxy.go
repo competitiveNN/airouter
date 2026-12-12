@@ -4239,7 +4239,7 @@ func fastChunkContent(payload []byte, acc *strings.Builder, reasoning *strings.B
 			return false
 		}
 		i = skipJSONSpace(payload, i+1)
-		if bytes.Equal(key, []byte("choices")) {
+		if len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("choices")) {
 			end, ok := fastChunkChoices(payload, i, acc, reasoning)
 			if !ok {
 				return false
@@ -4328,7 +4328,7 @@ func fastChunkChoice(payload []byte, i int, acc *strings.Builder, reasoning *str
 			return 0, false
 		}
 		i = skipJSONSpace(payload, i+1)
-		if bytes.Equal(key, []byte("delta")) {
+		if len(key) == 5 && key[0] == 'd' && bytes.Equal(key, []byte("delta")) {
 			end, ok := fastChunkDelta(payload, i, acc, reasoning)
 			if !ok {
 				return 0, false
@@ -4393,7 +4393,7 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
-		case bytes.Equal(key, []byte("content")):
+		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("content")):
 			if i < len(payload) && payload[i] == '"' {
 				text, escaped, end, ok := fastJSONString(payload, i)
 				if !ok {
@@ -4424,28 +4424,28 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 				break
 			}
 			return 0, false
-		case bytes.Equal(key, []byte("reasoning_content")):
+		case len(key) == 17 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_content")):
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
 				return 0, false
 			}
 			reasoningContent = payload[i:end]
 			i = end
-		case bytes.Equal(key, []byte("reasoning")):
+		case len(key) == 9 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning")):
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
 				return 0, false
 			}
 			reasoningField = payload[i:end]
 			i = end
-		case bytes.Equal(key, []byte("reasoning_text")):
+		case len(key) == 14 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_text")):
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
 				return 0, false
 			}
 			reasoningText = payload[i:end]
 			i = end
-		case bytes.Equal(key, []byte("tool_calls")):
+		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
 			return 0, false
 		default:
 			end, ok := scanJSONValue(payload, i)

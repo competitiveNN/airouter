@@ -4,6 +4,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
+	"slices"
 	"sort"
 	"time"
 )
@@ -339,8 +340,19 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	for i := range order {
 		order[i] = i
 	}
-	sort.SliceStable(order, func(i, j int) bool {
-		return scores[order[i]] > scores[order[j]]
+	// slices.SortStableFunc over the index permutation: no reflection
+	// swapper allocation per pass (sort.SliceStable builds one), and the
+	// comparator reads scores through the permutation.
+	slices.SortStableFunc(order, func(a, b int) int {
+		sa, sb := scores[a], scores[b]
+		switch {
+		case sa > sb:
+			return -1
+		case sa < sb:
+			return 1
+		default:
+			return 0
+		}
 	})
 	if len(order) < 2 {
 		return

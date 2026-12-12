@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -280,9 +281,29 @@ func (m *Metrics) RecordDashboardTokens(endpoint string, tokens int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t := m.attemptTickForLocked()
-	key := singleLabelKey("endpoint", endpoint)
-	t.tokens[key] = t.tokens[key] + tokens
-	if _, exists := t.endpoints[key]; !exists {
-		t.endpoints[key] = endpoint
+	// Zero-alloc stack-buffer key for the per-tick maps: a lookup (and an
+	// assignment to an existing key) with a string([]byte) conversion does
+	// not allocate; singleLabelKey's builder path does, once per call.
+	if strings.ContainsAny(endpoint, "\\\"\n") || len("endpoint")+len(endpoint)+3 > 160 {
+		key := singleLabelKey("endpoint", endpoint)
+		t.tokens[key] = t.tokens[key] + tokens
+		if _, exists := t.endpoints[key]; !exists {
+			t.endpoints[key] = endpoint
+		}
+		return
+	}
+	var buf [160]byte
+	n := copy(buf[:], "endpoint")
+	buf[n] = '='
+	n++
+	buf[n] = '"'
+	n++
+	n += copy(buf[n:], endpoint)
+	buf[n] = '"'
+	n++
+	k := labelKey(buf[:n])
+	t.tokens[k] = t.tokens[k] + tokens
+	if _, exists := t.endpoints[k]; !exists {
+		t.endpoints[k] = endpoint
 	}
 }
