@@ -951,7 +951,7 @@ func bodySessionIDScanned(body []byte, s *bodyScan) string {
 				// malformed element aborts the walk (the slice version set
 				// elems=nil and fell through to the whole-array hash with
 				// whatever anchor was already found).
-				jsonArrayElementSpans(body, msgsSpan.Start, func(start, end int) bool {
+				jsonArrayElementSpans(body, msgsSpan, func(start, end int) bool {
 					m, ok := jsonObjectAt(body, jsonSpan{Start: start, End: end})
 					if !ok {
 						return false
@@ -1196,12 +1196,13 @@ func (g *GatewayContext) HandleChatCompletions(w http.ResponseWriter, r *http.Re
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxLargeRequestBytes)
-	body, err := readRequestBody(r)
+	body, releaseBody, err := readRequestBodyPooled(r)
 	if err != nil {
 		writeAPIError(w, 400, "Failed to read request body", "invalid_request_error", "bad_request")
 		g.recordRequest("", 400, time.Since(start))
 		return
 	}
+	defer releaseBody()
 
 	// Only the routing knobs are decoded here. The conversation is already in
 	// the raw body, and decoding it copied every message's content (the
@@ -1314,6 +1315,65 @@ func readRequestBody(r *http.Request) ([]byte, error) {
 				return buf, nil
 			}
 			return nil, err
+		}
+	}
+}
+
+// readRequestBodyPooled is readRequestBody over a requestBodyBufPool buffer:
+// the production handlers' bodies are the single largest allocation per
+// request (62% of allocated bytes on the large-chat profile), and pooling
+// them removes the malloc+zeroing of the whole conversation per request.
+// Ownership transfers to the caller, who must invoke release once the body
+// is dead (the handlers defer it right after the read; every body use --
+// scan spans, preview windows, inject -- ends before the handler returns).
+// release is idempotent. A chunked body (no Content-Length) is read with
+// io.ReadAll and its release is a no-op: there is no pooled array to return.
+// If the read grows past the declared length the final (grown) array is the
+// one returned; a body later reallocated by injectMaxTokens leaves the older
+// array to release, which is still exclusively owned at that point.
+func readRequestBodyPooled(r *http.Request) ([]byte, func(), error) {
+	if r.ContentLength <= 0 {
+		b, err := io.ReadAll(r.Body)
+		return b, func() {}, err
+	}
+	bp := requestBodyBufPool.Get().(*[]byte)
+	buf := *bp
+	want := int(r.ContentLength) + 1 + requestBodyHeadroom
+	if cap(buf) < want {
+		buf = make([]byte, 0, want)
+		// The undersized pooled buffer is dropped (GC), mirroring
+		// replaceJSONValuePooled; it happens once per size class.
+	}
+	buf = buf[:0]
+	for {
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		n, err := r.Body.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				*bp = buf
+				released := false
+				release := func() {
+					if released {
+						return
+					}
+					released = true
+					b := *bp
+					if cap(b) <= maxPooledRequestBody {
+						*bp = b[:0]
+						requestBodyBufPool.Put(bp)
+					}
+				}
+				return buf, release, nil
+			}
+			*bp = buf
+			if cap(buf) <= maxPooledRequestBody {
+				*bp = buf[:0]
+				requestBodyBufPool.Put(bp)
+			}
+			return nil, func() {}, err
 		}
 	}
 }
@@ -1489,7 +1549,7 @@ func previewSnippetsScanned(body []byte, s *bodyScan) (string, string, []string)
 	// retained. jsonArrayElementSpans reports false for both "stopped" and
 	// "malformed"; the window collected so far is kept either way, which is
 	// the best-effort contract this function has always had.
-	jsonArrayElementSpans(body, msgsSpan.Start, func(start, end int) bool {
+	jsonArrayElementSpans(body, msgsSpan, func(start, end int) bool {
 		feedPreviewMessage(body, jsonSpan{Start: start, End: end}, &acc)
 		return acc.firstN < n
 	})

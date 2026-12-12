@@ -264,11 +264,12 @@ func (s *providerServer) handleChatCompletions(w http.ResponseWriter, r *http.Re
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxLargeRequestBytes)
-	body, err := readRequestBody(r)
+	body, releaseBody, err := readRequestBodyPooled(r)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "Failed to read request body", "invalid_request_error", "bad_request")
 		return
 	}
+	defer releaseBody()
 
 	var head struct {
 		Model  string `json:"model"`

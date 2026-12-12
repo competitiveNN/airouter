@@ -369,11 +369,12 @@ func (s *CommandCodeShim) HandleChatCompletions(w http.ResponseWriter, r *http.R
 	defer release()
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxLargeRequestBytes)
-	body, err := readRequestBody(r)
+	body, releaseBody, err := readRequestBodyPooled(r)
 	if err != nil {
 		writeAPIError(w, 400, "Failed to read request body", "invalid_request_error", "bad_request")
 		return
 	}
+	defer releaseBody()
 
 	// Only the two routing knobs are decoded; the body is forwarded as it
 	// arrived, exactly like the gateway's own chat path.

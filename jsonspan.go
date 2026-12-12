@@ -225,23 +225,28 @@ func jsonMemberSpan(body []byte, i int, key string) (span jsonSpan, found bool, 
 	}
 }
 
-// jsonArrayElementSpans calls fn for every element of the JSON array that
-// starts at body[i], without allocating a slice of spans for it.
+// jsonArrayElementSpans calls fn for every element of the JSON array at
+// span, without allocating a slice of spans for it.
+//
+// The span's End bounds the walk, so there is no whole-array pre-scan: the
+// old offset-only form first ran scanJSONValue over the entire array to
+// find its end (a full extra pass over every message byte, paid even by
+// walks that stop at the second element, like the session anchor) and then
+// re-scanned each element. Spans here come from scans that already
+// validated the value (scanJSONObjectAt / jsonMemberSpan both ran
+// scanJSONValue over it), so the bound is exact and every malformed shape
+// reachable through them fails identically in the per-element checks.
 //
 // fn returns false to stop the walk.
-func jsonArrayElementSpans(body []byte, i int, fn func(start, end int) bool) bool {
-	if i >= len(body) || body[i] != '[' {
+func jsonArrayElementSpans(body []byte, span jsonSpan, fn func(start, end int) bool) bool {
+	if span.Start < 0 || span.End > len(body) || span.Start >= span.End || body[span.Start] != '[' {
 		return false
 	}
-	// The array's end is found by scanning the value, not by looking for the
-	// next ']': a nested array or a ']' inside a string would end the search
-	// early.
-	arrayEnd, ok := scanJSONValue(body, i)
-	if !ok || arrayEnd <= i {
+	end := span.End - 1
+	if body[end] != ']' {
 		return false
 	}
-	end := arrayEnd - 1
-	j := skipJSONSpace(body, i+1)
+	j := skipJSONSpace(body, span.Start+1)
 	if j == end {
 		return true
 	}

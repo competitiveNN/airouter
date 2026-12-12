@@ -1068,7 +1068,7 @@ func injectGeminiThoughtSignaturesFast(body []byte) (out []byte, changed bool, o
 		return body, false, true
 	}
 	var edits []jsonEdit
-	walked := jsonArrayElementSpans(body, msgsSpan.Start, func(start, end int) bool {
+	walked := jsonArrayElementSpans(body, msgsSpan, func(start, end int) bool {
 		roleSpan, hasRole, _, roleOK := jsonMemberSpan(body, start, "role")
 		if !roleOK || !hasRole {
 			return true
@@ -1080,7 +1080,7 @@ func injectGeminiThoughtSignaturesFast(body []byte) (out []byte, changed bool, o
 		if !callsOK || !hasCalls {
 			return true
 		}
-		jsonArrayElementSpans(body, callsSpan.Start, func(callStart, callEnd int) bool {
+		jsonArrayElementSpans(body, callsSpan, func(callStart, callEnd int) bool {
 			edit, needed := geminiSignatureEdit(body, callStart, callEnd)
 			if needed {
 				edits = append(edits, edit)
