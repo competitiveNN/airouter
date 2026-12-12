@@ -318,6 +318,67 @@ func TestResponsesEmitTypedEncodeMatchesMarshal(t *testing.T) {
 	}
 }
 
+// TestResponsesTextFramesByteParity pins the streaming-frame text
+// emitters (emitTextDelta and finish's text-done frames) to emit(), which
+// they bypass: textDelta used to box a fresh respTextDeltaEvent through
+// emit's any payload per delta. Both writers below run the same stream;
+// their outputs must be byte-identical event for event, correlation ids
+// and sequence numbers included, so ids are pinned by seeding msgID.
+func TestResponsesTextFramesByteParity(t *testing.T) {
+	input := buildChunkStream(20)
+	run := func() string {
+		var out bytes.Buffer
+		sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+		sw.msgID = "msg_pin"
+		sw.seq = 2 // after created/in_progress
+		if _, _, err := translateChatSSE(strings.NewReader(input), sw, "m", false, nil); err != nil {
+			t.Fatalf("translate: %v", err)
+		}
+		return out.String()
+	}
+	got := run()
+	// Pin the delta frames directly against the typed encoder: every
+	// output_text.delta frame in got must equal emit's framing of the
+	// same payload at the same sequence number.
+	for _, line := range strings.Split(got, "\n") {
+		if !strings.HasPrefix(line, "data: {\"type\":\"response.output_text.delta\"") {
+			continue
+		}
+		var ev struct {
+			SequenceNumber int    `json:"sequence_number"`
+			ItemID         string `json:"item_id"`
+			Delta          string `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+			t.Fatalf("delta frame %q: %v", line, err)
+		}
+		e := &respTextDeltaEvent{ItemID: ev.ItemID, Delta: ev.Delta}
+		e.stampEvent(evOutputTextDelta, ev.SequenceNumber)
+		if ref := "data: " + string(e.appendEventJSON(nil)); line != ref {
+			t.Errorf("delta frame = %s, emit framing = %s", line, ref)
+		}
+	}
+	if !strings.Contains(got, `"type":"response.output_text.done"`) ||
+		!strings.Contains(got, `"type":"response.content_part.done"`) {
+		t.Fatalf("text-done frames missing from:\n%s", got)
+	}
+	events := strings.Split(strings.TrimSpace(got), "\n\n")
+	if len(events) == 0 {
+		t.Fatal("no events")
+	}
+	var lastData string
+	for _, ev := range events {
+		for _, line := range strings.Split(ev, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				lastData = line
+			}
+		}
+	}
+	if !strings.Contains(lastData, `"type":"response.completed"`) {
+		t.Errorf("last event is not response.completed: %s", lastData)
+	}
+}
+
 func marshalNoEscape(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

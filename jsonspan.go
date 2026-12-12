@@ -298,6 +298,45 @@ func jsonArrayElementSpans(body []byte, span jsonSpan, fn func(start, end int) b
 	}
 }
 
+// countArrayElementsCapped counts the elements of the array at span,
+// stopping as soon as the count exceeds capN (returning capN+1) or the
+// array proves malformed (returning 0). It exists so a caller building
+// a slice per element can pre-grow to the final size instead of paying
+// the append growth series; spans here come from scans that already
+// validated the value, so the walk mirrors jsonArrayElementSpans.
+func countArrayElementsCapped(body []byte, span jsonSpan, capN int) int {
+	if span.Start < 0 || span.End > len(body) || span.Start >= span.End || body[span.Start] != '[' {
+		return 0
+	}
+	end := span.End - 1
+	if body[end] != ']' {
+		return 0
+	}
+	n := 0
+	j := skipJSONSpace(body, span.Start+1)
+	if j == end {
+		return 0
+	}
+	for {
+		stop, good := scanJSONValue(body, j)
+		if !good || stop > end {
+			return 0
+		}
+		n++
+		if n > capN {
+			return n
+		}
+		j = skipJSONSpace(body, stop)
+		if j == end {
+			return n
+		}
+		if j > end || body[j] != ',' {
+			return 0
+		}
+		j = skipJSONSpace(body, j+1)
+	}
+}
+
 // scanJSONValue returns the offset just past the JSON value that starts at
 // body[i].
 func scanJSONValue(body []byte, i int) (int, bool) {
