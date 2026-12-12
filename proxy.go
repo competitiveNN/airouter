@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // StreamAttemptOptions carries the per-request interruption controls for one
@@ -3233,12 +3234,14 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// change it. finalPayload is the payload of the event as processEvent
 		// finally forwards it, and every check below reads it instead of
 		// re-walking the framing to find the data line.
-		finalPayload := sseDataPayload(raw)
-		// Framing span of the payload inside raw, computed once: the needle
-		// scan, the payload gates and both fused folds read it instead of
-		// re-walking the framing. Recomputed when the patch or scrubber
-		// rewrites raw (rewriteSSEEventData returns a fresh event).
-		spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK := sseDataSpan(raw)
+		// Framing span of the payload inside raw, computed once: the
+		// payload, the needle scan, the payload gates and both fused
+		// folds read it instead of re-walking the framing. sseFraming
+		// derives finalPayload from the same walk (sseDataPayload
+		// would walk the lines a second time). Recomputed when the
+		// patch or scrubber rewrites raw (rewriteSSEEventData returns
+		// a fresh event).
+		finalPayload, spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK := sseFraming(raw)
 		if spanOK && !bytes.Equal(raw[spanStart:spanEnd], finalPayload) {
 			spanOK = false
 		}
@@ -3272,8 +3275,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			}
 			if !bytes.Equal(cleaned, payload) {
 				raw = rewriteSSEEventData(raw, cleaned)
-				finalPayload = cleaned
-				spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK = sseDataSpan(raw)
+				finalPayload, spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK = sseFraming(raw)
 				if spanOK && !bytes.Equal(raw[spanStart:spanEnd], finalPayload) {
 					spanOK = false
 				}
@@ -3325,8 +3327,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 					}
 					raw = rewriteSSEEventData(raw, cleaned)
-					finalPayload = cleaned
-					spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK = sseDataSpan(raw)
+					finalPayload, spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK = sseFraming(raw)
 					if spanOK && !bytes.Equal(raw[spanStart:spanEnd], finalPayload) {
 						spanOK = false
 					}
@@ -5346,21 +5347,40 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 // leading-whitespace width (computed exactly as rewriteSSEEventData
 // computes it), lineStop the line's end. ok=false when the event carries
 // no data line (sseDataPayload's TrimSpace fallback), where the fused
-// strip has no framing to splice into.
+// strip has no framing to splice into. Trims are the ASCII space set
+// bytes.TrimSpace starts with: a line carrying a high byte at either
+// edge goes through TrimSpace, whose unicode fallback might trim
+// further, so offsets stay identical on every shape.
 func sseDataSpan(raw []byte) (payloadStart, payloadEnd, at, lead, lineStop int, ok bool) {
 	for at < len(raw) {
 		stop := len(raw)
 		if i := bytes.IndexByte(raw[at:], '\n'); i >= 0 {
 			stop = at + i
 		}
-		line := raw[at:stop]
-		trimmed := bytes.TrimSpace(line)
-		if bytes.HasPrefix(trimmed, []byte("data:")) {
-			lead = len(line) - len(trimmed)
-			rest := line[lead+len("data:"):]
-			pt := bytes.TrimSpace(rest)
-			payloadStart = at + lead + len("data:") + (len(rest) - len(bytes.TrimLeft(rest, " \t\r\n\v\f")))
-			payloadEnd = payloadStart + len(pt)
+		lo, hi := trimASCIISpace(raw[at:stop])
+		if lo < hi && (raw[at+lo] >= utf8.RuneSelf || raw[at+hi-1] >= utf8.RuneSelf) {
+			lo, hi = 0, stop-at
+			trimmed := bytes.TrimSpace(raw[at:stop])
+			lo += len(raw[at:stop]) - len(trimmed)
+			hi = lo + len(trimmed)
+		}
+		line := raw[at+lo : at+hi]
+		if bytes.HasPrefix(line, []byte("data:")) {
+			// lead keeps the legacy definition rewriteSSEEventData
+			// uses: len(line)-len(trimmed), i.e. leading AND trailing
+			// whitespace width. spliceStrippedEvent writes
+			// raw[:at+lead]+"data: ", so a trailing-space line needs
+			// the extra lead byte(s) or the 'd' doubles.
+			lead = len(raw[at:stop]) - (hi - lo)
+			rest := raw[at+lo+len("data:") : at+hi]
+			l, h := trimASCIISpace(rest)
+			if l < h && (rest[l] >= utf8.RuneSelf || rest[h-1] >= utf8.RuneSelf) {
+				pt := bytes.TrimSpace(rest)
+				l = len(rest) - len(pt)
+				h = l + len(pt)
+			}
+			payloadStart = at + lo + len("data:") + l
+			payloadEnd = at + lo + len("data:") + h
 			return payloadStart, payloadEnd, at, lead, stop, true
 		}
 		if stop >= len(raw) {
@@ -5369,6 +5389,48 @@ func sseDataSpan(raw []byte) (payloadStart, payloadEnd, at, lead, lineStop int, 
 		at = stop + 1
 	}
 	return
+}
+
+// trimASCIISpace returns the [lo,hi) bounds of b with ASCII whitespace
+// (space, \t, \n, \v, \f, \r -- bytes.TrimSpace's fast-path set) removed
+// from both ends. Bounds index a hypothetical all-space input as [0,0):
+// callers must not read b[lo] or b[hi-1] unchecked. A high byte at an
+// edge is left in place for the caller's TrimSpace fallback.
+func trimASCIISpace(b []byte) (lo, hi int) {
+	hi = len(b)
+	for lo < hi && isASCIISpace(b[lo]) {
+		lo++
+	}
+	for hi > lo && isASCIISpace(b[hi-1]) {
+		hi--
+	}
+	return lo, hi
+}
+
+func isASCIISpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'
+}
+
+// sseFraming returns the span-located payload bytes of raw -- the same
+// trimmed data-line payload sseDataPayload returns -- with the framing
+// span sseDataSpan reports. ok=false means no data line was found and
+// the payload is sseDataPayload's TrimSpace fallback over the whole
+// event, so the fused folds have no span to splice into. processEvent
+// derives its payload from the one walk sseDataSpan already does instead
+// of paying sseDataPayload's second framing walk (both walked the same
+// lines per event). A payload whose edges carry a high byte keeps
+// sseDataPayload's unicode-aware trim (sseFraming's ASCII trim could
+// disagree with it there).
+func sseFraming(raw []byte) (payload []byte, payloadStart, payloadEnd, at, lead, lineStop int, ok bool) {
+	payloadStart, payloadEnd, at, lead, lineStop, ok = sseDataSpan(raw)
+	if !ok {
+		return sseDataPayload(raw), 0, 0, 0, 0, 0, false
+	}
+	payload = raw[payloadStart:payloadEnd]
+	if len(payload) > 0 && (payload[0] >= utf8.RuneSelf || payload[len(payload)-1] >= utf8.RuneSelf) {
+		payload = sseDataPayload(raw)
+	}
+	return payload, payloadStart, payloadEnd, at, lead, lineStop, true
 }
 
 // spliceStrippedEvent writes raw with the payload's edits applied

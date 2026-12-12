@@ -18,6 +18,50 @@ func spanSpliceChunk(t *testing.T, payload []byte) map[string]any {
 	return doc
 }
 
+// TestSSEFramingMatchesPayloadOracle pins sseFraming (the one-walk
+// framing processEvent now derives its payload from) to sseDataPayload
+// over the shapes the framing walk meets: extra lines, leading and
+// trailing whitespace, wide colon gaps, CRLF, unicode edge bytes, no
+// data line, and a data line whose payload is empty.
+func TestSSEFramingMatchesPayloadOracle(t *testing.T) {
+	cases := []string{
+		"data: {\"choices\":[]}\n\n",
+		"id: 9\ndata: {\"choices\":[]}\n\n",
+		"  data: {\"choices\":[]}\n\n",
+		"\tdata:  {\"choices\":[]} \n\n",
+		"data:\t{\"choices\":[]}\r\n\r\n",
+		"data: {\"choices\":[]} \n",
+		"data: \n\n",
+		"data:\n\n",
+		"data: {\"x\":\"é\"}\n\n",
+		"data: \u00a0{\"x\":1}\n\n",
+		"data: {\"x\":1}\u00a0\n\n",
+		"event: message\ndata: [DONE]\n\n",
+		"data: first\ndata: second\n\n",
+		"nope\n\n",
+		"  {\"choices\":[]}  \n\n",
+		"",
+		"\n",
+		"   \n\n",
+		"data: {\"a\":1}",
+		"data:{\"a\":1}\n",
+	}
+	for _, tc := range cases {
+		raw := []byte(tc)
+		want := sseDataPayload(raw)
+		got, ds, de, _, _, _, ok := sseFraming(raw)
+		if !bytes.Equal(got, want) {
+			t.Errorf("sseFraming(%q) payload = %q, sseDataPayload = %q", tc, got, want)
+		}
+		if ok && !bytes.Equal(raw[ds:de], want) {
+			t.Errorf("sseFraming(%q) span = %q, sseDataPayload = %q", tc, raw[ds:de], want)
+		}
+		if !ok && !bytes.Equal(got, want) {
+			t.Errorf("sseFraming(%q) fallback = %q, sseDataPayload = %q", tc, got, want)
+		}
+	}
+}
+
 // deltaOf returns choices[0].delta (or delta.message) as a map.
 func deltaOf(t *testing.T, payload []byte) map[string]any {
 	t.Helper()
