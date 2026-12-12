@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"hash"
 	"sort"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -447,6 +448,221 @@ func previewSkipSpaces(raw []byte, i int) int {
 		i++
 	}
 	return i
+}
+
+// countPreviewWords counts the words addPreviewWords would feed for the
+// JSON string at span, without storing any: the tail preview pass needs
+// this count for messages older than its retained window, where feeding
+// every word only to evict it from the ring is pure waste. Splitting must
+// match addPreviewWords exactly, including the escaped-word path: a raw
+// word holding a backslash decodes (json.Unmarshal) and contributes its
+// decoded Fields; a raw word that fails to decode contributes nothing.
+func countPreviewWords(body []byte, span jsonSpan) int {
+	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 || body[span.Start] != '"' {
+		return 0
+	}
+	raw := body[span.Start+1 : span.End-1]
+	n := 0
+	for i := 0; i < len(raw); {
+		i = previewSkipSpaces(raw, i)
+		if i >= len(raw) {
+			break
+		}
+		start := i
+		var hasEsc bool
+		i, hasEsc = previewWordEnd(raw, i)
+		if hasEsc {
+			var s string
+			if err := json.Unmarshal(append(append([]byte{'"'}, raw[start:i]...), '"'), &s); err != nil {
+				continue
+			}
+			n += len(strings.Fields(s))
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// lastPreviewWords returns the last keep words (chronological) that
+// addPreviewWords would feed for the JSON string at span, writing them
+// into ring (len 30, keep <= 30) in its first slots. Words are
+// sub-slices of the body, so retaining the last keep costs no per-word
+// allocation even for a long string — the scan still walks every byte
+// (the split must be exact), but nothing is appended beyond the ring.
+func lastPreviewWords(body []byte, span jsonSpan, ring *[30][]byte, keep int) int {
+	if keep <= 0 || keep > 30 {
+		return 0
+	}
+	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 || body[span.Start] != '"' {
+		return 0
+	}
+	raw := body[span.Start+1 : span.End-1]
+	pos, n := 0, 0
+	for i := 0; i < len(raw); {
+		i = previewSkipSpaces(raw, i)
+		if i >= len(raw) {
+			break
+		}
+		start := i
+		var hasEsc bool
+		i, hasEsc = previewWordEnd(raw, i)
+		if hasEsc {
+			var s string
+			if err := json.Unmarshal(append(append([]byte{'"'}, raw[start:i]...), '"'), &s); err != nil {
+				continue
+			}
+			for sub := range strings.FieldsSeq(s) {
+				ring[pos] = []byte(sub)
+				pos++
+				if pos == keep {
+					pos = 0
+				}
+				n++
+			}
+			continue
+		}
+		ring[pos] = raw[start:i]
+		pos++
+		if pos == keep {
+			pos = 0
+		}
+		n++
+	}
+	if n > keep {
+		n = keep
+	}
+	// Rotate the ring to chronological order in the first n slots.
+	var tmp [30][]byte
+	copy(tmp[:], ring[:])
+	for j := 0; j < n; j++ {
+		ring[j] = tmp[(pos-n+j+keep)%keep]
+	}
+	return n
+}
+
+// collectPreviewWordsInMessage appends the words feedPreviewMessage
+// would feed for one message element to dst, in order, mirroring its
+// shape exactly (system messages contribute nothing; content string or
+// text/content parts of an array). Only the last keep words overall are
+// retained (dst is the caller-owned ring in chronological order plus
+// its length; callers pass keep=30): a message longer than keep
+// contributes only its last keep words, which is all a last-30 window
+// can hold from it. scratch threads the object-scan buffers.
+func collectPreviewWordsInMessage(body []byte, elem jsonSpan, dst [][]byte, scratch []jsonSpan) ([][]byte, []jsonSpan) {
+	m, scr, ok := jsonObjectAtScratch(body, elem, scratch)
+	if !ok {
+		return dst, scr
+	}
+	if roleSpan, found := findJSONMember(m, "role"); found {
+		if jsonStringIs(body, roleSpan, "system") {
+			return dst, scr
+		}
+	}
+	contentSpan, contentFound := findJSONMember(m, "content")
+	if !contentFound {
+		return dst, scr
+	}
+	if contentSpan.Start < 0 || contentSpan.End > len(body) || contentSpan.Start >= contentSpan.End {
+		return dst, scr
+	}
+	const keepAll = 30
+	// push appends w keeping only the last keepAll words (dst is trimmed
+	// in place; callers pass a reused buffer).
+	push := func(w []byte) {
+		dst = append(dst, w)
+		if len(dst) > keepAll {
+			dst = dst[len(dst)-keepAll:]
+		}
+	}
+	switch body[contentSpan.Start] {
+	case '"':
+		var ring [30][]byte
+		cnt := lastPreviewWords(body, contentSpan, &ring, keepAll)
+		for j := 0; j < cnt; j++ {
+			push(ring[j])
+		}
+		return dst, scr
+	case '[':
+		arrElems, ok := jsonArrayElements(body, contentSpan)
+		if !ok {
+			return dst, scr
+		}
+		for _, ae := range arrElems {
+			am, scr2, ok := jsonObjectAtScratch(body, ae, scr)
+			scr = scr2
+			if !ok {
+				continue
+			}
+			if tSpan, found := findJSONMember(am, "text"); found {
+				var ring [30][]byte
+				cnt := lastPreviewWords(body, tSpan, &ring, keepAll)
+				for j := 0; j < cnt; j++ {
+					push(ring[j])
+				}
+			} else if tSpan, found := findJSONMember(am, "content"); found {
+				if tSpan.Start >= 0 && tSpan.End <= len(body) && tSpan.Start < tSpan.End && body[tSpan.Start] == '"' {
+					var ring [30][]byte
+					cnt := lastPreviewWords(body, tSpan, &ring, keepAll)
+					for j := 0; j < cnt; j++ {
+						push(ring[j])
+					}
+				}
+			}
+		}
+		return dst, scr
+	}
+	return dst, scr
+}
+
+// countPreviewWordsInMessage counts the words feedPreviewMessage would
+// feed for one message element, without storing any. It mirrors that
+// function's shape exactly (system messages contribute nothing; content
+// string or text/content parts of an array) so the tail pass can account
+// for a skipped message's words in tail.total without the ring writes.
+func countPreviewWordsInMessage(body []byte, elem jsonSpan, scratch []jsonSpan) (int, []jsonSpan) {
+	m, scr, ok := jsonObjectAtScratch(body, elem, scratch)
+	if !ok {
+		return 0, scr
+	}
+	if roleSpan, found := findJSONMember(m, "role"); found {
+		if jsonStringIs(body, roleSpan, "system") {
+			return 0, scr
+		}
+	}
+	contentSpan, contentFound := findJSONMember(m, "content")
+	if !contentFound {
+		return 0, scr
+	}
+	if contentSpan.Start < 0 || contentSpan.End > len(body) || contentSpan.Start >= contentSpan.End {
+		return 0, scr
+	}
+	switch body[contentSpan.Start] {
+	case '"':
+		return countPreviewWords(body, contentSpan), scr
+	case '[':
+		arrElems, ok := jsonArrayElements(body, contentSpan)
+		if !ok {
+			return 0, scr
+		}
+		total := 0
+		for _, ae := range arrElems {
+			am, scr2, ok := jsonObjectAtScratch(body, ae, scr)
+			scr = scr2
+			if !ok {
+				continue
+			}
+			if tSpan, found := findJSONMember(am, "text"); found {
+				total += countPreviewWords(body, tSpan)
+			} else if tSpan, found := findJSONMember(am, "content"); found {
+				if tSpan.Start >= 0 && tSpan.End <= len(body) && tSpan.Start < tSpan.End && body[tSpan.Start] == '"' {
+					total += countPreviewWords(body, tSpan)
+				}
+			}
+		}
+		return total, scr
+	}
+	return 0, scr
 }
 
 // previewWordEnd returns the end of the raw word starting at i (raw[i] is

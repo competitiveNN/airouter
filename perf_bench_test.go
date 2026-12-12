@@ -334,3 +334,35 @@ func BenchmarkLargeBodyPreprocess(b *testing.B) {
 		_ = requestHasVision(body)
 	}
 }
+
+// BenchmarkLargeBodyPreprocessScanned is the production-shaped twin: one
+// scanRequestBody shared by the scanned helpers, as the handlers thread it.
+func BenchmarkLargeBodyPreprocessScanned(b *testing.B) {
+	body := largeChatBody()
+	bs := scanRequestBody(body)
+	if f, l, _ := previewSnippetsScanned(body, bs); f == "" || l == "" {
+		b.Fatalf("preview empty on large body: first=%q last=%q", f, l)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = bodySessionIDScanned(body, bs)
+		_ = estimateTokensScanned(body, bs)
+		_, _, _ = previewSnippetsScanned(body, bs)
+		_ = requestHasVision(body)
+	}
+}
+
+// BenchmarkPreviewSnippets isolates the preview walk on the 550 KB body.
+func BenchmarkPreviewSnippets(b *testing.B) {
+	body := largeChatBody()
+	bs := scanRequestBody(body)
+	if f, l, _ := previewSnippetsScanned(body, bs); f == "" || l == "" {
+		b.Fatalf("preview empty on large body: first=%q last=%q", f, l)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, _ = previewSnippetsScanned(body, bs)
+	}
+}

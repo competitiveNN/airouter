@@ -975,6 +975,75 @@ func min(a, b int) int {
 	return b
 }
 
+// TestPreviewTailWindowEquivalence pins the newest-first tail collection
+// (collectPreviewWordsInMessage / lastPreviewWords / countPreviewWordsIn-
+// Message) against the forward-feed semantics it replaced: the last-30
+// window, first/last snippets and tags must be identical on long
+// conversations, multimodal content, escaped words, system tails and
+// short conversations (where the walked-all total is exact).
+func TestPreviewTailWindowEquivalence(t *testing.T) {
+	cases := map[string][]byte{
+		"long": []byte(`{"model":"smart","messages":[` +
+			`{"role":"system","content":"be concise"},` +
+			`{"role":"user","content":"` + strings.Repeat("alpha beta gamma delta ", 100) + `"},` +
+			`{"role":"assistant","content":"` + strings.Repeat("omega kappa lambda sigma ", 100) + `"}]}`),
+		"multimodal": []byte(`{"model":"work","messages":[
+			{"role":"system","content":"be concise"},
+			{"role":"user","content":[
+				{"type":"text","text":"opening words of the user turn"},
+				{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+				{"type":"text","text":"closing words of user turn"}
+			]},
+			{"role":"assistant","content":"final assistant answer"}
+		]}`),
+		"escaped": []byte(`{"model":"smart","messages":[` +
+			`{"role":"user","content":"first \\\"quoted\\\" words here and there"},` +
+			`{"role":"assistant","content":"trailing\\tescaped\\nwords plus plain tail words"}]}`),
+		"system tail": []byte(`{"model":"smart","messages":[` +
+			`{"role":"user","content":"` + strings.Repeat("word ", 80) + `"},` +
+			`{"role":"system","content":"trailing system words must not appear"}]}`),
+		"short":         []byte(`{"model":"smart","messages":[{"role":"user","content":"hello gateway world"},{"role":"assistant","content":"sure thing routing"}]}`),
+		"empty content": []byte(`{"model":"smart","messages":[{"role":"user","content":""},{"role":"assistant","content":"only these words"}]}`),
+	}
+	for name, body := range cases {
+		bs := scanRequestBody(body)
+		gf, gl, gt := previewSnippetsScanned(body, bs)
+		wf, wl, wt := previewSnippets(body)
+		if gf != wf || gl != wl || fmt.Sprint(gt) != fmt.Sprint(wt) {
+			t.Errorf("%s: scanned (%q,%q,%v) != forward (%q,%q,%v)", name, gf, gl, gt, wf, wl, wt)
+		}
+	}
+	// The counted word total must match the fed word total on every
+	// message shape: countPreviewWordsInMessage mirrors feedPreviewMessage.
+	for name, body := range cases {
+		bs := scanRequestBody(body)
+		if !bs.ok || !bs.hasMsgs {
+			continue
+		}
+		var scratch []jsonSpan
+		var want int
+		jsonArrayElementSpans(body, bs.messages, func(start, end int) bool {
+			var acc previewAcc
+			acc.scratch = scratch
+			feedPreviewMessage(body, jsonSpan{Start: start, End: end}, &acc)
+			scratch = acc.scratch
+			want += acc.total
+			return true
+		})
+		got := 0
+		scratch = nil
+		jsonArrayElementSpans(body, bs.messages, func(start, end int) bool {
+			c, scr := countPreviewWordsInMessage(body, jsonSpan{Start: start, End: end}, scratch)
+			scratch = scr
+			got += c
+			return true
+		})
+		if got != want {
+			t.Errorf("%s: counted %d words, fed %d", name, got, want)
+		}
+	}
+}
+
 // TestPreviewSnippetsBoundedTags pins the tag table's memory contract: the
 // 512-word cap is a bound, not a per-call preallocation. A long
 // conversation must still be capped at maxPreviewTagWords distinct words,
