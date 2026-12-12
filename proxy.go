@@ -2948,6 +2948,16 @@ type chatStreamScratch struct {
 	evFold      eventFold
 	scratchTool toolDecode
 	markup      markupStreamState
+	// Per-stream tool-call pre-sizing (Round 38): argsGrow is the
+	// largest arguments length any tool call on this stream has
+	// presented. It starts at zero (reset) and doubles as the stream's
+	// own peak tracker: commitPending/commitAccumulate grow a new
+	// slot's argsB straight to it so the append ladder stops
+	// re-doubling from zero on every fold (200 events x ~13B pieces =
+	// 200 reallocations and ~1300B of copies per stream on the fixture
+	// shape). reset zeroes it: the peak is a stream property, never
+	// carried across streams.
+	argsGrow int
 }
 
 func (s *chatStreamScratch) reset() {
@@ -2956,6 +2966,8 @@ func (s *chatStreamScratch) reset() {
 	s.evFold.reset()
 	s.scratchTool.reset()
 	s.markup = markupStreamState{}
+	// The arguments peak is a stream property: zeroed per stream.
+	s.argsGrow = 0
 }
 
 var chatStreamScratchPool = sync.Pool{
@@ -3553,8 +3565,8 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				toolDeltaOnly := false
 				fused := foldPayload
 				if fused {
-					evFold.commitPending(pendingToolCalls)
-					evFold.commitAccumulate(&acc, &tcs, reasoning)
+					evFold.commitPending(pendingToolCalls, &ss.argsGrow)
+					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow)
 					toolDeltaOnly = evFold.toolDeltaOnly()
 				}
 				if fused {
@@ -3635,7 +3647,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// runs the legacy sequence verbatim.
 				fused := foldPayload
 				if fused {
-					evFold.commitAccumulate(&acc, &tcs, reasoning)
+					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow)
 					out.Reset()
 					switch {
 					case len(evFold.inserts) == 0 && !evFold.declines:
@@ -4986,8 +4998,11 @@ func (f *eventFold) toolDeltaOnly() bool {
 }
 
 // commitPending folds the collected tool deltas into pending, exactly as
-// mergeToolDeltasFast does after a clean scan.
-func (f *eventFold) commitPending(pending map[int]*pendingTC) {
+// mergeToolDeltasFast does after a clean scan. argsGrow is the per-stream
+// arguments peak (see chatStreamScratch.argsGrow): a new slot's argsB is
+// pre-grown to it so the append ladder stops re-doubling from zero; nil
+// keeps the growAppend path. The peak tracks the slot's final length.
+func (f *eventFold) commitPending(pending map[int]*pendingTC, argsGrow *int) {
 	for _, fd := range f.tools {
 		ptc, ok := pending[fd.index]
 		if !ok {
@@ -5003,7 +5018,13 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC) {
 		if len(fd.nameB) > 0 || fd.argsPresent {
 			ptc.argsReceived = true
 		}
+		if argsGrow != nil && !ok && *argsGrow > 0 {
+			ptc.argsB = make([]byte, 0, *argsGrow)
+		}
 		ptc.argsB = growAppend(ptc.argsB, fd.argsB)
+		if argsGrow != nil && len(ptc.argsB) > *argsGrow {
+			*argsGrow = len(ptc.argsB)
+		}
 		if len(ptc.nameB) > 0 && ptc.argsReceived {
 			ptc.complete = true
 		}
@@ -5012,7 +5033,9 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC) {
 
 // commitAccumulate folds content, reasoning and tool calls into the replay
 // accumulator, exactly as accumulateChunkPayload's span commit does.
-func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall, reasoning *strings.Builder) {
+// argsGrow is the per-stream arguments peak shared with the pending fold
+// (see chatStreamScratch.argsGrow): nil keeps the plain append ladder.
+func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall, reasoning *strings.Builder, argsGrow *int) {
 	for _, piece := range f.content {
 		acc.Write(piece)
 	}
@@ -5040,10 +5063,21 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 		if len(fd.nameB) > 0 {
 			target.setName(fd.nameB)
 		}
-		// Plain append: measured faster than 2x growth on both paths
-		// (see growAppend). The OFF path's single accumulator and the ON
-		// path's replay fold both append here.
+		if argsGrow != nil && len(target.argsB)+len(fd.argsB) > *argsGrow {
+			// Grow straight to the stream peak (which tracks the
+			// final length), with headroom for the piece about to
+			// land: exactly-peak capacity would reallocate on the
+			// very next append, trading the ladder for a per-event
+			// exact-fit churn. Capacity above the peak is fine --
+			// peak membership is what the guard tests, not cap.
+			grown := make([]byte, len(target.argsB), *argsGrow+len(fd.argsB))
+			copy(grown, target.argsB)
+			target.argsB = grown
+		}
 		target.appendArgs(fd.argsB)
+		if argsGrow != nil && len(target.argsB) > *argsGrow {
+			*argsGrow = len(target.argsB)
+		}
 	}
 }
 

@@ -356,13 +356,27 @@ func scanJSONString(body []byte, i int) (int, bool) {
 // escape fact (whether the interior holds a backslash). fastJSONString
 // reads it instead of running a second memchr for '\\' over the value,
 // which the scan had already walked. The fact is derived at the points
-// the walk itself visits a backslash (the fused short-span pass, the
+// the walk itself visits a backslash (the fused short-string pass, the
 // memchr gate, and the escape-aware walk).
 func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 	if i >= len(body) || body[i] != '"' {
 		return 0, false, false
 	}
 	j := i + 1
+	// Short strings (object keys, ids, names: the overwhelming majority
+	// of calls on span walks) take one fused word pass from the opening
+	// quote: it finds the close quote and the escape/control fact in the
+	// same read, with no memchr setup and no second span walk. Crossover
+	// against the SIMD pair below is ~48B (2000B: ~92ns vs ~158ns fused);
+	// inside the window the fused pass measured faster and it returns the
+	// same verdicts, including rejecting control bytes and unterminated
+	// strings. The tail past 48B needs the escape-aware walk anyway
+	// (a backslash before the close quote would make the first quote
+	// found a false close), so only the no-escape result is usable
+	// there -- and the pair below already established it.
+	if shortEnd, shortEsc, shortOK, shortDone := scanStringShort(body, i); shortDone {
+		return shortEnd, shortEsc, shortOK
+	}
 	for j < len(body) {
 		// The closing quote is found with IndexByte (SIMD) instead of a
 		// byte-at-a-time loop: a request body is mostly ONE long string, and
@@ -373,24 +387,14 @@ func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 			return 0, false, false
 		}
 		q += j
-		// A backslash may escape the quote just found. IndexByte for '\\'
-		// (also SIMD) answers that more cheaply than the SWAR segment scan on
-		// the plain-prose strings this walks; a control byte (< 0x20) is
-		// invalid in a JSON string, so the plain path also verifies none is
-		// present. Either hit falls back to the escape-aware byte walk,
-		// which returns the same offsets and rejects control bytes.
-		//
-		// Short spans (object keys, roles, model names: the overwhelming
-		// majority of calls) take one fused word pass instead: two memchr
-		// setups plus a scalar-word control pass cost more than the span on
-		// 8-32 bytes. Measured crossover ~48B; past it the SIMD pair wins
-		// and grows the gap (2000B: ~92ns vs ~158ns fused).
+		// Short strings never reach here (scanStringShort below owns
+		// them); past the crossover the SIMD pair wins and grows the
+		// gap. A backslash may escape the quote just found, and a
+		// control byte (< 0x20) is invalid in a JSON string, so either
+		// hit falls back to the escape-aware byte walk, which returns
+		// the same offsets and rejects control bytes.
 		span := body[j:q]
-		if len(span) <= 32 {
-			if !hasEscapeOrControl(span) {
-				return q + 1, false, true
-			}
-		} else if bytes.IndexByte(span, '\\') < 0 && !hasControlByte(span) {
+		if bytes.IndexByte(span, '\\') < 0 && !hasControlByte(span) {
 			return q + 1, false, true
 		}
 		sawEsc := false
@@ -411,6 +415,86 @@ func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 		return 0, false, false
 	}
 	return 0, false, false
+}
+
+// scanStringShort is scanJSONStringFact's fused word pass for short
+// strings: one word-at-a-time read from just past the opening quote
+// finds the closing quote and derives the escape fact in the same
+// sweep, where the pair below (quote memchr, then a backslash memchr
+// plus a control-byte pass over the span) pays two memchr setups and
+// a second span walk before it can answer. It reports done=false when
+// the string runs past the fused window with no backslash seen -- the
+// long-string case the SIMD pair handles faster (2000B: ~92ns vs
+// ~158ns fused) -- and with the escape flag set when a backslash is
+// seen inside the window: the first quote found could be an escaped
+// one, so the caller must run the escape-aware walk from the start.
+//
+// Verdicts match scanJSONStringFact's walk on every input it decides:
+// a quote with no preceding backslash closes the string (exact
+// offsets, escaped=false); a control byte (< 0x20) anywhere before
+// the close is invalid JSON and fails the scan; running out of body
+// inside the window fails the scan. The window is 48 bytes of
+// interior (through the closing quote): past it, and on a backslash
+// inside it, the caller falls back unchanged.
+func scanStringShort(body []byte, i int) (end int, escaped bool, ok bool, done bool) {
+	const ones = 0x0101010101010101
+	const highs = 0x8080808080808080
+	const bs = 0x5c5c5c5c5c5c5c5c // '\\' broadcast
+	const qt = 0x2222222222222222 // '"' broadcast
+	j := i + 1
+	// Interior bytes still inside the fused window, closing quote
+	// included.
+	window := 49
+	for window >= 8 {
+		if j+8 > len(body) {
+			// Tail shorter than a word (or body end): decide scalar.
+			for ; j < len(body) && window > 0; j, window = j+1, window-1 {
+				switch body[j] {
+				case '"':
+					return j + 1, false, true, true
+				case '\\':
+					return 0, false, false, false
+				default:
+					if body[j] < 0x20 {
+						return 0, false, false, true
+					}
+				}
+			}
+			if j >= len(body) {
+				return 0, false, false, true
+			}
+			return 0, false, false, false
+		}
+		v := binary.LittleEndian.Uint64(body[j : j+8])
+		// Quote and backslash zero-byte matches, control borrow --
+		// the same three facts the pair below derives in two walks.
+		xq := v ^ qt
+		xb := v ^ bs
+		quoteHit := (xq - ones) &^ xq & highs
+		escHit := (xb - ones) &^ xb & highs
+		ctrlHit := (v - 0x20*ones) &^ v & highs
+		if quoteHit == 0 && escHit == 0 && ctrlHit == 0 {
+			j += 8
+			window -= 8
+			continue
+		}
+		// Slow path: the first interesting byte in this word decides,
+		// in byte order, so a control byte before a quote still fails
+		// exactly as the escape-aware walk would fail it.
+		for k := 0; k < 8; k++ {
+			switch c := body[j+k]; {
+			case c == '"':
+				return j + k + 1, false, true, true
+			case c == '\\':
+				return 0, false, false, false
+			case c < 0x20:
+				return 0, false, false, true
+			}
+		}
+	}
+	// Window exhausted with no quote, escape, or control byte: the
+	// caller decides with the SIMD pair.
+	return 0, false, false, false
 }
 
 // hasEscapeOrControl reports whether b holds a backslash or a control byte

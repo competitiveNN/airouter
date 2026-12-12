@@ -2525,11 +2525,11 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 		}
 		fusedOK++
 		pendingF := map[int]*pendingTC{}
-		f.commitPending(pendingF)
+		f.commitPending(pendingF, nil)
 		var accF strings.Builder
 		var tcsF []streamToolCall
 		var reasonF strings.Builder
-		f.commitAccumulate(&accF, &tcsF, &reasonF)
+		f.commitAccumulate(&accF, &tcsF, &reasonF, nil)
 		onlyF := f.toolDeltaOnly()
 		var forwardedF []byte
 		switch {
