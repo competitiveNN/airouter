@@ -234,7 +234,7 @@ func (s *osProviderServer) forwardChat(w http.ResponseWriter, r *http.Request, b
 	for i := 0; i < numKeys; i++ {
 		idx := (start + i) % numKeys
 		ep := endpoint
-		ep.APIKeyIndex = idx
+		ep.setKeyIndex(idx)
 
 		resp, release, err := s.proxy.Forward(ctx, body, ep, sessionID)
 		if err != nil {
@@ -332,7 +332,7 @@ func (s *osProviderServer) streamChat(w http.ResponseWriter, r *http.Request, bo
 	for i := 0; i < numKeys; i++ {
 		idx := (start + i) % numKeys
 		ep := endpoint
-		ep.APIKeyIndex = idx
+		ep.setKeyIndex(idx)
 		attemptTimeout := minContextTimeout
 		_, _, _, err := s.proxy.StreamToClient(r.Context(), tw, flusher, body, ep, attemptTimeout, sessionID, StreamAttemptOptions{KeepaliveInterval: prefillKeepalive})
 		if err == nil {

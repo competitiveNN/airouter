@@ -364,7 +364,7 @@ func (s *providerServer) forwardChat(w http.ResponseWriter, r *http.Request, bod
 	for i := 0; i < numKeys; i++ {
 		idx := (start + i) % numKeys
 		ep := endpoint
-		ep.APIKeyIndex = idx
+		ep.setKeyIndex(idx)
 
 		resp, release, err := s.gateway.proxy.Forward(ctx, body, ep, sessionID)
 		if err != nil {
@@ -498,7 +498,7 @@ func (s *providerServer) streamChat(w http.ResponseWriter, r *http.Request, body
 	for i := 0; i < numKeys; i++ {
 		idx := (start + i) % numKeys
 		ep := endpoint
-		ep.APIKeyIndex = idx
+		ep.setKeyIndex(idx)
 		// Each attempt gets the minimum context timeout as its per-attempt
 		// deadline (DNS, dial, TLS, headers, first byte). StreamToClient
 		// applies the provider's own configured timeout as a ceiling, so a

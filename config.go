@@ -1007,10 +1007,14 @@ type ModelEndpoint struct {
 	// key and modelKey are the precomputed Key()/ModelKey() strings,
 	// populated by prepareEndpoints at config load and copied along with
 	// every endpoint copy. Empty means "not prepared" — Key() falls back
-	// to computing, which keeps endpoints built ad hoc in tests and in the
-	// commandcode/opencode shims correct without an allocation on the
-	// config-loaded hot path.
+	// to computing, which keeps endpoints built ad hoc in tests correct
+	// without an allocation on the config-loaded hot path. keyIdx records
+	// which APIKeyIndex the cached key was computed for; a copy retargeted
+	// at another key of the same provider must not inherit it (see
+	// setKeyIndex), and the guard in Key() keeps even a missed retarget
+	// correct instead of colliding two keys onto one identity.
 	key      string `yaml:"-" json:"-"`
+	keyIdx   int    `yaml:"-" json:"-"`
 	modelKey string `yaml:"-" json:"-"`
 }
 
@@ -1034,10 +1038,10 @@ func (e ModelEndpoint) IntelligenceEqual(other ModelEndpoint) bool {
 }
 
 func (e ModelEndpoint) Key() string {
-	// The cached key is the APIKeyIndex-0 form (see prepareEndpoints), so
-	// it is only valid verbatim for a key-0 endpoint. An expanded copy
-	// carrying a nonzero index must recompute.
-	if e.APIKeyIndex == 0 && e.key != "" {
+	// The cached key is valid only for the index it was computed for
+	// (setKeyIndex keeps them in step; the guard covers any copy that
+	// changed index without it).
+	if e.key != "" && e.keyIdx == e.APIKeyIndex {
 		return e.key
 	}
 	if e.APIKeyIndex > 0 {
@@ -1049,12 +1053,27 @@ func (e ModelEndpoint) Key() string {
 	return e.Provider + ":" + e.Model
 }
 
+// setKeyIndex retargets an endpoint copy at another API key of the same
+// provider, recomputing the cached Key() form for the new index. Without
+// it, an expanded copy would recompute its key on every lookup during
+// selection; with a stale cache it would collide with the wrong key.
+func (e *ModelEndpoint) setKeyIndex(idx int) {
+	e.APIKeyIndex = idx
+	e.keyIdx = idx
+	if idx == 0 {
+		e.key = e.modelKey
+		return
+	}
+	e.key = e.ModelKey() + ":" + strconv.Itoa(idx)
+}
+
 // prepareEndpoints precomputes the APIKeyIndex-0 key of every chain
 // endpoint (and the modelKey used for vision/protocol state). Called once
 // per config load so the hot selection path reads the strings back instead
-// of re-concatenating them per attempt. Copies carrying a nonzero
-// APIKeyIndex ignore the cached key, so an expanded endpoint still
-// recomputes — only the common key-0 endpoint pays the cache hit.
+// of re-concatenating them per attempt. Copies retargeted at a nonzero key
+// go through setKeyIndex, which fills in that index's key form; a copy
+// whose index changed without it misses the cache in Key() and recomputes
+// rather than colliding onto the wrong key.
 func prepareEndpoints(cfg *Config) {
 	if cfg == nil {
 		return
@@ -1069,6 +1088,7 @@ func prepareEndpoints(cfg *Config) {
 			mk := ep.Provider + ":" + ep.Model
 			ep.modelKey = mk
 			ep.key = mk
+			ep.keyIdx = 0
 		}
 		m.Chain = chain
 		cfg.Models[name] = m

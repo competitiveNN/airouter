@@ -192,8 +192,19 @@ func BenchmarkSelectEndpoint(b *testing.B) {
 		},
 	}
 	for i := range chain {
-		cfg.Providers[chain[i].Provider] = ProviderConfig{URL: "https://example.invalid"}
+		pc := ProviderConfig{URL: "https://example.invalid"}
+		// Every third provider carries three keys, so the bench walks the
+		// same key-expanded shape production chains have (nvidia trio,
+		// commandcode pair, google group).
+		if i%3 == 0 {
+			pc.APIKeyEnvs = []string{"k1", "k2", "k3"}
+		}
+		cfg.Providers[chain[i].Provider] = pc
 	}
+	// Mirror LoadConfig: production endpoints arrive with their keys
+	// precomputed, and the bench must measure that path, not the
+	// unprepared fallback.
+	prepareEndpoints(cfg)
 	router := NewRouter(cfg, "")
 	b.ReportAllocs()
 	b.ResetTimer()

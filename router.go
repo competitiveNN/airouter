@@ -1013,13 +1013,13 @@ func appendExpandedChain(dst []ModelEndpoint, cfg *Config, chain []ModelEndpoint
 		if numKeys <= 1 {
 			// Single key (or none), keep as-is with index 0
 			e := ep
-			e.APIKeyIndex = 0
+			e.setKeyIndex(0)
 			expanded = append(expanded, e)
 		} else {
 			// Multiple keys: create one entry per key index
 			for idx := 0; idx < numKeys; idx++ {
 				e := ep
-				e.APIKeyIndex = idx
+				e.setKeyIndex(idx)
 				expanded = append(expanded, e)
 			}
 		}
@@ -1645,7 +1645,7 @@ func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *Mo
 		if r.visionEligible(&ep, requireVision) && contextFits(&ep, promptTokens) {
 			// A multi-key provider always starts on its first key; the
 			// remaining keys are reached by the fallback walk.
-			ep.APIKeyIndex = 0
+			ep.setKeyIndex(0)
 			eligible = append(eligible, ep)
 		}
 	}
@@ -1664,7 +1664,7 @@ func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *Mo
 	if ep == nil {
 		return nil
 	}
-	ep.APIKeyIndex = 0
+	ep.setKeyIndex(0)
 	return ep
 }
 
@@ -1678,7 +1678,21 @@ func (r *Router) ChainLength(logicalModel string) int {
 		return 0
 	}
 	cfg := r.config.Load()
-	return len(r.expandChainWithAPIKeys(cfg, chain.Chain))
+	// Count the expansion without materializing it: one entry per chain
+	// endpoint, expanded to one per API key when the provider has several
+	// (mirrors appendExpandedChain).
+	n := 0
+	for i := range chain.Chain {
+		ep := &chain.Chain[i]
+		if pc, ok := cfg.Providers[ep.Provider]; ok {
+			if nk := pc.NumAPIKeys(); nk > 1 {
+				n += nk
+				continue
+			}
+		}
+		n++
+	}
+	return n
 }
 
 // RebindSessionOnSuccess moves a session that had to leave its pinned endpoint
