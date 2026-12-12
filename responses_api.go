@@ -38,12 +38,13 @@ func (g *GatewayContext) HandleResponses(w http.ResponseWriter, r *http.Request)
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxLargeRequestBytes)
-	raw, err := io.ReadAll(r.Body)
+	raw, releaseRaw, err := readRequestBodyPooled(r)
 	if err != nil {
 		writeAPIError(w, 400, "Failed to read request body", "invalid_request_error", "bad_request")
 		g.recordRequest("", 400, time.Since(start))
 		return
 	}
+	defer releaseRaw()
 
 	var req responsesRequest
 	if err := json.Unmarshal(raw, &req); err != nil {

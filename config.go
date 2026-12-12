@@ -446,7 +446,7 @@ func opencodeConversationID(body []byte) string {
 	aborted := false
 	// Stream the elements instead of materializing 160 spans: this walk
 	// stops at the first system+user pair, which is near the head.
-	jsonArrayElementSpans(body, msgsSpan.Start, func(start, end int) bool {
+	jsonArrayElementSpans(body, msgsSpan, func(start, end int) bool {
 		m, ok := jsonObjectAt(body, jsonSpan{Start: start, End: end})
 		if !ok {
 			// The decoder this replaced rejected any non-object message, and
