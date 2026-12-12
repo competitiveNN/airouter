@@ -52,6 +52,7 @@ const (
 	FailoverHTTP429     FailoverReason = "http_429"     // upstream returned 429 (rate limit)
 	FailoverHTTP4xx     FailoverReason = "http_4xx"     // upstream returned other 4xx (400/401/403/404)
 	FailoverProtocol    FailoverReason = "protocol"     // upstream refused this wire shape (ModelProtocolUnsupported)
+	FailoverAuthShape   FailoverReason = "auth_shape"   // upstream refused the credential header shape (invalid_token)
 	FailoverQuota       FailoverReason = "quota"        // upstream quota refusal (not rate limit)
 	FailoverTruncation  FailoverReason = "truncation"   // upstream body exceeded maxUpstreamBodyBytes
 	FailoverParse       FailoverReason = "parse"        // 200 response but body not a valid completion
@@ -1473,6 +1474,21 @@ var (
 	visionMarkerPrefix = []byte(`"type":"`)
 )
 
+// requestHasVisionScanned is requestHasVision against a cached scan: the
+// verdict is memoized on the scan (valid for the exact bytes it was built
+// from), so the handlers' one-per-request call replaces a full-body
+// bytes.Index pass with a field read. A missing/unusable scan falls back
+// to the plain probe.
+func requestHasVisionScanned(body []byte, s *bodyScan) bool {
+	if s != nil && s.ok {
+		if !s.visDone {
+			s.vision, s.visDone = requestHasVision(body), true
+		}
+		return s.vision
+	}
+	return requestHasVision(body)
+}
+
 // defaultMaxTokensForModel returns the output-token ceiling the gateway
 // applies to requests that omit max_tokens. Returns 0 if the client should
 // be left alone (no default configured, or explicit 0 = never default).
@@ -1597,7 +1613,7 @@ func previewSnippetsScanned(body []byte, s *bodyScan) (string, string, []string)
 	// fed); on a long conversation the caller replaces it with a sentinel
 	// and only the ring matters, so older messages are not even counted.
 	var kept []jsonSpan
-	tailWalkedAll := jsonArrayLastElementSpans(body, msgsSpan, 30, func(start, end int) bool {
+	tailWalkedAll := jsonArrayTailSpans(body, msgsSpan, 30, func(start, end int) bool {
 		kept = append(kept, jsonSpan{Start: start, End: end})
 		return true
 	})
@@ -2749,6 +2765,9 @@ func failoverReasonOf(err error, statusCode int, body string) FailoverReason {
 	// isProtocolUnsupported only for 400/404/422/501. The quota and protocol
 	// reasons were declared and never emitted.
 	if len(body) > 0 {
+		if isAuthShapeFailure(statusCode, []byte(body)) {
+			return FailoverAuthShape
+		}
 		if isQuotaExhaustedRefusal(statusCode, body) {
 			return FailoverQuota
 		}
@@ -2870,7 +2889,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	// The vision substring scan walks the whole body; a long fallback walk
 	// re-ran it per attempt. Compute it once: bodies here are immutable
 	// until the walk ends (mid-stream replay appends text, never images).
-	needsVision := requestHasVision(body)
+	needsVision := requestHasVisionScanned(body, bs)
 
 	// The session is inflight for the lifetime of the request:
 	// the dashboard counts the sessions each model is serving
@@ -3148,7 +3167,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			tried[ep.Key()] = true
 			g.recordFallback(ep, lastErr, 0, lastErr.Error(), usedProxy)
 			isSaturated := errors.Is(lastErr, ErrUpstreamSaturated)
-			if !errors.As(lastErr, &pErr) && !isSaturated {
+			if !errors.As(lastErr, &pErr) && !isSaturated && !isAuthShapeError(lastErr) {
 				// Only demote the endpoint for non-proxy errors. Upstream
 				// saturation is a gateway-wide concurrency limit, not an endpoint
 				// fault, so it must not demote a healthy model out of rotation.
@@ -3214,8 +3233,15 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			g.recordAttempt(ep, time.Since(attemptStart), false)
 			tried[ep.Key()] = true
 			g.recordFallback(ep, nil, resp.StatusCode, string(respBody), usedProxy)
-			g.router.RecordError(ep, resp.StatusCode, string(respBody))
-			g.recordEndpointError()
+			// An auth-shape refusal (Kilo's invalid_token) is OUR header
+			// bug, not the endpoint's health: the walk already retried
+			// this attempt with the correct shape in the proxy, and no
+			// RecordError may land -- charging it demoted every kilocode
+			// endpoint in every chain for a perfectly good key.
+			if !isAuthShapeFailure(resp.StatusCode, respBody) {
+				g.router.RecordError(ep, resp.StatusCode, string(respBody))
+				g.recordEndpointError()
+			}
 			// retry_scope: 400/404 (except protocol refusals) advance the
 			// chain at most once, then surface the upstream error. 401/403
 			// rotate to the provider's other API keys instead.
@@ -3468,7 +3494,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	protocolFlips := map[string]bool{}
 
 	// See handleCompletion: one vision scan per request, not per attempt.
-	needsVision := requestHasVision(body)
+	needsVision := requestHasVisionScanned(body, bs)
 
 	// doneSent tracks whether we've already written the [DONE] sentinel to
 	// the client. We must always send it before returning so the client
@@ -3860,7 +3886,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 		}
 		var pErr *ProxyError
 		isSaturated := errors.Is(err, ErrUpstreamSaturated)
-		if !errors.As(err, &pErr) && !isSaturated {
+		if !errors.As(err, &pErr) && !isSaturated && !isAuthShapeError(err) {
 			// Only demote the endpoint for non-proxy errors. A proxy failure
 			// already took its penalty on the proxy above, and charging the
 			// endpoint too would drop a healthy model from rotation. Upstream

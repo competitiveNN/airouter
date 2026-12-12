@@ -204,7 +204,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
-	needsVision := requestHasVision(body)
+	needsVision := requestHasVisionScanned(body, bs)
 
 	// wsEvents is a flushWriter that ships each Responses event to the client
 	// as a single WebSocket text message, tagged with the correlation id.
@@ -331,7 +331,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 					if url := pErr.ProxyURL(); url != "" {
 						g.proxy.MarkProxyDown(url, proxyCooldown)
 					}
-				} else {
+				} else if !isAuthShapeError(err) {
 					g.router.RecordErrorFromError(ep, err)
 				}
 				g.skipSameHostOnTransportFailure(ep, err, tried)

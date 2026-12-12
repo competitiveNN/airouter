@@ -349,7 +349,7 @@ func BenchmarkLargeBodyPreprocessScanned(b *testing.B) {
 		_ = bodySessionIDScanned(body, bs)
 		_ = estimateTokensScanned(body, bs)
 		_, _, _ = previewSnippetsScanned(body, bs)
-		_ = requestHasVision(body)
+		_ = requestHasVisionScanned(body, bs)
 	}
 }
 

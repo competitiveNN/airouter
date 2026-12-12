@@ -1044,6 +1044,112 @@ func TestPreviewTailWindowEquivalence(t *testing.T) {
 	}
 }
 
+// TestJSONArrayTailSpansEquivalence pins the backward tail walk against the
+// forward last-element walk: same spans in array order on plain, nested,
+// escaped, literal and whitespace-heavy arrays, and walkedAll agrees.
+func TestJSONArrayTailSpansEquivalence(t *testing.T) {
+	cases := map[string][]byte{
+		"objects":    []byte(`{"messages":[{"role":"user","content":"a b"},{"role":"assistant","content":"c d e"}]}`),
+		"nested":     []byte(`{"messages":[[1,[2,3]],{"k":[true,null,"x]y",{"z":"w"}]},42]}`),
+		"escaped":    []byte(`{"messages":["a\"b","c\\d","e\\\"f","g"]}`),
+		"literals":   []byte(`{"messages":[1,true,null,-2.5,"s"]}`),
+		"whitespace": []byte(`{"messages": [ 1 , { "a" : 1 } , "x" ] }`),
+		"empty":      []byte(`{"messages":[]}`),
+		"spacesonly": []byte(`{"messages":[   ]}`),
+		"one":        []byte(`{"messages":[{"role":"user","content":"only"}]}`),
+	}
+	for name, body := range cases {
+		bs := scanRequestBody(body)
+		if !bs.ok || !bs.hasMsgs {
+			t.Fatalf("%s: scan failed", name)
+		}
+		var fwd, back []jsonSpan
+		fwdAll := jsonArrayLastElementSpans(body, bs.messages, 2, func(s, e int) bool {
+			fwd = append(fwd, jsonSpan{Start: s, End: e})
+			return true
+		})
+		backAll := jsonArrayTailSpans(body, bs.messages, 2, func(s, e int) bool {
+			back = append(back, jsonSpan{Start: s, End: e})
+			return true
+		})
+		if fmt.Sprint(fwd) != fmt.Sprint(back) {
+			t.Errorf("%s: tail spans %v != forward %v", name, back, fwd)
+		}
+		if fwdAll != backAll {
+			t.Errorf("%s: walkedAll tail=%v forward=%v", name, backAll, fwdAll)
+		}
+		// Full walk (bound above element count) must reach the start.
+		fwd, back = nil, nil
+		fwdAll = jsonArrayLastElementSpans(body, bs.messages, 100, func(s, e int) bool {
+			fwd = append(fwd, jsonSpan{Start: s, End: e})
+			return true
+		})
+		backAll = jsonArrayTailSpans(body, bs.messages, 100, func(s, e int) bool {
+			back = append(back, jsonSpan{Start: s, End: e})
+			return true
+		})
+		if fmt.Sprint(fwd) != fmt.Sprint(back) || fwdAll != backAll {
+			t.Errorf("%s(full): tail spans %v (all=%v) != forward %v (all=%v)", name, back, backAll, fwd, fwdAll)
+		}
+	}
+	// Long array: the tail walk must not need the front of the body.
+	var sb strings.Builder
+	sb.WriteString(`{"messages":[`)
+	for i := 0; i < 160; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `{"role":"user","content":%q}`, strings.Repeat("word ", 30))
+	}
+	sb.WriteString(`]}`)
+	body := []byte(sb.String())
+	bs := scanRequestBody(body)
+	var fwd, back []jsonSpan
+	jsonArrayLastElementSpans(body, bs.messages, 30, func(s, e int) bool {
+		fwd = append(fwd, jsonSpan{Start: s, End: e})
+		return true
+	})
+	if jsonArrayTailSpans(body, bs.messages, 30, func(s, e int) bool {
+		back = append(back, jsonSpan{Start: s, End: e})
+		return true
+	}) {
+		t.Errorf("long: tail walk reported walkedAll on a 160-element array")
+	}
+	if fmt.Sprint(fwd) != fmt.Sprint(back) || len(fwd) != 30 {
+		t.Errorf("long: tail spans diverge (fwd %d back %d)", len(fwd), len(back))
+	}
+}
+
+// TestRequestHasVisionScannedMemo pins the memoized verdict: identical to
+// the plain probe, computed once per scan, and a stale/second scan of the
+// same bytes agrees.
+func TestRequestHasVisionScannedMemo(t *testing.T) {
+	cases := map[string][]byte{
+		"plain":     []byte(`{"model":"work","messages":[{"role":"user","content":"hello image_url plain text"}]}`),
+		"vision":    []byte(`{"model":"smart","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}`),
+		"toolcall":  []byte(`{"model":"work","messages":[{"role":"assistant","content":[{"type":"text","text":"x"}]}]}`),
+		"mentioned": []byte(`{"model":"work","messages":[{"role":"user","content":"the type image_url appears in prose"}]}`),
+		"empty":     []byte(`{"model":"work","messages":[]}`),
+	}
+	for name, body := range cases {
+		want := requestHasVision(body)
+		bs := scanRequestBody(body)
+		if got := requestHasVisionScanned(body, bs); got != want {
+			t.Errorf("%s: scanned vision = %v, want %v", name, got, want)
+		}
+		if !bs.visDone {
+			t.Errorf("%s: verdict not memoized on the scan", name)
+		}
+		bs2 := scanRequestBody(body)
+		if got := requestHasVisionScanned(body, bs2); got != want {
+			t.Errorf("%s: second scan vision = %v, want %v", name, got, want)
+		}
+		if got := requestHasVisionScanned(body, nil); got != want {
+			t.Errorf("%s: nil-scan vision = %v, want %v", name, got, want)
+		}
+	}
+}
+
 // TestPreviewSnippetsBoundedTags pins the tag table's memory contract: the
 // 512-word cap is a bound, not a per-call preallocation. A long
 // conversation must still be capped at maxPreviewTagWords distinct words,

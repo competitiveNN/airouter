@@ -65,6 +65,8 @@ type bodyScan struct {
 	ok       bool
 	messages jsonSpan
 	hasMsgs  bool
+	vision   bool // requestHasVision verdict for these exact bytes
+	visDone  bool
 }
 
 func scanRequestBody(body []byte) *bodyScan {
@@ -730,6 +732,12 @@ func findJSONMember(obj jsonObject, key string) (jsonSpan, bool) {
 // model-name splice, whose bodies the chat handlers have already validated
 // once (scanRequestBody / encoder output); the exact-validation paths keep
 // using scanJSONString.
+//
+// The backward twin is jsonJSONStringStartBack: a string's interior holds
+// no unescaped quote, so the previous string start is found by scanning
+// back over the interior to its opening quote (escaped quotes are skipped
+// by the same backslash parity the forward form counts). jsonArrayTailSpans
+// uses it to bound a trailing element without scanning from the front.
 func skipJSONStringFast(body []byte, i int) (int, bool) {
 	j := i + 1
 	for {
@@ -803,6 +811,151 @@ func skipJSONValueFast(body []byte, i int) (int, bool) {
 		}
 		return j, true
 	}
+}
+
+// jsonJSONStringStartBack returns the offset of the opening quote of the
+// string whose closing quote is body[q] (q at the quote). Interior quotes
+// are all escaped, so walking back to the first quote preceded by an even
+// run of backslashes lands on the opener; requires q >= 1 and body[q] == '"'.
+func jsonJSONStringStartBack(body []byte, q int) (int, bool) {
+	for k := q - 1; k >= 0; k-- {
+		if body[k] != '"' {
+			continue
+		}
+		bs := 0
+		for m := k - 1; m >= 0 && body[m] == '\\'; m-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			return k, true
+		}
+	}
+	return 0, false
+}
+
+// scanJSONValueBack returns the start of the value that ends just before
+// body[i] (i at the first byte after the value, already space-skipped by
+// the caller): the backward twin of skipJSONValueFast. Containers close
+// with } or ], strings with a quote, literals run back to a delimiter.
+func scanJSONValueBack(body []byte, i int) (int, bool) {
+	if i <= 0 || i > len(body) {
+		return 0, false
+	}
+	switch body[i-1] {
+	case '"':
+		return jsonJSONStringStartBack(body, i-1)
+	case '}', ']':
+		depth := 0
+		for j := i - 1; j >= 0; j-- {
+			switch body[j] {
+			case '"':
+				s, ok := jsonJSONStringStartBack(body, j)
+				if !ok {
+					return 0, false
+				}
+				j = s
+			case '{', '[':
+				depth--
+				if depth == 0 {
+					return j, true
+				}
+			case '}', ']':
+				depth++
+			}
+		}
+		return 0, false
+	default:
+		// Literal: runs back to the preceding delimiter. The delimiter
+		// set excludes the literal's own bytes, and ':' is included
+		// because a value may follow an object key.
+		j := i - 1
+		for j >= 0 {
+			switch body[j] {
+			case '[', '{', ',', ':', ' ', '\t', '\n', '\r':
+				start := j + 1
+				if start >= i {
+					return 0, false
+				}
+				if c := body[start]; c != '-' && (c < '0' || c > '9') && c != 't' && c != 'f' && c != 'n' {
+					return 0, false
+				}
+				return start, true
+			}
+			j--
+		}
+		return 0, false
+	}
+}
+
+// jsonArrayTailSpans is the backward twin of jsonArrayLastElementSpans: it
+// collects the spans of the last maxWalk elements by walking back from the
+// closing bracket, validating each element with the cheap skipper instead
+// of the exact scanner (handlers have already validated the body once;
+// malformed input degrades the same way). Spans come back in array order;
+// walkedAll reports whether the walk reached the array start with every
+// element in hand. fn returning false stops the walk.
+func jsonArrayTailSpans(body []byte, span jsonSpan, maxWalk int, fn func(start, end int) bool) (walkedAll bool) {
+	if span.Start < 0 || span.End > len(body) || span.Start >= span.End || body[span.Start] != '[' {
+		return false
+	}
+	if maxWalk <= 0 {
+		return true
+	}
+	end := span.End - 1
+	if body[end] != ']' {
+		return false
+	}
+	// pos is the offset just past the current element (space-skipped), or
+	// the closing bracket for the first step.
+	pos := end
+	left := span.Start + 1
+	var rev []jsonSpan
+	for len(rev) < maxWalk {
+		for pos > left && (body[pos-1] == ' ' || body[pos-1] == '\t' || body[pos-1] == '\n' || body[pos-1] == '\r') {
+			pos--
+		}
+		if pos <= left {
+			// Array start: walked everything there was.
+			for k := len(rev) - 1; k >= 0; k-- {
+				if !fn(rev[k].Start, rev[k].End) {
+					return false
+				}
+			}
+			return true
+		}
+		start, ok := scanJSONValueBack(body, pos)
+		if !ok || start < left {
+			return false
+		}
+		rev = append(rev, jsonSpan{Start: start, End: pos})
+		// Step over the separator to the previous element's end.
+		p := start
+		for p > left && (body[p-1] == ' ' || body[p-1] == '\t' || body[p-1] == '\n' || body[p-1] == '\r') {
+			p--
+		}
+		if p <= left {
+			for k := len(rev) - 1; k >= 0; k-- {
+				if !fn(rev[k].Start, rev[k].End) {
+					return false
+				}
+			}
+			return true
+		}
+		if body[p-1] != ',' {
+			return false
+		}
+		pos = p - 1
+		if len(rev) == maxWalk {
+			break
+		}
+	}
+	for k := len(rev) - 1; k >= 0; k-- {
+		if !fn(rev[k].Start, rev[k].End) {
+			return false
+		}
+	}
+	// Bound reached: more elements may precede, so walkedAll is false.
+	return false
 }
 
 // scanTopLevelMember walks the top-level members of the object at the start
