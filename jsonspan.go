@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Top-level JSON object scanning.
@@ -1552,18 +1553,49 @@ func encodeJSONString(s string) []byte {
 }
 
 // appendJSONString appends s as a JSON string (HTML escaping off, the
-// emit path's wire form) to dst.
+// emit path's wire form) to dst. UTF-8 handling matches the encoder that
+// preceded it: bytes >= 0x80 pass through unchanged (DEL included);
+// invalid sequences are NOT replaced with U+FFFD, because every caller
+// feeds it text the JSON decoder already validated.
 func appendJSONString(dst []byte, s string) []byte {
+	if len(s) == 0 {
+		return append(dst, '"', '"')
+	}
+	return appendJSONEncoded(dst, unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
+// appendJSONEncoded appends the JSON string encoding of b to dst (HTML
+// escaping off). The interior scan jumps over runs of clean bytes a word
+// at a time; any quote, backslash, or control byte decides scalar for the
+// rest of the string, so the output is byte-identical to the scalar
+// escape scan on every input.
+func appendJSONEncoded(dst, b []byte) []byte {
+	const ones = 0x0101010101010101
+	const highs = 0x8080808080808080
 	dst = append(dst, '"')
 	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
+	for start+8 <= len(b) {
+		v := binary.LittleEndian.Uint64(b[start : start+8])
+		xq := v ^ 0x2222222222222222 // '"' broadcast
+		xb := v ^ 0x5c5c5c5c5c5c5c5c // '\\' broadcast
+		// DEL (0x7f) passes through unchanged, so it does not count as a
+		// hit; only quote, backslash and control bytes do.
+		hits := ((xq-ones)&^xq | (v-0x20*ones)&^v | (xb-ones)&^xb) & highs
+		if hits != 0 {
+			break
+		}
+		start += 8
+	}
+	if start > 0 {
+		dst = append(dst, b[:start]...)
+	}
+	rest := b[start:]
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
 		if c >= 0x20 && c != '"' && c != '\\' {
 			continue
 		}
-		if start < i {
-			dst = append(dst, s[start:i]...)
-		}
+		dst = append(dst, rest[:i]...)
 		switch c {
 		case '"', '\\':
 			dst = append(dst, '\\', c)
@@ -1580,11 +1612,10 @@ func appendJSONString(dst []byte, s string) []byte {
 		default:
 			dst = append(dst, '\\', 'u', '0', '0', hexDigit[c>>4], hexDigit[c&0xF])
 		}
-		start = i + 1
+		rest = rest[i+1:]
+		i = -1
 	}
-	if start < len(s) {
-		dst = append(dst, s[start:]...)
-	}
+	dst = append(dst, rest...)
 	return append(dst, '"')
 }
 
