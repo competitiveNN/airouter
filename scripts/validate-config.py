@@ -111,6 +111,25 @@ def main() -> int:
                         "and can never serve traffic"
                     )
 
+    # models.*.chain[].priority_boost mirrors config.go's per-endpoint
+    # validation: a fixed offset added to the live score, 0/omitted is
+    # neutral, range [-1000, 1000], finite. The daemon refuses a bad value
+    # at load; this mirror keeps the sync gate refusing the same file first.
+    MAX_PRIORITY_BOOST = 1000.0
+    for name, mc in models.items():
+        for i, ep in enumerate((mc or {}).get("chain") or []):
+            pb = ep.get("priority_boost")
+            if pb is None:
+                continue
+            if isinstance(pb, bool) or not isinstance(pb, (int, float)):
+                problems.append(
+                    f"{name}[{i}] priority_boost must be a number, got {pb!r}")
+            elif not math.isfinite(pb) or pb < -MAX_PRIORITY_BOOST or pb > MAX_PRIORITY_BOOST:
+                problems.append(
+                    f"{name}[{i}] priority_boost {pb!r} is out of range "
+                    f"[{int(-MAX_PRIORITY_BOOST)}, {int(MAX_PRIORITY_BOOST)}]"
+                )
+
     # Provider groups: models from these sources must appear on every provider
     # in their group (same model id, consecutive entries) so a rate-limited
     # key falls through to the next key on the same model.

@@ -423,7 +423,13 @@ is the provider's static `priority_modifier` (see `providers:` in
 `config.yaml`): set by the operator, never decaying, below 1 to demote a
 provider under its equal-intelligence peers or above 1 to promote one — the
 live success rate and host penalty still multiply on top of it, so a promoted
-provider that starts failing still sinks.
+provider that starts failing still sinks. On top of all the multiplicative
+factors, one more standing term can be pinned per ENDPOINT: `priority_boost`
+(`models.<profile>.chain[].priority_boost` in `config.yaml`) is a fixed
+number ADDED to the score, always — positive promotes the endpoint, negative
+demotes it, 0/omitted is neutral, range [-1000, 1000]. The dashboard's
+Inflight & Chains page edits it per chain row via `POST`/`DELETE
+/admin/priority`, which persists it into `config.yaml` and hot-reloads.
 
 The chain is sorted by score with a stable sort, so equal scores keep configured
 order. A failure (`RecordError` / `RecordErrorFromError`) records one failure
@@ -485,6 +491,7 @@ breakdown of every sub-value behind it:
 | `success_count` / `error_count` / `success_ratio` | The successes and failures inside the 24h rolling window, and the rate the score is multiplied by. A floored ratio keeps a never-succeeded endpoint above zero. |
 | `host_penalty` | The multiplier applied while the endpoint's upstream host answered with no HTTP response at all (1 when the host is healthy). |
 | `priority_modifier` | The provider's static, operator-set multiplier (`providers.<name>.priority_modifier`, 1 when unset): below 1 demotes, above 1 promotes. Published separately from `host_penalty` so a standing preference never reads as a live penalty. |
+| `priority_boost` | The endpoint's fixed, operator-set offset (`priority_boost` on the chain entry, 0 when unset): ADDED to the score on top of every dynamic factor, always. Editable per row on the Inflight & Chains page via `/admin/priority`. |
 | `base` | `intelligence × effective tps`, the score before the success rate and the penalty. |
 
 The numbers are the selector's arithmetic, not a second opinion about it: the

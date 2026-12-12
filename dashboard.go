@@ -77,6 +77,13 @@ details.tree[open]>summary{margin-bottom:.3rem}
 .chainrow .metric .mv{color:#334155;font-weight:600}
 .chainrow .formula{font-family:ui-monospace,monospace;font-size:.72rem;color:#475569}
 .chainrow .errmsg{font-size:.72rem;color:#b45309;word-break:break-word}
+.chainrow .boostctl{display:flex;align-items:center;gap:.3rem;font-size:.72rem;color:#64748b}
+.chainrow .boostctl input{width:5.5rem;padding:.25rem .4rem;font-family:ui-monospace,monospace;font-size:.8rem;border:1px solid #cbd5e1;border-radius:6px;text-align:right}
+.chainrow .boostctl button{background:#fff;color:#2563eb;border:1px solid #cbd5e1;padding:.25rem .55rem;border-radius:6px;cursor:pointer;font-size:.72rem;font-weight:600}
+.chainrow .boostctl button:hover{background:#eff6ff}
+.chainrow .boostctl button:disabled{opacity:.45;cursor:default}
+.chainrow .boostctl .boostnote{color:#94a3b8}
+.chainrow .boostctl .boostnote.on{color:#0284c7;font-weight:700}
 .pill{display:flex;align-items:baseline;gap:.4rem;padding:.15rem .5rem;border-radius:999px;font-size:.75rem;font-family:ui-monospace,monospace}
 .pill .pnm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pill .pct{white-space:nowrap}
@@ -98,20 +105,6 @@ details.tree[open]>summary{margin-bottom:.3rem}
 .rate{font-variant-numeric:tabular-nums;font-weight:600}
 .badge{display:inline-block;padding:.2rem .5rem;font-size:.75rem;border-radius:4px;background:#e2e8f0;color:#334155;margin-right:.4rem}
 
-.priority-list{display:flex;flex-direction:column;gap:.5rem;margin-top:.75rem}
-.priority-item{display:flex;align-items:center;gap:.75rem;padding:.75rem 1rem;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;cursor:grab;transition:background .15s, border-color .15s}
-.priority-item:active{cursor:grabbing}
-.priority-item.dragging{opacity:.4;background:#e2e8f0}
-.priority-item.drag-over{border-color:#2563eb;background:#eff6ff}
-.priority-handle{color:#94a3b8;font-size:1.2rem;cursor:grab;user-select:none;padding:0 .25rem}
-.priority-num-input{width:4rem;padding:.4rem .5rem;font-family:ui-monospace,monospace;font-size:.9rem;border:1px solid #cbd5e1;border-radius:6px;text-align:center}
-.priority-meta{flex:1;min-width:0}
-.priority-prov{font-weight:600;color:#1e293b;font-size:.9rem}
-.priority-model{color:#64748b;font-size:.85rem;font-family:ui-monospace,monospace}
-.priority-badges{display:flex;gap:.5rem;align-items:center}
-.priority-badge{font-size:.7rem;padding:.15rem .5rem;border-radius:999px;background:#e2e8f0;color:#334155}
-.priority-error-banner{background:#fee2e2;color:#991b1b;padding:.75rem 1rem;border-radius:8px;margin-bottom:1rem;display:none;align-items:center;justify-content:space-between}
-
 </style>
 </head>
 <body>
@@ -120,7 +113,6 @@ details.tree[open]>summary{margin-bottom:.3rem}
   <div style="display:flex;align-items:center;gap:1rem">
     <span id="configUpdated" style="font-size:.85rem;color:#cbd5e1"></span>
     <span id="status" style="font-size:.85rem;color:#94a3b8"></span>
-    <button class="action" onclick="switchTab(4); history.pushState(null, '', '#priorities');" style="background:#0284c7">Routing Priorities</button>
     <button class="action" onclick="openConfigEditor()" style="background:#334155">Config Editor</button>
   </div>
 </header>
@@ -128,7 +120,6 @@ details.tree[open]>summary{margin-bottom:.3rem}
   <button id="tab-btn-1" class="active" onclick="switchTab(1)">Inflight &amp; Chains</button>
   <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
   <button id="tab-btn-3" onclick="switchTab(3)">Endpoint Errors &amp; SQLite Stats</button>
-  <button id="tab-btn-4" onclick="switchTab(4)">Routing Priorities</button>
 </nav>
 <main>
 
@@ -141,32 +132,12 @@ details.tree[open]>summary{margin-bottom:.3rem}
   </div>
   <div class="card">
     <h2>Chains</h2>
-    <p>Each profile's fallback chain as one vertical list, ranked by live priority score (intelligence &times; tps &times; success rate, host-penalized). Every entry carries its score and the breakdown of the sub-values behind it. A recorded error only lowers an endpoint's success rate; it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
+    <p>Each profile's fallback chain as one vertical list, ranked by live priority score (intelligence &times; tps &times; success rate, host-penalized, on top of the provider's static <code>priority_modifier</code>). Every entry carries its score and the breakdown of the sub-values behind it. A recorded error only lowers an endpoint's success rate; it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
+    <p>Each row's <b>boost</b> is a fixed number added to that endpoint's score, on top of the dynamic factors, always. Positive promotes, negative demotes, 0 (or Reset) clears it. The value is persisted to <code>config.yaml</code> as the endpoint's <code>priority_boost</code> and hot-reloaded, so it survives restarts.</p>
     <div id="chains"></div>
   </div>
 
 </div>
-
-<!-- PAGE 4: Routing Priorities -->
-<div id="page-4" class="page">
-  <div class="card">
-    <h2>Model Routing Priorities &amp; Chains</h2>
-    <p>Seamlessly manage and reorder model fallback hierarchies through manual drag-and-drop or direct numerical priority inputs. Changes synchronize instantly with the backend configuration.</p>
-    <div id="priorityErrorBanner" class="priority-error-banner">
-      <span id="priorityErrorText"></span>
-      <button onclick="dismissPriorityError()" style="background:transparent;border:none;color:#991b1b;cursor:pointer;font-weight:600">Dismiss</button>
-    </div>
-    <div style="display:flex;gap:1rem;align-items:center;margin-bottom:1rem;flex-wrap:wrap">
-      <label for="modelProfileSelect" style="font-weight:600;font-size:.9rem">Logical Model:</label>
-      <select id="modelProfileSelect" onchange="switchModelProfile(this.value)" style="padding:.5rem .75rem;border:1px solid #cbd5e1;border-radius:8px;font:inherit;background:#fff;min-width:12rem"></select>
-      <button class="action" onclick="saveChainsChanges()" id="saveChainsBtn" disabled style="background:#166534">Save Changes</button>
-      <button class="action secondary" onclick="resetChainsChanges()" id="resetChainsBtn" disabled style="background:#64748b">Discard</button>
-      <span id="chainsStatus" style="font-size:.85rem;color:#64748b"></span>
-    </div>
-    <div id="priorityListContainer"></div>
-  </div>
-</div>
-
 
 <!-- PAGE 2: Leaderboards -->
 <div id="page-2" class="page">
@@ -250,14 +221,11 @@ async function req(path, opts={}) {
 
 let activeWindow='1d';
 function switchTab(n){
-  for(let i=1;i<=4;i++){
+  for(let i=1;i<=3;i++){
     const p=document.getElementById('page-'+i);
     const b=document.getElementById('tab-btn-'+i);
     if(p) p.classList.toggle('active', i===n);
     if(b) b.classList.toggle('active', i===n);
-  }
-  if(n === 4 && typeof loadChainsEditorData === 'function') {
-    loadChainsEditorData();
   }
 }
 function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!==undefined)e.textContent=text; return e; }
@@ -347,7 +315,8 @@ function relGood(v,max){
 }
 // The formula the router ranked by, spelled out: intelligence × tps × the
 // success rate, multiplied by the host penalty when the host is penalized
-// and by the provider's static priority_modifier when the operator set one.
+// and by the provider's static priority_modifier when the operator set one,
+// plus the fixed priority_boost the operator pinned on this endpoint.
 function formulaText(p){
   if(!p) return '';
   const intel=scoreNum(p.intelligence);
@@ -358,6 +327,7 @@ function formulaText(p){
   const err=scoreNum(p.error_count)||0;
   const host=scoreNum(p.host_penalty);
   const mod=scoreNum(p.priority_modifier);
+  const boost=scoreNum(p.priority_boost)||0;
   const parts=[];
   // An endpoint with no recorded quality index has no product to show: it
   // scores zero because the first factor is unknown, not because it is bad.
@@ -367,6 +337,7 @@ function formulaText(p){
   parts.push('× '+fmtRatio(ratio)+' '+suc+'/'+(suc+err));
   if(host!==null && host<1) parts.push('× '+fmtScore(host));
   if(mod!==null && mod!==1) parts.push('× '+fmtScore(mod));
+  if(boost!==0) parts.push((boost>0?'+ ':'− ')+fmtScore(Math.abs(boost))+' boost');
   parts.push('= '+fmtScore(scoreNum(p.score)));
   return parts.join(' ');
 }
@@ -388,6 +359,7 @@ function buildBreakdown(ep, scale){
   const ratio=scoreNum(p.success_ratio);
   const host=scoreNum(p.host_penalty);
   const mod=scoreNum(p.priority_modifier);
+  const boost=scoreNum(p.priority_boost)||0;
   const base=scoreNum(p.base);
   const sc=scale||{intel:0,eff:0,base:0};
   const metric=(label,value,title,good)=>{
@@ -418,6 +390,11 @@ function buildBreakdown(ep, scale){
     metric('priority ×'+fmtScore(mod),'×'+fmtScore(mod),
       'The provider\'s static priority_modifier: set by the operator, it multiplies the score down (below 1) or up (above 1) and never decays. The live success rate and host penalty still apply on top of it.',
       Math.max(0,Math.min(1,mod)));
+  }
+  if(boost!==0){
+    metric('boost '+(boost>0?'+':'−')+fmtScore(Math.abs(boost)),(boost>0?'+':'−')+fmtScore(Math.abs(boost)),
+      'The fixed priority_boost this operator pinned on the endpoint: added to the score on top of every dynamic factor, always. Edit it in the boost control below; Reset clears it.',
+      boost>0?1:0);
   }
   if(base!==null){
     metric('base',fmtScore(base),
@@ -493,6 +470,7 @@ function renderChains(chains, errMap){
       top.appendChild(score);
       entry.appendChild(top);
       entry.appendChild(buildBreakdown(ep,scale));
+      entry.appendChild(buildBoostControl(ch.model, ep));
       if(ep.last_error){
         entry.appendChild(el('div','errmsg',ep.last_error));
       }
@@ -501,6 +479,88 @@ function renderChains(chains, errMap){
     row.appendChild(list);
     c.appendChild(row);
   }
+}
+
+// Split "<provider>:<model>[:keyIndex>" on the first colon only: model names
+// carry colons (":free") and a multi-key suffix ":2" must not be read as the
+// provider split. The provider is everything before the first colon; the
+// model id is the remainder minus a trailing ":<digits>" key-index suffix.
+function splitEndpointKey(key){
+  const i=(key||'').indexOf(':');
+  if(i<0) return {provider:key||'', model:''};
+  const provider=key.slice(0,i);
+  let model=key.slice(i+1);
+  const m=/^(.*):\d+$/.exec(model);
+  if(m) model=m[1];
+  return {provider:provider, model:model};
+}
+// The per-endpoint priority boost control on a chain row: a fixed number the
+// operator adds on top of the endpoint's dynamic score (positive promotes,
+// negative demotes, 0 neutral). Saving POSTs /admin/priority, which persists
+// priority_boost into config.yaml and hot-reloads; Reset clears it (DELETE ->
+// 0). While an edit is in flight or a save has failed, the input is preserved
+// and a note says so, instead of the 30s refresh silently discarding it.
+let boostEdits=new Map();
+function buildBoostControl(logicalModel, ep){
+  const wrap=el('div','boostctl');
+  const p=(ep&&ep.priority)||null;
+  const cur=(p&&typeof p.priority_boost==='number')?p.priority_boost:0;
+  const key=logicalModel+'|'+(ep.endpoint||'');
+  const lbl=el('span',null,'boost');
+  lbl.title='Fixed number added to this endpoint\'s score on top of the dynamic factors, always. Positive promotes, negative demotes, 0 clears. Persisted to config.yaml as priority_boost.';
+  wrap.appendChild(lbl);
+  const input=document.createElement('input');
+  input.type='number'; input.step='any'; input.className='boost-input';
+  input.setAttribute('aria-label','Priority boost for '+ep.endpoint);
+  input.title='Priority boost (added to the score): e.g. 10 promotes, -10 demotes, 0 clears';
+  const pending=boostEdits.get(key);
+  input.value=(pending&&pending.value!==undefined)?pending.value:String(cur);
+  const apply=document.createElement('button');
+  apply.type='button'; apply.textContent='Apply';
+  apply.className='boost-apply';
+  const reset=document.createElement('button');
+  reset.type='button'; reset.textContent='Reset';
+  reset.className='boost-reset';
+  const note=el('span','boostnote'+(cur!==0?' on':''), cur!==0?('now '+(cur>0?'+':'−')+fmtScore(Math.abs(cur))):'');
+  if(pending&&pending.note) note.textContent=pending.note;
+  const parts=splitEndpointKey(ep.endpoint||'');
+  const saveBoost=async (clear)=>{
+    const raw=input.value.trim();
+    const val=clear?0:(raw===''?0:parseFloat(raw));
+    if(isNaN(val)){ note.textContent='not a number'; return; }
+    if(!clear&&(val<-1000||val>1000)){ note.textContent='must be between -1000 and 1000'; return; }
+    apply.disabled=true; reset.disabled=true; input.disabled=true;
+    note.textContent='saving…';
+    boostEdits.set(key,{value:input.value, note:'saving…'});
+    try{
+      const body=JSON.stringify({model:logicalModel, provider:parts.provider, model_id:parts.model, boost:clear?0:val});
+      const res=await fetch('/admin/priority', {method:clear?'DELETE':'POST',
+        headers:Object.assign({'Content-Type':'application/json'}, apiKey?{'Authorization':'Bearer '+apiKey}:{}),
+        body:body});
+      if(!res.ok) throw new Error((await res.text())||('HTTP '+res.status));
+      boostEdits.delete(key);
+      note.textContent=clear?'':('now '+(val>0?'+':'−')+fmtScore(Math.abs(val)));
+      note.className='boostnote'+(val!==0?' on':'');
+      refresh();
+    }catch(e){
+      note.textContent='save failed — edit kept: '+e.message;
+      boostEdits.set(key,{value:input.value, note:note.textContent});
+    }finally{
+      apply.disabled=false; reset.disabled=false; input.disabled=false;
+    }
+  };
+  apply.onclick=()=>saveBoost(false);
+  reset.onclick=()=>saveBoost(true);
+  input.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); saveBoost(false); } });
+  input.addEventListener('input',()=>{
+    if(input.value.trim()!==String(cur)) boostEdits.set(key,{value:input.value});
+    else boostEdits.delete(key);
+  });
+  wrap.appendChild(input);
+  wrap.appendChild(apply);
+  wrap.appendChild(reset);
+  wrap.appendChild(note);
+  return wrap;
 }
 
 function humanLifetime(sec){
@@ -895,7 +955,6 @@ async function refresh(){
     renderBoard('sessions', sessRows, [[r=>r.sessions,v=>v]]);
     renderCooldowns(d);
     setupSearch();
-if(location.hash === '#priorities' || location.hash === '#tab4') { switchTab(4); }
 
     if(d.sqlite_stats) renderSqliteStats(d.sqlite_stats);
     if(d.proxy_sources) renderProxySources(d.proxy_sources);
@@ -917,245 +976,9 @@ function openConfigEditor(){
 const clearBtn=document.getElementById('clearSelected');
 if(clearBtn) clearBtn.onclick=clearSelectedCooldowns;
 setupSearch();
-if(location.hash === '#priorities' || location.hash === '#tab4') { switchTab(4); }
 
 refresh();
 setInterval(refresh, 30000);
-
-let remoteChains = {};
-let workingChains = {};
-let currentProfile = 'smart';
-let isChainsDirty = false;
-let draggedIndex = null;
-
-async function loadChainsEditorData() {
-  try {
-    const res = await fetch('/admin/chains', {
-      headers: apiKey ? {'Authorization': 'Bearer '+apiKey} : {}
-    });
-    if(!res.ok) throw new Error(await res.text());
-    remoteChains = await res.json();
-    // Deep clone to working
-    workingChains = JSON.parse(JSON.stringify(remoteChains));
-    renderModelProfileSelect();
-    renderPriorityList();
-  } catch(e) {
-    showPriorityError('Failed to load routing chains: ' + e.message);
-  }
-}
-
-function renderModelProfileSelect() {
-  const sel = document.getElementById('modelProfileSelect');
-  if(!sel) return;
-  const models = Object.keys(workingChains).sort();
-  if(models.length > 0 && !models.includes(currentProfile)) {
-    currentProfile = models[0];
-  }
-  sel.innerHTML = '';
-  for(const m of models) {
-    const opt = document.createElement('option');
-    opt.value = m;
-    opt.textContent = m + ' (' + (workingChains[m]?.length || 0) + ' endpoints)';
-    if(m === currentProfile) opt.selected = true;
-    sel.appendChild(opt);
-  }
-}
-
-function switchModelProfile(p) {
-  currentProfile = p;
-  renderPriorityList();
-}
-
-function renderPriorityList() {
-  const container = document.getElementById('priorityListContainer');
-  if(!container) return;
-  container.innerHTML = '';
-
-  const chain = workingChains[currentProfile] || [];
-  if(chain.length === 0) {
-    container.innerHTML = '<p style="color:#64748b;font-style:italic">No endpoints configured for this model profile.</p>';
-    return;
-  }
-
-  const listEl = document.createElement('div');
-  listEl.className = 'priority-list';
-
-  chain.forEach((ep, idx) => {
-    const item = document.createElement('div');
-    item.className = 'priority-item';
-    item.draggable = true;
-    item.dataset.index = idx;
-
-    // Drag events
-    item.addEventListener('dragstart', (e) => {
-      draggedIndex = idx;
-      item.classList.add('dragging');
-      e.dataTransfer.effectAllowed = 'move';
-    });
-    item.addEventListener('dragend', () => {
-      item.classList.remove('dragging');
-      document.querySelectorAll('.priority-item').forEach(el => el.classList.remove('drag-over'));
-      draggedIndex = null;
-    });
-    item.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      item.classList.add('drag-over');
-    });
-    item.addEventListener('dragleave', () => {
-      item.classList.remove('drag-over');
-    });
-    item.addEventListener('drop', (e) => {
-      e.preventDefault();
-      item.classList.remove('drag-over');
-      if(draggedIndex !== null && draggedIndex !== idx) {
-        moveChainItem(draggedIndex, idx);
-      }
-    });
-
-    // Handle
-    const handle = document.createElement('span');
-    handle.className = 'priority-handle';
-    handle.textContent = '⋮⋮';
-    handle.title = 'Drag to reorder';
-
-    // Numerical Priority Input
-    const numInput = document.createElement('input');
-    numInput.type = 'number';
-    numInput.className = 'priority-num-input';
-    numInput.min = 1;
-    numInput.max = chain.length;
-    numInput.value = idx + 1;
-    numInput.title = 'Direct priority (1 to ' + chain.length + ')';
-    numInput.addEventListener('change', () => {
-      const newPos = parseInt(numInput.value, 10);
-      if(isNaN(newPos) || newPos < 1 || newPos > chain.length) {
-        showPriorityError('Priority must be between 1 and ' + chain.length);
-        numInput.value = idx + 1;
-        return;
-      }
-      dismissPriorityError();
-      moveChainItem(idx, newPos - 1);
-    });
-
-    // Meta (Provider & Model)
-    const meta = document.createElement('div');
-    meta.className = 'priority-meta';
-    const provEl = document.createElement('div');
-    provEl.className = 'priority-prov';
-    provEl.textContent = ep.provider;
-    const modelEl = document.createElement('div');
-    modelEl.className = 'priority-model';
-    modelEl.textContent = ep.model;
-    meta.appendChild(provEl);
-    meta.appendChild(modelEl);
-
-    // Badges (Protocol, Vision, Proxy)
-    const badges = document.createElement('div');
-    badges.className = 'priority-badges';
-    if(ep.protocol) {
-      const b = document.createElement('span');
-      b.className = 'priority-badge';
-      b.textContent = ep.protocol;
-      badges.appendChild(b);
-    }
-    if(ep.vision === false) {
-      const b = document.createElement('span');
-      b.className = 'priority-badge';
-      b.style.background = '#fee2e2';
-      b.style.color = '#991b1b';
-      b.textContent = 'no-vision';
-      badges.appendChild(b);
-    }
-    if(ep.proxy > 0) {
-      const b = document.createElement('span');
-      b.className = 'priority-badge';
-      b.style.background = '#fef9c3';
-      b.style.color = '#854d0e';
-      b.textContent = 'proxy: ' + ep.proxy;
-      badges.appendChild(b);
-    }
-
-    item.appendChild(handle);
-    item.appendChild(numInput);
-    item.appendChild(meta);
-    item.appendChild(badges);
-    listEl.appendChild(item);
-  });
-
-  container.appendChild(listEl);
-  updateChainsButtonsState();
-}
-
-function moveChainItem(fromIdx, toIdx) {
-  const chain = workingChains[currentProfile];
-  if(!chain) return;
-  const item = chain.splice(fromIdx, 1)[0];
-  chain.splice(toIdx, 0, item);
-  isChainsDirty = true;
-  renderPriorityList();
-}
-
-function updateChainsButtonsState() {
-  const saveBtn = document.getElementById('saveChainsBtn');
-  const resetBtn = document.getElementById('resetChainsBtn');
-  const statusEl = document.getElementById('chainsStatus');
-  if(saveBtn) saveBtn.disabled = !isChainsDirty;
-  if(resetBtn) resetBtn.disabled = !isChainsDirty;
-  if(statusEl) statusEl.textContent = isChainsDirty ? 'Unsaved changes' : 'Synchronized';
-}
-
-function resetChainsChanges() {
-  workingChains = JSON.parse(JSON.stringify(remoteChains));
-  isChainsDirty = false;
-  dismissPriorityError();
-  renderPriorityList();
-  document.getElementById('chainsStatus').textContent = 'Changes discarded';
-}
-
-async function saveChainsChanges() {
-  dismissPriorityError();
-  const saveBtn = document.getElementById('saveChainsBtn');
-  if(saveBtn) saveBtn.disabled = true;
-  document.getElementById('chainsStatus').textContent = 'Saving & syncing backend...';
-
-  try {
-    const res = await fetch('/admin/chains', {
-      method: 'PUT',
-      headers: Object.assign({'Content-Type': 'application/json'}, apiKey ? {'Authorization': 'Bearer '+apiKey} : {}),
-      body: JSON.stringify(workingChains)
-    });
-    if(!res.ok) {
-      const errText = await res.text();
-      throw new Error(errText);
-    }
-    const data = await res.json();
-    remoteChains = JSON.parse(JSON.stringify(workingChains));
-    isChainsDirty = false;
-    updateChainsButtonsState();
-    document.getElementById('chainsStatus').textContent = 'Successfully saved & synchronized!';
-  } catch(e) {
-    // Conflict resolution / error rollback
-    showPriorityError('Failed to save chains: ' + e.message + '. Rolling back optimistic update.');
-    workingChains = JSON.parse(JSON.stringify(remoteChains));
-    isChainsDirty = false;
-    renderPriorityList();
-  }
-}
-
-function showPriorityError(msg) {
-  const banner = document.getElementById('priorityErrorBanner');
-  const text = document.getElementById('priorityErrorText');
-  if(banner && text) {
-    text.textContent = msg;
-    banner.style.display = 'flex';
-  }
-}
-
-function dismissPriorityError() {
-  const banner = document.getElementById('priorityErrorBanner');
-  if(banner) banner.style.display = 'none';
-}
 
 </script>
 </body>

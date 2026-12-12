@@ -222,6 +222,11 @@ models:
       #   proxy: 0   # OPTIONAL override of the provider's proxy setting. 0 = inherit
       #     it (or direct when the provider sets none); N = max proxies to try
       #     on this endpoint before chain fallback
+      #   priority_boost: 5   # OPTIONAL: a fixed number ADDED to this endpoint's
+      #     live priority score on top of the dynamic factors, always.
+      #     Positive promotes the endpoint, negative demotes it, 0/omitted is
+      #     neutral. Persisted here so it survives restarts; the dashboard's
+      #     chain rows edit it via POST/DELETE /admin/priority. Range [-1000, 1000].
       # - provider: kilocode
       #   model: big-pickle  # last: auto fallback (placeholder)
       #   vision: true

@@ -11,6 +11,7 @@ import (
 // chain carries a live score
 //
 // score = intelligence * tps * successRatio * hostPenalty * priorityModifier
+//   - priorityBoost
 //
 // and selection always takes the best-scoring eligible endpoint. Failures only
 // lower the endpoint's success ratio (successes lift it back), so there is no
@@ -211,7 +212,10 @@ func endpointPriorityScore(ep ModelEndpoint, successCount, errCount int, tps flo
 	if priorityModifier > 0 && priorityModifier != 1.0 {
 		score *= priorityModifier
 	}
-	return score
+	// PriorityBoost is a fixed additive offset applied on top of the dynamic
+	// score (see ModelEndpoint.PriorityBoost). Add it last so it shifts the
+	// ranking by a constant regardless of the other factors.
+	return score + ep.PriorityBoost
 }
 
 // EndpointScoreBreakdown is an endpoint's live priority score together with
@@ -247,6 +251,12 @@ type EndpointScoreBreakdown struct {
 	// separately from HostPenalty so the card never reads a standing
 	// preference as a live penalty, or vice versa.
 	PriorityModifier float64 `json:"priority_modifier"`
+	// PriorityBoost is the fixed number the operator added to this
+	// endpoint's score from the dashboard (ModelEndpoint.PriorityBoost):
+	// a standing offset applied on top of the dynamic factors, 0 when
+	// unset. Published separately so the card can show what the operator
+	// pinned versus what the live factors produced.
+	PriorityBoost float64 `json:"priority_boost"`
 	// Base is Intelligence * (1 + EffectiveTPS * tpsWeight): the score
 	// before the success ratio, the host penalty and the priority modifier.
 	Base float64 `json:"base"`
@@ -262,6 +272,7 @@ func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps fl
 		TPS:              tps,
 		HostPenalty:      hostPenalty,
 		PriorityModifier: priorityModifier,
+		PriorityBoost:    ep.PriorityBoost,
 	}
 	if ep.Intelligence != nil {
 		b.Intelligence = *ep.Intelligence

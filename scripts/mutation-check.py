@@ -671,8 +671,11 @@ SUITE_TEST_FLOORS = {
     # priority_modifier mirror in validate-config.py: demote/neutral/
     # promote/at-bound accepted, negative, oversized, non-numeric and
     # non-finite refused, exactly as config.go refuses them at load
-    # (2026-12-10).
-    "scripts/test_regenerate_config.py": 86,
+    # (2026-12-10). Now 90: +3 for the priority_boost preservation path
+    # (parse_priority_boosts, the regeneration round-trip, and the zero-omit
+    # at format_chain_yaml) plus the 8-case validate-config priority_boost
+    # mirror (2026-12-12).
+    "scripts/test_regenerate_config.py": 90,
     # EXACT, matching every other floor in this table (66/66, 65/65, 19/19, 16/16).
     # An earlier version of this entry sat at 14 against 22 functions on the
     # theory that a floor should have slack so that adding tests needs no edit.

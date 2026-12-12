@@ -166,6 +166,13 @@ func ProviderMaxInterruption(cfg *Config, provider string) time.Duration {
 // for 1.0) that would silently route a whole profile at one provider.
 const maxPriorityModifier = 10.0
 
+// maxPriorityBoost bounds the fixed score offset a dashboard override may
+// add to one endpoint (ModelEndpoint.PriorityBoost). Scores are products of
+// intelligence (tens) and factors in (0,1], so a few hundred already spans
+// "below every scored peer" to "above every scored peer"; past the bound the
+// number is a typo, not an intent.
+const maxPriorityBoost = 1000.0
+
 // ProviderPriorityModifier returns the static score multiplier configured
 // for provider: its priority_modifier when set, else 1.0 (neutral). The
 // resolution is deliberately total -- a missing provider, a nil config, an
@@ -1081,6 +1088,19 @@ type ModelEndpoint struct {
 	// endpoint before falling back to the next model in the chain.
 	Proxy int `yaml:"proxy,omitempty" json:"proxy,omitempty"`
 
+	// PriorityBoost is a fixed number ADDED to this endpoint's live priority
+	// score, on top of the dynamic part (intelligence * tps factor * success
+	// rate * host penalty * the provider's priority_modifier). It is the
+	// per-endpoint standing override an operator sets from the dashboard
+	// ("pin this model up a notch", "push this flaky free tier to the back"):
+	// unlike the multiplicative factors it does not scale with them, so a
+	// small boost is enough to order two near-equal endpoints and a negative
+	// one sinks an endpoint below its peers without ever removing it from the
+	// chain. 0 (or omitted) is neutral. It is persisted in config.yaml, so it
+	// survives restarts and hot reloads like every other chain entry field.
+	// See endpointPriorityScore.
+	PriorityBoost float64 `yaml:"priority_boost,omitempty" json:"priority_boost,omitempty"`
+
 	// key and modelKey are the precomputed Key()/ModelKey() strings,
 	// populated by prepareEndpoints at config load and copied along with
 	// every endpoint copy. Empty means "not prepared" — Key() falls back
@@ -1543,6 +1563,18 @@ func (c *Config) validate() error {
 		for i, ep := range model.Chain {
 			if _, ok := c.Providers[ep.Provider]; !ok {
 				return fmt.Errorf("model %s chain[%d] references unknown provider %q", name, i, ep.Provider)
+			}
+			// priority_boost is a fixed additive offset to the live score:
+			// 0 is neutral, a negative value demotes, a positive one
+			// promotes. A NaN/Inf would poison every score it touched, and
+			// a magnitude past maxPriorityBoost is a typo (100 typed for
+			// 1.0) that would pin one endpoint over the whole chain -- the
+			// same reasoning as priority_modifier's bound above.
+			if math.IsNaN(ep.PriorityBoost) || math.IsInf(ep.PriorityBoost, 0) {
+				return fmt.Errorf("model %s chain[%d] (%s:%s) priority_boost must be a finite number, got %v", name, i, ep.Provider, ep.Model, ep.PriorityBoost)
+			}
+			if ep.PriorityBoost < -maxPriorityBoost || ep.PriorityBoost > maxPriorityBoost {
+				return fmt.Errorf("model %s chain[%d] (%s:%s) priority_boost %v is out of range [%v, %v]", name, i, ep.Provider, ep.Model, ep.PriorityBoost, -maxPriorityBoost, maxPriorityBoost)
 			}
 		}
 	}
