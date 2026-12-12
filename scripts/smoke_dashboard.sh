@@ -349,6 +349,14 @@ grep -q "AI Router Dashboard" <<<"$HTML" || bad "dashboard HTML did not render"
 for label in Chains Inflight Fastest "Most requests" "failure rate"; do
   grep -q "$label" <<<"$HTML" || bad "dashboard HTML is missing the '$label' section"
 done
+# The Routing Priorities page was removed: its tab, header button and editor
+# script must all be gone, and the per-endpoint boost editor must live on the
+# chain rows instead.
+if grep -qE 'Routing Priorities|page-4|tab-btn-4|loadChainsEditorData|priorityListContainer' <<<"$HTML"; then
+  bad "dashboard still carries the removed Routing Priorities page"
+fi
+grep -q "buildBoostControl" <<<"$HTML" || bad "chain rows lost the per-endpoint boost editor"
+grep -q "/admin/priority" <<<"$HTML" || bad "boost editor does not call /admin/priority"
 
 # A self-contained page keeps the CSP at 'self'. An external CDN reference
 # would mean the CSP in api.go is lying about what the page needs, and the
@@ -504,7 +512,7 @@ for e in c["endpoints"]:
         sys.exit(1)
     for k in ("score", "intelligence", "known_intelligence", "tps",
               "effective_tps", "success_count", "error_count",
-              "success_ratio", "base", "host_penalty"):
+              "success_ratio", "base", "host_penalty", "priority_boost"):
         if k not in p:
             print(f"  FAIL {e['endpoint']} breakdown is missing {k}: {p}",
                   file=sys.stderr)
@@ -513,10 +521,12 @@ for e in c["endpoints"]:
     # Score formula: intelligence * (1 + effective_tps * tpsWeight) * successRatio
     # where tpsWeight = 0.0025 per token/second (priority.go; 100 tps adds
     # 0.25) and the ratio is
-    # success_count / (success_count + error_count).
+    # success_count / (success_count + error_count). The fixed priority_boost
+    # is added on top, always.
     want = intel * (1.0 + p["effective_tps"] * 0.0025) * p["success_ratio"]
     if 0 < p["host_penalty"] < 1:
         want *= p["host_penalty"]
+    want += p.get("priority_boost", 0.0)
     if abs(want - p["score"]) > 1e-6:
         print(f"  FAIL {e['endpoint']} score {p['score']} does not match its "
               f"own breakdown {p}", file=sys.stderr)
@@ -558,6 +568,71 @@ print("  ok every chain card carries a live score whose breakdown recomputes "
       "it, ranked with a 1-based rank")
 PY
 fi
+
+# The boost round-trip: POST /admin/priority persists priority_boost into
+# config.yaml and the next payload's score and breakdown must carry it on
+# top of the dynamic product; DELETE clears it back to neutral. A boost that
+# only lived in memory (or only on disk) would fail the second half.
+curl -s -o /dev/null -w '' -H "$AUTH" -H 'Content-Type: application/json' \
+  -X POST "$BASE/admin/priority" \
+  -d '{"model":"work","provider":"fake","model_id":"fake-model","boost":13.5}' \
+  || bad "POST /admin/priority failed"
+grep -q "priority_boost: 13.5" "$WORK/config.yaml" \
+  || bad "boost was not persisted to config.yaml"
+DATA2="$(curl -s -H "$AUTH" "$BASE/admin/dashboard/data?window=1d")"
+python3 - "$DATA2" <<'PY' || fail=1
+import json, sys
+d = json.loads(sys.argv[1])
+work = next((c for c in d.get("chains", []) if c["model"] == "work"), None)
+ep = next((e for e in (work or {}).get("endpoints", []) if e["endpoint"] == "fake:fake-model"), None)
+if work is None or ep is None:
+    print(f"  FAIL boosted endpoint not found in work chain (chains={[(c['model'], [e['endpoint'] for e in c['endpoints']]) for c in d.get('chains', [])]})", file=sys.stderr)
+    sys.exit(1)
+p = ep.get("priority") or {}
+if p.get("priority_boost") != 13.5:
+    print(f"  FAIL boosted endpoint breakdown priority_boost = "
+          f"{p.get('priority_boost')!r}, want 13.5 ({p})", file=sys.stderr)
+    sys.exit(1)
+intel = p["intelligence"] if p["known_intelligence"] else 0.0
+want = intel * (1.0 + p["effective_tps"] * 0.0025) * p["success_ratio"]
+if 0 < p["host_penalty"] < 1:
+    want *= p["host_penalty"]
+want += 13.5
+if abs(want - p["score"]) > 1e-6:
+    print(f"  FAIL boosted score {p['score']} != dynamic + 13.5 ({want})",
+          file=sys.stderr)
+    sys.exit(1)
+print("  ok /admin/priority persists priority_boost and the payload "
+      "score carries it on top of the dynamic factors")
+PY
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' \
+    -X POST "$BASE/admin/priority" \
+    -d '{"model":"work","provider":"fake","model_id":"fake-model","boost":99999}')" = "400" ] \
+  || bad "an out-of-range boost must be refused with 400"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' \
+    -X POST "$BASE/admin/priority" \
+    -d '{"model":"work","provider":"fake","model_id":"no-such-model","boost":1}')" = "404" ] \
+  || bad "an unknown endpoint boost must be refused with 404"
+curl -s -o /dev/null -H "$AUTH" -H 'Content-Type: application/json' \
+  -X DELETE "$BASE/admin/priority" \
+  -d '{"model":"work","provider":"fake","model_id":"fake-model"}' \
+  || bad "DELETE /admin/priority failed"
+if grep -q "priority_boost" "$WORK/config.yaml"; then
+  bad "DELETE /admin/priority must clear priority_boost from config.yaml"
+fi
+DATA="$(curl -s -H "$AUTH" "$BASE/admin/dashboard/data?window=1d")"
+python3 - "$DATA" <<'PY' || fail=1
+import json, sys
+d = json.loads(sys.argv[1])
+for c in d.get("chains", []):
+    if c["model"] != "work":
+        continue
+    for e in c["endpoints"]:
+        if e["endpoint"] == "fake:fake-model" and (e.get("priority") or {}).get("priority_boost") not in (0, 0.0, None):
+            print(f"  FAIL boost not cleared after DELETE: {e.get('priority')}", file=sys.stderr)
+            sys.exit(1)
+print("  ok DELETE /admin/priority clears the boost back to neutral")
+PY
 
 # The failure leaderboard is the same claim seen from the other side: the
 # endpoint the client never saw fail is the one with the failure rate.
@@ -930,6 +1005,9 @@ const payload = JSON.parse(fs.readFileSync(payloadPath, 'utf8'));
 const store = {};
 function mkEl(tag) {
   const e = { tagName: (tag || '').toUpperCase(), innerHTML: '', className: '', style: {}, dataset: {}, children: [],
+    disabled: false, value: '', type: '', title: '',
+    setAttribute(k, v) { this[k] = v; },
+    addEventListener() {},
     appendChild(c) { this.children.push(c); },
     querySelector(sel) {
       // A browser's querySelector walks the subtree. The harness's

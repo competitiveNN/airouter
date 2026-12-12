@@ -2199,3 +2199,106 @@ def test_gemini_flash_lite_restricted_to_large_profile():
 
 
 
+
+
+def test_parse_priority_boosts_reads_every_chain_and_ignores_junk():
+    """parse_priority_boosts sees a boost on any profile's chain, tolerates a
+    trailing comment and a boost-less entry, and reads nothing outside models:."""
+    shaped = """providers:
+  x:
+    url: http://y
+models:
+  smart:
+    chain:
+      - provider: opencode
+        model: a-free
+        priority_boost: -12.5  # pinned down
+      - provider: opencode
+        model: b-free
+  work:
+    chain:
+      - provider: kilocode
+        model: c-free
+        priority_boost: 13.5
+"""
+    assert gen.parse_priority_boosts(shaped) == {
+        ("opencode", "a-free"): -12.5,
+        ("kilocode", "c-free"): 13.5,
+    }
+    assert gen.parse_priority_boosts("providers:\n  x:\n    url: y\n") == {}
+    # Not a number -> ignored, never a crash on the hot path.
+    junk = "models:\n  work:\n    chain:\n      - provider: p\n        model: m\n        priority_boost: high\n"
+    assert gen.parse_priority_boosts(junk) == {}
+
+
+def test_a_declared_priority_boost_survives_a_regeneration():
+    """The preservation property, asserted end to end for priority_boost.
+
+    The generator rewrites the whole models section, so a field it cannot
+    re-emit is a field it deletes -- the exact defect parse_protocols fixed
+    for protocol:. A boost an operator pinned from the dashboard must
+    round-trip parse_priority_boosts -> build_chain -> format_chain_yaml,
+    and an entry with no boost must not grow one.
+    """
+    boosts = gen.parse_priority_boosts(
+        "models:\n  work:\n    chain:\n"
+        "      - provider: opencode\n        model: a-model\n        priority_boost: 7.5\n"
+    )
+    chain = gen.build_chain(
+        [_model("a-model", "opencode", 40.0), _model("b-model", "opencode", 30.0)],
+        "smart", _catalog(), None, None, None, boosts,
+    )
+    text = gen.format_chain_yaml(chain)
+    assert "priority_boost: 7.5" in text, text
+    # The sibling without a declared boost must NOT inherit one.
+    b_entry = [l for l in text.splitlines() if "b-model" in l]
+    assert b_entry and "priority_boost" not in "\n".join(
+        text.splitlines()[text.splitlines().index(b_entry[0]):text.splitlines().index(b_entry[0]) + 5]
+    ), text
+
+
+def test_format_chain_yaml_omits_a_zero_boost():
+    """0 is neutral: the field is omitted, so a cleared boost disappears from
+    the file instead of littering every entry with priority_boost: 0."""
+    entry = {
+        "provider": "p", "model": "m", "vision": True,
+        "intelligence": 40.0, "context_length": 0,
+        "protocol": None, "priority_boost": 0, "comment": "",
+    }
+    assert "priority_boost" not in gen.format_chain_yaml([entry])
+
+
+def _inject_priority_boost(config_text, value):
+    """Return config_text with `priority_boost: <value>` under the first
+    chain entry's model line, everything else byte-identical."""
+    lines = config_text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if re.match(r"^\s+model: \S+", line) and "provider:" in "".join(lines[max(0, i - 2):i]):
+            lines.insert(i + 1, f"        priority_boost: {value}\n")
+            return "".join(lines)
+    raise AssertionError("fixture has no chain model line to anchor on")
+
+
+@pytest.mark.parametrize("value,accepted", [
+    ("7.5", True),      # promote
+    ("-12.5", True),    # demote
+    ("0", True),        # explicit neutral
+    ("1000", True),     # the bound itself
+    ("1000.1", False),  # past maxPriorityBoost
+    ("-1000.1", False), # past the lower bound
+    ("high", False),    # not a number
+    (".inf", False),    # YAML non-finite
+])
+def test_validate_config_priority_boost_mirrors_the_daemon(tmp_path, value, accepted):
+    """config.go validates priority_boost in [-1000, 1000] and finite; the
+    sync gate must refuse the same file for the same reason."""
+    injected = _inject_priority_boost(CONFIG.read_text(), value)
+    parsed = yaml.safe_load(injected)["models"]
+    first_chain = next(iter(next(iter(parsed.values()))["chain"]))
+    assert "priority_boost" in first_chain, "priority_boost was not injected; this would pass vacuously"
+    run = _validate_config(tmp_path, injected)
+    if accepted:
+        assert run.returncode == 0, f"{value}: " + run.stdout
+    else:
+        assert run.returncode == 1, run.stdout
+        assert "priority_boost" in run.stdout, run.stdout

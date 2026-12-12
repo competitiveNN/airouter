@@ -585,6 +585,38 @@ def parse_protocols(config_text: str) -> dict[tuple[str, str], str]:
     return out
 
 
+def parse_priority_boosts(config_text: str) -> dict[tuple[str, str], float]:
+    """Every (provider, model) -> priority_boost the current config declares.
+
+    priority_boost is an operator-set standing offset on an endpoint's
+    score, edited from the dashboard and persisted into config.yaml. The
+    generator owns the whole `models:` section, so a field it does not
+    re-emit is deleted on the next sync -- exactly the protocol: defect
+    parse_protocols exists for. A boost an operator pinned must keep
+    surviving regeneration, so build_chain re-emits it verbatim whenever
+    the endpoint is built again. Parsed over the whole models section:
+    the same endpoint in several profiles must not disagree.
+    """
+    out: dict[tuple[str, str], float] = {}
+    section = re.search(r'(?ms)^models:\n(.*?)(?=^\w+:|\Z)', config_text)
+    if not section:
+        return out
+    provider = model = None
+    for line in section.group(1).splitlines():
+        prov = re.match(r'^\s*- provider: (\S+)\s*$', line)
+        if prov:
+            provider, model = prov.group(1), None
+            continue
+        mod = re.match(r'^\s+model: (\S+)', line)
+        if mod:
+            model = mod.group(1)
+            continue
+        boost = re.match(r'^\s+priority_boost: (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:\s+#.*)?\s*$', line)
+        if boost and provider and model:
+            out[(provider, model)] = float(boost.group(1))
+    return out
+
+
 def parse_terminators(config_text: str) -> dict[str, tuple[str, str, str]]:
     """Extract each profile's current terminator as (provider, model, comment).
 
@@ -626,6 +658,7 @@ def build_chain(
     previous: tuple[str, str, str] | None = None,
     protocols: dict[tuple[str, str], str] | None = None,
     providers_present: set[str] | None = None,
+    priority_boosts: dict[tuple[str, str], float] | None = None,
 ) -> list[dict]:
     """Build fallback chain for a profile.
 
@@ -638,6 +671,11 @@ def build_chain(
     of its own, which is the only case where this function would otherwise
     delete a field a human or an earlier run put there.
 
+    `priority_boosts` is the (provider, model) -> priority_boost map parsed
+    out of the config being regenerated (parse_priority_boosts). A boost is
+    purely an operator setting -- the fetcher never invents one -- so an
+    endpoint keeps exactly the boost the file already declares for it.
+
     `providers_present` is the set of provider names declared (and not commented
     out) in config.yaml. The generator only expands a key-group model
     (nvidia->nvidia2/nvidia3, commandcode->commandcode2) onto the secondary
@@ -648,6 +686,8 @@ def build_chain(
         records = {}
     if protocols is None:
         protocols = {}
+    if priority_boosts is None:
+        priority_boosts = {}
     if providers_present is None:
         providers_present = set(
             (
@@ -681,6 +721,7 @@ def build_chain(
             'intelligence': m.score,
             'context_length': m.context_length,
             'protocol': protocol,
+            'priority_boost': priority_boosts.get((provider, m.id)),
             'comment': m.get_comment(),
         }
 
@@ -751,6 +792,12 @@ def format_chain_yaml(chain: list[dict], indent: int = 6) -> str:
         protocol = _normalize_protocol(entry.get('protocol'))
         if protocol and protocol != 'chat':
             lines.append(f"{' ' * (indent + 2)}protocol: {protocol}")
+        # Only written when the operator pinned one: absence (or 0) is
+        # neutral, and a boost is re-emitted verbatim from the previous
+        # config (parse_priority_boosts) so a dashboard edit survives sync.
+        boost = entry.get('priority_boost')
+        if boost:
+            lines.append(f"{' ' * (indent + 2)}priority_boost: {boost:g}")
     return '\n'.join(lines)
 
 
@@ -1080,11 +1127,18 @@ def main(argv: list[str] | None = None):
     if protocols:
         print(f"Preserving {len(protocols)} configured protocol(s) for unprobed "
               f"records: {', '.join(f'{p}/{m}={v}' for (p, m), v in sorted(protocols.items()))}")
+    # The standing score offsets the previous config declares. A boost is
+    # set from the dashboard, never by the fetcher, so regeneration must
+    # carry it forward rather than delete it (see parse_priority_boosts).
+    priority_boosts = parse_priority_boosts(config)
+    if priority_boosts:
+        print(f"Preserving {len(priority_boosts)} configured priority boost(s): "
+              f"{', '.join(f'{p}/{m}={v:g}' for (p, m), v in sorted(priority_boosts.items()))}")
     providers_present = parse_providers_present(config)
-    smart_chain = build_chain(smart_models, 'smart', records, previous.get('smart'), protocols, providers_present)
-    work_chain = build_chain(work_models, 'work', records, previous.get('work'), protocols, providers_present)
-    fast_chain = build_chain(fast_models, 'fast', records, previous.get('fast'), protocols, providers_present)
-    large_chain = build_chain(large_models, 'large', records, previous.get('large'), protocols, providers_present)
+    smart_chain = build_chain(smart_models, 'smart', records, previous.get('smart'), protocols, providers_present, priority_boosts)
+    work_chain = build_chain(work_models, 'work', records, previous.get('work'), protocols, providers_present, priority_boosts)
+    fast_chain = build_chain(fast_models, 'fast', records, previous.get('fast'), protocols, providers_present, priority_boosts)
+    large_chain = build_chain(large_models, 'large', records, previous.get('large'), protocols, providers_present, priority_boosts)
     
     # Generate new models section
     new_models = f"""models:
