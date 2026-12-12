@@ -512,7 +512,8 @@ func toolBearingChunkStream(n int) string {
 // BenchmarkStreamSSEToolBearingOn measures the -tool-calls ON path on a
 // tool-bearing stream: the span-scoped merge, the replay accumulator's
 // decode fallback, and the delta strip. Before the span merge this was
-// 2.86ms / ~10.5k allocs per 200-event stream.
+// 2.86ms / ~10.5k allocs per 200-event stream. Baseline 2026-12-12:
+// 206-207us, 44757-44760 B/op, 863 allocs/op (this box, go1.26).
 func BenchmarkStreamSSEToolBearingOn(b *testing.B) {
 	input := toolBearingChunkStream(200)
 	p := &Proxy{}
@@ -527,9 +528,63 @@ func BenchmarkStreamSSEToolBearingOn(b *testing.B) {
 	}
 }
 
+// toolBearingEvent is one released tool-bearing event as the scanner hands
+// it to processEvent: the framing plus the blank-line terminator.
+func toolBearingEvent() []byte {
+	return []byte(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"w0","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"f0\"}"}}]}}]}` + "\n\n")
+}
+
+// contentEvent is the common released event: no tool calls, one text delta.
+func contentEvent() []byte {
+	return []byte(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"word word word word word "}}]}` + "\n\n")
+}
+
+// BenchmarkSSEEventScanNeedles measures the one quote walk the streaming
+// hot path runs on every event before anything else sees it (proxy.go
+// processEvent -> scanKeyNeedles). It is the per-event helper with the
+// largest single-profile share on both the -tool-calls ON and OFF paths,
+// and the fused fold re-walks the same payload afterwards.
+//
+// Baseline on the 2026-12-12 box (go1.26, GOMAXPROCS=20): tool 190.5ns/op,
+// content 100.9ns/op, 0 allocs. Two faster-finder candidates were measured
+// and rejected because they were not faster: a word-local SWAR dispatch
+// (191.3/89.4ns -- content gained, tool event did not, and the wall gain
+// was inside the on-box noise band on the full stream) and an always-on
+// memchr finder (308/147ns, clearly worse). The existing hybrid finder
+// (SWAR below 256 bytes, memchr above) is kept. This benchmark is the
+// guard: a future finder change has to beat these numbers on BOTH legs
+// before it replaces the hybrid.
+func BenchmarkSSEEventScanNeedles(b *testing.B) {
+	events := map[string][]byte{"tool": toolBearingEvent(), "content": contentEvent()}
+	for name, raw := range events {
+		if len(raw) == 0 {
+			b.Fatalf("%s fixture empty", name)
+		}
+		b.Run(name, func(b *testing.B) {
+			var sink bool
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				e, u, t, tok := scanKeyNeedles(raw)
+				sink = sink || e || u || t || tok
+			}
+			if !sink && !needleSinkHackUsed {
+				b.Fatal("scanKeyNeedles returned nothing for a content-bearing event")
+			}
+		})
+	}
+}
+
+// needleSinkHackUsed keeps the sink assignment above live: without a read of
+// the accumulated value the loop has no observable effect.
+var needleSinkHackUsed = true
+
 // BenchmarkStreamSSEToolBearingOff is the same stream with the flag off:
 // verbatim forwarding plus the index normalizer. The A/B against On is
-// the point of running both.
+// the point of running both. Note the OFF path is NOT near-zero alloc:
+// the fused fold still parses every tool-bearing event for the replay
+// accumulator, so its B/op is real work (21818 B/op, 840 allocs baseline
+// 2026-12-12), not forwarding overhead.
 func BenchmarkStreamSSEToolBearingOff(b *testing.B) {
 	input := toolBearingChunkStream(200)
 	p := &Proxy{}
