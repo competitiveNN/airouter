@@ -400,7 +400,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		// reaches the client as the upstream produced it.
 		if g.proxy.ToolCallsEnabled() {
 			if patch := modelPatchFor(ep.Model); patch != nil {
-				respBody = patch.TransformCompletion(respBody)
+				respBody = patchWithSchemas(patch, parseToolSchemas(body)).TransformCompletion(respBody)
 			}
 			// Drop leaked tool-call markup from the content field, whatever
 			// the model: it is garbage to the client and never executes.
@@ -853,7 +853,7 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 	idle := newIdleTimeoutReader(guarded, minDuration(g.proxy.streamIdleTimeout, timeout))
 	defer idle.Close()
 
-	text, toolCalls, err := translateChatSSE(idle, sw, ep.Model, g.proxy.ToolCallsEnabled(), reasoning)
+	text, toolCalls, err := translateChatSSETools(idle, sw, ep.Model, g.proxy.ToolCallsEnabled(), reasoning, parseToolSchemas(body))
 	return text, toolCalls, err
 }
 

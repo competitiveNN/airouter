@@ -48,7 +48,7 @@ type ModelPatch interface {
 
 // modelPatches is the registry of model hotfixes. Add a patch here to
 // enable it, delete the entry to deprecate it.
-var modelPatches = []ModelPatch{&dotsFunctionCallPatch{}}
+var modelPatches = []ModelPatch{&dotsFunctionCallPatch{}, &step5ToolCallPatch{}}
 
 // modelPatchFor returns the patch registered for an upstream model, or
 // nil when the model has none.

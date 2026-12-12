@@ -76,6 +76,11 @@ type StreamAttemptOptions struct {
 	// conversation anchor instead of re-scanning the whole document per
 	// attempt. Nil falls back to a fresh scan.
 	Scan *bodyScan
+	// ToolsSchema, when non-nil, is the client's tool definitions parsed
+	// from the request body (see parseToolSchemas). The Step-5 patch uses
+	// it to coerce XML parameter values to their declared JSON types; nil
+	// means strings. Other patches ignore it.
+	ToolsSchema *toolSchemaSet
 }
 
 // progressWriter observes successful writes to the client. It is deliberately
@@ -3017,6 +3022,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// field of every chunk, whatever the upstream model. Same flag.
 	markupState := newMarkupStreamState()
 	if patch != nil {
+		if sb, ok := patch.(interface{ SetToolSchemas(*toolSchemaSet) }); ok {
+			var ts *toolSchemaSet
+			if len(options) > 0 {
+				ts = options[0].ToolsSchema
+			}
+			sb.SetToolSchemas(ts)
+		}
 		patchState = patch.BeginStream()
 	}
 
