@@ -2344,6 +2344,9 @@ func TestAccumulateChunkPayloadSpanEquivalence(t *testing.T) {
 		`{"id":"x","choices":[{"delta":{"tool_calls":[{"id":"c3","function":{"name":"h"}}]}}]}`,
 		// escaped content and escaped arguments
 		`{"id":"x","choices":[{"delta":{"content":"a\"b\\c","tool_calls":[{"index":2,"function":{"name":"x\ny","arguments":"{\"k\":1}"}}]}}]}`,
+		// two choices, both escaped content: the second decode must not
+		// clobber the first choice's piece in the shared buffer
+		`{"id":"x","choices":[{"delta":{"content":"a\"one"}},{"delta":{"content":"b\"two"}}]}`,
 		`{"id":"x","choices":[]}`,
 		`{"id":"x","usage":{"completion_tokens":3}}`,
 		`{"id":"x","choices":[{"delta":null}]}`,
