@@ -2413,6 +2413,164 @@ func TestAccumulateChunkPayloadSpanEquivalence(t *testing.T) {
 	}
 }
 
+// TestFusedEventFoldMatchesLegacySequence pins the Round 23 fusion: one
+// scanEventFold walk must reproduce, byte for byte and field for field,
+// the legacy three-read sequence processEvent used to run per released
+// event -- mergeToolDeltas into pending (needle-gated), the replay fold,
+// and stripToolCallDeltas on the forwarded event. Shapes the fused walk
+// declines are counted, not compared: the legacy sequence still owns
+// them, and the floor below keeps the walker from silently declining
+// everything.
+func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
+	cases := []struct {
+		raw string
+	}{
+		// Tool-bearing and content shapes (the merge oracle's corpus).
+		{`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":""}}]}}]}` + "\n"},
+		{`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"a"}}]}}]}` + "\n"},
+		{`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"g","arguments":""}}]}}]}` + "\n"},
+		{`data: {"choices":[{"delta":{"role":"assistant","content":"text","tool_calls":[{"index":0,"id":"c","function":{"name":"f"}}]}}]}` + "\n"},
+		{`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c"}]}}],"usage":{"completion_tokens":5}}` + "\n"},
+		{`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c"}]}}],"usage":null}` + "\n"},
+		{`data: {"choices":[{"delta":{"tool_calls":[]}}]}` + "\n"},
+		{`data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}` + "\n"},
+		{`data: {"choices":[{"delta":{"content":""}}]}` + "\n"},
+		{`data: {"choices":[]}` + "\n"},
+		{"data: { \"choices\" : [ { \"delta\" : { \"tool_calls\" : [ { \"index\" : 2 } ] } } ] }\n"},
+		// The accumulate corpus (payloads reframed).
+		{`data: {"id":"x","choices":[{"delta":{"content":"hello"}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"he\nllo world"}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"HELLO","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"arguments":"a"}}],"content":"txt","reasoning_content":"think"}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"reasoning":"r1","reasoning_text":"r2","content":"c"}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"one"}},{"delta":{"tool_calls":[{"index":0,"function":{"name":"g","arguments":""}}]}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"tool_calls":[{"id":"c3","function":{"name":"h"}}]}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"a\"b\\c","tool_calls":[{"index":2,"function":{"name":"x\ny","arguments":"{\"k\":1}"}}]}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":null}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":null}}]}` + "\n"},
+		// Multi-choice strip spans, empty tool_calls with content.
+		{`data: {"id":"x","choices":[{"delta":{"content":"a","tool_calls":[{"index":0,"function":{"name":"f","arguments":"1"}}]}},{"delta":{"content":"b","tool_calls":[{"index":1,"function":{"name":"g","arguments":"2"}}]}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"hi","tool_calls":[]}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"hi"}}],"usage":{"completion_tokens":9,"prompt_tokens":3}}` + "\n"},
+		// Duplicate-member pins: the fused walker mirrors the legacy span
+		// walkers exactly (last content piece wins per delta, content
+		// emptiness is an AND over occurrences, choice facts come from
+		// the last delta, tools fold from every occurrence).
+		{`data: {"id":"x","choices":[{"delta":{"content":"x","content":""}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"a\nb","content":"z"}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":"a"},"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}}]}}]}` + "\n"},
+		// Framing variants: extra lines, leading whitespace, wide colon
+		// gap, trailing space (pins the legacy lead computation).
+		{"id: 9\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n"},
+		{"  data: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n"},
+		{"data:  {\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n"},
+		{"data: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]} \n"},
+		// Decline shapes (fused must refuse; legacy parity is pinned by
+		// the oracle tests above, here we only count the refusal).
+		{`data: not json` + "\n"},
+		{`data: [DONE]` + "\n"},
+		{`data: {"id":"x","usage":{"completion_tokens":3}}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"content":42}}]}` + "\n"},
+		{`data: {"id":"x","choices":[{"delta":{"tool_calls":[{"index":1.5,"function":{"name":"f"}}]}}]}` + "\n"},
+		{`data: {"tool_calls":[]}` + "\n"},
+		{`data: {"a":{"tool_calls":[1,{"tool_calls":2}]},"tool_calls":3}` + "\n"},
+		{"data: {\"tool_calls\"\n"},
+		{"data: {\"a\":1,}\n"},
+		{"data: \n"},
+	}
+	fusedOK := 0
+	for _, c := range cases {
+		raw := []byte(c.raw)
+		payload := sseDataPayload(raw)
+
+		// Legacy sequence, exactly as processEvent's tool-calls branch ran it.
+		_, _, hasTC, _ := scanKeyNeedles(raw)
+		pendingL := map[int]*pendingTC{}
+		onlyL := false
+		var objL toolDecode
+		if hasTC {
+			onlyL = mergeToolDeltas(payload, pendingL, &objL)
+		}
+		var accL strings.Builder
+		var tcsL []streamToolCall
+		var reasonL strings.Builder
+		var decL chunkDecode
+		var foldL fastChunkFold
+		accumulateDeltaPayload(&accL, &tcsL, payload, &reasonL, &decL, &foldL)
+		forwardedL := raw
+		if hasTC && !onlyL {
+			forwardedL = stripToolCallDeltas(raw)
+		}
+
+		// Fused walk (production wiring, minus the write itself).
+		ds, de, at, lead, stop, spanOK := sseDataSpan(raw)
+		if !spanOK || !bytes.Equal(raw[ds:de], payload) {
+			continue
+		}
+		var f eventFold
+		f.reset()
+		if !scanEventFold(raw[ds:de], &f, true) {
+			continue
+		}
+		fusedOK++
+		pendingF := map[int]*pendingTC{}
+		f.commitPending(pendingF)
+		var accF strings.Builder
+		var tcsF []streamToolCall
+		var reasonF strings.Builder
+		f.commitAccumulate(&accF, &tcsF, &reasonF)
+		onlyF := f.toolDeltaOnly()
+		var forwardedF []byte
+		switch {
+		case onlyF:
+			forwardedF = nil
+		case len(f.strip) == 0:
+			forwardedF = raw
+		default:
+			if edits, okEdits := f.removalEdits(raw[ds:de]); okEdits {
+				var buf bytes.Buffer
+				spliceStrippedEvent(&buf, raw, at, lead, stop, ds, de, edits)
+				forwardedF = buf.Bytes()
+			} else {
+				forwardedF = stripToolCallDeltas(raw)
+			}
+		}
+
+		if onlyF != onlyL {
+			t.Errorf("%q: toolDeltaOnly fused=%v legacy=%v", c.raw, onlyF, onlyL)
+		}
+		if !samePendingToolCalls(pendingF, pendingL) {
+			t.Errorf("%q: pending fused=%s legacy=%s", c.raw, dumpPendingToolCalls(pendingF), dumpPendingToolCalls(pendingL))
+		}
+		if accF.String() != accL.String() {
+			t.Errorf("%q: acc fused=%q legacy=%q", c.raw, accF.String(), accL.String())
+		}
+		if reasonF.String() != reasonL.String() {
+			t.Errorf("%q: reasoning fused=%q legacy=%q", c.raw, reasonF.String(), reasonL.String())
+		}
+		if len(tcsF) != len(tcsL) {
+			t.Errorf("%q: tcs fused=%+v legacy=%+v", c.raw, tcsF, tcsL)
+		} else {
+			for i := range tcsF {
+				if tcsF[i] != tcsL[i] {
+					t.Errorf("%q: tc[%d] fused=%+v legacy=%+v", c.raw, i, tcsF[i], tcsL[i])
+				}
+			}
+		}
+		wantFwd := forwardedL
+		if onlyL {
+			wantFwd = nil
+		}
+		if !bytes.Equal(forwardedF, wantFwd) {
+			t.Errorf("%q: forwarded fused=%q legacy=%q", c.raw, forwardedF, wantFwd)
+		}
+	}
+	if fusedOK < 25 {
+		t.Errorf("fused walk accepted only %d of %d cases (floor 25): the walker is declining shapes it must own", fusedOK, len(cases))
+	}
+}
+
 // TestStripJSONFieldFastMatchesStripJSONFieldsFast pins the singleton
 // strip (stripJSONFieldFast, used by stripToolCallDeltas on every
 // content-bearing event of a tool-using stream) against the general
