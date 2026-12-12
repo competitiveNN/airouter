@@ -509,6 +509,22 @@ func toolBearingChunkStream(n int) string {
 	return b.String()
 }
 
+// escapedContentChunkStream is toolBearingChunkStream with an escaped
+// content value on every chunk: quotes and a newline escape exercise the
+// fold's unescape path, which the plain fixtures (unescaped "w%d") never
+// touch. The decoded content is identical in shape to the tool-bearing
+// stream so A/B against it isolates the escape cost.
+func escapedContentChunkStream(n int) string {
+	var b strings.Builder
+	b.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n")
+	for i := 0; i < n; i++ {
+		b.WriteString(fmt.Sprintf(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"say \"w%d\"\nnext\tline","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"f%d\"}"}}]}}]}`+"\n\n", i, i))
+	}
+	b.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1234,"total_tokens":1244}}` + "\n\n")
+	b.WriteString("data: [DONE]\n\n")
+	return b.String()
+}
+
 // BenchmarkStreamSSEToolBearingOn measures the -tool-calls ON path on a
 // tool-bearing stream: the span-scoped merge, the replay accumulator's
 // decode fallback, and the delta strip. Before the span merge this was
@@ -518,6 +534,22 @@ func BenchmarkStreamSSEToolBearingOn(b *testing.B) {
 	input := toolBearingChunkStream(200)
 	p := &Proxy{}
 	p.toolCalls.Store(true)
+	fl := benchFlusher{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkStreamSSEEscapedContentOff is the escaped-content stream with
+// the flag off: every chunk's content takes the fold's unescape path
+// (fastChunkFold), so its allocs/op count the per-piece decode buffers.
+func BenchmarkStreamSSEEscapedContentOff(b *testing.B) {
+	input := escapedContentChunkStream(200)
+	p := &Proxy{}
 	fl := benchFlusher{}
 	b.ReportAllocs()
 	b.ResetTimer()

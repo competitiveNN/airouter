@@ -4907,6 +4907,13 @@ type eventFold struct {
 	// events (reset only zeroes its length), so capacity is paid once
 	// per stream rather than per event.
 	esc []byte
+	// contentEsc is the escaped-content decode buffer. It is separate
+	// from esc because the delta flush is deferred to the end of the
+	// walk, past any intervening tool_calls decodes into esc: a header
+	// appended to content at flush must still hold the decoded bytes.
+	// Consumers copy pieces out (commitAccumulate Write) before the
+	// next reset zeroes it. Capacity is paid once per stream.
+	contentEsc []byte
 	// declines report shapes the index walker declines that the fold
 	// walker tolerates: an escaped key on a tool-call object. With
 	// inserts they send the event to the decode fallback; without,
@@ -4938,6 +4945,7 @@ func (f *eventFold) reset() {
 	f.strip = f.strip[:0]
 	f.inserts = f.inserts[:0]
 	f.esc = f.esc[:0]
+	f.contentEsc = f.contentEsc[:0]
 	f.declines = false
 	f.sawChoices = false
 	f.firstHasTools = false
@@ -5282,11 +5290,11 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 	hasTools := false
 	contentEmpty := true
 	var contentSpan []byte
-	var contentEscaped string
+	escStart := len(fold.contentEsc)
 	var rc, rf, rt []byte
 	flush := func() {
-		if contentEscaped != "" {
-			fold.content = append(fold.content, []byte(contentEscaped))
+		if esc := fold.contentEsc[escStart:]; len(esc) > 0 {
+			fold.content = append(fold.content, esc)
 		} else if len(contentSpan) > 0 {
 			fold.content = append(fold.content, contentSpan)
 		}
@@ -5328,12 +5336,12 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 					return 0, false, false, false
 				}
 				if escaped {
-					s, uok := unescapeJSONStringSpan(payload, i, end)
+					b, uok := unescapeJSONStringInto(fold.contentEsc[:escStart], payload, i, end)
 					if !uok {
 						return 0, false, false, false
 					}
-					contentEscaped = s
-					if s != "" {
+					fold.contentEsc = b
+					if len(b) > escStart {
 						contentEmpty = false
 					}
 				} else {
@@ -6619,7 +6627,8 @@ func (p *Proxy) acquireUpstream(ctx context.Context) (func(), error) {
 // its own content (see the HELLOHELLO note there), lifted to event scope.
 type fastChunkFold struct {
 	// Content pieces in member order: unescaped spans point into the
-	// payload (zero-copy); escaped pieces are materialized strings.
+	// payload (zero-copy); escaped pieces alias contentEsc, copied out
+	// by the consumer (accumulateChunkPayload Write) before reset.
 	// A strings.Builder per event would copy every plain chunk once
 	// per event (the allocation ceiling test counts it).
 	content   [][]byte
@@ -6628,6 +6637,10 @@ type fastChunkFold struct {
 	// esc is the shared unescape scratch for this event's escaped
 	// members, retained across events like content's capacity.
 	esc []byte
+	// contentEsc is the deferred escaped-content decode buffer,
+	// separate from esc for the same reason eventFold keeps one:
+	// the flush runs past intervening tool_calls decodes into esc.
+	contentEsc []byte
 }
 
 func (f *fastChunkFold) reset() {
@@ -6635,6 +6648,7 @@ func (f *fastChunkFold) reset() {
 	f.reasoning.Reset()
 	f.toolCalls = f.toolCalls[:0]
 	f.esc = f.esc[:0]
+	f.contentEsc = f.contentEsc[:0]
 }
 
 func fastChunkContent(payload []byte, fold *fastChunkFold, reasoning *strings.Builder) bool {
@@ -6793,11 +6807,11 @@ func fastChunkDelta(payload []byte, i int, fold *fastChunkFold, reasoning *strin
 	}
 	i++
 	var contentSpan []byte
-	var contentEscaped string
+	escStart := len(fold.contentEsc)
 	var reasoningContent, reasoningField, reasoningText []byte
 	flush := func() {
-		if contentEscaped != "" {
-			fold.content = append(fold.content, []byte(contentEscaped))
+		if esc := fold.contentEsc[escStart:]; len(esc) > 0 {
+			fold.content = append(fold.content, esc)
 		} else if len(contentSpan) > 0 {
 			fold.content = append(fold.content, contentSpan)
 		}
@@ -6838,11 +6852,11 @@ func fastChunkDelta(payload []byte, i int, fold *fastChunkFold, reasoning *strin
 					return 0, false
 				}
 				if escaped {
-					str, uok := unescapeJSONStringSpan(payload, i, end)
+					b, uok := unescapeJSONStringInto(fold.contentEsc[:escStart], payload, i, end)
 					if !uok {
 						return 0, false
 					}
-					contentEscaped = str
+					fold.contentEsc = b
 				} else {
 					contentSpan = text
 				}
