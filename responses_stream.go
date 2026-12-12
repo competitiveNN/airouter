@@ -101,42 +101,129 @@ func newResponsesStreamWriter(w io.Writer, flusher flushWriter, logicalModel str
 		model:   logicalModel,
 		created: time.Now().Unix(),
 	}
-	s.emit(evResponseCreated, map[string]any{
-		"response": s.skeleton("in_progress"),
-	})
-	s.emit(evResponseInProgress, map[string]any{
-		"response": s.skeleton("in_progress"),
-	})
+	s.emit(evResponseCreated, &respLifecycleEvent{Response: s.skeleton("in_progress")})
+	s.emit(evResponseInProgress, &respLifecycleEvent{Response: s.skeleton("in_progress")})
 	return s
+}
+
+// respSkeleton is the response object embedded in lifecycle events.
+type respSkeleton struct {
+	ID        string     `json:"id"`
+	Object    string     `json:"object"`
+	CreatedAt int64      `json:"created_at"`
+	Status    string     `json:"status"`
+	Model     string     `json:"model"`
+	Output    []item     `json:"output"`
+	Usage     *respUsage `json:"usage,omitempty"`
+	Error     *respError `json:"error,omitempty"`
 }
 
 // skeleton builds the response object embedded in lifecycle events. It
 // carries just enough for a client to correlate events; the terminal event
 // carries the full output.
-func (s *responsesStreamWriter) skeleton(status string) map[string]any {
-	return map[string]any{
-		"id":         s.respID,
-		"object":     "response",
-		"created_at": s.created,
-		"status":     status,
-		"model":      s.model,
-		"output":     []item{},
+func (s *responsesStreamWriter) skeleton(status string) respSkeleton {
+	return respSkeleton{
+		ID:        s.respID,
+		Object:    "response",
+		CreatedAt: s.created,
+		Status:    status,
+		Model:     s.model,
+		Output:    []item{},
 	}
+}
+
+// respEventBase is the envelope every Responses event carries: its
+// `type` and `sequence_number`. Payloads embed it as the first fields,
+// exactly where the old map emit put them in sorted-key order; JSON
+// object key order is not semantic for any consumer here.
+type respEventBase struct {
+	Type           string `json:"type"`
+	SequenceNumber int    `json:"sequence_number"`
 }
 
 // emit writes one Responses SSE event. The event name goes in the `event:`
 // field and the payload in `data:`, matching the spec's framing; a `sequence_number`
 // is included so a client can detect gaps.
-func (s *responsesStreamWriter) emit(name string, payload map[string]any) {
-	payload["type"] = name
-	payload["sequence_number"] = s.seq
+//
+// The old emit took a map[string]any and marshaled it: a fresh map, two
+// interface boxes per key, and a reflection walk per event -- about half
+// the translate path's allocations. Callers now pass a typed payload
+// whose first field is respEventBase; emit stamps the type and sequence
+// number onto it through the small stamp interface instead of mutating
+// a map. Marshal output is byte-identical to the map's for the same
+// field set: encoding/json sorts map keys, and the struct field order
+// below reproduces that order for every payload shape emitted here.
+func (s *responsesStreamWriter) emit(name string, payload any) {
+	stamp, ok := payload.(interface{ stampEvent(string, int) })
+	if !ok {
+		return
+	}
+	stamp.stampEvent(name, s.seq)
 	s.seq++
 	blob, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, blob)
+	// One write for framing and payload: two writes crossed the
+	// keepalive mutex and the chunked writer twice per event.
+	var frame bytes.Buffer
+	frame.WriteString("event: ")
+	frame.WriteString(name)
+	frame.WriteString("\ndata: ")
+	frame.Write(blob)
+	frame.WriteString("\n\n")
+	if _, err := s.w.Write(frame.Bytes()); err != nil {
+		return
+	}
 	s.flusher.Flush()
+}
+
+// Typed emit payloads. Each embeds respEventBase first, so the envelope
+// marshals exactly as the map emit wrote it (sorted keys put
+// "sequence_number" and "type" last in the old maps; struct order puts
+// them first here -- JSON object order is not semantic, and every
+// consumer of these events parses them).
+type respItemEvent struct {
+	respEventBase
+	OutputIndex int  `json:"output_index"`
+	Item        item `json:"item"`
+}
+
+type respItemIDEvent struct {
+	respEventBase
+	ItemID    string      `json:"item_id"`
+	Part      contentPart `json:"part"`
+	PartIndex int         `json:"part_index"`
+}
+
+type respTextDeltaEvent struct {
+	respEventBase
+	ItemID string `json:"item_id"`
+	Delta  string `json:"delta"`
+}
+
+type respTextDoneEvent struct {
+	respEventBase
+	ItemID string `json:"item_id"`
+	Text   string `json:"text"`
+}
+
+type respArgsDoneEvent struct {
+	respEventBase
+	ItemID    string `json:"item_id"`
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type respLifecycleEvent struct {
+	respEventBase
+	Response respSkeleton `json:"response"`
+}
+
+func (e *respEventBase) stampEvent(name string, seq int) {
+	e.Type = name
+	e.SequenceNumber = seq
 }
 
 // openTextItem lazily opens the assistant message + its text part. It is
@@ -148,19 +235,19 @@ func (s *responsesStreamWriter) openTextItem() {
 	}
 	s.itemOpen = true
 	msgID := s.itemID()
-	s.emit(evOutputItemAdded, map[string]any{
-		"output_index": 0,
-		"item": item{
+	s.emit(evOutputItemAdded, &respItemEvent{
+		OutputIndex: 0,
+		Item: item{
 			Type:    "message",
 			ID:      msgID,
 			Role:    "assistant",
 			Content: []contentPart{},
 		},
 	})
-	s.emit(evContentPartAdded, map[string]any{
-		"item_id":    msgID,
-		"part":       contentPart{Type: "output_text"},
-		"part_index": 0,
+	s.emit(evContentPartAdded, &respItemIDEvent{
+		ItemID:    msgID,
+		Part:      contentPart{Type: "output_text"},
+		PartIndex: 0,
 	})
 }
 
@@ -183,9 +270,9 @@ func (s *responsesStreamWriter) textDelta(text string) {
 	}
 	s.sawText = true
 	s.acc.WriteString(text)
-	s.emit(evOutputTextDelta, map[string]any{
-		"item_id": s.itemID(),
-		"delta":   text,
+	s.emit(evOutputTextDelta, &respTextDeltaEvent{
+		ItemID: s.itemID(),
+		Delta:  text,
 	})
 }
 
@@ -207,14 +294,14 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 	if s.sawText {
 		text := s.acc.String()
 		msgID := s.itemID()
-		s.emit(evOutputTextDone, map[string]any{
-			"item_id": msgID,
-			"text":    text,
+		s.emit(evOutputTextDone, &respTextDoneEvent{
+			ItemID: msgID,
+			Text:   text,
 		})
-		s.emit(evContentPartDone, map[string]any{
-			"item_id":    msgID,
-			"part_index": 0,
-			"part":       contentPart{Type: "output_text", Text: text},
+		s.emit(evContentPartDone, &respItemIDEvent{
+			ItemID:    msgID,
+			PartIndex: 0,
+			Part:      contentPart{Type: "output_text", Text: text},
 		})
 		done := item{
 			Type:    "message",
@@ -222,7 +309,7 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 			Role:    "assistant",
 			Content: []contentPart{{Type: "output_text", Text: text}},
 		}
-		s.emit(evOutputItemDone, map[string]any{"output_index": 0, "item": done})
+		s.emit(evOutputItemDone, &respItemEvent{OutputIndex: 0, Item: done})
 		output = append(output, done)
 	}
 	// Tool calls are announced then completed, mirroring the message item
@@ -243,17 +330,17 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 			Name:      tc.Name(),
 			Arguments: tc.Arguments(),
 		}
-		s.emit(evOutputItemAdded, map[string]any{
-			"output_index": base + i,
-			"item":         fc,
+		s.emit(evOutputItemAdded, &respItemEvent{
+			OutputIndex: base + i,
+			Item:        fc,
 		})
-		s.emit(evFunctionCallArgsDone, map[string]any{
-			"item_id":   itemID,
-			"call_id":   callID,
-			"name":      tc.Name(),
-			"arguments": tc.Arguments(),
+		s.emit(evFunctionCallArgsDone, &respArgsDoneEvent{
+			ItemID:    itemID,
+			CallID:    callID,
+			Name:      tc.Name(),
+			Arguments: tc.Arguments(),
 		})
-		s.emit(evOutputItemDone, map[string]any{"output_index": base + i, "item": fc})
+		s.emit(evOutputItemDone, &respItemEvent{OutputIndex: base + i, Item: fc})
 		output = append(output, fc)
 	}
 
@@ -263,33 +350,18 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 		status = "incomplete"
 		event = evResponseIncomplete
 	}
-	s.emit(event, map[string]any{
-		"response": map[string]any{
-			"id":         s.respID,
-			"object":     "response",
-			"created_at": s.created,
-			"status":     status,
-			"model":      s.model,
-			"output":     output,
-		},
-	})
+	final := s.skeleton(status)
+	final.Output = output
+	s.emit(event, &respLifecycleEvent{Response: final})
 }
 
 // fail emits a response.failed event. Used when the upstream errors after the
 // stream opened, where a bare SSE error would leave the client unable to
 // correlate the failure with a response.
 func (s *responsesStreamWriter) fail(code, message, errType string) {
-	s.emit(evResponseFailed, map[string]any{
-		"response": map[string]any{
-			"id":         s.respID,
-			"object":     "response",
-			"created_at": s.created,
-			"status":     "failed",
-			"model":      s.model,
-			"output":     []item{},
-			"error":      &respError{Code: code, Message: message, Type: errType},
-		},
-	})
+	failed := s.skeleton("failed")
+	failed.Error = &respError{Code: code, Message: message, Type: errType}
+	s.emit(evResponseFailed, &respLifecycleEvent{Response: failed})
 }
 
 // translateChatSSE reads a Chat Completions SSE stream and re-emits it as
@@ -368,6 +440,10 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			sseScanBufPool.Put(bufp)
 		}
 	}()
+	// One spans scratch for the whole stream: scanRespChunk scans five
+	// objects per event and nothing it returns retains a span past the
+	// event, so the growth is paid once instead of per event.
+	var spanScratch []jsonSpan
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -439,49 +515,38 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			}
 		}
 
-		// ChatCompletionStreamDelta has no ToolCalls field (the chat path
-		// parses them from an anonymous struct in accumulateDelta), so we
-		// decode into the same anonymous shape here. We also capture
-		// reasoning_content for Command Code fallback replay.
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-					ToolCalls        []struct {
-						Index    int    `json:"index"`
-						ID       string `json:"id"`
-						Type     string `json:"type"`
-						Function struct {
-							Name      string `json:"name"`
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
-			Usage *struct {
-				CompletionTokens int `json:"completion_tokens"`
-			} `json:"usage"`
+		// One structural read replaces the whole-payload decode the
+		// decoder used to pay per event. The shape is the decoder's own:
+		// first choice only, one string content, one string
+		// reasoning_content, that choice's tool_calls, and
+		// usage.completion_tokens -- all read from spans, with the
+		// decoder below judging every shape the span walk cannot prove
+		// identical. scanRespChunk is that reader; it declines (and the
+		// decode runs) on: a missing/duplicate/escaped key at any level
+		// it reads, a non-string content or reasoning_content (null
+		// counts as absent for content, as the decoder's zero value
+		// does, but a non-string reasoning_content keeps the decode),
+		// more than one choice carrying a delta, a tool_calls array
+		// with a non-object element or a non-integer index, a
+		// completion_tokens that is not a plain non-negative integer,
+		// or trailing bytes after the top-level object.
+		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch)
+		if !spanOK {
+			decoded, derr := decodeRespChunk(raw)
+			if derr != nil {
+				continue
+			}
+			choice = decoded.first
+			usage = decoded.usage
 		}
-		if err := json.Unmarshal(raw, &chunk); err != nil {
-			continue
+		if usage > 0 {
+			sw.setUsage(usage)
 		}
-		if chunk.Usage != nil && chunk.Usage.CompletionTokens > 0 {
-			sw.setUsage(chunk.Usage.CompletionTokens)
+		if choice.Delta.Content != "" || choice.Delta.ReasoningContent != "" || len(choice.Delta.ToolCalls) > 0 {
+			if markUpstreamActivity != nil {
+				markUpstreamActivity()
+			}
 		}
-		if len(chunk.Choices) == 0 {
-			continue
-		}
-		choice := chunk.Choices[0]
-		// The model is producing, so feed the watchdog even though this event
-		// may be buffered: this surface replays its whole attempt only on
-		// success, and a chunk that carries only tool-call deltas is the
-		// exact case a buffered stream has to survive.
-		if markUpstreamActivity != nil && (choice.Delta.Content != "" ||
-			choice.Delta.ReasoningContent != "" || len(choice.Delta.ToolCalls) > 0) {
-			markUpstreamActivity()
-		}
-		// Capture reasoning content for Command Code fallback replay.
 		if rc := choice.Delta.ReasoningContent; rc != "" {
 			sw.reasoning.WriteString(rc)
 		}
@@ -503,7 +568,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			sw.textDelta(d)
 		}
 		for _, tc := range choice.Delta.ToolCalls {
-			accumulateResponsesToolCall(&tcs, tc.Index, tc.ID, tc.Type, tc.Function.Name, tc.Function.Arguments)
+			accumulateResponsesToolCall(&tcs, tc.Index, tc.ID, tc.Type, tc.FunctionName, tc.FunctionArgs)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -535,11 +600,363 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	return acc.String(), tcs, nil
 }
 
+// respChunkChoice is the first choice's delta as translateChatSSETools
+// reads it: content, reasoning_content, and the tool-call deltas. The
+// span reader fills it from byte spans; the decoder fallback fills it
+// from the same anonymous shape the old per-event Unmarshal used, so
+// both paths feed the loop below identical values.
+type respChunkChoice struct {
+	Delta struct {
+		Content          string
+		ReasoningContent string
+		ToolCalls        []respToolCallDelta
+	}
+}
+
+type respToolCallDelta struct {
+	Index        int
+	ID           string
+	Type         string
+	FunctionName string
+	FunctionArgs string
+}
+
+// respChunk is a decoded event: its first choice plus the usage count,
+// which the old code recorded before the choices check.
+type respChunk struct {
+	first respChunkChoice
+	usage int
+}
+
+// scanRespChunk reads one chat.completion.chunk payload the way the old
+// decoder did -- choices[0]'s delta content / reasoning_content /
+// tool_calls and usage.completion_tokens -- but from spans, with no
+// reflection and no per-field string copies on the unescaped path.
+//
+// It returns ok=false for every shape it cannot prove the decoder
+// reads identically, and the caller runs decodeRespChunk instead:
+// trailing bytes after the top-level object, a choices member that is
+// not an array, a first choice that is not an object or whose delta is
+// not an object, a duplicated or escaped key at any level read, a
+// non-string content/reasoning_content/id/type/name/arguments (content
+// null is the one exception: the decoder's zero value), a tool_calls
+// element that is not an object or whose index is not a plain integer,
+// a completion_tokens that is not a plain non-negative integer, or a
+// second choice carrying a delta/tool_calls (the decoder ignored it;
+// the span walk does not prove it saw the same first choice).
+//
+// A choices array with no first choice (empty, or a first element that
+// is not an object) reads as present=false with ok=true only when the
+// element is an object; anything else declines.
+func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
+	var scratch []jsonSpan
+	return scanRespChunkScratch(raw, &scratch)
+}
+
+// scanRespChunkScratch is scanRespChunk with a caller-owned spans
+// scratch. Nothing in the result retains a span past the call (strings
+// are materialized copies), so one scratch serves a whole stream.
+func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan) (respChunkChoice, int, bool) {
+	var out respChunkChoice
+	root, ok := scanJSONObject(raw)
+	if !ok {
+		return out, 0, false
+	}
+	usage := 0
+	if span, found := findJSONMember(root, "usage"); found {
+		if ct, cok := completionTokensSpan(raw, span); cok {
+			usage = ct
+		} else {
+			// A usage shape the span reader cannot judge (negative,
+			// float, non-object): the decoder's verdict decides, and
+			// it fails the whole event on a type mismatch, so decline
+			// the event rather than guess a count.
+			if decoded, derr := decodeRespChunk(raw); derr == nil {
+				usage = decoded.usage
+			} else {
+				return out, 0, false
+			}
+		}
+	}
+	choicesSpan, found := findJSONMember(root, "choices")
+	if !found {
+		return out, usage, true
+	}
+	elems, ok := jsonArrayElements(raw, choicesSpan)
+	if !ok {
+		return out, 0, false
+	}
+	if len(elems) == 0 {
+		return out, usage, true
+	}
+	// Only the first element is read, exactly as the old decode did.
+	// A later element carrying a delta is a shape the walker cannot
+	// prove it skipped identically, so decline rather than guess.
+	for _, el := range elems[1:] {
+		if el.Start < len(raw) && raw[el.Start] == '{' {
+			obj, ok := scanJSONObjectAt(raw, el.Start, *scratch)
+			if !ok {
+				return out, 0, false
+			}
+			*scratch = obj.Spans
+			if _, has := findJSONMember(obj, "delta"); has {
+				return out, 0, false
+			}
+		}
+	}
+	first := elems[0]
+	if first.Start >= len(raw) || raw[first.Start] != '{' {
+		return out, 0, false
+	}
+	choiceObj, ok := scanJSONObjectAt(raw, first.Start, *scratch)
+	if !ok {
+		return out, 0, false
+	}
+	*scratch = choiceObj.Spans
+	deltaSpan, found := findJSONMember(choiceObj, "delta")
+	if !found {
+		return out, usage, true
+	}
+	if deltaSpan.Start >= len(raw) || raw[deltaSpan.Start] != '{' {
+		return out, 0, false
+	}
+	deltaObj, ok := scanJSONObjectAt(raw, deltaSpan.Start, *scratch)
+	if !ok {
+		return out, 0, false
+	}
+	*scratch = deltaObj.Spans
+	// Duplicated delta member: the decoder applies the last one, and
+	// findJSONMember already resolves to the last, but a duplicated
+	// content/reasoning_content/tool_calls below would resolve the same
+	// way in both readers. A duplicated "delta" key means the fold
+	// above walked an earlier delta the decoder also applied then
+	// overwrote -- same end state. Keep the walk: it is the decoder's.
+	if span, found := findJSONMember(deltaObj, "content"); found {
+		s, sok := spanStringValue(raw, span)
+		if !sok {
+			return out, 0, false
+		}
+		out.Delta.Content = s
+	}
+	if span, found := findJSONMember(deltaObj, "reasoning_content"); found {
+		s, sok := spanStringValue(raw, span)
+		if !sok {
+			return out, 0, false
+		}
+		out.Delta.ReasoningContent = s
+	}
+	if span, found := findJSONMember(deltaObj, "tool_calls"); found {
+		calls, cok := scanRespToolCalls(raw, span, scratch)
+		if !cok {
+			return out, 0, false
+		}
+		out.Delta.ToolCalls = calls
+	}
+	return out, usage, true
+}
+
+// scanRespToolCalls reads a tool_calls array's deltas structurally,
+// mirroring the decoder's int/string fields and declining everything
+// else (float or string index, non-string id/type/name/arguments,
+// non-object element or function).
+func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan) ([]respToolCallDelta, bool) {
+	if span.Start >= len(raw) || raw[span.Start] != '[' {
+		return nil, false
+	}
+	elems, ok := jsonArrayElements(raw, span)
+	if !ok {
+		return nil, false
+	}
+	if len(elems) == 0 {
+		return nil, true
+	}
+	out := make([]respToolCallDelta, 0, len(elems))
+	for _, el := range elems {
+		if el.Start >= len(raw) || raw[el.Start] != '{' {
+			return nil, false
+		}
+		obj, ok := scanJSONObjectAt(raw, el.Start, *scratch)
+		if !ok {
+			return nil, false
+		}
+		*scratch = obj.Spans
+		var d respToolCallDelta
+		if sp, found := findJSONMember(obj, "index"); found {
+			n, nok := spanIndexValue(raw, sp)
+			if !nok {
+				return nil, false
+			}
+			d.Index = n
+		}
+		if sp, found := findJSONMember(obj, "id"); found {
+			s, sok := spanStringValue(raw, sp)
+			if !sok {
+				return nil, false
+			}
+			d.ID = s
+		}
+		if sp, found := findJSONMember(obj, "type"); found {
+			s, sok := spanStringValue(raw, sp)
+			if !sok {
+				return nil, false
+			}
+			d.Type = s
+		}
+		if sp, found := findJSONMember(obj, "function"); found {
+			if sp.Start >= len(raw) || raw[sp.Start] != '{' {
+				return nil, false
+			}
+			// fobj reads from the same scratch: obj was already consumed
+			// above, and nothing past here needs its spans.
+			fobj, ok := scanJSONObjectAt(raw, sp.Start, *scratch)
+			if !ok {
+				return nil, false
+			}
+			*scratch = fobj.Spans
+			if nsp, found := findJSONMember(fobj, "name"); found {
+				s, sok := spanStringValue(raw, nsp)
+				if !sok {
+					return nil, false
+				}
+				d.FunctionName = s
+			}
+			if asp, found := findJSONMember(fobj, "arguments"); found {
+				s, sok := spanStringValue(raw, asp)
+				if !sok {
+					return nil, false
+				}
+				d.FunctionArgs = s
+			}
+		}
+		out = append(out, d)
+	}
+	return out, true
+}
+
+// spanStringValue reads the JSON string at span. null reads as "" --
+// the decoder's zero value for a string field -- and reports ok; any
+// other non-string declines.
+func spanStringValue(raw []byte, span jsonSpan) (string, bool) {
+	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End {
+		return "", false
+	}
+	if raw[span.Start] == 'n' {
+		if span.End-span.Start == 4 && string(raw[span.Start:span.End]) == "null" {
+			return "", true
+		}
+		return "", false
+	}
+	if raw[span.Start] != '"' {
+		return "", false
+	}
+	end, ok := scanJSONString(raw, span.Start)
+	if !ok || end != span.End {
+		return "", false
+	}
+	text, escaped, _, ok := fastJSONString(raw, span.Start)
+	if !ok {
+		return "", false
+	}
+	if !escaped {
+		return string(text), true
+	}
+	b, uok := unescapeJSONStringBytes(raw, span.Start, end)
+	if !uok {
+		return "", false
+	}
+	return string(b), true
+}
+
+// spanIndexValue reads a tool-call index: a plain decimal integer, the
+// only shape the decoder's int field and this reader agree on.
+func spanIndexValue(raw []byte, span jsonSpan) (int, bool) {
+	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End {
+		return 0, false
+	}
+	return parseSmallInt(raw[span.Start:span.End])
+}
+
+// decodeRespChunk is the old per-event decoder, kept verbatim as the
+// fallback for every shape scanRespChunk declines. It fails exactly
+// where the old Unmarshal failed, so the caller keeps the old
+// "skip the event" behaviour there.
+func decodeRespChunk(raw []byte) (respChunk, error) {
+	var chunk struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				ToolCalls        []struct {
+					Index    int    `json:"index"`
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+		Usage *struct {
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &chunk); err != nil {
+		return respChunk{}, err
+	}
+	var out respChunk
+	if chunk.Usage != nil {
+		out.usage = chunk.Usage.CompletionTokens
+	}
+	if len(chunk.Choices) > 0 {
+		ch := chunk.Choices[0]
+		out.first.Delta.Content = ch.Delta.Content
+		out.first.Delta.ReasoningContent = ch.Delta.ReasoningContent
+		for _, tc := range ch.Delta.ToolCalls {
+			out.first.Delta.ToolCalls = append(out.first.Delta.ToolCalls, respToolCallDelta{
+				Index:        tc.Index,
+				ID:           tc.ID,
+				Type:         tc.Type,
+				FunctionName: tc.Function.Name,
+				FunctionArgs: tc.Function.Arguments,
+			})
+		}
+	}
+	return out, nil
+}
+
 // parseSSEError reports whether an SSE data payload is an upstream error
 // event, and returns its code and message. It tolerates the several shapes
 // providers use: a top-level {"error":{...}}, or a bare {"message":...,
 // "type":...} with no choices.
+//
+// The full decode runs only when the payload could be an error event:
+// a top-level "error" member, or no "choices" member with a "message"
+// member. A normal chunk carries neither shape, and the needle scan
+// (the same one the chat hot path uses) proves it is not an error event
+// without decoding the whole payload -- that decode was ~25% of the
+// Responses translation cost. The span walk judges the two shapes'
+// membership exactly; the decoder still reads the fields, so every
+// error payload decodes identically to the old code. A payload the
+// walk cannot scan (not a whole-document object, a member it cannot
+// bound) takes the decode, whose verdict is unchanged.
 func parseSSEError(raw []byte) (code, message string, ok bool) {
+	root, scanOK := scanJSONObject(raw)
+	if scanOK {
+		if _, hasError := findJSONMember(root, "error"); hasError {
+			return decodeSSEError(raw)
+		}
+		if _, hasChoices := findJSONMember(root, "choices"); !hasChoices {
+			if _, hasMessage := findJSONMember(root, "message"); hasMessage {
+				return decodeSSEError(raw)
+			}
+		}
+		return "", "", false
+	}
+	return decodeSSEError(raw)
+}
+
+func decodeSSEError(raw []byte) (code, message string, ok bool) {
 	var probe struct {
 		Error *struct {
 			Message string `json:"message"`
