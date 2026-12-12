@@ -2773,6 +2773,29 @@ var sseScanBufPool = sync.Pool{
 	},
 }
 
+// sseBufPool recycles streamSSE's three per-event buffers. Each is fresh per
+// attempt today, so every attempt pays the growth-from-zero doublings (and
+// the copies) to reach the largest event size; pooled, an attempt reuses a
+// buffer already at that size. The buffers never escape streamSSE: their
+// bytes are written to the client synchronously inside the call.
+var sseBufPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+func sseBufGet() *bytes.Buffer {
+	b := sseBufPool.Get().(*bytes.Buffer)
+	b.Reset()
+	return b
+}
+
+func sseBufPut(b *bytes.Buffer) {
+	// A runaway event would leave a huge backing array in the pool; drop
+	// anything past the scanner's own comfort bound (64KB) to the GC.
+	if b.Cap() <= 64*1024 {
+		sseBufPool.Put(b)
+	}
+}
+
 // requestBodyBufPool recycles the rewritten request bodies that buildRequest
 // hands to the upstream. ReplaceModelName splices the model name into (almost)
 // the whole client body, so every attempt of every request paid for a fresh
@@ -2887,7 +2910,7 @@ func pooledGetBody(data []byte) func() (io.ReadCloser, error) {
 // stream. The optional options carry the per-attempt hooks; the zero value
 // keeps the historical behaviour (no first-output notification).
 func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, upstreamModel string, reasoning *strings.Builder, options ...StreamAttemptOptions) (string, []streamToolCall, int, error) {
-	var eventBuf bytes.Buffer
+	eventBuf := sseBufGet()
 	scanner := bufio.NewScanner(body)
 	bufp := sseScanBufPool.Get().(*[]byte)
 	buf := *bufp
@@ -2907,10 +2930,15 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// handled by the caller) almost always occur before any content, so
 	// discarding the buffer on error means the client receives nothing and we
 	// can fall back to the next model with no duplicated output.
-	var buffered bytes.Buffer
+	buffered := sseBufGet()
 	// out carries one event to the client: the event bytes and the blank line
 	// that terminates it, in a single write.
-	var out bytes.Buffer
+	out := sseBufGet()
+	defer func() {
+		sseBufPut(buffered)
+		sseBufPut(out)
+		sseBufPut(eventBuf)
+	}()
 	var acc strings.Builder
 	// The accumulator holds the whole streamed reply for a possible
 	// mid-stream replay; most replies fit in a few KiB, so pre-growing it
