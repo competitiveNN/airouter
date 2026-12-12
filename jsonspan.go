@@ -717,6 +717,50 @@ func jsonKeyName(raw []byte) (string, bool) {
 	return key, true
 }
 
+// jsonKeyIs reports whether the raw key bytes at body[keyStart+1:keyEnd-1]
+// equal target, decoding an escaped key and declining a malformed one
+// (jsonKeyName's contract). The common unescaped key compares in place,
+// with no string materialization -- walkJSONForKeys and
+// walkJSONForAnyKey ranked among the top allocators on every tool-bearing
+// stream (one map lookup per member, per event) for no reason but the
+// string conversion.
+func jsonKeyIs(body []byte, keyStart, keyEnd int, target string) (bool, bool) {
+	raw := body[keyStart+1 : keyEnd-1]
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return len(raw) == len(target) && string(raw) == target, true
+	}
+	key, ok := jsonKeyName(raw)
+	if !ok {
+		return false, false
+	}
+	return key == target, true
+}
+
+// anyFieldMatches reports whether the key at body[keyStart+1:keyEnd-1]
+// names a member of fields, with jsonKeyName's contract: an unescaped
+// key is looked up without materializing it (a []byte-keyed map would
+// need one; the single string conversion is avoided in place via a
+// bytes.Equal-style probe -- Go maps cannot key on []byte without a
+// conversion, so compare against each field directly, which is exact
+// for the singleton sets every caller uses, and fall back to the
+// string form for larger sets). A malformed escaped key declines.
+func anyFieldMatches(body []byte, keyStart, keyEnd int, fields map[string]bool) (bool, bool) {
+	raw := body[keyStart+1 : keyEnd-1]
+	if bytes.IndexByte(raw, '\\') < 0 {
+		if len(fields) == 1 {
+			for f := range fields {
+				return len(raw) == len(f) && string(raw) == f, true
+			}
+		}
+		return fields[string(raw)], true
+	}
+	key, ok := jsonKeyName(raw)
+	if !ok {
+		return false, false
+	}
+	return fields[key], true
+}
+
 // findJSONMember returns the span of the top-level member named key. A
 // duplicated key resolves to the last one, which is what decoding the body
 // into a map did.
@@ -1593,6 +1637,135 @@ func stripJSONFieldsFast(body []byte, fields map[string]bool) ([]byte, bool) {
 	return applyJSONEdits(body, edits), true
 }
 
+// stripJSONFieldFast is stripJSONFieldsFast for a single field name. It
+// skips the map lookup and the per-key string materialization of the
+// general walk, and records hits directly as edits (already in document
+// order, so apply's sort is a no-op pass over one element). It exists for
+// stripToolCallDeltas, which runs per content-bearing event of every
+// tool-using stream. Semantics match findJSONKeys+stripJSONFieldsFast for
+// the singleton set {fields}: same comma ownership, same fail-open on an
+// unparseable document.
+func stripJSONFieldFast(body []byte, field string) ([]byte, bool) {
+	var edits []jsonEdit
+	end, ok := walkJSONForField(body, 0, field, &edits)
+	if !ok || skipJSONSpace(body, end) != len(body) || len(edits) == 0 {
+		return body, false
+	}
+	for i := range edits {
+		e := &edits[i]
+		if j := skipJSONSpace(body, e.End); j < len(body) && body[j] == ',' {
+			e.End = j + 1
+			continue
+		}
+		j := e.Start
+		for j > 0 {
+			switch body[j-1] {
+			case ' ', '\t', '\n', '\r':
+				j--
+				continue
+			}
+			break
+		}
+		if j > 0 && body[j-1] == ',' {
+			e.Start = j - 1
+		}
+	}
+	return applyJSONEdits(body, edits), true
+}
+
+func walkJSONForField(body []byte, i int, field string, edits *[]jsonEdit) (int, bool) {
+	i = skipJSONSpace(body, i)
+	if i >= len(body) {
+		return 0, false
+	}
+	switch body[i] {
+	case '{':
+		i++
+		for {
+			i = skipJSONSpace(body, i)
+			if i >= len(body) {
+				return 0, false
+			}
+			if body[i] == '}' {
+				return i + 1, true
+			}
+			if body[i] != '"' {
+				return 0, false
+			}
+			keyStart := i
+			keyEnd, ok := scanJSONString(body, i)
+			if !ok {
+				return 0, false
+			}
+			isField, ok := jsonKeyIs(body, keyStart, keyEnd, field)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(body, keyEnd)
+			if i >= len(body) || body[i] != ':' {
+				return 0, false
+			}
+			i = skipJSONSpace(body, i+1)
+			var valEnd int
+			if isField {
+				end, ok := scanJSONValue(body, i)
+				if !ok {
+					return 0, false
+				}
+				valEnd = end
+				*edits = append(*edits, jsonEdit{Start: keyStart, End: valEnd})
+			} else {
+				end, ok := walkJSONForField(body, i, field, edits)
+				if !ok {
+					return 0, false
+				}
+				valEnd = end
+			}
+			i = skipJSONSpace(body, valEnd)
+			if i >= len(body) {
+				return 0, false
+			}
+			switch body[i] {
+			case ',':
+				i++
+			case '}':
+				return i + 1, true
+			default:
+				return 0, false
+			}
+		}
+	case '[':
+		i++
+		for {
+			i = skipJSONSpace(body, i)
+			if i >= len(body) {
+				return 0, false
+			}
+			if body[i] == ']' {
+				return i + 1, true
+			}
+			end, ok := walkJSONForField(body, i, field, edits)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(body, end)
+			if i >= len(body) {
+				return 0, false
+			}
+			switch body[i] {
+			case ',':
+				i++
+			case ']':
+				return i + 1, true
+			default:
+				return 0, false
+			}
+		}
+	default:
+		return scanJSONValue(body, i)
+	}
+}
+
 // bodyHasAnyKey reports whether the document names any of the keys in fields.
 // It is one pass over the bytes: the alternative, a substring search per key,
 // cost more than the parse it was meant to avoid on a multi-megabyte body.
@@ -1646,7 +1819,7 @@ func walkJSONForAnyKey(body []byte, i int, fields map[string]bool) (found bool, 
 			if !good {
 				return false, false, 0
 			}
-			key, good := jsonKeyName(body[i+1 : keyEnd-1])
+			isField, good := anyFieldMatches(body, i, keyEnd, fields)
 			if !good {
 				return false, false, 0
 			}
@@ -1655,7 +1828,7 @@ func walkJSONForAnyKey(body []byte, i int, fields map[string]bool) (found bool, 
 				return false, false, 0
 			}
 			i = skipJSONSpace(body, i+1)
-			if fields[key] {
+			if isField {
 				return true, true, 0
 			}
 			hit, good, valEnd := walkJSONForAnyKey(body, i, fields)
@@ -1753,8 +1926,12 @@ func walkJSONForKeys(body []byte, i int, fields map[string]bool, hits *[]jsonKey
 			if !ok {
 				return 0, false
 			}
-			key, ok := jsonKeyName(body[keyStart+1 : keyEnd-1])
+			isField, ok := anyFieldMatches(body, keyStart, keyEnd, fields)
 			if !ok {
+				return 0, false
+			}
+			key, kok := jsonKeyName(body[keyStart+1 : keyEnd-1])
+			if !kok {
 				return 0, false
 			}
 			i = skipJSONSpace(body, keyEnd)
@@ -1763,7 +1940,7 @@ func walkJSONForKeys(body []byte, i int, fields map[string]bool, hits *[]jsonKey
 			}
 			i = skipJSONSpace(body, i+1)
 			var valEnd int
-			if fields[key] {
+			if isField {
 				// The member is recorded and its value skipped, so a deleted
 				// subtree records no nested members of its own.
 				end, ok := scanJSONValue(body, i)

@@ -4403,8 +4403,10 @@ func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFir
 					return 0, false, false, false
 				}
 				if escaped {
-					var s string
-					if err := json.Unmarshal(payload[i:end], &s); err != nil {
+					s, uok := unescapeJSONStringSpan(payload, i, end)
+					if !uok {
+						// Decline to the decoder oracle: its U+FFFD
+						// replacement for invalid bytes has no span twin.
 						return 0, false, false, false
 					}
 					if s != "" {
@@ -4522,8 +4524,10 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int,
 			if end == i {
 				return 0, false
 			}
-			if err := json.Unmarshal(payload[i:end], &n); err != nil {
+			if nv, nok := parseSmallInt(payload[i:end]); !nok {
 				return 0, false
+			} else {
+				n = nv
 			}
 			f.index = n
 			i = end
@@ -4654,11 +4658,221 @@ func mergeStringValue(payload []byte, i int) (string, int, bool) {
 	if !escaped {
 		return string(text), end, true
 	}
-	var s string
-	if err := json.Unmarshal(payload[i:end], &s); err != nil {
+	s, uok := unescapeJSONStringSpan(payload, i, end)
+	if !uok {
 		return "", 0, false
 	}
 	return s, end, true
+}
+
+// unescapeJSONStringSpan decodes the escaped JSON string at
+// payload[start:end] (quotes included) without encoding/json: the
+// decoder allocated a decodeState and copied the string twice per
+// escaped member, and on a tool-bearing stream that is every
+// arguments value (\"path\"...). Handles the standard escapes and
+// \uXXXX incl. surrogate pairs; anything else (bad hex, lone
+// surrogate, invalid UTF-8 in the raw bytes) declines so the caller
+// falls back to the decoder oracle. Span boundaries were already
+// validated by scanJSONString.
+func unescapeJSONStringSpan(payload []byte, start, end int) (string, bool) {
+	if start+2 > end || payload[start] != '"' || payload[end-1] != '"' {
+		return "", false
+	}
+	raw := payload[start+1 : end-1]
+	// Size bound: decoded length <= raw length (escapes only shrink,
+	// except \uXXXX -> up to 3 bytes from 6, still a shrink).
+	buf := make([]byte, 0, len(raw))
+	for j := 0; j < len(raw); {
+		c := raw[j]
+		if c == '\\' {
+			if j+1 >= len(raw) {
+				return "", false
+			}
+			switch e := raw[j+1]; e {
+			case '"', '\\', '/':
+				buf = append(buf, e)
+				j += 2
+			case 'b':
+				buf = append(buf, '\b')
+				j += 2
+			case 'f':
+				buf = append(buf, '\f')
+				j += 2
+			case 'n':
+				buf = append(buf, '\n')
+				j += 2
+			case 'r':
+				buf = append(buf, '\r')
+				j += 2
+			case 't':
+				buf = append(buf, '\t')
+				j += 2
+			case 'u':
+				if j+6 > len(raw) {
+					return "", false
+				}
+				v, vok := hex4(raw[j+2 : j+6])
+				if !vok {
+					return "", false
+				}
+				j += 6
+				if v >= 0xD800 && v <= 0xDBFF {
+					// High surrogate: must pair with \uDC00-\uDFFF.
+					if j+6 > len(raw) || raw[j] != '\\' || raw[j+1] != 'u' {
+						return "", false
+					}
+					lo, lok := hex4(raw[j+2 : j+6])
+					if !lok || lo < 0xDC00 || lo > 0xDFFF {
+						return "", false
+					}
+					j += 6
+					v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+				} else if v >= 0xDC00 && v <= 0xDFFF {
+					return "", false
+				}
+				buf = appendUTF8(buf, v)
+			default:
+				return "", false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return "", false
+		}
+		// Copy one UTF-8 rune (or one byte of an invalid sequence,
+		// declined: encoding/json replaces invalid bytes with U+FFFD
+		// rather than erroring, and the span walk must not guess).
+		if c < 0x80 {
+			buf = append(buf, c)
+			j++
+			continue
+		}
+		n := utf8SeqLen(c)
+		if n == 0 || j+n > len(raw) {
+			return "", false
+		}
+		r := raw[j : j+n]
+		if !validUTF8Seq(r) {
+			return "", false
+		}
+		buf = append(buf, r...)
+		j += n
+	}
+	return string(buf), true
+}
+
+// parseSmallInt reads a tool-call index without the decoder: a decimal
+// integer the span already bounded to [-0-9]+. Overflow declines (the
+// decoder's int field judges it); a bare "-" declines; a leading zero
+// ("01") declines too -- JSON forbids it and the decoder rejects the
+// whole event, which the span walk must not accept as index 1.
+func parseSmallInt(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+		if len(b) == 1 {
+			return 0, false
+		}
+	}
+	if len(b)-i > 1 && b[i] == '0' {
+		return 0, false
+	}
+	n := 0
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := int(c - '0')
+		if n > (1<<62-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	if neg {
+		n = -n
+	}
+	return n, true
+}
+
+func hex4(b []byte) (int, bool) {
+	v := 0
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= int(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+func appendUTF8(buf []byte, r int) []byte {
+	switch {
+	case r < 0x80:
+		return append(buf, byte(r))
+	case r < 0x800:
+		return append(buf, 0xC0|byte(r>>6), 0x80|byte(r&0x3F))
+	case r < 0x10000:
+		return append(buf, 0xE0|byte(r>>12), 0x80|byte((r>>6)&0x3F), 0x80|byte(r&0x3F))
+	default:
+		return append(buf, 0xF0|byte(r>>18), 0x80|byte((r>>12)&0x3F), 0x80|byte((r>>6)&0x3F), 0x80|byte(r&0x3F))
+	}
+}
+
+func utf8SeqLen(c byte) int {
+	switch {
+	case c >= 0xC2 && c <= 0xDF:
+		return 2
+	case c >= 0xE0 && c <= 0xEF:
+		return 3
+	case c >= 0xF0 && c <= 0xF4:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func validUTF8Seq(b []byte) bool {
+	for _, c := range b[1:] {
+		if c < 0x80 || c > 0xBF {
+			return false
+		}
+	}
+	switch len(b) {
+	case 2:
+		return true
+	case 3:
+		// Reject overlongs and surrogates.
+		lo := b[1]
+		switch b[0] {
+		case 0xE0:
+			return lo >= 0xA0
+		case 0xED:
+			return lo <= 0x9F
+		}
+		return true
+	default:
+		lo := b[1]
+		switch b[0] {
+		case 0xF0:
+			return lo >= 0x90
+		case 0xF4:
+			return lo <= 0x8F
+		}
+		return true
+	}
 }
 
 // toolCallsFieldSet names the one member stripToolCallDeltas removes. It is a
@@ -4685,7 +4899,7 @@ func stripToolCallDeltas(raw []byte) []byte {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return raw
 	}
-	out, changed := stripJSONFieldsFast(payload, toolCallsFieldSet)
+	out, changed := stripJSONFieldFast(payload, "tool_calls")
 	if !changed {
 		return raw
 	}
@@ -5214,8 +5428,8 @@ func fastChunkDelta(payload []byte, i int, fold *fastChunkFold, reasoning *strin
 					return 0, false
 				}
 				if escaped {
-					var str string
-					if err := json.Unmarshal(payload[i:end], &str); err != nil {
+					str, uok := unescapeJSONStringSpan(payload, i, end)
+					if !uok {
 						return 0, false
 					}
 					contentEscaped = str

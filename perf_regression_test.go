@@ -2412,3 +2412,161 @@ func TestAccumulateChunkPayloadSpanEquivalence(t *testing.T) {
 		}
 	}
 }
+
+// TestStripJSONFieldFastMatchesStripJSONFieldsFast pins the singleton
+// strip (stripJSONFieldFast, used by stripToolCallDeltas on every
+// content-bearing event of a tool-using stream) against the general
+// map-based walk it specializes: same comma ownership, same fail-open
+// on unparseable documents. The general walk materializes a string key
+// per member per event; the singleton compares in place.
+func TestStripJSONFieldFastMatchesStripJSONFieldsFast(t *testing.T) {
+	bodies := []string{
+		`{"id":"x","choices":[{"index":0,"delta":{"content":"hi","tool_calls":[{"index":0}]}}]}`,
+		`{"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{"index":0}],"content":"hi"}}]}`,
+		`{"id":"x","choices":[{"index":0,"delta":{"content":"hi"}}]}`,
+		`{"tool_calls":[]}`,
+		`{"a":{"tool_calls":[1,{"tool_calls":2}]},"tool_calls":3}`,
+		`{ "tool_calls" : [1] , "b" : 2 }`,
+		`{"model":"x","messages":[{"role":"assistant","tool_calls":[{"id":"a"}]}]}`,
+		`{"id":"\"tool_calls\" is quoted text"}`,
+		`{"tool\u005fcalls":[1]}`,
+		`{"tool_calls"`,
+		`{"a":1,}`,
+		`not json at all`,
+		``,
+		`{"choices":[{"delta":{"content":"w0","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"f0\"}"}}]}}]}`,
+	}
+	singleton := map[string]bool{"tool_calls": true}
+	for _, body := range bodies {
+		want, wantChanged := stripJSONFieldsFast([]byte(body), singleton)
+		got, gotChanged := stripJSONFieldFast([]byte(body), "tool_calls")
+		if gotChanged != wantChanged || string(got) != string(want) {
+			t.Errorf("stripJSONFieldFast(%q) = %q,%v, want %q,%v", body, got, gotChanged, want, wantChanged)
+		}
+		// stripToolCallDeltas (the production caller) must agree too.
+		raw := []byte("data: " + body + "\n\n")
+		stripped := stripToolCallDeltas(raw)
+		payload := sseDataPayload(stripped)
+		if wantChanged {
+			if bytes.Contains(payload, []byte(`"tool_calls"`)) {
+				t.Errorf("stripToolCallDeltas(%q) left tool_calls in %q", body, payload)
+			}
+		} else if !bytes.Equal(stripped, raw) {
+			t.Errorf("stripToolCallDeltas(%q) changed an unchanged event: %q", body, stripped)
+		}
+	}
+}
+
+// TestRewriteSSEEventDataMatchesSplitJoin pins the one-pass splice against
+// the Split/Join form it replaced: same leading-whitespace preservation,
+// same untouched return when there is no data line. It runs on every
+// rewritten event of a tool-using stream, so the equivalence is the
+// contract the client sees.
+func TestRewriteSSEEventDataMatchesSplitJoin(t *testing.T) {
+	cases := []struct{ raw, payload string }{
+		{"data: {\"a\":1}\n\n", `{"b":2}`},
+		{"event: chunk\ndata: {\"a\":1}\n\n", `{"b":2}`},
+		{"  data: {\"a\":1}\n\n", `{"b":2}`},
+		{"data:{\"a\":1}\n\n", `{"b":2}`},
+		{"data: {\"a\":1}", `{"b":2}`},
+		{"id: 7\ndata: {\"a\":1}\ndata: {\"c\":3}\n\n", `{"b":2}`},
+		{"event: chunk\n\n", `{"b":2}`},
+		{": keepalive\ndata: {\"a\":1}\n\n", `{"b":2}`},
+	}
+	for _, c := range cases {
+		got := rewriteSSEEventData([]byte(c.raw), []byte(c.payload))
+		want := rewriteSSEEventDataOracle([]byte(c.raw), []byte(c.payload))
+		if !bytes.Equal(got, want) {
+			t.Errorf("rewriteSSEEventData(%q) = %q, want %q", c.raw, got, want)
+		}
+	}
+}
+
+// rewriteSSEEventDataOracle is the Split/Join form the one-pass splice
+// replaced (model_patch.go, pre-Round-22).
+func rewriteSSEEventDataOracle(raw, newPayload []byte) []byte {
+	lines := bytes.Split(raw, []byte("\n"))
+	for i, line := range lines {
+		trimmed := bytes.TrimSpace(line)
+		if !bytes.HasPrefix(trimmed, []byte("data:")) {
+			continue
+		}
+		prefix := line[:len(line)-len(trimmed)]
+		lines[i] = append(prefix, append([]byte("data: "), newPayload...)...)
+		break
+	}
+	return bytes.Join(lines, []byte("\n"))
+}
+
+// TestUnescapeJSONStringSpanMatchesDecoder pins the span unescaper
+// (Round 22) against encoding/json: equal strings where the span
+// reader accepts, and a decline (false) wherever it cannot prove the
+// decode -- the caller then falls back to the decoder oracle, so a
+// decline is never a wrong answer, only a slower one.
+func TestUnescapeJSONStringSpanMatchesDecoder(t *testing.T) {
+	cases := []string{
+		`""`,
+		`"plain"`,
+		`"a\"b\\c\/d"`,
+		`"tab\tnewline\ncarriage\rback\bfeed\f"`,
+		`"{\"path\":\"f0\"}"`,
+		`"Aé€😀"`,
+		`"😀"`,
+		`"surrogate pair 😀"`,
+		`"bad hex A"`,
+		`"lone high \ud800"`,
+		`"lone low \udc00"`,
+		`"bad escape \x"`,
+		"\"raw\xffbyte\"",
+		"\"overlong\xc0\xaf\"",
+		"\"control\x01byte\"",
+		`"\u0041\u00e9\u20ac"`,
+	}
+	for _, raw := range cases {
+		var want string
+		werr := json.Unmarshal([]byte(raw), &want)
+		got, ok := unescapeJSONStringSpan([]byte(raw), 0, len(raw))
+		if werr != nil {
+			if ok {
+				t.Errorf("unescapeJSONStringSpan(%q) = %q,%v, decoder errors", raw, got, ok)
+			}
+			continue
+		}
+		if !ok {
+			// Decline is acceptable only where the decoder's
+			// answer is not the plain unescape: invalid UTF-8
+			// (-> U+FFFD replacement) and lone surrogates
+			// (-> U+FFFD). Valid escapes must decode.
+			if bytes.Contains([]byte(raw), []byte{0xFF}) || bytes.Contains([]byte(raw), []byte{0xC0}) ||
+				strings.Contains(raw, `\ud800`) || strings.Contains(raw, `\udc00`) || strings.Contains(raw, `\uD800`) || strings.Contains(raw, `\uDC00`) {
+				continue
+			}
+			t.Errorf("unescapeJSONStringSpan(%q) declined a valid string (decoder %q)", raw, want)
+			continue
+		}
+		if got != want {
+			t.Errorf("unescapeJSONStringSpan(%q) = %q, decoder %q", raw, got, want)
+		}
+	}
+}
+
+// TestParseSmallIntMatchesDecoder pins the index reader: decimal spans
+// the walker bounded to [-0-9]+, judged against strconv's contract via
+// the decoder. Overflow declines (fallback), never wraps.
+func TestParseSmallIntMatchesDecoder(t *testing.T) {
+	cases := []string{"0", "7", "-1", "12345", "-", "01", "999999999999999999999", "12a", ""}
+	for _, c := range cases {
+		var want int
+		werr := json.Unmarshal([]byte(c), &want)
+		got, ok := parseSmallInt([]byte(c))
+		if werr != nil {
+			if ok {
+				t.Errorf("parseSmallInt(%q) = %d,%v, decoder errors", c, got, ok)
+			}
+			continue
+		}
+		if !ok || got != want {
+			t.Errorf("parseSmallInt(%q) = %d,%v, decoder %d", c, got, ok, want)
+		}
+	}
+}
