@@ -875,7 +875,7 @@ func (a *ocAPI) handleEvent(w http.ResponseWriter, r *http.Request) {
 	writeOCEvent(w, connected)
 	flusher.Flush()
 
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(prefillKeepalive)
 	defer ticker.Stop()
 	for {
 		select {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -2223,8 +2224,9 @@ const maxLargeContextSessionBudget = 8 * time.Minute
 
 // prefillKeepalive is how often an attempt waiting for its first token writes
 // an SSE comment to the client. It must stay comfortably below the 30s
-// low-speed timeout clients such as maki apply to a stream.
-const prefillKeepalive = 10 * time.Second
+// low-speed timeout clients such as maki apply to a stream, and at or below
+// 1s so the client sees a stream update at least once per second.
+const prefillKeepalive = time.Second
 
 // requestAttemptTimeout is the per-attempt budget one request may use. Small
 // prompts keep the 30s interruption contract via requestTimeout. A large
@@ -3485,7 +3487,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	// until the first token. A large-context attempt, a proxy retry, or a
 	// fallback walk could therefore leave the socket silent long enough for the
 	// client to report "connection error" while the gateway was still working.
-	// The first comment is at prefillKeepalive (10s), so a fast failure still
+	// The first comment is at prefillKeepalive (1s), so a fast failure still
 	// returns a real HTTP status instead of committing to 200 first.
 	keepalive, stopKeepalive := startSSEIdleKeepalive(w, flusher, prefillKeepalive)
 	defer stopKeepalive()
@@ -4486,4 +4488,108 @@ func (g *GatewayContext) HandleAdminChains(w http.ResponseWriter, r *http.Reques
 	default:
 		writeAPIError(w, 405, "Method not allowed", "invalid_request_error", "method_not_allowed")
 	}
+}
+
+// HandleAdminPriorityBoost sets or clears the standing priority boost of one
+// chain endpoint: POST /admin/priority {model, provider, model_id, boost}
+// sets priority_boost to the given number, DELETE with the same body (or
+// boost omitted/0) clears it back to neutral. The value is persisted into
+// config.yaml (the endpoint's priority_boost field) and hot-reloaded, so the
+// override survives restarts and syncs -- the same persistence as every other
+// chain entry edit via /admin/chains, but for one endpoint and without
+// rewriting the whole chain. The boost is added on top of the dynamic score
+// (score + boost); see ModelEndpoint.PriorityBoost.
+func (g *GatewayContext) HandleAdminPriorityBoost(w http.ResponseWriter, r *http.Request) {
+	if !g.checkAuth(r) {
+		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodDelete {
+		writeAPIError(w, 405, "Method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	cfg := g.config.Load()
+	if cfg == nil {
+		writeAPIError(w, http.StatusInternalServerError, "Config not loaded", "server_error", "no_config") // admin
+		return
+	}
+
+	var req struct {
+		Model    string   `json:"model"`    // logical profile (smart/work/fast/large)
+		Provider string   `json:"provider"` // concrete provider of the endpoint
+		ModelID  string   `json:"model_id"` // concrete model id of the endpoint
+		Boost    *float64 `json:"boost"`    // new priority_boost; nil/DELETE = clear (0)
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAPIError(w, 400, "Invalid JSON body", "invalid_request_error", "bad_json")
+		return
+	}
+	if req.Model == "" || req.Provider == "" || req.ModelID == "" {
+		writeAPIError(w, 400, "model, provider and model_id are required", "invalid_request_error", "missing_fields")
+		return
+	}
+
+	boost := 0.0
+	clear := r.Method == http.MethodDelete || req.Boost == nil
+	if !clear {
+		boost = *req.Boost
+		if math.IsNaN(boost) || math.IsInf(boost, 0) || boost < -maxPriorityBoost || boost > maxPriorityBoost {
+			writeAPIError(w, 400, fmt.Sprintf("boost must be a finite number in [%v, %v]", -maxPriorityBoost, maxPriorityBoost), "invalid_request_error", "bad_boost")
+			return
+		}
+	}
+
+	// Copy-on-write the config: mutate the chain entry, persist, reload.
+	newCfg := *cfg
+	newProviders := make(map[string]ProviderConfig, len(cfg.Providers))
+	for k, v := range cfg.Providers {
+		newProviders[k] = v
+	}
+	newCfg.Providers = newProviders
+	newModels := make(map[string]ModelConfig, len(cfg.Models))
+	for k, m := range cfg.Models {
+		newModels[k] = m
+	}
+	mc, ok := newModels[req.Model]
+	if !ok {
+		writeAPIError(w, 404, fmt.Sprintf("unknown logical model %q", req.Model), "invalid_request_error", "unknown_model")
+		return
+	}
+	chain := make([]ModelEndpoint, len(mc.Chain))
+	copy(chain, mc.Chain)
+	found := false
+	for i := range chain {
+		if chain[i].Provider == req.Provider && chain[i].Model == req.ModelID {
+			chain[i].PriorityBoost = boost
+			found = true
+		}
+	}
+	if !found {
+		writeAPIError(w, 404, fmt.Sprintf("endpoint %s:%s not in %q chain", req.Provider, req.ModelID, req.Model), "invalid_request_error", "unknown_endpoint")
+		return
+	}
+	mc.Chain = chain
+	newModels[req.Model] = mc
+	newCfg.Models = newModels
+
+	if err := SaveConfig(g.configPath, &newCfg); err != nil {
+		writeAPIError(w, 400, err.Error(), "invalid_request_error", "validation_error")
+		return
+	}
+	loaded, err := LoadConfig(g.configPath)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "Failed to reload config", "server_error", "reload_failed") // admin
+		return
+	}
+	g.ReloadConfig(loaded)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":   "ok",
+		"model":    req.Model,
+		"provider": req.Provider,
+		"model_id": req.ModelID,
+		"boost":    boost,
+		"cleared":  clear || boost == 0,
+	})
 }
