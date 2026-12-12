@@ -3396,8 +3396,8 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// only while tool-call handling is enabled: with the feature off
 		// the client's stream is forwarded untouched. The needle verdict
 		// gates it (a content/reasoning key present, or a fragment held
-		// from an earlier chunk): scrubMarkupChunk's own "content"
-		// substring scan answered the same question a second time.
+		// from an earlier chunk); the scrubber's own '<' sweep is the
+		// second gate inside.
 		if toolCalls {
 			if payload := finalPayload; len(payload) > 0 && (hasTokens || markupState.holdsFragment()) {
 				if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {

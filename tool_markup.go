@@ -511,7 +511,7 @@ func hermesAttr(s string) (key string, rest string, ok bool) {
 // returning any tool calls it rescued. The payload is returned unchanged
 // when nothing was dropped.
 func scrubMarkupChunk(st *markupStreamState, payload []byte) ([]byte, []hermesToolCall) {
-	if st == nil || !bytes.Contains(payload, []byte("content")) {
+	if st == nil {
 		return payload, nil
 	}
 	if !payloadMarkupPossible(payload, st.holdsFragment()) {
