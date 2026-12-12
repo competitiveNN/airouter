@@ -404,7 +404,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		// reaches the client as the upstream produced it.
 		if g.proxy.ToolCallsEnabled() {
 			if patch := modelPatchFor(ep.Model); patch != nil {
-				respBody = patchWithSchemas(patch, parseToolSchemas(body)).TransformCompletion(respBody)
+				respBody = patchWithSchemas(patch, parseToolSchemasScanned(body, bs)).TransformCompletion(respBody)
 			}
 			// Drop leaked tool-call markup from the content field, whatever
 			// the model: it is garbage to the client and never executes.
@@ -522,6 +522,10 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	// One vision scan per request, not per attempt (see handleCompletion).
 	needsVision := requestHasVisionScanned(body, bs)
 
+	// Tool schemas for the Step-5 patch: retryBody only grows messages
+	// (mid-stream replay), so the tools array is immutable across the walk
+	// and this parse covers every attempt.
+	toolsSchemas := parseToolSchemasScanned(body, bs)
 	// retryBody is the upstream body for the current attempt. After a
 	// mid-stream failure it is rebuilt with the partial assistant output
 	// appended, so the next model continues the answer.
@@ -667,7 +671,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 				walk.markProgress()
 				g.inflight.MarkOutput(sessionID)
 			})
-			text, toolCalls, err = g.streamResponsesAttempt(ctx, retryBody, *ep, sessionID, attempt, proxyTimeout, walk.markProgress, &attemptReasoning)
+			text, toolCalls, err = g.streamResponsesAttempt(ctx, retryBody, *ep, sessionID, attempt, proxyTimeout, walk.markProgress, &attemptReasoning, toolsSchemas)
 			if err == nil {
 				break
 			}
@@ -752,7 +756,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 // streamResponsesAttempt runs one upstream attempt through the Responses
 // translator, writing into sw. It returns the accumulated text, tool calls,
 // and reasoning so a failure can carry them into the retry.
-func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte, ep ModelEndpoint, sessionID string, sw *responsesStreamWriter, timeout time.Duration, onProgress func(), reasoning *strings.Builder) (string, []streamToolCall, error) {
+func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte, ep ModelEndpoint, sessionID string, sw *responsesStreamWriter, timeout time.Duration, onProgress func(), reasoning *strings.Builder, schemas *toolSchemaSet) (string, []streamToolCall, error) {
 	providerCfg, ok := g.proxy.config.Load().Providers[ep.Provider]
 	if !ok {
 		return "", nil, fmt.Errorf("unknown provider: %s", ep.Provider)
@@ -857,7 +861,7 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 	idle := newIdleTimeoutReader(guarded, minDuration(g.proxy.streamIdleTimeout, timeout))
 	defer idle.Close()
 
-	text, toolCalls, err := translateChatSSETools(idle, sw, ep.Model, g.proxy.ToolCallsEnabled(), reasoning, parseToolSchemas(body))
+	text, toolCalls, err := translateChatSSETools(idle, sw, ep.Model, g.proxy.ToolCallsEnabled(), reasoning, schemas)
 	return text, toolCalls, err
 }
 

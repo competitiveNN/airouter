@@ -205,6 +205,9 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
 	needsVision := requestHasVisionScanned(body, bs)
+	// Tool schemas for the Step-5 patch: the WS turn body never grows, so
+	// one span-scoped parse covers every attempt of this turn.
+	toolsSchemas := parseToolSchemasScanned(body, bs)
 
 	// wsEvents is a flushWriter that ships each Responses event to the client
 	// as a single WebSocket text message, tagged with the correlation id.
@@ -316,7 +319,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			g.inflight.MarkOutput(sessionID)
 		})
 		var attemptReasoning strings.Builder
-		_, _, err := g.streamResponsesAttempt(ctx, body, *ep, sessionID, attempt, attemptTimeout, walk.markProgress, &attemptReasoning)
+		_, _, err := g.streamResponsesAttempt(ctx, body, *ep, sessionID, attempt, attemptTimeout, walk.markProgress, &attemptReasoning, toolsSchemas)
 		if err != nil {
 			tried[ep.Key()] = true
 			isSaturated := errors.Is(err, ErrUpstreamSaturated)

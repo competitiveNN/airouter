@@ -3382,7 +3382,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		// upstream produced it.
 		if g.proxy.ToolCallsEnabled() {
 			if patch := modelPatchFor(ep.Model); patch != nil {
-				respBody = patchWithSchemas(patch, parseToolSchemas(body)).TransformCompletion(respBody)
+				respBody = patchWithSchemas(patch, parseToolSchemasScanned(body, bs)).TransformCompletion(respBody)
 			}
 			// Drop leaked tool-call markup from the content field, whatever
 			// the model: it is garbage to the client and never executes.
@@ -3495,6 +3495,10 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 
 	// See handleCompletion: one vision scan per request, not per attempt.
 	needsVision := requestHasVisionScanned(body, bs)
+	// Tool schemas for the Step-5 patch: the walk's mid-stream replay only
+	// appends messages, so the tools array is immutable across attempts and
+	// parsing it once per request answers every attempt.
+	toolsSchemas := parseToolSchemasScanned(body, bs)
 
 	// doneSent tracks whether we've already written the [DONE] sentinel to
 	// the client. We must always send it before returning so the client
@@ -3763,9 +3767,10 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 				// for the OpenCode conversation anchor instead of re-scanning
 				// the whole document on every attempt.
 				Scan: bs,
-				// Tool schemas for the Step-5 patch's typed arguments;
-				// parsed once per attempt from the body the walk forwards.
-				ToolsSchema: parseToolSchemas(body),
+				// Tool schemas for the Step-5 patch's typed arguments. The
+				// tools array never changes during the walk (only messages
+				// grow), so it is parsed once per request, span-scoped.
+				ToolsSchema: toolsSchemas,
 			}
 			if tokens >= largeContextTokens {
 				// Prefill can run for minutes; raise the attempt ceiling. The
