@@ -75,17 +75,37 @@ func normalizePatchModel(model string) string {
 // line, preserving any other lines in the event. Returns raw unchanged
 // when the event carries no data line.
 func rewriteSSEEventData(raw, newPayload []byte) []byte {
-	lines := bytes.Split(raw, []byte("\n"))
-	for i, line := range lines {
-		trimmed := bytes.TrimSpace(line)
-		if !bytes.HasPrefix(trimmed, []byte("data:")) {
-			continue
+	// One pass, no Split/Join: find the data line's payload span and
+	// splice it in a single allocation. The old Split+Join allocated the
+	// line table, a fresh prefixed line and the joined event (three
+	// copies) on every rewritten event -- on a tool-using stream that is
+	// every content-bearing event.
+	at := 0
+	for at < len(raw) {
+		lineEnd := bytes.IndexByte(raw[at:], '\n')
+		lineStop := len(raw)
+		if lineEnd >= 0 {
+			lineStop = at + lineEnd
 		}
-		prefix := line[:len(line)-len(trimmed)]
-		lines[i] = append(prefix, append([]byte("data: "), newPayload...)...)
-		break
+		line := raw[at:lineStop]
+		trimmed := bytes.TrimSpace(line)
+		if bytes.HasPrefix(trimmed, []byte("data:")) {
+			lead := len(line) - len(trimmed)
+			// Preserve the line's leading whitespace and extend it with
+			// "data: " exactly as the Split/Join form did.
+			out := make([]byte, 0, at+lead+6+len(newPayload)+(len(raw)-lineStop))
+			out = append(out, raw[:at+lead]...)
+			out = append(out, "data: "...)
+			out = append(out, newPayload...)
+			out = append(out, raw[lineStop:]...)
+			return out
+		}
+		if lineEnd < 0 {
+			break
+		}
+		at += lineEnd + 1
 	}
-	return bytes.Join(lines, []byte("\n"))
+	return raw
 }
 
 // takePendingToolCallIndex returns the smallest tool call index not
