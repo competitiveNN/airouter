@@ -3031,6 +3031,10 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// one at a time, and reusing it keeps the decoder's slice capacity.
 	var scratch chunkDecode
 	var fold fastChunkFold
+	// evFold collects one released event's fused reads on the tool-calls
+	// branch (pending fold, replay fold, strip spans) in a single walk;
+	// see scanEventFold.
+	var evFold eventFold
 	// scratchTool decodes the same events once more for the tool-call branch,
 	// so the fold and the tool-only answer share one decode per event.
 	var scratchTool toolDecode
@@ -3361,40 +3365,90 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// so the post-loop code can emit synthesized tool calls first
 				// and then the single terminating sentinel. Clients finalize
 				// parsing at [DONE], so a tool call after it would be dropped.
-				// The needle scan has already proved whether this event
-				// names tool_calls: without the key there is nothing to
-				// fold and the event cannot be tool-delta-only, so the
-				// common content-only event pays no decode here at all.
+				//
+				// One fused span walk reads the event for all three jobs --
+				// pending fold, replay fold, strip spans -- where three
+				// walks used to read it. The needle scan above still gates
+				// the legacy fallback below; the fused walk needs no gate
+				// because the replay fold already walked every released
+				// event. A shape the fused walk declines runs the legacy
+				// sequence verbatim.
 				toolDeltaOnly := false
-				if hasToolCallsNeedle {
-					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, &scratchTool)
-				}
-				if !toolDeltaOnly {
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
-					// If this content-bearing event also carries tool call
-					// deltas, strip them before forwarding. The client would
-					// otherwise see a partial delta (e.g. empty arguments)
-					// followed by the synthesized complete event — which
-					// produces duplicate/confusing tool call output. The
-					// accumulated deltas will be synthesized at [DONE] time.
-					forwarded := raw
-					if hasToolCallsNeedle {
-						forwarded = stripToolCallDeltas(raw)
+				fused := false
+				var spanStart, spanEnd, spanAt, spanLead, spanStop int
+				if s0, s1, a0, l0, t0, spanOK := sseDataSpan(raw); spanOK && bytes.Equal(raw[s0:s1], finalPayload) {
+					spanStart, spanEnd, spanAt, spanLead, spanStop = s0, s1, a0, l0, t0
+					evFold.reset()
+					if scanEventFold(raw[spanStart:spanEnd], &evFold, reasoning != nil) {
+						fused = true
+						evFold.commitPending(pendingToolCalls)
+						evFold.commitAccumulate(&acc, &tcs, reasoning)
+						toolDeltaOnly = evFold.toolDeltaOnly()
 					}
-					// forwarded already ends with '\n' (from eventBuf.WriteByte('\n')),
-					// so add just one more '\n' to form the SSE blank-line delimiter.
-					// Both go out in ONE write: every write crosses the
-					// keepalive mutex, the progress callback and the client's
-					// chunked writer, and two writes per event doubled all of it.
+				}
+				if fused {
+					if !toolDeltaOnly {
+						// Same single write as the legacy branch: the folded
+						// tool deltas are stripped by splicing the recorded
+						// spans out of the event as it is written -- no
+						// second walk, no second copy of the payload.
+						out.Reset()
+						switch {
+						case len(evFold.strip) == 0:
+							out.Write(raw)
+						default:
+							if edits, okEdits := evFold.removalEdits(raw[spanStart:spanEnd]); okEdits {
+								spliceStrippedEvent(out, raw, spanAt, spanLead, spanStop, spanStart, spanEnd, edits)
+							} else {
+								out.Write(stripToolCallDeltas(raw))
+							}
+						}
+						out.WriteByte('\n')
+						if _, err := w.Write(out.Bytes()); err != nil {
+							return err
+						}
+						flusher.Flush()
+					}
+					// toolDeltaOnly events are suppressed; both folds are
+					// already committed above.
+				} else if hasToolCallsNeedle {
+					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, &scratchTool)
+					if !toolDeltaOnly {
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
+						// If this content-bearing event also carries tool call
+						// deltas, strip them before forwarding. The client would
+						// otherwise see a partial delta (e.g. empty arguments)
+						// followed by the synthesized complete event — which
+						// produces duplicate/confusing tool call output. The
+						// accumulated deltas will be synthesized at [DONE] time.
+						forwarded := stripToolCallDeltas(raw)
+						// forwarded already ends with '\n' (from eventBuf.WriteByte('\n')),
+						// so add just one more '\n' to form the SSE blank-line delimiter.
+						// Both go out in ONE write: every write crosses the
+						// keepalive mutex, the progress callback and the client's
+						// chunked writer, and two writes per event doubled all of it.
+						out.Reset()
+						out.Write(forwarded)
+						out.WriteByte('\n')
+						if _, err := w.Write(out.Bytes()); err != nil {
+							return err
+						}
+						flusher.Flush()
+					} else {
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
+					}
+				} else {
+					// No tool_calls needle and no fused walk: nothing to
+					// fold on the pending side, but the replay fold still
+					// runs, exactly as before.
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
 					out.Reset()
-					out.Write(forwarded)
+					out.Write(raw)
 					out.WriteByte('\n')
 					if _, err := w.Write(out.Bytes()); err != nil {
 						return err
 					}
 					flusher.Flush()
-				} else {
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
 				}
 			} else {
 				// Tool calls disabled: forward all events verbatim to the client.
@@ -4249,6 +4303,522 @@ type toolDeltaFold struct {
 	name        string
 	args        string
 	argsPresent bool // function.arguments member present (even empty) or name non-empty
+}
+
+// eventFold collects one event's reads for the -tool-calls branch of
+// streamSSE in a single structural walk: the replay fold
+// (accumulateChunkPayload's span half), the pending fold
+// (mergeToolDeltasFast) and the strip spans the legacy sequence re-walks
+// for (stripJSONFieldFast). One walk replaced three -- on a tool-bearing
+// stream the merge and accumulate walks parsed the same delta objects
+// twice and the strip walk a third time, unescaping the same arguments
+// strings twice per event.
+//
+// The walker declines the whole event the moment any legacy walker would:
+// commits happen only after a clean scan, so a decline leaves pending,
+// acc, tcs, reasoning and the forwarded bytes exactly as the legacy
+// sequence produces them. A tool_calls member outside a delta declines
+// too -- the legacy strip removes those anywhere in the document, and
+// the fused walk only owns the delta positions it scans.
+type eventFold struct {
+	content   [][]byte
+	reasoning strings.Builder
+	tools     []toolDeltaFold
+	strip     []jsonEdit // tool_calls members at delta positions, document order
+
+	sawChoices        bool
+	firstHasTools     bool
+	firstContentEmpty bool
+	hasUsage          bool
+}
+
+func (f *eventFold) reset() {
+	f.content = f.content[:0]
+	f.reasoning.Reset()
+	f.tools = f.tools[:0]
+	f.strip = f.strip[:0]
+	f.sawChoices = false
+	f.firstHasTools = false
+	f.firstContentEmpty = true
+	f.hasUsage = false
+}
+
+// toolDeltaOnly is mergeToolDeltasFast's predicate over the collected facts.
+func (f *eventFold) toolDeltaOnly() bool {
+	return f.sawChoices && f.firstHasTools && f.firstContentEmpty && !f.hasUsage
+}
+
+// commitPending folds the collected tool deltas into pending, exactly as
+// mergeToolDeltasFast does after a clean scan.
+func (f *eventFold) commitPending(pending map[int]*pendingTC) {
+	for _, fd := range f.tools {
+		ptc, ok := pending[fd.index]
+		if !ok {
+			ptc = &pendingTC{}
+			pending[fd.index] = ptc
+		}
+		if fd.id != "" {
+			ptc.id = fd.id
+		}
+		if fd.name != "" {
+			ptc.name = fd.name
+		}
+		if fd.name != "" || fd.argsPresent {
+			ptc.argsReceived = true
+		}
+		ptc.args += fd.args
+		if ptc.name != "" && ptc.argsReceived {
+			ptc.complete = true
+		}
+	}
+}
+
+// commitAccumulate folds content, reasoning and tool calls into the replay
+// accumulator, exactly as accumulateChunkPayload's span commit does.
+func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall, reasoning *strings.Builder) {
+	for _, piece := range f.content {
+		acc.Write(piece)
+	}
+	if reasoning != nil {
+		reasoning.WriteString(f.reasoning.String())
+	}
+	for _, fd := range f.tools {
+		var target *streamToolCall
+		for i := range *tcs {
+			if (*tcs)[i].Index == fd.index {
+				target = &(*tcs)[i]
+				break
+			}
+		}
+		if target == nil {
+			*tcs = append(*tcs, streamToolCall{Index: fd.index})
+			target = &(*tcs)[len(*tcs)-1]
+		}
+		if fd.id != "" {
+			target.ID = fd.id
+		}
+		if fd.typ != "" {
+			target.Type = fd.typ
+		}
+		if fd.name != "" {
+			target.Name = fd.name
+		}
+		target.Arguments += fd.args
+	}
+}
+
+// removalEdits extends the recorded tool_calls spans with comma ownership
+// (stripJSONFieldFast's rule) and reports whether they stay
+// non-overlapping in document order. False asks the caller to fall back
+// to stripToolCallDeltas, whose applyJSONEdits rejects overlaps wholesale.
+func (f *eventFold) removalEdits(payload []byte) ([]jsonEdit, bool) {
+	edits := f.strip
+	for i := range edits {
+		e := &edits[i]
+		if j := skipJSONSpace(payload, e.End); j < len(payload) && payload[j] == ',' {
+			e.End = j + 1
+			continue
+		}
+		j := e.Start
+		for j > 0 {
+			switch payload[j-1] {
+			case ' ', '\t', '\n', '\r':
+				j--
+				continue
+			}
+			break
+		}
+		if j > 0 && payload[j-1] == ',' {
+			e.Start = j - 1
+		}
+	}
+	for i := 1; i < len(edits); i++ {
+		if edits[i].Start < edits[i-1].End {
+			return nil, false
+		}
+	}
+	return edits, true
+}
+
+// scanEventFold walks one chat.completion.chunk payload collecting the
+// eventFold: every choice's content pieces and reasoning text (the
+// accumulate read), every tool-call delta (both folds) and the
+// tool-delta-only facts. It returns false for any shape either legacy
+// walker declines -- see eventFold.
+func scanEventFold(payload []byte, fold *eventFold, wantReasoning bool) bool {
+	i := skipJSONSpace(payload, 0)
+	if i >= len(payload) || payload[i] != '{' {
+		return false
+	}
+	i++
+scan:
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return false
+		}
+		if payload[i] == '}' {
+			break scan
+		}
+		if payload[i] != '"' {
+			return false
+		}
+		keyStart := i
+		keyEnd, ok := scanJSONString(payload, i)
+		if !ok {
+			return false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return false
+		}
+		i = skipJSONSpace(payload, i+1)
+		switch {
+		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("choices")):
+			fold.sawChoices = true
+			ce, tools, contentEmpty, cok := scanChoicesFold(payload, i, fold, wantReasoning)
+			if !cok {
+				return false
+			}
+			fold.firstHasTools = tools
+			fold.firstContentEmpty = contentEmpty
+			i = ce
+		case len(key) == 5 && key[0] == 'u' && bytes.Equal(key, []byte("usage")):
+			if !(i+4 <= len(payload) && string(payload[i:i+4]) == "null") {
+				fold.hasUsage = true
+			}
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return false
+			}
+			i = end
+		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+			// A tool_calls member outside a delta: the legacy strip
+			// removes it wherever it sits; the fused walk owns only
+			// delta positions, so it declines.
+			return false
+		default:
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			break scan
+		default:
+			return false
+		}
+	}
+	return fold.sawChoices
+}
+
+// scanChoicesFold walks the choices array into fold, reporting the first
+// choice's tool-call presence and content emptiness (the tool-delta-only
+// facts), exactly as scanChoicesForMerge does.
+func scanChoicesFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (int, bool, bool, bool) {
+	if i >= len(payload) || payload[i] != '[' {
+		return 0, false, false, false
+	}
+	i++
+	first := true
+	firstHasTools := false
+	firstContentEmpty := true
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		if payload[i] == ']' {
+			return i + 1, firstHasTools, firstContentEmpty || first, true
+		}
+		ce, hasTools, contentEmpty, cok := scanChoiceFold(payload, i, fold, wantReasoning)
+		if !cok {
+			return 0, false, false, false
+		}
+		if first {
+			firstHasTools = hasTools
+			firstContentEmpty = contentEmpty
+			first = false
+		}
+		i = skipJSONSpace(payload, ce)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case ']':
+			return i + 1, firstHasTools, firstContentEmpty, true
+		default:
+			return 0, false, false, false
+		}
+	}
+}
+
+// scanChoiceFold walks one choice object: its delta folds into fold; the
+// choice's own tool-call presence and content emptiness are reported.
+func scanChoiceFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (int, bool, bool, bool) {
+	if i >= len(payload) || payload[i] != '{' {
+		return 0, false, false, false
+	}
+	i++
+	hasTools := false
+	contentEmpty := true
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		if payload[i] == '}' {
+			return i + 1, hasTools, contentEmpty, true
+		}
+		if payload[i] != '"' {
+			return 0, false, false, false
+		}
+		keyStart := i
+		keyEnd, ok := scanJSONString(payload, i)
+		if !ok {
+			return 0, false, false, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, false, false, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		if len(key) == 5 && key[0] == 'd' && bytes.Equal(key, []byte("delta")) {
+			de, ht, ce, dok := scanDeltaFold(payload, i, fold, wantReasoning)
+			if !dok {
+				return 0, false, false, false
+			}
+			hasTools = ht
+			contentEmpty = ce
+			i = de
+		} else if len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")) {
+			return 0, false, false, false
+		} else {
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false, false, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			return i + 1, hasTools, contentEmpty, true
+		default:
+			return 0, false, false, false
+		}
+	}
+}
+
+// scanDeltaFold walks one delta: content pieces and reasoning text into
+// fold (accumulateChunkPayload's read, flush-locals and all), tool calls
+// into fold.tools, and the tool_calls member span into fold.strip. It
+// reports the delta's tool-call presence (non-empty array) and content
+// emptiness (every content member absent, "" or null) for the
+// tool-delta-only predicate. Any shape either legacy delta reader
+// declines declines the whole event.
+func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (int, bool, bool, bool) {
+	if i >= len(payload) || payload[i] != '{' {
+		return 0, false, false, false
+	}
+	i++
+	hasTools := false
+	contentEmpty := true
+	var contentSpan []byte
+	var contentEscaped string
+	var rc, rf, rt []byte
+	flush := func() {
+		if contentEscaped != "" {
+			fold.content = append(fold.content, []byte(contentEscaped))
+		} else if len(contentSpan) > 0 {
+			fold.content = append(fold.content, contentSpan)
+		}
+		if wantReasoning {
+			fold.reasoning.WriteString(rawReasoningText(rc))
+			fold.reasoning.WriteString(rawReasoningText(rf))
+			fold.reasoning.WriteString(rawReasoningText(rt))
+		}
+	}
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		if payload[i] == '}' {
+			flush()
+			return i + 1, hasTools, contentEmpty, true
+		}
+		if payload[i] != '"' {
+			return 0, false, false, false
+		}
+		keyStart := i
+		keyEnd, ok := scanJSONString(payload, i)
+		if !ok {
+			return 0, false, false, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, false, false, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		switch {
+		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("content")):
+			if i < len(payload) && payload[i] == '"' {
+				text, escaped, end, sok := fastJSONString(payload, i)
+				if !sok {
+					return 0, false, false, false
+				}
+				if escaped {
+					s, uok := unescapeJSONStringSpan(payload, i, end)
+					if !uok {
+						return 0, false, false, false
+					}
+					contentEscaped = s
+					if s != "" {
+						contentEmpty = false
+					}
+				} else {
+					contentSpan = text
+					if len(text) > 0 {
+						contentEmpty = false
+					}
+				}
+				i = end
+				break
+			}
+			if i < len(payload) && payload[i] == 'n' {
+				end, vok := scanJSONValue(payload, i)
+				if !vok {
+					return 0, false, false, false
+				}
+				i = end
+				break
+			}
+			return 0, false, false, false
+		case len(key) == 17 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_content")):
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false, false, false
+			}
+			if wantReasoning {
+				rc = payload[i:end]
+			}
+			i = end
+		case len(key) == 9 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning")):
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false, false, false
+			}
+			if wantReasoning {
+				rf = payload[i:end]
+			}
+			i = end
+		case len(key) == 14 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_text")):
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false, false, false
+			}
+			if wantReasoning {
+				rt = payload[i:end]
+			}
+			i = end
+		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+			te, tok := scanToolCallsForMerge(payload, i, &fold.tools)
+			if !tok {
+				return 0, false, false, false
+			}
+			if n := skipJSONSpace(payload, i+1); n < len(payload) && payload[n] != ']' {
+				hasTools = true
+			}
+			fold.strip = append(fold.strip, jsonEdit{Start: keyStart, End: te})
+			i = te
+		default:
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false, false, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			flush()
+			return i + 1, hasTools, contentEmpty, true
+		default:
+			return 0, false, false, false
+		}
+	}
+}
+
+// sseDataSpan locates the first data line in raw the way sseDataPayload
+// and rewriteSSEEventData see it: payloadStart/payloadEnd bracket the
+// trimmed payload inside raw, at is the data line's start, lead its
+// leading-whitespace width (computed exactly as rewriteSSEEventData
+// computes it), lineStop the line's end. ok=false when the event carries
+// no data line (sseDataPayload's TrimSpace fallback), where the fused
+// strip has no framing to splice into.
+func sseDataSpan(raw []byte) (payloadStart, payloadEnd, at, lead, lineStop int, ok bool) {
+	for at < len(raw) {
+		stop := len(raw)
+		if i := bytes.IndexByte(raw[at:], '\n'); i >= 0 {
+			stop = at + i
+		}
+		line := raw[at:stop]
+		trimmed := bytes.TrimSpace(line)
+		if bytes.HasPrefix(trimmed, []byte("data:")) {
+			lead = len(line) - len(trimmed)
+			rest := line[lead+len("data:"):]
+			pt := bytes.TrimSpace(rest)
+			payloadStart = at + lead + len("data:") + (len(rest) - len(bytes.TrimLeft(rest, " \t\r\n\v\f")))
+			payloadEnd = payloadStart + len(pt)
+			return payloadStart, payloadEnd, at, lead, stop, true
+		}
+		if stop >= len(raw) {
+			break
+		}
+		at = stop + 1
+	}
+	return
+}
+
+// spliceStrippedEvent writes raw with the payload's removal edits applied,
+// byte-identical to rewriteSSEEventData(raw, applyJSONEdits(payload,
+// edits)): the bytes before the data line's leading whitespace, the
+// literal "data: ", the edited payload, then the rest of the event. The
+// edit offsets are relative to raw[payloadStart:payloadEnd].
+func spliceStrippedEvent(out *bytes.Buffer, raw []byte, at, lead, lineStop, payloadStart, payloadEnd int, edits []jsonEdit) {
+	out.Write(raw[:at+lead])
+	out.WriteString("data: ")
+	last := 0
+	for _, e := range edits {
+		out.Write(raw[payloadStart+last : payloadStart+e.Start])
+		last = e.End
+	}
+	out.Write(raw[payloadStart+last : payloadEnd])
+	out.Write(raw[lineStop:])
 }
 
 // scanChoicesForMerge walks the choices array: every element's
