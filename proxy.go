@@ -3030,6 +3030,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// One decode target for the whole stream: the events it is fed arrive
 	// one at a time, and reusing it keeps the decoder's slice capacity.
 	var scratch chunkDecode
+	var fold fastChunkFold
 	// scratchTool decodes the same events once more for the tool-call branch,
 	// so the fold and the tool-only answer share one decode per event.
 	var scratchTool toolDecode
@@ -3120,7 +3121,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		if buffered.Len() == 0 {
 			return nil
 		}
-		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, &scratch)
+		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, &scratch, &fold)
 		if _, err := w.Write(buffered.Bytes()); err != nil {
 			return err
 		}
@@ -3369,7 +3370,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, &scratchTool)
 				}
 				if !toolDeltaOnly {
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch)
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
 					// If this content-bearing event also carries tool call
 					// deltas, strip them before forwarding. The client would
 					// otherwise see a partial delta (e.g. empty arguments)
@@ -3393,7 +3394,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					}
 					flusher.Flush()
 				} else {
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch)
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
 				}
 			} else {
 				// Tool calls disabled: forward all events verbatim to the client.
@@ -3404,9 +3405,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					forwarded = normalizeToolCallIndicesPayload(raw, finalPayload)
 				}
 				if bytes.Equal(forwarded, raw) {
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch)
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
 				} else {
-					accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch)
+					accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch, &fold)
 				}
 				// One write per event: see the tool-call branch above.
 				out.Reset()
@@ -3917,16 +3918,53 @@ func (c *chunkDecode) reset() {
 // replay accumulator without re-walking the event framing. streamSSE knows
 // the payload of the event it is holding, so the accumulator does not walk
 // the bytes a second time to find it.
-func accumulateDeltaPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode) {
+func accumulateDeltaPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold) {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return
 	}
-	accumulateChunkPayload(acc, tcs, payload, reasoning, obj)
+	accumulateChunkPayload(acc, tcs, payload, reasoning, obj, fold)
 }
 
 // accumulateChunkPayload is the per-event body of accumulateDelta.
-func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode) {
-	if fastChunkContent(payload, acc, reasoning) {
+// accumulateChunkPayload folds one event into acc/tcs/reasoning. The
+// span walk (fastChunk*) handles every standard chunk shape --
+// including tool-bearing deltas, which previously bailed to a full
+// json.Unmarshal -- and the decode below remains the fallback for
+// shapes the walker declines. Both paths must produce identical folds
+// (TestAccumulateChunkPayloadSpanEquivalence pins that to the decoder
+// oracle); a bail leaves acc/tcs/reasoning untouched (fastChunkFold).
+func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold) {
+	fold.reset()
+	if fastChunkContent(payload, fold, reasoning) {
+		for _, piece := range fold.content {
+			acc.Write(piece)
+		}
+		if reasoning != nil {
+			reasoning.WriteString(fold.reasoning.String())
+		}
+		for _, f := range fold.toolCalls {
+			var target *streamToolCall
+			for i := range *tcs {
+				if (*tcs)[i].Index == f.index {
+					target = &(*tcs)[i]
+					break
+				}
+			}
+			if target == nil {
+				*tcs = append(*tcs, streamToolCall{Index: f.index})
+				target = &(*tcs)[len(*tcs)-1]
+			}
+			if f.id != "" {
+				target.ID = f.id
+			}
+			if f.typ != "" {
+				target.Type = f.typ
+			}
+			if f.name != "" {
+				target.Name = f.name
+			}
+			target.Arguments += f.args
+		}
 		return
 	}
 	obj.reset()
@@ -3972,7 +4010,7 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 // events and appends them to acc / tcs, so a mid-stream fallback can resume on
 // the next model by replaying what the client already received as an assistant
 // message. It safely ignores [DONE] sentinels and unparseable events.
-func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder, obj *chunkDecode) {
+func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold) {
 	// Walk the event separators instead of bytes.Split: this runs for every
 	// streamed event (almost always exactly one), and Split allocated a fresh
 	// slice per call -- 84% of the accumulator's allocations.
@@ -3987,7 +4025,7 @@ func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, re
 		if len(bytes.TrimSpace(ev)) == 0 {
 			continue
 		}
-		accumulateDeltaPayload(acc, tcs, sseDataPayload(ev), reasoning, obj)
+		accumulateDeltaPayload(acc, tcs, sseDataPayload(ev), reasoning, obj, fold)
 	}
 }
 
@@ -4205,7 +4243,8 @@ scan:
 // walk and applied to pending only after the whole event scanned clean.
 type toolDeltaFold struct {
 	index       int
-	id, name    string
+	id, typ     string
+	name        string
 	args        string
 	argsPresent bool // function.arguments member present (even empty) or name non-empty
 }
@@ -4490,6 +4529,13 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int,
 				return 0, false
 			}
 			f.id = s
+			i = end
+		case len(key) == 4 && key[0] == 't' && bytes.Equal(key, []byte("type")):
+			str, end, sok := mergeStringValue(payload, i)
+			if !sok {
+				return 0, false
+			}
+			f.typ = str
 			i = end
 		case len(key) == 8 && key[0] == 'f' && bytes.Equal(key, []byte("function")):
 			fe, fn, fa, fargsOK, fok := scanFunctionForMerge(payload, i)
@@ -4940,7 +4986,30 @@ func (p *Proxy) acquireUpstream(ctx context.Context) (func(), error) {
 // The reasoning fields are collected in the canonical order (reasoning_content,
 // reasoning, reasoning_text) rather than the order they appear in, because
 // that is the order the decoder used to read them in.
-func fastChunkContent(payload []byte, acc *strings.Builder, reasoning *strings.Builder) bool {
+// fastChunkFold carries the not-yet-committed fold of one event: every
+// write the fast walkers would make (content, reasoning, tool calls) is
+// held here and committed by accumulateChunkPayload only after the
+// whole event scanned clean. A mid-event bail then leaves acc/tcs/
+// reasoning untouched, so the generic decoder's single fold cannot
+// double-count -- the same deferral fastChunkDelta already applied to
+// its own content (see the HELLOHELLO note there), lifted to event scope.
+type fastChunkFold struct {
+	// Content pieces in member order: unescaped spans point into the
+	// payload (zero-copy); escaped pieces are materialized strings.
+	// A strings.Builder per event would copy every plain chunk once
+	// per event (the allocation ceiling test counts it).
+	content   [][]byte
+	reasoning strings.Builder
+	toolCalls []toolDeltaFold
+}
+
+func (f *fastChunkFold) reset() {
+	f.content = f.content[:0]
+	f.reasoning.Reset()
+	f.toolCalls = f.toolCalls[:0]
+}
+
+func fastChunkContent(payload []byte, fold *fastChunkFold, reasoning *strings.Builder) bool {
 	i := skipJSONSpace(payload, 0)
 	if i >= len(payload) || payload[i] != '{' {
 		return false
@@ -4969,7 +5038,7 @@ func fastChunkContent(payload []byte, acc *strings.Builder, reasoning *strings.B
 		}
 		i = skipJSONSpace(payload, i+1)
 		if len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("choices")) {
-			end, ok := fastChunkChoices(payload, i, acc, reasoning)
+			end, ok := fastChunkChoices(payload, i, fold, reasoning)
 			if !ok {
 				return false
 			}
@@ -4997,7 +5066,7 @@ func fastChunkContent(payload []byte, acc *strings.Builder, reasoning *strings.B
 }
 
 // fastChunkChoices walks the choices array of a chunk.
-func fastChunkChoices(payload []byte, i int, acc *strings.Builder, reasoning *strings.Builder) (int, bool) {
+func fastChunkChoices(payload []byte, i int, fold *fastChunkFold, reasoning *strings.Builder) (int, bool) {
 	if i >= len(payload) || payload[i] != '[' {
 		return 0, false
 	}
@@ -5010,7 +5079,7 @@ func fastChunkChoices(payload []byte, i int, acc *strings.Builder, reasoning *st
 		if payload[i] == ']' {
 			return i + 1, true
 		}
-		end, ok := fastChunkChoice(payload, i, acc, reasoning)
+		end, ok := fastChunkChoice(payload, i, fold, reasoning)
 		if !ok {
 			return 0, false
 		}
@@ -5030,7 +5099,7 @@ func fastChunkChoices(payload []byte, i int, acc *strings.Builder, reasoning *st
 }
 
 // fastChunkChoice walks one choice object and reads its delta.
-func fastChunkChoice(payload []byte, i int, acc *strings.Builder, reasoning *strings.Builder) (int, bool) {
+func fastChunkChoice(payload []byte, i int, fold *fastChunkFold, reasoning *strings.Builder) (int, bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false
 	}
@@ -5058,7 +5127,7 @@ func fastChunkChoice(payload []byte, i int, acc *strings.Builder, reasoning *str
 		}
 		i = skipJSONSpace(payload, i+1)
 		if len(key) == 5 && key[0] == 'd' && bytes.Equal(key, []byte("delta")) {
-			end, ok := fastChunkDelta(payload, i, acc, reasoning)
+			end, ok := fastChunkDelta(payload, i, fold, reasoning)
 			if !ok {
 				return 0, false
 			}
@@ -5085,33 +5154,29 @@ func fastChunkChoice(payload []byte, i int, acc *strings.Builder, reasoning *str
 	}
 }
 
-// fastChunkDelta reads one delta object: the content it carries and the
-// reasoning text that goes with it. A delta that carries tool calls is left
-// to the generic decoder.
-func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *strings.Builder) (int, bool) {
+// fastChunkDelta reads one delta object into the event fold: content,
+// reasoning text, and tool calls. Writes stay inside fold (contentSpan
+// points into payload, valid for the caller's commit) until the whole
+// event scans clean -- see fastChunkFold. A shape the walker cannot
+// read bails write-free to the generic decoder.
+func fastChunkDelta(payload []byte, i int, fold *fastChunkFold, reasoning *strings.Builder) (int, bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false
 	}
 	i++
-	// Content and reasoning are held until the delta closes cleanly: if a
-	// later member (tool_calls) makes this walker bail to the generic
-	// decoder, the decoder writes the content itself and anything written
-	// here would be duplicated in the accumulator (HELLOHELLO). Deferring
-	// both writes to the clean-exit paths makes every bail write-free,
-	// exactly like the reasoning spans already were.
 	var contentSpan []byte
 	var contentEscaped string
 	var reasoningContent, reasoningField, reasoningText []byte
 	flush := func() {
 		if contentEscaped != "" {
-			acc.WriteString(contentEscaped)
+			fold.content = append(fold.content, []byte(contentEscaped))
 		} else if len(contentSpan) > 0 {
-			acc.Write(contentSpan)
+			fold.content = append(fold.content, contentSpan)
 		}
 		if reasoning != nil {
-			reasoning.WriteString(rawReasoningText(reasoningContent))
-			reasoning.WriteString(rawReasoningText(reasoningField))
-			reasoning.WriteString(rawReasoningText(reasoningText))
+			fold.reasoning.WriteString(rawReasoningText(reasoningContent))
+			fold.reasoning.WriteString(rawReasoningText(reasoningField))
+			fold.reasoning.WriteString(rawReasoningText(reasoningText))
 		}
 	}
 	for {
@@ -5145,8 +5210,6 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 					return 0, false
 				}
 				if escaped {
-					// An escaped string has to be unescaped, which is what
-					// the decoder did.
 					var str string
 					if err := json.Unmarshal(payload[i:end], &str); err != nil {
 						return 0, false
@@ -5158,8 +5221,6 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 				i = end
 				break
 			}
-			// A null content is an empty content; anything else is a shape
-			// the decoder has to judge.
 			if i < len(payload) && payload[i] == 'n' {
 				end, ok := scanJSONValue(payload, i)
 				if !ok {
@@ -5191,11 +5252,16 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 			reasoningText = payload[i:end]
 			i = end
 		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
-			// A delta that carries tool calls is left to the generic
-			// decoder, which also reads them. Bail now: nothing has been
-			// written (content and reasoning flush only on the clean
-			// exits above), so the decoder's copy is the only one.
-			return 0, false
+			// Fold the deltas structurally instead of bailing: the
+			// Round 20 merge readers already prove this shape, and
+			// folding here means the accumulator never full-decodes a
+			// tool-bearing chunk. Anything they decline bails to the
+			// decoder with fold untouched (writes are deferred).
+			te, tok := scanToolCallsForMerge(payload, i, &fold.toolCalls)
+			if !tok {
+				return 0, false
+			}
+			i = te
 		default:
 			end, ok := scanJSONValue(payload, i)
 			if !ok {

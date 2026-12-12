@@ -880,8 +880,9 @@ func TestPayloadHelpersMatchTheFramingWalk(t *testing.T) {
 		var accF, accP strings.Builder
 		var tcsF, tcsP []streamToolCall
 		var scratchF, scratchP chunkDecode
-		accumulateDelta(&accF, &tcsF, raw, nil, &scratchF)
-		accumulateDeltaPayload(&accP, &tcsP, payload, nil, &scratchP)
+		var foldF, foldP fastChunkFold
+		accumulateDelta(&accF, &tcsF, raw, nil, &scratchF, &foldF)
+		accumulateDeltaPayload(&accP, &tcsP, payload, nil, &scratchP, &foldP)
 		if accF.String() != accP.String() {
 			t.Errorf("accumulate mismatch for %q: %q vs %q", c, accF.String(), accP.String())
 		}
@@ -2304,5 +2305,106 @@ func TestStreamSSEContentBeforeToolCallsNotDuplicated(t *testing.T) {
 	}
 	if acc != "HELLO" {
 		t.Errorf("off: acc = %q, want exactly %q", acc, "HELLO")
+	}
+}
+
+// TestAccumulateChunkPayloadSpanEquivalence pins the Round 21 span fold
+// against the json.Unmarshal fallback it replaces: for every chunk
+// shape, folding through accumulateChunkPayload (which now walks
+// tool-bearing deltas structurally) must produce the same accumulator
+// content, reasoning, and tool calls as decoding the chunk and folding
+// the structs. Tool-bearing deltas previously bailed out of the fast
+// walker and paid a full decode per event; the walker folds them now,
+// and a bail must leave the fold untouched (deferred writes) so the
+// decoder cannot double-count.
+func TestAccumulateChunkPayloadSpanEquivalence(t *testing.T) {
+	cases := []string{
+		`{"id":"x","choices":[{"delta":{"content":"hello"}}]}`,
+		`{"id":"x","choices":[{"delta":{"content":"he\nllo world"}}]}`,
+		`{"id":"x","choices":[{"delta":{"content":"","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`,
+		// content BEFORE tool_calls: the duplication shape from Round 20
+		`{"id":"x","choices":[{"delta":{"content":"HELLO","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`,
+		// tool_calls before content, and reasoning present
+		`{"id":"x","choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"arguments":"a"}}],"content":"txt","reasoning_content":"think"}}]}`,
+		`{"id":"x","choices":[{"delta":{"reasoning":"r1","reasoning_text":"r2","content":"c"}}]}`,
+		// multiple choices, mixed shapes
+		`{"id":"x","choices":[{"delta":{"content":"one"}},{"delta":{"tool_calls":[{"index":0,"function":{"name":"g","arguments":""}}]}}]}`,
+		// index absent (defaults 0), type absent
+		`{"id":"x","choices":[{"delta":{"tool_calls":[{"id":"c3","function":{"name":"h"}}]}}]}`,
+		// escaped content and escaped arguments
+		`{"id":"x","choices":[{"delta":{"content":"a\"b\\c","tool_calls":[{"index":2,"function":{"name":"x\ny","arguments":"{\"k\":1}"}}]}}]}`,
+		`{"id":"x","choices":[]}`,
+		`{"id":"x","usage":{"completion_tokens":3}}`,
+		`{"id":"x","choices":[{"delta":null}]}`,
+		`{"id":"x","choices":[{"delta":{"content":null}}]}`,
+		// shapes the walker must decline (decode oracle still judges):
+		`{"id":"x","choices":[{"delta":{"content":42}}]}`,
+		`{"id":"x","choices":[{"delta":{"tool_calls":[{"index":1.5,"function":{"name":"f"}}]}}]}`,
+		`not json`,
+		`[DONE]`,
+	}
+	for _, payload := range cases {
+		// Span path (production).
+		var accA strings.Builder
+		var tcsA []streamToolCall
+		var reasonA strings.Builder
+		var obj chunkDecode
+		var foldA fastChunkFold
+		accumulateChunkPayload(&accA, &tcsA, []byte(payload), &reasonA, &obj, &foldA)
+
+		// Decode oracle: the pre-Round-21 fallback body, verbatim.
+		var accB strings.Builder
+		var tcsB []streamToolCall
+		var reasonB strings.Builder
+		var oracle chunkDecode
+		oracle.reset()
+		if err := json.Unmarshal([]byte(payload), &oracle); err == nil {
+			for _, ch := range oracle.Choices {
+				if ch.Delta.Content != "" {
+					accB.WriteString(ch.Delta.Content)
+				}
+				reasonB.WriteString(rawReasoningText(ch.Delta.ReasoningContent))
+				reasonB.WriteString(rawReasoningText(ch.Delta.Reasoning))
+				reasonB.WriteString(rawReasoningText(ch.Delta.ReasoningText))
+				for _, tc := range ch.Delta.ToolCalls {
+					var target *streamToolCall
+					for i := range tcsB {
+						if tcsB[i].Index == tc.Index {
+							target = &tcsB[i]
+							break
+						}
+					}
+					if target == nil {
+						tcsB = append(tcsB, streamToolCall{Index: tc.Index})
+						target = &tcsB[len(tcsB)-1]
+					}
+					if tc.ID != "" {
+						target.ID = tc.ID
+					}
+					if tc.Type != "" {
+						target.Type = tc.Type
+					}
+					if tc.Function.Name != "" {
+						target.Name = tc.Function.Name
+					}
+					target.Arguments += tc.Function.Arguments
+				}
+			}
+		}
+		if accA.String() != accB.String() {
+			t.Errorf("%q: content = %q, want %q", payload, accA.String(), accB.String())
+		}
+		if reasonA.String() != reasonB.String() {
+			t.Errorf("%q: reasoning = %q, want %q", payload, reasonA.String(), reasonB.String())
+		}
+		if len(tcsA) != len(tcsB) {
+			t.Errorf("%q: toolcalls = %+v, want %+v", payload, tcsA, tcsB)
+			continue
+		}
+		for i := range tcsA {
+			if tcsA[i] != tcsB[i] {
+				t.Errorf("%q: toolcall[%d] = %+v, want %+v", payload, i, tcsA[i], tcsB[i])
+			}
+		}
 	}
 }
