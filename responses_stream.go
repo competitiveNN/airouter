@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 )
 
 // Responses streaming event names, per the Open Responses spec. The gateway
@@ -371,7 +372,11 @@ func (e *respTextDeltaEvent) appendEventJSON(dst []byte) []byte {
 	dst = append(dst, `,"item_id":`...)
 	dst = appendJSONString(dst, e.ItemID)
 	dst = append(dst, `,"delta":`...)
-	dst = appendJSONString(dst, e.Delta)
+	if e.Delta != "" {
+		dst = appendJSONEncoded(dst, unsafe.Slice(unsafe.StringData(e.Delta), len(e.Delta)))
+	} else {
+		dst = append(dst, '"', '"')
+	}
 	return append(dst, '}')
 }
 

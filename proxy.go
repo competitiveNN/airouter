@@ -4438,38 +4438,7 @@ func appendToolCallEventJSONBytes(dst []byte, index int, idB, nameB, argsB []byt
 // appendJSONBytes appends s as a JSON string (HTML escaping off, the emit
 // path's wire form). Same rules as appendJSONString, over bytes.
 func appendJSONBytes(dst, s []byte) []byte {
-	dst = append(dst, '"')
-	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 0x20 && c != '"' && c != '\\' {
-			continue
-		}
-		if start < i {
-			dst = append(dst, s[start:i]...)
-		}
-		switch c {
-		case '"', '\\':
-			dst = append(dst, '\\', c)
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			dst = append(dst, '\\', 'u', '0', '0', hexDigit[c>>4], hexDigit[c&0xF])
-		}
-		start = i + 1
-	}
-	if start < len(s) {
-		dst = append(dst, s[start:]...)
-	}
-	return append(dst, '"')
+	return appendJSONEncoded(dst, s)
 }
 
 // pendingTC is the in-flight accumulator used by streamSSE to coalesce tool
