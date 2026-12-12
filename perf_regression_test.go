@@ -1205,6 +1205,70 @@ func TestScanJSONStringSWAR(t *testing.T) {
 			t.Fatalf("len %d: got (%d,%v), want (%d,true)", n, got, ok, len(s))
 		}
 	}
+	// The <=32B fused check (hasEscapeOrControl) must agree with the pair
+	// it replaced on every byte position: backslash and control bytes in
+	// every lane, plus the 0x20 boundary (space is not control).
+	for pos := 0; pos < 40; pos++ {
+		for _, bad := range []byte{'\\', 0x1f, 0x01, 0x00} {
+			s := []byte(strings.Repeat("abcdefgh", 5))
+			s[pos] = bad
+			want := bytes.IndexByte(s, '\\') >= 0 || hasControlByte(s)
+			if got := hasEscapeOrControl(s); got != want {
+				t.Fatalf("pos %d byte %#x: hasEscapeOrControl=%v, want %v", pos, bad, got, want)
+			}
+		}
+		s := []byte(strings.Repeat("abcdefgh", 5))
+		s[pos] = 0x20
+		if hasEscapeOrControl(s) {
+			t.Fatalf("pos %d: space flagged as escape/control", pos)
+		}
+	}
+}
+
+// jsonStringValue's plain fast path must decode exactly what
+// json.Unmarshal decoded: plain ASCII and valid UTF-8 pass through raw;
+// escapes, raw control bytes, invalid UTF-8, and over-length values take
+// the decoder unchanged.
+func TestJSONStringValueMatchesUnmarshal(t *testing.T) {
+	cases := [][]byte{
+		[]byte(`"messages"`),
+		[]byte(`"user"`),
+		[]byte(`""`),
+		[]byte(`"gpt-5.2-chat-latest"`),
+		[]byte(`"naver/nemotron-3-nano-omni-30b-a3b-reasoning"`),
+		[]byte(`"has \"escape\" and \\ slash"`),
+		[]byte("\"café ☕\""),
+		append([]byte(`"bad`), 0x01, '"'),            // raw control byte
+		{'"', 0xff, 0xfe, '"'},                       // invalid UTF-8
+		[]byte(`"` + strings.Repeat("x", 100) + `"`), // >64B inner: decoder path
+		[]byte(`"tab\there"`),
+	}
+	for _, raw := range cases {
+		var want string
+		werr := json.Unmarshal(raw, &want)
+		got, ok := jsonStringValue(raw, jsonSpan{Start: 0, End: len(raw)}, true)
+		if werr != nil {
+			if ok {
+				t.Errorf("%q: decode error expected, got (%q,true)", raw, got)
+			}
+			continue
+		}
+		if !ok || got != want {
+			t.Errorf("%q: got (%q,%v), want (%q,true)", raw, got, ok, want)
+		}
+	}
+	// Malformed spans fail closed instead of slicing out of range.
+	body := []byte(`"ok"`)
+	for _, sp := range []jsonSpan{
+		{Start: -1, End: 4}, {Start: 0, End: 99}, {Start: 2, End: 2}, {Start: 3, End: 2},
+	} {
+		if s, ok := jsonStringValue(body, sp, true); ok {
+			t.Errorf("span %+v: got (%q,true), want failure", sp, s)
+		}
+	}
+	if s, ok := jsonStringValue(body, jsonSpan{Start: 0, End: 4}, false); ok {
+		t.Errorf("found=false: got (%q,true), want failure", s)
+	}
 }
 
 // translateLine used to decode each Responses payload twice (a type-only
