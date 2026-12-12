@@ -3279,16 +3279,30 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				}
 			}
 		}
-		// One needle scan per event, shared by the scrub gate, the error
-		// check, the usage counter and the tool-call index normalizer. Each
-		// of them used to scan the whole event on its own. Over the payload
-		// span (not the framing) when the span is proven: the framing's own
-		// bytes can carry a needle-shaped substring only as a server-sent
-		// field name, which the old whole-event scan also saw -- the span
-		// walk drops that false-positive class identically on every
-		// consumer.
-		var hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens bool
+		// One fused span walk per event (round 31): scanEventFold reads
+		// the payload once and derives BOTH its fold facts and the needle
+		// verdict (error/usage/tool_calls/tokens key presence) the gates
+		// below consume -- the separate scanKeyNeedles quote walk over
+		// the same bytes is gone on every event the fold accepts. The
+		// fold runs here, before the scrub and the error gate, but
+		// commits nothing: pending/accumulator commits stay in the
+		// released branches below (reusing this walk), so an event the
+		// error gate rejects or the scrub rewrites never commits from
+		// the stale read. A shape the fold declines (non-object payload,
+		// [DONE], escaped keys, malformed JSON) and every rewrite of raw
+		// fall back to scanKeyNeedles over the (rewritten) span, exactly
+		// as before. The fold's needle facts are conservative admissions
+		// in the needle's own semantics -- each consumer re-checks
+		// structurally -- so a superset verdict changes no behavior.
+		foldPayload := false
 		if spanOK {
+			evFold.reset()
+			foldPayload = scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil)
+		}
+		var hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens bool
+		if foldPayload {
+			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = evFold.needleError, evFold.needleUsage, evFold.needleToolCalls, evFold.needleTokens
+		} else if spanOK {
 			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw[spanStart:spanEnd])
 		} else {
 			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw)
@@ -3316,10 +3330,20 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					if spanOK && !bytes.Equal(raw[spanStart:spanEnd], finalPayload) {
 						spanOK = false
 					}
-					// The scrub changed the payload: re-derive the needle
-					// verdict over the rewritten span so the gates below
-					// read the event as forwarded.
+					// The scrub changed the payload: the early fold read
+					// the pre-scrub bytes, so re-run it over the rewritten
+					// span -- the released branches commit this read, and
+					// its needle facts are what the gates below consume.
+					// One extra walk, only on events the scrub actually
+					// changed.
+					foldPayload = false
 					if spanOK {
+						evFold.reset()
+						foldPayload = scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil)
+					}
+					if foldPayload {
+						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = evFold.needleError, evFold.needleUsage, evFold.needleToolCalls, evFold.needleTokens
+					} else if spanOK {
 						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw[spanStart:spanEnd])
 					} else {
 						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw)
@@ -3445,15 +3469,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// event. A shape the fused walk declines runs the legacy
 				// sequence verbatim.
 				toolDeltaOnly := false
-				fused := false
-				if spanOK {
-					evFold.reset()
-					if scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil) {
-						fused = true
-						evFold.commitPending(pendingToolCalls)
-						evFold.commitAccumulate(&acc, &tcs, reasoning)
-						toolDeltaOnly = evFold.toolDeltaOnly()
-					}
+				fused := foldPayload
+				if fused {
+					evFold.commitPending(pendingToolCalls)
+					evFold.commitAccumulate(&acc, &tcs, reasoning)
+					toolDeltaOnly = evFold.toolDeltaOnly()
 				}
 				if fused {
 					if !toolDeltaOnly {
@@ -3531,36 +3551,32 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// splice into the event as it is written, exactly as the
 				// ON path's strip spans do. A shape the fused walk declines
 				// runs the legacy sequence verbatim.
-				fused := false
-				if spanOK {
-					evFold.reset()
-					if scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil) {
-						fused = true
-						evFold.commitAccumulate(&acc, &tcs, reasoning)
-						out.Reset()
-						switch {
-						case len(evFold.inserts) == 0 && !evFold.declines:
-							out.Write(raw)
-						case evFold.declines:
-							// An escaped key on a tool-call object: the
-							// decode sees an index the span walk missed,
-							// so forward the decode's result verbatim.
-							// The replay fold above already read the
-							// original payload identically.
+				fused := foldPayload
+				if fused {
+					evFold.commitAccumulate(&acc, &tcs, reasoning)
+					out.Reset()
+					switch {
+					case len(evFold.inserts) == 0 && !evFold.declines:
+						out.Write(raw)
+					case evFold.declines:
+						// An escaped key on a tool-call object: the
+						// decode sees an index the span walk missed,
+						// so forward the decode's result verbatim.
+						// The replay fold above already read the
+						// original payload identically.
+						out.Write(normalizeToolCallIndicesDecode(raw, finalPayload))
+					default:
+						if edits, okEdits := evFold.indexInserts(); okEdits {
+							spliceStrippedEvent(out, raw, spanAt, spanLead, spanStop, spanStart, spanEnd, edits)
+						} else {
 							out.Write(normalizeToolCallIndicesDecode(raw, finalPayload))
-						default:
-							if edits, okEdits := evFold.indexInserts(); okEdits {
-								spliceStrippedEvent(out, raw, spanAt, spanLead, spanStop, spanStart, spanEnd, edits)
-							} else {
-								out.Write(normalizeToolCallIndicesDecode(raw, finalPayload))
-							}
 						}
-						out.WriteByte('\n')
-						if _, err := w.Write(out.Bytes()); err != nil {
-							return err
-						}
-						flusher.Flush()
 					}
+					out.WriteByte('\n')
+					if _, err := w.Write(out.Bytes()); err != nil {
+						return err
+					}
+					flusher.Flush()
 				}
 				if !fused {
 					forwarded := raw
@@ -4804,6 +4820,18 @@ type eventFold struct {
 	firstHasTools     bool
 	firstContentEmpty bool
 	hasUsage          bool
+	// Needle facts (round 31): the conservative key-presence verdicts
+	// scanKeyNeedles computes, derived here while the walk already
+	// visits every key it owns. Admission semantics are the needle's:
+	// top-level "error"/"usage" keys, and content/reasoning/tool_calls
+	// keys at the delta positions the walk owns. A successful scan's
+	// facts are a superset of what its consumers need (each consumer
+	// re-checks structurally); a declined scan reports nothing and the
+	// caller falls back to scanKeyNeedles.
+	needleError     bool
+	needleUsage     bool
+	needleToolCalls bool
+	needleTokens    bool
 }
 
 func (f *eventFold) reset() {
@@ -4818,6 +4846,10 @@ func (f *eventFold) reset() {
 	f.firstHasTools = false
 	f.firstContentEmpty = true
 	f.hasUsage = false
+	f.needleError = false
+	f.needleUsage = false
+	f.needleToolCalls = false
+	f.needleTokens = false
 }
 
 // indexInserts derives the OFF-path index insert edits from the folds the
@@ -4988,6 +5020,7 @@ scan:
 			fold.firstContentEmpty = contentEmpty
 			i = ce
 		case len(key) == 5 && key[0] == 'u' && bytes.Equal(key, []byte("usage")):
+			fold.needleUsage = true
 			if !(i+4 <= len(payload) && string(payload[i:i+4]) == "null") {
 				fold.hasUsage = true
 			}
@@ -5001,6 +5034,13 @@ scan:
 			// removes it wherever it sits; the fused walk owns only
 			// delta positions, so it declines.
 			return false
+		case len(key) == 5 && key[0] == 'e' && bytes.Equal(key, []byte("error")):
+			fold.needleError = true
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return false
+			}
+			i = end
 		default:
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
@@ -5184,6 +5224,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 		i = skipJSONSpace(payload, i+1)
 		switch {
 		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("content")):
+			fold.needleTokens = true
 			if i < len(payload) && payload[i] == '"' {
 				text, escaped, end, sok := fastJSONString(payload, i)
 				if !sok {
@@ -5217,6 +5258,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 			}
 			return 0, false, false, false
 		case len(key) == 17 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_content")):
+			fold.needleTokens = true
 			end, vok := scanJSONValue(payload, i)
 			if !vok {
 				return 0, false, false, false
@@ -5226,6 +5268,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 			}
 			i = end
 		case len(key) == 9 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning")):
+			fold.needleTokens = true
 			end, vok := scanJSONValue(payload, i)
 			if !vok {
 				return 0, false, false, false
@@ -5235,6 +5278,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 			}
 			i = end
 		case len(key) == 14 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_text")):
+			fold.needleTokens = true
 			end, vok := scanJSONValue(payload, i)
 			if !vok {
 				return 0, false, false, false
@@ -5244,6 +5288,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 			}
 			i = end
 		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+			fold.needleToolCalls = true
 			before := len(fold.tools)
 			te, tok := scanToolCallsForMerge(payload, i, &fold.tools, &fold.esc)
 			if !tok {
