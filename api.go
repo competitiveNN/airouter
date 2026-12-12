@@ -3014,7 +3014,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		}
 		var usedProxy bool
 		for proxyTry := 0; proxyTry < maxProxyTries; proxyTry++ {
-			r, fc, err := g.proxy.Forward(reqCtx, body, *ep, sessionID)
+			r, fc, err := g.proxy.Forward(reqCtx, body, *ep, sessionID, bs)
 			fwdCancel = fc
 			if err != nil {
 				if errors.Is(err, ErrUpstreamSaturated) {
@@ -3685,6 +3685,10 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 				OnFirstOutput: func() { g.inflight.MarkOutput(sessionID) },
 				Reasoning:     &attemptReasoning,
 				Direct:        directNext,
+				// The cached top-level scan of body: buildRequest reuses it
+				// for the OpenCode conversation anchor instead of re-scanning
+				// the whole document on every attempt.
+				Scan: bs,
 			}
 			if tokens >= largeContextTokens {
 				// Prefill can run for minutes; raise the attempt ceiling. The

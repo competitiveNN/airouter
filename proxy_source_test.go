@@ -1199,7 +1199,7 @@ func TestAPoolProxyIsActuallyUsed(t *testing.T) {
 	}
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
-	resp, cancel, err := p.Forward(context.Background(), []byte(body), *ep, "")
+	resp, cancel, err := p.Forward(context.Background(), []byte(body), *ep, "", nil)
 	if err != nil {
 		t.Fatalf("Forward: %v", err)
 	}
@@ -1491,7 +1491,7 @@ func TestOpencodeProxiedAttemptActuallyTunnelsThroughTheProxy(t *testing.T) {
 	// The test backend's certificate is not in the system roots, so the
 	// handshake is expected to fail verification either way; what matters is
 	// which ClientHello reached the origin and through which path.
-	_, cancel, err := p.Forward(context.Background(), []byte(body), *ep, "")
+	_, cancel, err := p.Forward(context.Background(), []byte(body), *ep, "", nil)
 	cancel()
 	if err == nil {
 		t.Fatal("expected the self-signed test backend to fail certificate verification")

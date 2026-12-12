@@ -1076,7 +1076,7 @@ func TestProviderProxyForward(t *testing.T) {
 
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
 	ep, _ := router.SelectEndpoint("smart", "test-session", false, nil)
-	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "")
+	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1125,7 +1125,7 @@ func TestProviderProxyForwardCancelDoesNotPrematurelyCancelBody(t *testing.T) {
 	proxy := NewProxy(cfg)
 	ep, _ := router.SelectEndpoint("smart", "sess", false, nil)
 
-	resp, cancel, err := proxy.Forward(context.Background(), []byte(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`), *ep, "sess")
+	resp, cancel, err := proxy.Forward(context.Background(), []byte(`{"model":"smart","messages":[{"role":"user","content":"hi"}]}`), *ep, "sess", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1230,7 +1230,7 @@ func TestOpencodeHeadersInjected(t *testing.T) {
 	router := NewRouter(cfg, "")
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
 	ep, _ := router.SelectEndpoint("smart", "test-session", false, nil)
-	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "test-session")
+	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "test-session", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1251,7 +1251,7 @@ func TestOpencodeHeadersInjected(t *testing.T) {
 	// the canonical ses_ form. The 12-hex prefix is minted fresh per call (the
 	// free-tier gate refuses a stale timestamp), so the conversation's stable
 	// component is the 14-character identity tail.
-	if want := opencodeSessionFor(opencodeConversationID([]byte(body))); gotSession[len(gotSession)-14:] != want[len(want)-14:] {
+	if want := opencodeSessionFor(opencodeConversationID([]byte(body), nil)); gotSession[len(gotSession)-14:] != want[len(want)-14:] {
 		t.Errorf("x-opencode-session = %q, want tail %q (the canonical conversation-anchored mapping)",
 			gotSession, want[len(want)-14:])
 	}
@@ -1294,7 +1294,7 @@ func TestOpencodeHeadersNotInjectedForNonOpencode(t *testing.T) {
 	router := NewRouter(cfg, "")
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
 	ep, _ := router.SelectEndpoint("smart", "test-session", false, nil)
-	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "")
+	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1344,7 +1344,7 @@ func TestOpencodeProviderHeaderOverride(t *testing.T) {
 	router := NewRouter(cfg, "")
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
 	ep, _ := router.SelectEndpoint("smart", "test-session", false, nil)
-	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "")
+	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

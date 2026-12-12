@@ -265,7 +265,10 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 		}
 		var usedProxy bool
 		for proxyTry := 0; proxyTry < maxProxyTries; proxyTry++ {
-			r, fc, err := g.proxy.Forward(reqCtx, body, *ep, sessionID)
+			// bs is the scan of this exact body (the non-stream walk re-sends
+			// it unchanged on every attempt; only the stream walk rebuilds
+			// bodies via appendAssistantMessage, hence nil there).
+			r, fc, err := g.proxy.Forward(reqCtx, body, *ep, sessionID, bs)
 			fwdCancel = fc
 			if err != nil {
 				var pErr *ProxyError
@@ -756,7 +759,7 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 	// time-to-first-byte bound.
 	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := g.proxy.buildRequest(attemptCtx, body, ep, &providerCfg, true, sessionID)
+	req, err := g.proxy.buildRequest(attemptCtx, body, ep, &providerCfg, true, sessionID, nil)
 	if err != nil {
 		return "", nil, err
 	}

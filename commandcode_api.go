@@ -575,7 +575,7 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 			continue
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
-		resp, fwdCancel, err := s.gateway.proxy.Forward(ctx, body, ep, sessionID)
+		resp, fwdCancel, err := s.gateway.proxy.Forward(ctx, body, ep, sessionID, nil)
 		if err != nil {
 			fwdCancel()
 			cancel()

@@ -70,6 +70,12 @@ type StreamAttemptOptions struct {
 	// A long prefill is otherwise indistinguishable from a dead connection to
 	// the client's low-speed timeout. Keepalives stop at the first real write.
 	KeepaliveInterval time.Duration
+
+	// Scan, when non-nil and valid, is the handler's cached top-level scan of
+	// body (see bodyScan). buildRequest reuses it for the OpenCode
+	// conversation anchor instead of re-scanning the whole document per
+	// attempt. Nil falls back to a fresh scan.
+	Scan *bodyScan
 }
 
 // progressWriter observes successful writes to the client. It is deliberately
@@ -1353,7 +1359,7 @@ func (p *Proxy) ToolCallsEnabled() bool {
 	return p.toolCalls.Load()
 }
 
-func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEndpoint, providerCfg *ProviderConfig, stream bool, sessionID string) (*http.Request, error) {
+func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEndpoint, providerCfg *ProviderConfig, stream bool, sessionID string, bs *bodyScan) (*http.Request, error) {
 	backendBody, err := ReplaceModelName(body, endpoint.Model)
 	if err != nil {
 		return nil, fmt.Errorf("replace model name: %w", err)
@@ -1486,7 +1492,7 @@ func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEnd
 			req.Header.Set("x-opencode-session", ses)
 			req.Header.Set("x-opencode-session-id", ses)
 		}
-		if conv := opencodeConversationID(body); conv != "" {
+		if conv := opencodeConversationID(body, bs); conv != "" {
 			setSession(conv)
 		} else if sessionID != "" {
 			// No anchor available (unparseable body). Fall back to the gateway
@@ -1705,16 +1711,16 @@ func tlsIntercepted(err error) bool {
 
 // Forward executes a non-streaming request with request coalescing.
 // Identical concurrent requests (same body + endpoint) share a single upstream call.
-func (p *Proxy) Forward(ctx context.Context, body []byte, endpoint ModelEndpoint, sessionID string) (*http.Response, context.CancelFunc, error) {
+func (p *Proxy) Forward(ctx context.Context, body []byte, endpoint ModelEndpoint, sessionID string, bs *bodyScan) (*http.Response, context.CancelFunc, error) {
 	key := p.coalesceKey(body, endpoint, false)
 	resp, _, cancel, err := p.doCoalesced(ctx, key, func(ctx context.Context) (*http.Response, []byte, context.CancelFunc, error) {
-		return p.forwardUncoalesced(ctx, body, endpoint, sessionID)
+		return p.forwardUncoalesced(ctx, body, endpoint, sessionID, bs)
 	})
 	return resp, cancel, err
 }
 
 // forwardUncoalesced is the original Forward implementation without coalescing.
-func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint ModelEndpoint, sessionID string) (*http.Response, []byte, context.CancelFunc, error) {
+func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint ModelEndpoint, sessionID string, bs *bodyScan) (*http.Response, []byte, context.CancelFunc, error) {
 	release, err := p.acquireUpstream(ctx)
 	if err != nil {
 		return nil, nil, func() {}, err
@@ -1736,7 +1742,7 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 		cancel = c
 	}
 
-	req, err := p.buildRequest(ctx, body, endpoint, &providerCfg, false, sessionID)
+	req, err := p.buildRequest(ctx, body, endpoint, &providerCfg, false, sessionID, bs)
 	if err != nil {
 		cancel()
 		return nil, nil, func() {}, err
@@ -1943,7 +1949,7 @@ func (p *Proxy) Warmup(ctx context.Context) {
 						return
 					}
 					warmupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-					resp, fwdCancel, err := p.Forward(warmupCtx, body, s.ep, "")
+					resp, fwdCancel, err := p.Forward(warmupCtx, body, s.ep, "", nil)
 					if err != nil {
 						fwdCancel()
 						cancel()
@@ -2230,7 +2236,7 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 	// connection/header phase. It is cancelled on timeout, but NOT when the
 	// first output arrives: only the timer is stopped then, so a long body
 	// phase stays alive.
-	req, err := p.buildRequest(attemptCtx, body, endpoint, &providerCfg, true, sessionID)
+	req, err := p.buildRequest(attemptCtx, body, endpoint, &providerCfg, true, sessionID, opts.Scan)
 	if err != nil {
 		return "", nil, 0, err
 	}
