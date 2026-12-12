@@ -401,4 +401,9 @@ func TestSynthesizedToolCallEventParity(t *testing.T) {
 	if !bytes.Contains(got, []byte(`f<1>`)) {
 		t.Errorf("hand form HTML-escapes arguments: %s", got)
 	}
+	// The byte form must be byte-identical to the string form.
+	gotB := appendToolCallEventJSONBytes(nil, 2, []byte("call_9"), []byte("read"), []byte(args), "vendor/m:free", 1700000000)
+	if !bytes.Equal(gotB, got) {
+		t.Errorf("byte form differs from string form:\nbyte = %s\nstr  = %s", gotB, got)
+	}
 }

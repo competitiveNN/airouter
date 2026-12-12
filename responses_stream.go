@@ -590,7 +590,10 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	}
 	// markupState scrubs leaked tool-call markup out of the content
 	// field of every chunk, whatever the upstream model. Same flag.
-	markupState := newMarkupStreamState()
+	// Pooled with its sibling working state (see chatStreamScratch).
+	ss := chatStreamScratchGet()
+	defer chatStreamScratchPut(ss)
+	markupState := &ss.markup
 
 	release := func() {
 		if released {

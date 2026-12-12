@@ -2855,6 +2855,46 @@ var sseScanBufPool = sync.Pool{
 	},
 }
 
+// chatStreamScratch bundles the per-stream working state both streaming
+// surfaces (streamSSE and the Responses translator) allocate fresh per
+// attempt: the decode targets, the span folds and the markup scrubber.
+// Escape analysis moved all five to the heap per stream (the fold captures
+// by ref, the decode targets are passed by address, the scrubber is built
+// by a constructor); pooled, one allocation serves every attempt and the
+// slice capacities ride along. reset() re-zeroes everything the previous
+// stream left behind, keeping capacities; it is called on every Get and
+// before every Put, so a recycled value is indistinguishable from fresh.
+type chatStreamScratch struct {
+	scratch     chunkDecode
+	fold        fastChunkFold
+	evFold      eventFold
+	scratchTool toolDecode
+	markup      markupStreamState
+}
+
+func (s *chatStreamScratch) reset() {
+	s.scratch.reset()
+	s.fold.reset()
+	s.evFold.reset()
+	s.scratchTool.reset()
+	s.markup = markupStreamState{}
+}
+
+var chatStreamScratchPool = sync.Pool{
+	New: func() any { return new(chatStreamScratch) },
+}
+
+func chatStreamScratchGet() *chatStreamScratch {
+	s := chatStreamScratchPool.Get().(*chatStreamScratch)
+	s.reset()
+	return s
+}
+
+func chatStreamScratchPut(s *chatStreamScratch) {
+	s.reset()
+	chatStreamScratchPool.Put(s)
+}
+
 // sseBufPool recycles streamSSE's three per-event buffers. Each is fresh per
 // attempt today, so every attempt pays the growth-from-zero doublings (and
 // the copies) to reach the largest event size; pooled, an attempt reuses a
@@ -3029,15 +3069,15 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	acc.Grow(4096)
 	// One decode target for the whole stream: the events it is fed arrive
 	// one at a time, and reusing it keeps the decoder's slice capacity.
-	var scratch chunkDecode
-	var fold fastChunkFold
-	// evFold collects one released event's fused reads on the tool-calls
-	// branch (pending fold, replay fold, strip spans) in a single walk;
-	// see scanEventFold.
-	var evFold eventFold
-	// scratchTool decodes the same events once more for the tool-call branch,
-	// so the fold and the tool-only answer share one decode per event.
-	var scratchTool toolDecode
+	// The working state lives in a pooled chatStreamScratch: escape
+	// analysis moved each piece to the heap per stream.
+	ss := chatStreamScratchGet()
+	defer chatStreamScratchPut(ss)
+	scratch := &ss.scratch
+	fold := &ss.fold
+	evFold := &ss.evFold
+	scratchTool := &ss.scratchTool
+	markupState := &ss.markup
 	tcs := []streamToolCall{}
 	released := false
 	completionTokens := 0
@@ -3094,9 +3134,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		patch = modelPatchFor(upstreamModel)
 	}
 	var patchState PatchStreamState
-	// markupState scrubs leaked tool-call markup out of the content
-	// field of every chunk, whatever the upstream model. Same flag.
-	markupState := newMarkupStreamState()
+	// markupState (from the pooled scratch above) scrubs leaked tool-call
+	// markup out of the content field of every chunk, whatever the
+	// upstream model. Same flag.
 	if patch != nil {
 		if sb, ok := patch.(interface{ SetToolSchemas(*toolSchemaSet) }); ok {
 			var ts *toolSchemaSet
@@ -3125,7 +3165,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		if buffered.Len() == 0 {
 			return nil
 		}
-		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, &scratch, &fold)
+		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, scratch, fold)
 		if _, err := w.Write(buffered.Bytes()); err != nil {
 			return err
 		}
@@ -3153,7 +3193,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// escapes makes growth rare in one pass.
 		buf := make([]byte, 0, 256+2*(len(tc.argsB)+len(tc.nameB)+len(tc.idB))+len(model))
 		buf = append(buf, "data: "...)
-		buf = appendToolCallEventJSON(buf, index, tc.id(), tc.name(), tc.args(), model, time.Now().Unix())
+		buf = appendToolCallEventJSONBytes(buf, index, tc.idB, tc.nameB, tc.argsB, model, time.Now().Unix())
 		buf = append(buf, "\n\n"...)
 		return buf
 	}
@@ -3373,7 +3413,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				if s0, s1, a0, l0, t0, spanOK := sseDataSpan(raw); spanOK && bytes.Equal(raw[s0:s1], finalPayload) {
 					spanStart, spanEnd, spanAt, spanLead, spanStop = s0, s1, a0, l0, t0
 					evFold.reset()
-					if scanEventFold(raw[spanStart:spanEnd], &evFold, reasoning != nil) {
+					if scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil) {
 						fused = true
 						evFold.commitPending(pendingToolCalls)
 						evFold.commitAccumulate(&acc, &tcs, reasoning)
@@ -3406,9 +3446,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					// toolDeltaOnly events are suppressed; both folds are
 					// already committed above.
 				} else if hasToolCallsNeedle {
-					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, &scratchTool)
+					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, scratchTool)
 					if !toolDeltaOnly {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold)
 						// If this content-bearing event also carries tool call
 						// deltas, strip them before forwarding. The client would
 						// otherwise see a partial delta (e.g. empty arguments)
@@ -3429,13 +3469,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						}
 						flusher.Flush()
 					} else {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold)
 					}
 				} else {
 					// No tool_calls needle and no fused walk: nothing to
 					// fold on the pending side, but the replay fold still
 					// runs, exactly as before.
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold)
 					out.Reset()
 					out.Write(raw)
 					out.WriteByte('\n')
@@ -3461,7 +3501,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				if s0, s1, a0, l0, t0, spanOK := sseDataSpan(raw); spanOK && bytes.Equal(raw[s0:s1], finalPayload) {
 					spanStart, spanEnd, spanAt, spanLead, spanStop = s0, s1, a0, l0, t0
 					evFold.reset()
-					if scanEventFold(raw[spanStart:spanEnd], &evFold, reasoning != nil) {
+					if scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil) {
 						fused = true
 						evFold.commitAccumulate(&acc, &tcs, reasoning)
 						out.Reset()
@@ -3495,9 +3535,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						forwarded = normalizeToolCallIndicesPayload(raw, finalPayload)
 					}
 					if bytes.Equal(forwarded, raw) {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold)
 					} else {
-						accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch, &fold)
+						accumulateDelta(&acc, &tcs, forwarded, reasoning, scratch, fold)
 					}
 					// One write per event: see the tool-call branch above.
 					out.Reset()
@@ -4147,14 +4187,48 @@ type streamToolCall struct {
 	argsB []byte
 }
 
-func (t *streamToolCall) ID() string          { return string(t.idB) }
-func (t *streamToolCall) Type() string        { return string(t.typB) }
-func (t *streamToolCall) Name() string        { return string(t.nameB) }
-func (t *streamToolCall) Arguments() string   { return string(t.argsB) }
+func (t *streamToolCall) ID() string        { return string(t.idB) }
+func (t *streamToolCall) Type() string      { return string(t.typB) }
+func (t *streamToolCall) Name() string      { return string(t.nameB) }
+func (t *streamToolCall) Arguments() string { return string(t.argsB) }
+
+// growAppend appends b to dst, growing at 2x when the append does not fit.
+// Kept for the decode-fallback folds; on the span hot paths plain append
+// measured faster (the larger average copies outweighed the saved
+// reallocations in three interleaved A/B runs, 2026-12-12).
+func growAppend(dst, b []byte) []byte {
+	if cap(dst)-len(dst) < len(b) {
+		want := len(dst) + len(b)
+		ncap := 2 * cap(dst)
+		if ncap < want {
+			ncap = want
+		}
+		if ncap < 64 {
+			ncap = 64
+		}
+		grown := make([]byte, len(dst), ncap)
+		copy(grown, dst)
+		dst = grown
+	}
+	return append(dst, b...)
+}
+
+// growSet replaces dst's contents with b, keeping dst's capacity: the
+// per-delta id/name sets below re-append the same short values every event.
+func growSet(dst, b []byte) []byte {
+	if cap(dst) < len(b) {
+		grown := make([]byte, len(b))
+		copy(grown, b)
+		return grown
+	}
+	return append(dst[:0], b...)
+}
+
 func (t *streamToolCall) appendArgs(b []byte) { t.argsB = append(t.argsB, b...) }
-func (t *streamToolCall) setID(b []byte)      { t.idB = append(t.idB[:0], b...) }
-func (t *streamToolCall) setType(b []byte)    { t.typB = append(t.typB[:0], b...) }
-func (t *streamToolCall) setName(b []byte)    { t.nameB = append(t.nameB[:0], b...) }
+
+func (t *streamToolCall) setID(b []byte)   { t.idB = growSet(t.idB, b) }
+func (t *streamToolCall) setType(b []byte) { t.typB = growSet(t.typB, b) }
+func (t *streamToolCall) setName(b []byte) { t.nameB = growSet(t.nameB, b) }
 
 // appendToolCallEventJSON encodes the synthesized complete-tool-call
 // chunk streamSSE emits at [DONE] time: exactly the bytes the old
@@ -4172,11 +4246,72 @@ func appendToolCallEventJSON(dst []byte, index int, id, name, args, model string
 	dst = append(dst, `,"type":"function"}]},"finish_reason":"tool_calls","index":0}],"created":`...)
 	dst = strconv.AppendInt(dst, created, 10)
 	dst = append(dst, `,"id":`...)
-	dst = appendJSONString(dst, "airouter-tc-"+strconv.Itoa(index))
-	dst = append(dst, `,"model":`...)
+	dst = append(dst, `"airouter-tc-`...)
+	dst = strconv.AppendInt(dst, int64(index), 10)
+	dst = append(dst, `","model":`...)
 	dst = appendJSONString(dst, model)
 	dst = append(dst, `,"object":"chat.completion.chunk"}`...)
 	return dst
+}
+
+// appendToolCallEventJSONBytes is appendToolCallEventJSON over the pending
+// accumulator's byte fields: the string form copied id/name/args once each
+// per synthesized call just to re-encode them. Model stays a string.
+func appendToolCallEventJSONBytes(dst []byte, index int, idB, nameB, argsB []byte, model string, created int64) []byte {
+	dst = append(dst, `{"choices":[{"delta":{"content":null,"role":"assistant","tool_calls":[{"function":{"arguments":`...)
+	dst = appendJSONBytes(dst, argsB)
+	dst = append(dst, `,"name":`...)
+	dst = appendJSONBytes(dst, nameB)
+	dst = append(dst, `},"id":`...)
+	dst = appendJSONBytes(dst, idB)
+	dst = append(dst, `,"index":`...)
+	dst = strconv.AppendInt(dst, int64(index), 10)
+	dst = append(dst, `,"type":"function"}]},"finish_reason":"tool_calls","index":0}],"created":`...)
+	dst = strconv.AppendInt(dst, created, 10)
+	dst = append(dst, `,"id":`...)
+	dst = append(dst, `"airouter-tc-`...)
+	dst = strconv.AppendInt(dst, int64(index), 10)
+	dst = append(dst, `","model":`...)
+	dst = appendJSONString(dst, model)
+	dst = append(dst, `,"object":"chat.completion.chunk"}`...)
+	return dst
+}
+
+// appendJSONBytes appends s as a JSON string (HTML escaping off, the emit
+// path's wire form). Same rules as appendJSONString, over bytes.
+func appendJSONBytes(dst, s []byte) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		if start < i {
+			dst = append(dst, s[start:i]...)
+		}
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hexDigit[c>>4], hexDigit[c&0xF])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
 }
 
 // pendingTC is the in-flight accumulator used by streamSSE to coalesce tool
@@ -4431,15 +4566,15 @@ func mergeToolDeltas(payload []byte, pending map[int]*pendingTC, t *toolDecode) 
 				pending[d.Index] = ptc
 			}
 			if d.ID != "" {
-				ptc.idB = []byte(d.ID)
+				ptc.idB = growSet(ptc.idB, []byte(d.ID))
 			}
 			if d.Function.Name != "" {
-				ptc.nameB = []byte(d.Function.Name)
+				ptc.nameB = growSet(ptc.nameB, []byte(d.Function.Name))
 			}
 			if d.Function.Name != "" || d.Function.Arguments != "" {
 				ptc.argsReceived = true
 			}
-			ptc.argsB = append(ptc.argsB, d.Function.Arguments...)
+			ptc.argsB = growAppend(ptc.argsB, []byte(d.Function.Arguments))
 			if len(ptc.nameB) > 0 && ptc.argsReceived {
 				ptc.complete = true
 			}
@@ -4552,10 +4687,10 @@ scan:
 			pending[f.index] = ptc
 		}
 		if len(f.idB) > 0 {
-			ptc.idB = append(ptc.idB[:0], f.idB...)
+			ptc.idB = growSet(ptc.idB, f.idB)
 		}
 		if len(f.nameB) > 0 {
-			ptc.nameB = append(ptc.nameB[:0], f.nameB...)
+			ptc.nameB = growSet(ptc.nameB, f.nameB)
 		}
 		if len(f.nameB) > 0 || f.argsPresent {
 			ptc.argsReceived = true
@@ -4690,10 +4825,10 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC) {
 			pending[fd.index] = ptc
 		}
 		if len(fd.idB) > 0 {
-			ptc.idB = append(ptc.idB[:0], fd.idB...)
+			ptc.idB = growSet(ptc.idB, fd.idB)
 		}
 		if len(fd.nameB) > 0 {
-			ptc.nameB = append(ptc.nameB[:0], fd.nameB...)
+			ptc.nameB = growSet(ptc.nameB, fd.nameB)
 		}
 		if len(fd.nameB) > 0 || fd.argsPresent {
 			ptc.argsReceived = true
@@ -4735,6 +4870,9 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 		if len(fd.nameB) > 0 {
 			target.setName(fd.nameB)
 		}
+		// Plain append: measured faster than 2x growth on both paths
+		// (see growAppend). The OFF path's single accumulator and the ON
+		// path's replay fold both append here.
 		target.appendArgs(fd.argsB)
 	}
 }
