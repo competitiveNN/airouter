@@ -603,7 +603,12 @@ SUITE_TEST_FLOORS = {
     # (models.dev/LiteLLM/OpenRouter contexts fetched alongside capabilities);
     # floor sat at 101 while the suite held 105, so the remove-one-test
     # floor check could no longer distinguish the suites (2026-12-09).
-    "scripts/test_fetch_free_models.py": 105,
+    # 109 -- the 105 above plus 4 added 2026-12-11 without moving this
+    # floor: the video-generation blacklist family (8462b9e) and the
+    # opencode -free-suffix candidate rules (a8a7bac). At 105 the
+    # remove-one-test check removed one, counted 108, and found nothing
+    # missing -- the same defect 9f4f701 fixed. Floor EQUALS count.
+    "scripts/test_fetch_free_models.py": 109,
     "scripts/test_mutation_check.py": 19,
     # 4 -- the four ways scripts/ask-opencode.py's `service` target can behave
     # wrongly: the descriptor is found and used, a dead pid is refused, a
@@ -680,7 +685,14 @@ SUITE_TEST_FLOORS = {
     #
     # Consequence: adding a test here means bumping this number in the same
     # commit. That is the intended friction.
-    "scripts/test_gate_invariants.py": 35,
+    # 39 -- the 35 above plus 4 for the gate's two profiles (fast/full,
+    # a7d5a56, 2026-12-10): the full-profile helpers defer rather than
+    # skip silently, the profile split matches what the gate registers,
+    # the fast profile keeps the checks that catch a broken gateway, and
+    # the critical Go subset matches tests that exist. Floor sat at 35
+    # while the suite held 39 -- slack here is a loss detector that
+    # cannot fire, the exact defect the essay above describes.
+    "scripts/test_gate_invariants.py": 39,
     # Go-side E2E tests for the failover/hardening paths. These are graded by
     # the mutation harness (scripts/mutation-check.py) as a Go suite, so they
     # are counted by the dropped-test guard and run inside the sweep.
