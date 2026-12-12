@@ -614,7 +614,7 @@ func TestCCUpstreamProxyRouting(t *testing.T) {
 
 	_, cancel, err := p.Forward(context.Background(),
 		[]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
-		ModelEndpoint{Provider: "commandcode", Model: "m", Protocol: "commandcode"}, "s")
+		ModelEndpoint{Provider: "commandcode", Model: "m", Protocol: "commandcode"}, "s", nil)
 	defer cancel()
 	if err == nil {
 		t.Log("note: Forward unexpectedly succeeded")

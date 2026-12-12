@@ -281,7 +281,7 @@ func TestOpencodeGateOnWire(t *testing.T) {
 	router := NewRouter(cfg, "")
 	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
 	ep, _ := router.SelectEndpoint("smart", "test-session", false, nil)
-	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "test-session")
+	resp, cancel, err := proxy.Forward(context.Background(), []byte(body), *ep, "test-session", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -552,9 +552,15 @@ var opencodeConversationCorpus = []string{
 func TestOpencodeConversationIDMatchesTheDecoder(t *testing.T) {
 	for _, body := range opencodeConversationCorpus {
 		want := opencodeConversationIDDecoderOracle([]byte(body))
-		got := opencodeConversationID([]byte(body))
+		got := opencodeConversationID([]byte(body), nil)
 		if got != want {
 			t.Errorf("conversation id differs from the decoder\nbody: %s\ngot:  %q\nwant: %q", body, got, want)
+		}
+		// The cached-scan fast path (handler-threaded bodyScan) must agree
+		// byte-for-byte with the fresh-scan path: the anchor keys the upstream
+		// prompt cache, so drift splits one conversation across sessions.
+		if gotBS := opencodeConversationID([]byte(body), scanRequestBody([]byte(body))); gotBS != want {
+			t.Errorf("conversation id via cached scan differs\nbody: %s\ngot:  %q\nwant: %q", body, gotBS, want)
 		}
 	}
 }
@@ -595,7 +601,7 @@ func TestOpencodeRewriteDoesNotCopyTheBody(t *testing.T) {
 	}
 
 	measure(t, "opencodeConversationID", anchored, func(body []byte) int {
-		return len(opencodeConversationID(body))
+		return len(opencodeConversationID(body, nil))
 	})
 	measure(t, "opencodeGateBody", satisfied, func(body []byte) int {
 		return len(opencodeGateBody(body)) - len(body) + 1

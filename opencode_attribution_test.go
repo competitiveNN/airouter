@@ -287,7 +287,7 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 		proxy := NewProxy(&Config{Providers: map[string]ProviderConfig{"p": pc}})
 		req, err := proxy.buildRequest(ctx, body,
 			ModelEndpoint{Provider: provider, Model: "space-bunny-free"},
-			&pc, false, sessionID)
+			&pc, false, sessionID, nil)
 		if err != nil {
 			t.Fatalf("%s: buildRequest: %v", provider, err)
 		}
@@ -449,7 +449,7 @@ func TestOpencodeAttributionHeadersReachTheWire(t *testing.T) {
 			t.Setenv("OPENCODE_API_KEY", "test-key")
 			p := NewProxy(&Config{Providers: map[string]ProviderConfig{"p": pc}})
 			req, err := p.buildRequest(context.Background(), b,
-				ModelEndpoint{Provider: "opencode", Model: model}, &pc, true, sid)
+				ModelEndpoint{Provider: "opencode", Model: model}, &pc, true, sid, nil)
 			if err != nil {
 				t.Fatalf("model %s: buildRequest: %v", model, err)
 			}

@@ -60,7 +60,7 @@ func TestKilocodeAuthHeaderShape(t *testing.T) {
 		proxy := NewProxy(&Config{Providers: map[string]ProviderConfig{provider: pc}})
 		req, err := proxy.buildRequest(ctx, body,
 			ModelEndpoint{Provider: provider, Model: "some/model:free"},
-			&pc, false, "ctx:test")
+			&pc, false, "ctx:test", nil)
 		if err != nil {
 			t.Fatalf("buildRequest: %v", err)
 		}
@@ -125,7 +125,7 @@ func TestKilocodeAuthOnTheWire(t *testing.T) {
 
 	body := []byte(`{"model":"smart","messages":[{"role":"user","content":"hi"}],"max_tokens":8}`)
 	resp, cancel, err := proxy.Forward(context.Background(), body,
-		ModelEndpoint{Provider: "kilocode", Model: "some/model:free"}, "ctx:test")
+		ModelEndpoint{Provider: "kilocode", Model: "some/model:free"}, "ctx:test", nil)
 	if err != nil {
 		t.Fatalf("Forward: %v", err)
 	}

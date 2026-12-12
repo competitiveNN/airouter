@@ -421,11 +421,21 @@ func opencodeSessionFor(sessionID string) string {
 //
 // Returns "" when there is nothing to anchor on (unparseable body, or no
 // system/user message at all), so the caller can fall back.
-func opencodeConversationID(body []byte) string {
+//
+// bs, when non-nil and valid, is the handler's cached top-level scan of
+// THESE body bytes: reusing it drops the full-document re-scan this helper
+// otherwise pays per attempt. A nil/invalid bs falls back to a fresh scan.
+func opencodeConversationID(body []byte, bs *bodyScan) string {
 	// The anchor is read from byte spans, never by decoding the conversation:
 	// this runs once per attempt on the OpenCode path (buildRequest), and a
 	// decode copies every message's content just to hash two of them.
-	obj, ok := scanJSONObject(body)
+	var obj jsonObject
+	var ok bool
+	if bs != nil && bs.ok {
+		obj, ok = bs.obj, true
+	} else {
+		obj, ok = scanJSONObject(body)
+	}
 	if !ok {
 		return ""
 	}
@@ -563,6 +573,12 @@ func opencodeRequestHeaders() map[string]string {
 //
 // The rewrite is fail-open: a body that does not parse is forwarded
 // unchanged.
+//
+// bs is NOT accepted here, intentionally: the gate scans backendBody, the
+// post-ReplaceModelName bytes, whose member offsets differ from the original
+// body's scan (the model splice shifts everything after it). Reusing the
+// original scan would splice at wrong offsets. The conversation-id anchor
+// reads the ORIGINAL body, so it alone takes the cached scan.
 func opencodeGateBody(body []byte) []byte {
 	// The rewrite is done on byte spans: the body is scanned once and the
 	// members the gate cares about are spliced, so every other byte the

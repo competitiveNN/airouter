@@ -84,7 +84,7 @@ func TestLiveOpencodeProxiedKeys(t *testing.T) {
 			stop := freshTorProxy(t, proxy)
 			reqCtx, cancelReq := context.WithTimeout(context.Background(), 90*time.Second)
 			start := time.Now()
-			resp, fwdCancel, err := proxy.Forward(reqCtx, body, ep, fmt.Sprintf("live-test-%d-%d", tc.index, attempt))
+			resp, fwdCancel, err := proxy.Forward(reqCtx, body, ep, fmt.Sprintf("live-test-%d-%d", tc.index, attempt), nil)
 			el := time.Since(start).Round(time.Millisecond)
 			if err != nil {
 				cancelReq()
