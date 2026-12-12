@@ -236,15 +236,18 @@ standard library's TLS stack. The fingerprint is pinned by
 rather than as a live empty completion.
 
 `auth_style` selects how the key is presented upstream. `bearer` (the
-default) sends `Authorization: Bearer <key>`; `raw` sends the key alone.
-The Kilo Code gateway (`api.kilo.ai`) is the one upstream that needs
-`raw`: it answers a `Bearer` request with `401 INVALID_TOKEN` ("Your
-authentication token is invalid. Please sign in again.") and serves the
-identical request with the bare token, so a live key reads as a dead
-one. Leave it unset and the style is inferred from the provider URL, so
-a Kilo gateway host gets `raw` even under a custom provider name; set
-it explicitly to pin the behaviour. An unknown value is rejected at
-config load instead of silently falling back to `bearer`.
+default) sends `Authorization: Bearer <key>`; `raw` sends the key alone in
+Authorization; `x-api-key` sends it in an `x-api-key:` header with no
+Authorization at all. The Kilo Code gateway (`api.kilo.ai`) is the one
+upstream that needs `x-api-key`: measured live on 2026-12-12, it answers
+ANY Authorization header (bare, Bearer, even empty) with
+`401 {"error":"invalid_token","success":false}` and serves the identical
+request with the token in `x-api-key` (free models need no credential at
+all), so a live key reads as a dead one. Leave it unset and the style is
+inferred from the provider URL, so a Kilo gateway host gets `x-api-key`
+even under a custom provider name; set it explicitly to pin the
+behaviour. An unknown value is rejected at config load instead of
+silently falling back to `bearer`.
 
 ### `models`
 

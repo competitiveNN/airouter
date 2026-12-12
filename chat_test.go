@@ -148,14 +148,16 @@ func TestChatProxyForwardsToEndpointAndKey(t *testing.T) {
 	}
 }
 
-// TestChatProxyKiloEndpointGetsRawToken pins the web-chat path's auth shape.
-// The client names the upstream here, so the shape is inferred from that URL:
-// a Kilo gateway takes the bare token and answers `Bearer` with 401
-// INVALID_TOKEN, which reads exactly like a dead credential.
-func TestChatProxyKiloEndpointGetsRawToken(t *testing.T) {
-	var gotAuth string
+// TestChatProxyKiloEndpointGetsXAPIKey pins the web-chat path's auth shape.
+// The client names the upstream here, so the shape is inferred from that
+// URL: a Kilo gateway takes the credential in `x-api-key` and answers ANY
+// Authorization header with 401 invalid_token, which reads exactly like a
+// dead credential.
+func TestChatProxyKiloEndpointGetsXAPIKey(t *testing.T) {
+	var gotAuth, gotXAPIKey string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
+		gotXAPIKey = r.Header.Get("X-Api-Key")
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
 	}))
@@ -180,8 +182,11 @@ func TestChatProxyKiloEndpointGetsRawToken(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if gotAuth != "kilo-key" {
-		t.Errorf("expected the bare token upstream, got %q (a Bearer prefix is answered with 401 INVALID_TOKEN)", gotAuth)
+	if gotAuth != "" {
+		t.Errorf("expected NO Authorization header upstream (any Authorization is answered 401 invalid_token), got %q", gotAuth)
+	}
+	if gotXAPIKey != "kilo-key" {
+		t.Errorf("expected the token in x-api-key upstream, got %q", gotXAPIKey)
 	}
 }
 

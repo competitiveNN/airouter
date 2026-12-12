@@ -1432,20 +1432,23 @@ func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEnd
 	req.GetBody = pooledGetBody(backendBody)
 
 	req.Header.Set("Content-Type", "application/json")
-	// The Authorization header SHAPE is provider-specific. Every
-	// OpenAI-compatible gateway takes `Bearer <key>`, but the Kilo Code gateway
-	// answers that exact request with `401 INVALID_TOKEN` ("Your authentication
-	// token is invalid. Please sign in again.") and serves it with HTTP 200 when
-	// the token is sent bare. Sending `Bearer` there made a live key look dead
-	// and demoted every kilocode endpoint in every chain.
+	// The credential header SHAPE is provider-specific. Every
+	// OpenAI-compatible gateway takes `Authorization: Bearer <key>`, but
+	// the Kilo Code gateway answers ANY Authorization header -- bare,
+	// Bearer, even empty -- with `401 {"error":"invalid_token"}` and
+	// serves the identical request with the token in `x-api-key` (free
+	// models need no credential at all). Sending Authorization there made
+	// a live key look dead and demoted every kilocode endpoint in every
+	// chain. ApplyAuth owns the shape; this call must not also set
+	// Authorization on the x-api-key path.
 	if isOpencodeProvider(endpoint.Provider) {
 		if apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		} else {
 			req.Header.Set("Authorization", "Bearer public")
 		}
-	} else if v := providerCfg.AuthHeader(apiKey); v != "" {
-		req.Header.Set("Authorization", v)
+	} else {
+		providerCfg.ApplyAuth(req, apiKey)
 	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
@@ -1517,6 +1520,21 @@ func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEnd
 	// synthesized OpenCode attribution headers.
 	for k, v := range providerCfg.Headers {
 		req.Header.Set(k, v)
+	}
+	// Re-apply the credential shape last: providerCfg.Headers is
+	// operator-controlled and could reintroduce an Authorization header
+	// (or clobber x-api-key), which Kilo answers with invalid_token.
+	// For the bearer/raw styles ApplyAuth simply re-sets the same value
+	// the override may have intended to replace -- except that a config
+	// header named Authorization on a bearer provider is an explicit
+	// operator choice ... so only the x-api-key style re-applies here:
+	// there the invariant is "no Authorization header at all", and the
+	// header map is the only place it could reappear.
+	if providerCfg.authStyle() == authStyleXAPIKey && !isOpencodeProvider(endpoint.Provider) {
+		req.Header.Del("Authorization")
+		if apiKey != "" {
+			req.Header.Set("X-Api-Key", apiKey)
+		}
 	}
 
 	return req, nil
@@ -1854,7 +1872,7 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 		return nil, nil, func() {}, p.mandatoryProxyRefusal(&endpoint, len(body))
 	}
 
-	resp, err := p.doWithStaleRetry(client, req)
+	resp, err := p.doWithAuthShapeRetry(client, req)
 	if err != nil {
 		// Nothing has reached the client yet, so a proxy fault here is safe to
 		// retry on the same endpoint with a different proxy. See proxyAttribution
@@ -2327,7 +2345,7 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 		return "", nil, 0, proxyErr
 	}
 
-	resp, err := p.doWithStaleRetry(client, req)
+	resp, err := p.doWithAuthShapeRetry(client, req)
 	if err != nil {
 		if errors.Is(context.Cause(attemptCtx), attemptTimeoutCause) {
 			err = fmt.Errorf("upstream attempt timed out after %v: %w", timeout, context.DeadlineExceeded)
@@ -4090,6 +4108,109 @@ func isLBHealthCheckResponse(statusCode int, header http.Header, body []byte) bo
 		}
 	}
 	return false
+}
+
+// isAuthShapeFailure reports whether a 401/403 body is the gateway saying
+// "your credential HEADER SHAPE is wrong", as opposed to "your credential
+// is dead". The distinction decides the account: a shape failure is our
+// bug (fixable by re-presenting the SAME key differently) and must never
+// demote the endpoint; a dead key must. Kilo's gateway makes the two
+// shapes indistinguishable by status alone, so the body is the only
+// signal: `{"error":"invalid_token","success":false}` (lowercase, no
+// Bearer variant) and the historical INVALID_TOKEN form. Narrow on
+// purpose: a generic 401 ("invalid api key", "unauthorized") stays a key
+// failure.
+func isAuthShapeFailure(statusCode int, body []byte) bool {
+	if statusCode != 401 && statusCode != 403 {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, "invalid_token") ||
+		strings.Contains(lower, "invalid token")
+}
+
+// isAuthShapeError reports whether err is a *ProviderError carrying an
+// auth-shape refusal -- the shape the streaming and Responses surfaces
+// receive, where the walk accounts through RecordErrorFromError. Those
+// surfaces must skip the demotion exactly as the non-streaming ones skip
+// RecordError.
+func isAuthShapeError(err error) bool {
+	var provErr *ProviderError
+	if !errors.As(err, &provErr) {
+		return false
+	}
+	return isAuthShapeFailure(provErr.StatusCode, provErr.Body)
+}
+
+// kiloAuthFixedRequest rebuilds req with the Kilo-correct credential shape
+// (x-api-key, no Authorization) for the one retry after an auth-shape
+// failure. It replays the body through GetBody; a request without one
+// cannot be resent and returns nil.
+func kiloAuthFixedRequest(req *http.Request) *http.Request {
+	if req.GetBody == nil {
+		return nil
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil
+	}
+	retry := req.Clone(req.Context())
+	retry.Body = body
+	retry.Header.Del("Authorization")
+	retry.Header.Set("X-Api-Key", headerKeyValue(req))
+	return retry
+}
+
+// headerKeyValue recovers the credential from a request built with the
+// gateway's own shapes: the bare Authorization value, or the Bearer
+// payload. It never invents one.
+func headerKeyValue(req *http.Request) string {
+	if v := req.Header.Get("X-Api-Key"); v != "" {
+		return v
+	}
+	auth := req.Header.Get("Authorization")
+	if strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimPrefix(auth, "Bearer ")
+	}
+	return auth
+}
+
+// doWithAuthShapeRetry sends req once. On a 401/403 auth-shape refusal it
+// resends the SAME request with the Kilo-correct shape (x-api-key, no
+// Authorization) and returns that response in place -- the caller then
+// sees either the retry's verdict or, when the retry also fails, a
+// response the walk accounts as an ordinary failure. The first response
+// is drained and closed. A failed rebuild falls through to the first
+// response unchanged.
+func (p *Proxy) doWithAuthShapeRetry(client *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := p.doWithStaleRetry(client, req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	if resp.StatusCode != 401 && resp.StatusCode != 403 {
+		return resp, nil
+	}
+	// Peek at the refusal body without consuming the response the caller
+	// may still report on the fallback path.
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBytes))
+	resp.Body.Close()
+	if !isAuthShapeFailure(resp.StatusCode, bodyBytes) {
+		resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		return resp, nil
+	}
+	retry := kiloAuthFixedRequest(req)
+	if retry == nil {
+		resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		return resp, nil
+	}
+	log.Printf("[debug] auth-shape retry: %s %s answered %d %s; resending with x-api-key",
+		req.Method, req.URL.Redacted(), resp.StatusCode, truncateErrBytes(bodyBytes, 200))
+	retryResp, retryErr := p.doWithStaleRetry(client, retry)
+	if retryErr != nil {
+		resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		return resp, nil
+	}
+	return retryResp, nil
 }
 
 var ErrUpstreamSaturated = errors.New("upstream saturated")
