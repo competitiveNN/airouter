@@ -442,6 +442,10 @@ func (s *responsesStreamWriter) SetProgressCallback(fn func()) {
 }
 
 // textDelta forwards one text increment as a Responses delta event.
+// It streams the event straight into the reused frame buffer: a
+// per-event respTextDeltaEvent allocated here would box through emit's
+// any payload and escape per delta, the hottest allocation on both
+// translate paths. The bytes are identical to emit's.
 func (s *responsesStreamWriter) textDelta(text string) {
 	if text == "" {
 		return
@@ -453,10 +457,29 @@ func (s *responsesStreamWriter) textDelta(text string) {
 	}
 	s.sawText = true
 	s.acc.WriteString(text)
-	s.emit(evOutputTextDelta, &respTextDeltaEvent{
-		ItemID: s.itemID(),
-		Delta:  text,
-	})
+	s.emitTextDelta(text)
+}
+
+func (s *responsesStreamWriter) emitTextDelta(text string) {
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, evOutputTextDelta...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, `{"type":`...)
+	frame = appendJSONString(frame, evOutputTextDelta)
+	frame = append(frame, `,"sequence_number":`...)
+	frame = strconv.AppendInt(frame, int64(s.seq), 10)
+	s.seq++
+	frame = append(frame, `,"item_id":`...)
+	frame = appendJSONString(frame, s.itemID())
+	frame = append(frame, `,"delta":`...)
+	frame = appendJSONEncoded(frame, unsafe.Slice(unsafe.StringData(text), len(text)))
+	frame = append(frame, '}', '\n', '\n')
+	s.frame = frame
+	if _, err := s.w.Write(frame); err != nil {
+		return
+	}
+	s.flusher.Flush()
 }
 
 // itemID returns the id of the open message item. It is stable for the life
@@ -477,15 +500,47 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 	if s.sawText {
 		text := s.acc.String()
 		msgID := s.itemID()
-		s.emit(evOutputTextDone, &respTextDoneEvent{
-			ItemID: msgID,
-			Text:   text,
-		})
-		s.emit(evContentPartDone, &respItemIDEvent{
-			ItemID:    msgID,
-			PartIndex: 0,
-			Part:      contentPart{Type: "output_text", Text: text},
-		})
+		// The two text-done events stream straight into the frame
+		// buffer: routing them through emit's any payloads boxed a
+		// fresh payload behind each, for bytes the encoders already
+		// produce. The bytes are identical.
+		frame := s.frame[:0]
+		frame = append(frame, "event: "...)
+		frame = append(frame, evOutputTextDone...)
+		frame = append(frame, "\ndata: "...)
+		frame = append(frame, `{"type":`...)
+		frame = appendJSONString(frame, evOutputTextDone)
+		frame = append(frame, `,"sequence_number":`...)
+		frame = strconv.AppendInt(frame, int64(s.seq), 10)
+		s.seq++
+		frame = append(frame, `,"item_id":`...)
+		frame = appendJSONString(frame, msgID)
+		frame = append(frame, `,"text":`...)
+		frame = appendJSONString(frame, text)
+		frame = append(frame, '}', '\n', '\n')
+		s.frame = frame
+		if _, err := s.w.Write(frame); err == nil {
+			s.flusher.Flush()
+		}
+		frame = s.frame[:0]
+		frame = append(frame, "event: "...)
+		frame = append(frame, evContentPartDone...)
+		frame = append(frame, "\ndata: "...)
+		frame = append(frame, `{"type":`...)
+		frame = appendJSONString(frame, evContentPartDone)
+		frame = append(frame, `,"sequence_number":`...)
+		frame = strconv.AppendInt(frame, int64(s.seq), 10)
+		s.seq++
+		frame = append(frame, `,"item_id":`...)
+		frame = appendJSONString(frame, msgID)
+		frame = append(frame, `,"part":`...)
+		frame = appendContentPartJSON(frame, contentPart{Type: "output_text", Text: text})
+		frame = append(frame, `,"part_index":0}`...)
+		frame = append(frame, '\n', '\n')
+		s.frame = frame
+		if _, err := s.w.Write(frame); err == nil {
+			s.flusher.Flush()
+		}
 		done := item{
 			Type:    "message",
 			ID:      msgID,
@@ -632,6 +687,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	// unescape scratch follows the same rule (see spanStringValueScratch).
 	var spanScratch []jsonSpan
 	var escScratch []byte
+	var tcScratch []respToolCallDelta
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -718,7 +774,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// with a non-object element or a non-integer index, a
 		// completion_tokens that is not a plain non-negative integer,
 		// or trailing bytes after the top-level object.
-		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch, &escScratch)
+		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch, &escScratch, &tcScratch)
 		if !spanOK {
 			decoded, derr := decodeRespChunk(raw)
 			if derr != nil {
@@ -839,14 +895,17 @@ type respChunk struct {
 func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
 	var scratch []jsonSpan
 	var esc []byte
-	return scanRespChunkScratch(raw, &scratch, &esc)
+	return scanRespChunkScratch(raw, &scratch, &esc, nil)
 }
 
-// scanRespChunkScratch is scanRespChunk with caller-owned spans and
-// unescape scratches. Nothing in the result retains a span past the
-// call (strings are materialized copies), so both scratches serve a
-// whole stream.
-func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte) (respChunkChoice, int, bool) {
+// scanRespChunkScratch is scanRespChunk with caller-owned spans,
+// unescape and tool-call-delta scratches. The tool-call slice is reset
+// to zero length on return via the caller's scratch (its backing array
+// is reused next event); the returned choice's ToolCalls therefore
+// aliases it and must be consumed before the next call -- the loop in
+// translateChatSSETools folds it into its accumulator within the same
+// event, like the span/esc scratches.
+func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, outScratch *[]respToolCallDelta) (respChunkChoice, int, bool) {
 	var out respChunkChoice
 	root, ok := scanJSONObjectScratch(raw, *scratch)
 	if !ok {
@@ -948,7 +1007,7 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte) (respChu
 		out.Delta.ReasoningContent = s
 	}
 	if span, found := findJSONMember(deltaObj, "tool_calls"); found {
-		calls, cok := scanRespToolCalls(raw, span, scratch, esc)
+		calls, cok := scanRespToolCalls(raw, span, scratch, esc, outScratch)
 		if !cok {
 			return out, 0, false
 		}
@@ -961,11 +1020,23 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte) (respChu
 // mirroring the decoder's int/string fields and declining everything
 // else (float or string index, non-string id/type/name/arguments,
 // non-object element or function).
-func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte) ([]respToolCallDelta, bool) {
+func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, outScratch *[]respToolCallDelta) ([]respToolCallDelta, bool) {
 	if span.Start >= len(raw) || raw[span.Start] != '[' {
 		return nil, false
 	}
+	// The caller-owned scratch is reused across the stream (the
+	// caller folds the result into its accumulator within the same
+	// event and never retains it), so its backing array grows once
+	// and then costs nothing; no element count is needed here. The
+	// no-scratch path pre-grows to the element count (capped) instead
+	// of paying the append growth series per call.
 	var out []respToolCallDelta
+	if outScratch != nil {
+		out = (*outScratch)[:0]
+		defer func() { *outScratch = out[:0] }()
+	} else if n := countArrayElementsCapped(raw, span, 8); n > 0 {
+		out = make([]respToolCallDelta, 0, n)
+	}
 	declined := false
 	jsonArrayElementSpans(raw, span, func(start, end int) bool {
 		if start >= len(raw) || raw[start] != '{' {
