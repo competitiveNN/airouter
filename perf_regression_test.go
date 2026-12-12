@@ -2045,3 +2045,72 @@ func TestStep5PayloadPossibleGate(t *testing.T) {
 		t.Error("held step5 state must be possible")
 	}
 }
+
+// TestCCBodyModelSpanRead pins the span-scoped model read against the
+// whole-body decode it replaced, on the shapes a long conversation and an
+// escaped key actually produce.
+func TestCCBodyModelSpanRead(t *testing.T) {
+	long := strings.Repeat("the quick brown fox jumps over the lazy dog ", 400)
+	cases := map[string]string{
+		"plain":      `{"model":"m","messages":[]}`,
+		"escaped":    `{"mod\u0065l":"m2","messages":[]}`,
+		"absent":     `{"messages":[]}`,
+		"empty":      `{"model":"","messages":[]}`,
+		"nonstring":  `{"model":5,"messages":[]}`,
+		"null":       `{"model":null,"messages":[]}`,
+		"after long": `{"messages":[{"role":"user","content":"` + long + `"}],"model":"late"}`,
+		"unicode":    `{"model":"a\"b\\c","messages":[]}`,
+		"space":      "\r\n\t { \"model\" : \"spaced\" } ",
+		"broken":     `{"model":"x","messages":[`,
+	}
+	for name, body := range cases {
+		want := func() string {
+			var partial struct {
+				Model string `json:"model"`
+			}
+			if err := json.Unmarshal([]byte(body), &partial); err == nil && partial.Model != "" {
+				return partial.Model
+			}
+			return "fallback"
+		}()
+		if got := ccBodyModel([]byte(body), "fallback"); got != want {
+			t.Errorf("%s: ccBodyModel = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// TestOpencodeGateMessagesFastPath pins that needSystem is decided by the
+// first message alone, so the common gate-satisfied body pays one walk
+// instead of materializing every message span of a long conversation.
+func TestOpencodeGateMessagesFastPath(t *testing.T) {
+	// The toolset is required for the gate's own fast path to be reachable;
+	// opencodeCLIToolsBytes is populated by opencodeCLIToolset's sync.Once.
+	if len(opencodeCLIToolset()) == 0 || len(opencodeCLIToolsBytes) == 0 {
+		t.Fatal("official toolset unavailable")
+	}
+	filler := strings.Repeat(`{"role":"user","content":"`+strings.Repeat("x", 900)+`"},`, 300)
+	satisfied := []byte(`{"model":"m","stream":true,"stream_options":{"include_usage":true},` +
+		`"tools":` + string(opencodeCLIToolsBytes) +
+		`,"messages":[` + string(opencodeCLISystemMessage()) + `,` + filler +
+		`{"role":"user","content":"tail"}]}`)
+	if got := opencodeGateBody(satisfied); !bytes.Equal(got, satisfied) {
+		t.Fatalf("a gate-satisfied body was rewritten:\ngot:  %s\nwant: %s", got, satisfied)
+	}
+
+	// The same body without the official system message must still be
+	// rewritten, and every client message must survive.
+	prose := bytes.Replace(satisfied, opencodeCLISystemMessage(),
+		[]byte(`{"role":"system","content":"be terse"}`), 1)
+	got := opencodeGateBody(prose)
+	if bytes.Equal(got, prose) {
+		t.Fatal("a body missing the official system message was not rewritten")
+	}
+	if want := strings.Count(string(prose), `"role"`); strings.Count(string(got), `"role"`) != want+1 {
+		t.Errorf("rewrite changed the message count: got %d roles, want %d",
+			strings.Count(string(got), `"role"`), want+1)
+	}
+	if want := strings.Count(string(prose), `"content"`); strings.Count(string(got), `"content"`) != want+1 {
+		t.Errorf("rewrite dropped content fields: got %d, want %d",
+			strings.Count(string(got), `"content"`), want+1)
+	}
+}

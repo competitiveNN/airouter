@@ -1102,6 +1102,14 @@ func ccDataURLMediaType(url string) string {
 // body is unparseable. The response carries the name the client
 // asked for, matching the Responses translator's behaviour.
 func ccBodyModel(body []byte, fallback string) string {
+	// The model is an 8-byte member at the head of the body: decoding the
+	// whole conversation to read it was a full copy per streaming attempt.
+	span, _, found, ok := scanTopLevelMember(body, "model")
+	if ok {
+		if m, ok := jsonStringValue(body, span, found); ok && m != "" {
+			return m
+		}
+	}
 	var partial struct {
 		Model string `json:"model"`
 	}
