@@ -623,8 +623,10 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	}()
 	// One spans scratch for the whole stream: scanRespChunk scans five
 	// objects per event and nothing it returns retains a span past the
-	// event, so the growth is paid once instead of per event.
+	// event, so the growth is paid once instead of per event. The
+	// unescape scratch follows the same rule (see spanStringValueScratch).
 	var spanScratch []jsonSpan
+	var escScratch []byte
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -711,7 +713,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// with a non-object element or a non-integer index, a
 		// completion_tokens that is not a plain non-negative integer,
 		// or trailing bytes after the top-level object.
-		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch)
+		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch, &escScratch)
 		if !spanOK {
 			decoded, derr := decodeRespChunk(raw)
 			if derr != nil {
@@ -831,13 +833,15 @@ type respChunk struct {
 // element is an object; anything else declines.
 func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
 	var scratch []jsonSpan
-	return scanRespChunkScratch(raw, &scratch)
+	var esc []byte
+	return scanRespChunkScratch(raw, &scratch, &esc)
 }
 
-// scanRespChunkScratch is scanRespChunk with a caller-owned spans
-// scratch. Nothing in the result retains a span past the call (strings
-// are materialized copies), so one scratch serves a whole stream.
-func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan) (respChunkChoice, int, bool) {
+// scanRespChunkScratch is scanRespChunk with caller-owned spans and
+// unescape scratches. Nothing in the result retains a span past the
+// call (strings are materialized copies), so both scratches serve a
+// whole stream.
+func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte) (respChunkChoice, int, bool) {
 	var out respChunkChoice
 	root, ok := scanJSONObjectScratch(raw, *scratch)
 	if !ok {
@@ -925,21 +929,21 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan) (respChunkChoice, int
 	// above walked an earlier delta the decoder also applied then
 	// overwrote -- same end state. Keep the walk: it is the decoder's.
 	if span, found := findJSONMember(deltaObj, "content"); found {
-		s, sok := spanStringValue(raw, span)
+		s, sok := spanStringValueScratch(raw, span, esc)
 		if !sok {
 			return out, 0, false
 		}
 		out.Delta.Content = s
 	}
 	if span, found := findJSONMember(deltaObj, "reasoning_content"); found {
-		s, sok := spanStringValue(raw, span)
+		s, sok := spanStringValueScratch(raw, span, esc)
 		if !sok {
 			return out, 0, false
 		}
 		out.Delta.ReasoningContent = s
 	}
 	if span, found := findJSONMember(deltaObj, "tool_calls"); found {
-		calls, cok := scanRespToolCalls(raw, span, scratch)
+		calls, cok := scanRespToolCalls(raw, span, scratch, esc)
 		if !cok {
 			return out, 0, false
 		}
@@ -952,7 +956,7 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan) (respChunkChoice, int
 // mirroring the decoder's int/string fields and declining everything
 // else (float or string index, non-string id/type/name/arguments,
 // non-object element or function).
-func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan) ([]respToolCallDelta, bool) {
+func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte) ([]respToolCallDelta, bool) {
 	if span.Start >= len(raw) || raw[span.Start] != '[' {
 		return nil, false
 	}
@@ -979,7 +983,7 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan) ([]respTo
 			d.Index = n
 		}
 		if sp, found := findJSONMember(obj, "id"); found {
-			s, sok := spanStringValue(raw, sp)
+			s, sok := spanStringValueScratch(raw, sp, esc)
 			if !sok {
 				declined = true
 				return false
@@ -987,7 +991,7 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan) ([]respTo
 			d.ID = s
 		}
 		if sp, found := findJSONMember(obj, "type"); found {
-			s, sok := spanStringValue(raw, sp)
+			s, sok := spanStringValueScratch(raw, sp, esc)
 			if !sok {
 				declined = true
 				return false
@@ -1008,7 +1012,7 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan) ([]respTo
 			}
 			*scratch = fobj.Spans
 			if nsp, found := findJSONMember(fobj, "name"); found {
-				s, sok := spanStringValue(raw, nsp)
+				s, sok := spanStringValueScratch(raw, nsp, esc)
 				if !sok {
 					declined = true
 					return false
@@ -1016,7 +1020,7 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan) ([]respTo
 				d.FunctionName = s
 			}
 			if asp, found := findJSONMember(fobj, "arguments"); found {
-				s, sok := spanStringValue(raw, asp)
+				s, sok := spanStringValueScratch(raw, asp, esc)
 				if !sok {
 					declined = true
 					return false
@@ -1037,6 +1041,14 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan) ([]respTo
 // the decoder's zero value for a string field -- and reports ok; any
 // other non-string declines.
 func spanStringValue(raw []byte, span jsonSpan) (string, bool) {
+	return spanStringValueScratch(raw, span, nil)
+}
+
+// spanStringValueScratch is spanStringValue with a caller-owned unescape
+// scratch: an escaped value decodes into it (capacity reused across
+// members) and is copied to the returned string before the next call, so
+// the scratch never aliases a result. nil scratch allocates per call.
+func spanStringValueScratch(raw []byte, span jsonSpan, esc *[]byte) (string, bool) {
 	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End {
 		return "", false
 	}
@@ -1049,21 +1061,26 @@ func spanStringValue(raw []byte, span jsonSpan) (string, bool) {
 	if raw[span.Start] != '"' {
 		return "", false
 	}
-	end, ok := scanJSONString(raw, span.Start)
+	text, escaped, end, ok := fastJSONString(raw, span.Start)
 	if !ok || end != span.End {
-		return "", false
-	}
-	text, escaped, _, ok := fastJSONString(raw, span.Start)
-	if !ok {
 		return "", false
 	}
 	if !escaped {
 		return string(text), true
 	}
-	b, uok := unescapeJSONStringBytes(raw, span.Start, end)
+	if esc == nil {
+		b, uok := unescapeJSONStringBytes(raw, span.Start, end)
+		if !uok {
+			return "", false
+		}
+		return string(b), true
+	}
+	*esc = (*esc)[:0]
+	b, uok := unescapeJSONStringInto(*esc, raw, span.Start, end)
 	if !uok {
 		return "", false
 	}
+	*esc = b
 	return string(b), true
 }
 
