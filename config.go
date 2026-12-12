@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -46,20 +47,25 @@ type ProviderConfig struct {
 
 	// AuthStyle selects how the API key is presented to the upstream.
 	//
-	// "bearer" (the default) sends `Authorization: Bearer <key>`, which is what
-	// every OpenAI-compatible gateway expects. "raw" sends the key alone, with
-	// no scheme prefix.
+	// "bearer" (the default) sends `Authorization: Bearer <key>`, which is
+	// what every OpenAI-compatible gateway expects. "raw" sends the key
+	// alone in Authorization. "x-api-key" sends it in a separate header,
+	// `x-api-key: <key>`, and no Authorization header at all.
 	//
-	// The Kilo Code gateway (api.kilo.ai) is the one upstream that needs "raw".
-	// Measured live on 2026-12-01 with a valid key: the same request answers
-	// `401 {"error":{"code":"INVALID_TOKEN","message":"Your authentication token
-	// is invalid. Please sign in again."}}` with `Bearer <key>` and HTTP 200
-	// with the bare token. The key was never the problem -- only the header
-	// shape was, and the gateway reported it as if the credential had died.
+	// The Kilo Code gateway (api.kilo.ai) is the one upstream that needs
+	// "x-api-key". Measured live on 2026-12-12 with the configured key: the
+	// same request answers HTTP 200 with no Authorization header (free
+	// models answer even unauthenticated) and 401
+	// `{"error":"invalid_token","success":false}` with ANY Authorization
+	// header at all -- bare token, `Bearer <key>`, even empty. The Dec-1
+	// reading ("raw" bare token works, Bearer does not) inverted: the
+	// gateway now treats the presence of Authorization itself as a dead
+	// credential. The key was never the problem -- only the header shape,
+	// and the gateway reports it as if the credential had died.
 	//
-	// Left empty, the style is inferred from the provider URL (a Kilo gateway
-	// host gets "raw"). Set it explicitly to pin the behaviour for a custom
-	// domain that fronts a Kilo gateway.
+	// Left empty, the style is inferred from the provider URL (a Kilo
+	// gateway host gets "x-api-key"). Set it explicitly to pin the
+	// behaviour for a custom domain that fronts a Kilo gateway.
 	AuthStyle string `yaml:"auth_style,omitempty"`
 
 	// Proxies is the provider-wide nested proxy configuration. It groups the
@@ -214,14 +220,20 @@ const (
 	authStyleBearer = "bearer"
 	// authStyleRaw sends `Authorization: <key>`, with no scheme prefix.
 	authStyleRaw = "raw"
+	// authStyleXAPIKey sends `x-api-key: <key>` and NO Authorization header.
+	// It is the Kilo gateway's shape (see kiloGatewayHostSuffixes).
+	authStyleXAPIKey = "x-api-key"
 )
 
-// kiloGatewayHostSuffixes are the host suffixes whose gateway expects the bare
-// token in the Authorization header. A Kilo gateway answers a
-// `Bearer <key>` request with `401 INVALID_TOKEN` ("Your authentication token
-// is invalid. Please sign in again.") and serves the identical request with
-// the token alone, so the scheme prefix is the whole difference between a
-// working provider and one that looks like it has a dead credential.
+// kiloGatewayHostSuffixes are the host suffixes whose gateway must receive
+// the token in `x-api-key`, never in Authorization. A Kilo gateway answers
+// ANY Authorization header (bare token, `Bearer <key>`, even empty) with
+// `401 {"error":"invalid_token","success":false}` -- the header's presence
+// is read as a dead credential, so a valid key demoted every kilocode
+// endpoint in every chain. With the token in `x-api-key` (and no
+// Authorization) the identical request is served (measured live
+// 2026-12-12; free models answer even unauthenticated, paid models need a
+// valid `x-api-key`).
 var kiloGatewayHostSuffixes = []string{"kilo.ai", "kilocode.ai"}
 
 // isKiloGatewayURL reports whether rawURL points at a Kilo Code gateway.
@@ -243,21 +255,40 @@ func isKiloGatewayURL(rawURL string) bool {
 // setting when there is one, otherwise the style implied by the provider URL.
 func (p ProviderConfig) authStyle() string {
 	switch strings.ToLower(strings.TrimSpace(p.AuthStyle)) {
+	case authStyleXAPIKey:
+		return authStyleXAPIKey
 	case authStyleRaw:
 		return authStyleRaw
 	case authStyleBearer:
 		return authStyleBearer
 	}
 	if isKiloGatewayURL(p.URL) {
-		return authStyleRaw
+		return authStyleXAPIKey
 	}
 	return authStyleBearer
 }
 
-// AuthHeader returns the Authorization header value for apiKey, or "" when
-// there is no key to send.
-func (p ProviderConfig) AuthHeader(apiKey string) string {
+// ApplyAuth sets the credential headers on req for apiKey. The x-api-key
+// style must leave Authorization entirely unset: the Kilo gateway rejects
+// any Authorization header, even an empty one.
+func (p ProviderConfig) ApplyAuth(req *http.Request, apiKey string) {
 	if apiKey == "" {
+		return
+	}
+	switch p.authStyle() {
+	case authStyleXAPIKey:
+		req.Header.Set("X-Api-Key", apiKey)
+	case authStyleRaw:
+		req.Header.Set("Authorization", apiKey)
+	default:
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+}
+
+// AuthHeader returns the Authorization header value for apiKey, or "" when
+// there is no key to send -- or when the key travels in x-api-key instead.
+func (p ProviderConfig) AuthHeader(apiKey string) string {
+	if apiKey == "" || p.authStyle() == authStyleXAPIKey {
 		return ""
 	}
 	if p.authStyle() == authStyleRaw {
@@ -266,20 +297,30 @@ func (p ProviderConfig) AuthHeader(apiKey string) string {
 	return "Bearer " + apiKey
 }
 
-// AuthHeaderForURL returns the Authorization header value for apiKey sent to
-// rawURL, using the same inference as ProviderConfig.AuthHeader.
-//
-// It exists for the paths that talk to an upstream the CLIENT named rather
-// than one the config describes -- the web-chat proxy -- which have no
-// ProviderConfig to ask. Without it those paths would send `Bearer` to a Kilo
-// gateway and get the same 401 INVALID_TOKEN this inference exists to
-// prevent.
-func AuthHeaderForURL(rawURL, apiKey string) string {
+// ApplyAuthForURL is ApplyAuth for a client-named upstream URL (the web-chat
+// proxy), which has no ProviderConfig to ask: the style is inferred from the
+// URL host alone.
+func ApplyAuthForURL(req *http.Request, rawURL, apiKey string) {
 	if apiKey == "" {
-		return ""
+		return
 	}
 	if isKiloGatewayURL(rawURL) {
-		return apiKey
+		req.Header.Set("X-Api-Key", apiKey)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+}
+
+// AuthHeaderForURL returns the Authorization header value for apiKey sent to
+// rawURL, or "" when the key travels in x-api-key instead (Kilo gateways).
+//
+// It exists for the paths that talk to an upstream the CLIENT named rather
+// than one the config describes -- the web-chat proxy. Without it those
+// paths would send Authorization to a Kilo gateway and get the same
+// invalid_token 401 this inference exists to prevent.
+func AuthHeaderForURL(rawURL, apiKey string) string {
+	if apiKey == "" || isKiloGatewayURL(rawURL) {
+		return ""
 	}
 	return "Bearer " + apiKey
 }
@@ -1455,11 +1496,11 @@ func (c *Config) validate() error {
 		}
 		// An unknown auth style is a typo that would otherwise silently fall
 		// back to the bearer default -- which is exactly how the Kilo gateway
-		// ended up answering INVALID_TOKEN for a perfectly good key.
+		// ended up answering invalid_token for a perfectly good key.
 		switch strings.ToLower(strings.TrimSpace(p.AuthStyle)) {
-		case "", authStyleBearer, authStyleRaw:
+		case "", authStyleBearer, authStyleRaw, authStyleXAPIKey:
 		default:
-			return fmt.Errorf("provider %s auth_style %q must be %q or %q", name, p.AuthStyle, authStyleBearer, authStyleRaw)
+			return fmt.Errorf("provider %s auth_style %q must be %q, %q or %q", name, p.AuthStyle, authStyleBearer, authStyleRaw, authStyleXAPIKey)
 		}
 		// priority_modifier is a standing score multiplier: 0 means unset
 		// (neutral), and any other value must be a positive finite number

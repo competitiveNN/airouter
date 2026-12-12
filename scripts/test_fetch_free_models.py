@@ -1079,6 +1079,40 @@ def test_probe_endpoint_uses_the_gate_body_for_opencode():
     assert names == {"bash", "read"}, names
 
 
+def test_probe_endpoint_kilo_uses_x_api_key_not_bearer():
+    """Kilo answers ANY Authorization header with 401 invalid_token.
+
+    A Bearer probe against a kilo.ai endpoint would record a working
+    model permanently dead -- a statement about the probe, not the model.
+    The credential must travel in x-api-key with no Authorization header.
+    """
+    sent = {}
+
+    def opener(req, timeout=None):
+        sent["headers"] = {k.lower(): v for k, v in req.header_items()}
+        class _R:
+            status = 200
+            def read(self, *_a): return b"{}"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        return _R()
+
+    res = ff.probe_endpoint("https://api.kilo.ai/api/gateway/v1", "m:free", "k",
+                            opener=opener)
+    assert res["verdict"] == "live", res
+    assert sent["headers"].get("x-api-key") == "k", sent["headers"]
+    assert "authorization" not in sent["headers"], sent["headers"]
+
+
+def test_classify_probe_status_invalid_token_is_unknown_not_dead():
+    """An auth-shape refusal is our header bug, not a dead model."""
+    body = b'{"error":"invalid_token","success":false}'
+    assert ff.classify_probe_status(401, body) == "unknown"
+    assert ff.classify_probe_status(403, body) == "unknown"
+    # A genuine dead-key 401 stays a verdict.
+    assert ff.classify_probe_status(401, b'{"error":{"message":"Invalid API key"}}') == "dead"
+
+
 def test_mark_unverified_leaves_verified_unset():
     """Never-probed must mean `unknown`, not `dead`.
 

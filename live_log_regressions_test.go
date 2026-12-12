@@ -41,7 +41,7 @@ func TestFailoverReasonResolvesStatusFromProviderError(t *testing.T) {
 		want FailoverReason
 	}{
 		{"429 rate limit", &ProviderError{StatusCode: 429, Body: []byte(`{"error":{"message":"rate limited"}}`)}, FailoverHTTP429},
-		{"401 dead key", &ProviderError{StatusCode: 401, Body: []byte(`{"error":"invalid_token"}`)}, FailoverHTTP4xx},
+		{"401 dead key", &ProviderError{StatusCode: 401, Body: []byte(`{"error":{"message":"Invalid API key"}}`)}, FailoverHTTP4xx},
 		{"403 forbidden", &ProviderError{StatusCode: 403, Body: []byte(`{"error":"forbidden"}`)}, FailoverHTTP4xx},
 		{"500 upstream error", &ProviderError{StatusCode: 500, Body: []byte(`{"error":"boom"}`)}, FailoverHTTP5xx},
 		{"400 malformed request", &ProviderError{StatusCode: 400, Body: []byte(`{"error":{"message":"bad request"}}`)}, FailoverHTTP4xx},
@@ -309,7 +309,8 @@ func TestFailoverReasonStatusClassSurvivesOrdering(t *testing.T) {
 		{"400 insufficient credits", 400, `{"error":{"message":"insufficient credits"}}`, FailoverQuota},
 		{"400 protocol refusal", 400, `{"error":{"type":"ModelProtocolUnsupported"}}`, FailoverProtocol},
 		{"400 malformed request", 400, `{"error":{"message":"bad request"}}`, FailoverHTTP4xx},
-		{"401 dead key", 401, `{"error":{"message":"invalid_token"}}`, FailoverHTTP4xx},
+		{"401 dead key", 401, `{"error":{"message":"Invalid API key"}}`, FailoverHTTP4xx},
+		{"401 kilo auth shape", 401, `{"error":"invalid_token","success":false}`, FailoverAuthShape},
 		{"500 upstream error", 500, `{"error":{"message":"boom"}}`, FailoverHTTP5xx},
 	}
 	for _, tc := range cases {

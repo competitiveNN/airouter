@@ -1141,6 +1141,13 @@ def classify_probe_status(status: int, body: bytes = b"") -> str:
     """
     if status == 429 or status >= 500:
         return "unknown"
+    # An auth-shape refusal (Kilo's `invalid_token`) is a statement about
+    # our header, not about the model: recording it `dead` would blacklist
+    # a working model for the probe's own mistake. `unknown` keeps it
+    # unprobed, exactly like a transport failure. Genuine 401s (a dead
+    # key) keep the `dead` verdict below.
+    if status in (401, 403) and b"invalid_token" in body.lower():
+        return "unknown"
     if status in PROBE_DEAD_STATUSES:
         return "dead"
     if 200 <= status < 300:
@@ -1213,6 +1220,11 @@ def probe_endpoint(endpoint: str, model_id: str, api_key: str,
     gate (stream + the bash/read tool pair). Without it the call 403s on its own
     request shape and `big-pickle` is recorded as permanently dead, which is a
     statement about the probe, not about the model.
+
+    A Kilo gateway endpoint (`kilo.ai` host) takes the credential in
+    `x-api-key` and NO Authorization header: any Authorization header is
+    answered `401 invalid_token` (measured live 2026-12-12), so a Bearer
+    probe would record a working model permanently dead.
     """
     if opencode_gate:
         body = opencode_gate_bodies(model_id)[0][1]
@@ -1222,12 +1234,22 @@ def probe_endpoint(endpoint: str, model_id: str, api_key: str,
             "messages": [{"role": "user", "content": "ping"}],
             "max_tokens": 1,
         }).encode()
-    headers = {
-        **HEADERS,
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-        **(extra_headers or {}),
-    }
+    host = urllib.parse.urlparse(endpoint).hostname or ""
+    if host == "kilo.ai" or host.endswith(".kilo.ai") or host == "kilocode.ai" or host.endswith(".kilocode.ai"):
+        headers = {
+            **HEADERS,
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            **(extra_headers or {}),
+        }
+        headers.pop("Authorization", None)
+    else:
+        headers = {
+            **HEADERS,
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            **(extra_headers or {}),
+        }
     checked_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     req = urllib.request.Request(endpoint + "/chat/completions", data=body, headers=headers)
     open_url = opener or urllib.request.urlopen
