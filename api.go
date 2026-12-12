@@ -2078,21 +2078,21 @@ func appendAssistantMessage(body []byte, content string, toolCalls []streamToolC
 			// emits complete tool calls to the client, but the fallback
 			// accumulator also holds partial deltas for replay. Replaying an
 			// incomplete one would break the next model's parser.
-			if tc.Name == "" {
+			if len(tc.nameB) == 0 {
 				continue
 			}
 			m := map[string]interface{}{}
-			if tc.ID != "" {
-				m["id"] = tc.ID
+			if len(tc.idB) > 0 {
+				m["id"] = tc.ID()
 			}
-			if tc.Type != "" {
-				m["type"] = tc.Type
+			if len(tc.typB) > 0 {
+				m["type"] = tc.Type()
 			}
 			fn := map[string]interface{}{
-				"arguments": tc.Arguments,
+				"arguments": tc.Arguments(),
 			}
-			if tc.Name != "" {
-				fn["name"] = tc.Name
+			if len(tc.nameB) > 0 {
+				fn["name"] = tc.Name()
 			}
 			m["function"] = fn
 			atcs = append(atcs, m)
@@ -3954,16 +3954,16 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 				found := false
 				for i := range accumulatedTCs {
 					if accumulatedTCs[i].Index == tc.Index {
-						if tc.ID != "" {
-							accumulatedTCs[i].ID = tc.ID
+						if len(tc.idB) > 0 {
+							accumulatedTCs[i].setID(tc.idB)
 						}
-						if tc.Type != "" {
-							accumulatedTCs[i].Type = tc.Type
+						if len(tc.typB) > 0 {
+							accumulatedTCs[i].setType(tc.typB)
 						}
-						if tc.Name != "" {
-							accumulatedTCs[i].Name = tc.Name
+						if len(tc.nameB) > 0 {
+							accumulatedTCs[i].setName(tc.nameB)
 						}
-						accumulatedTCs[i].Arguments += tc.Arguments
+						accumulatedTCs[i].appendArgs(tc.argsB)
 						found = true
 						break
 					}

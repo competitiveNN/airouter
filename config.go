@@ -921,15 +921,15 @@ func opencodeAggregateStream(body []byte, model string, created int64) ([]byte, 
 					target = &tcs[len(tcs)-1]
 				}
 				if tc.ID != "" {
-					target.ID = tc.ID
+					target.setID([]byte(tc.ID))
 				}
 				if tc.Type != "" {
-					target.Type = tc.Type
+					target.setType([]byte(tc.Type))
 				}
 				if tc.Function.Name != "" {
-					target.Name = tc.Function.Name
+					target.setName([]byte(tc.Function.Name))
 				}
-				target.Arguments += tc.Function.Arguments
+				target.appendArgs([]byte(tc.Function.Arguments))
 			}
 		}
 	}
@@ -944,9 +944,9 @@ func opencodeAggregateStream(body []byte, model string, created int64) ([]byte, 
 	if len(tcs) > 0 {
 		msg.ToolCalls = make([]ChatCompletionToolCall, 0, len(tcs))
 		for _, tc := range tcs {
-			call := ChatCompletionToolCall{ID: tc.ID, Type: tc.Type}
-			call.Function.Name = tc.Name
-			call.Function.Arguments = tc.Arguments
+			call := ChatCompletionToolCall{ID: tc.ID(), Type: tc.Type()}
+			call.Function.Name = tc.Name()
+			call.Function.Arguments = tc.Arguments()
 			msg.ToolCalls = append(msg.ToolCalls, call)
 		}
 	}

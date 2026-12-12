@@ -175,7 +175,7 @@ func TestIdleTimeoutSurvivesSlowToolCallDeltas(t *testing.T) {
 	if idle.idle.Load() {
 		t.Fatal("the idle watchdog fired while the upstream was streaming tool-call deltas")
 	}
-	if len(tcs) != 1 || tcs[0].Arguments != `{"command":"ls"}` {
+	if len(tcs) != 1 || tcs[0].Arguments() != `{"command":"ls"}` {
 		t.Fatalf("tool call = %+v, want the coalesced bash call", tcs)
 	}
 	if !strings.Contains(buf.String(), `"name":"bash"`) {

@@ -2425,14 +2425,14 @@ func TestStreamSSE_CoalescesToolCallDeltas(t *testing.T) {
 	if len(tcs) != 1 {
 		t.Fatalf("expected 1 coalesced tool call in fallback accumulator, got %d (%+v)", len(tcs), tcs)
 	}
-	if tcs[0].Name != "read_file" {
-		t.Errorf("expected tool name read_file, got %q", tcs[0].Name)
+	if tcs[0].Name() != "read_file" {
+		t.Errorf("expected tool name read_file, got %q", tcs[0].Name())
 	}
-	if tcs[0].ID != "call_abc" {
-		t.Errorf("expected tool id call_abc, got %q", tcs[0].ID)
+	if tcs[0].ID() != "call_abc" {
+		t.Errorf("expected tool id call_abc, got %q", tcs[0].ID())
 	}
-	if tcs[0].Arguments != "ab" {
-		t.Errorf("expected concatenated arguments %q, got %q", "ab", tcs[0].Arguments)
+	if tcs[0].Arguments() != "ab" {
+		t.Errorf("expected concatenated arguments %q, got %q", "ab", tcs[0].Arguments())
 	}
 	_ = acc
 
@@ -2498,7 +2498,7 @@ func TestStreamSSE_IncompleteToolCallDropped(t *testing.T) {
 	if len(tcs) != 1 {
 		t.Fatalf("expected 1 tool call in fallback accumulator, got %d", len(tcs))
 	}
-	if tcs[0].ID != "call_xyz" {
+	if tcs[0].ID() != "call_xyz" {
 		t.Errorf("expected tool id call_xyz, got %+v", tcs[0])
 	}
 	// Client should NOT see the incomplete tool call — only [DONE].
@@ -2529,7 +2529,7 @@ func TestStreamSSE_EmptyArgsToolCallEmitted(t *testing.T) {
 	if len(tcs) != 1 {
 		t.Fatalf("expected 1 tool call in accumulator, got %d", len(tcs))
 	}
-	if tcs[0].Name != "get_time" || tcs[0].ID != "call_1" {
+	if tcs[0].Name() != "get_time" || tcs[0].ID() != "call_1" {
 		t.Errorf("expected tool call get_time/call_1, got %+v", tcs[0])
 	}
 	// The synthesized tool call MUST appear in the client stream before [DONE].
@@ -2631,8 +2631,8 @@ func TestStreamSSE_ToolCallWithContent(t *testing.T) {
 	if len(tcs) != 1 {
 		t.Fatalf("expected 1 tool call in accumulator, got %d", len(tcs))
 	}
-	if tcs[0].Name != "lookup" {
-		t.Errorf("expected tool name lookup, got %q", tcs[0].Name)
+	if tcs[0].Name() != "lookup" {
+		t.Errorf("expected tool name lookup, got %q", tcs[0].Name())
 	}
 
 	clientPayload := buf.String()
@@ -2696,14 +2696,14 @@ func TestStreamSSE_NameArrivesLate(t *testing.T) {
 	if len(tcs) != 1 {
 		t.Fatalf("expected 1 tool call in accumulator, got %d (%+v)", len(tcs), tcs)
 	}
-	if tcs[0].Name != "read_file" {
-		t.Errorf("expected tool name read_file, got %q", tcs[0].Name)
+	if tcs[0].Name() != "read_file" {
+		t.Errorf("expected tool name read_file, got %q", tcs[0].Name())
 	}
-	if tcs[0].ID != "call_late" {
-		t.Errorf("expected tool id call_late, got %q", tcs[0].ID)
+	if tcs[0].ID() != "call_late" {
+		t.Errorf("expected tool id call_late, got %q", tcs[0].ID())
 	}
-	if tcs[0].Arguments != `{"path":"/tmp/x"}` {
-		t.Errorf("expected arguments %q, got %q", `{"path":"/tmp/x"}`, tcs[0].Arguments)
+	if tcs[0].Arguments() != `{"path":"/tmp/x"}` {
+		t.Errorf("expected arguments %q, got %q", `{"path":"/tmp/x"}`, tcs[0].Arguments())
 	}
 
 	clientPayload := buf.String()
@@ -2754,12 +2754,12 @@ func TestStreamSSE_PartialArgumentsAcrossChunks(t *testing.T) {
 	if len(tcs) != 1 {
 		t.Fatalf("expected 1 tool call in accumulator, got %d (%+v)", len(tcs), tcs)
 	}
-	if tcs[0].Name != "process" {
-		t.Errorf("expected tool name process, got %q", tcs[0].Name)
+	if tcs[0].Name() != "process" {
+		t.Errorf("expected tool name process, got %q", tcs[0].Name())
 	}
 	expectedArgs := `{"key": "value", "data": "some_long_content_here"}`
-	if tcs[0].Arguments != expectedArgs {
-		t.Errorf("expected arguments %q, got %q", expectedArgs, tcs[0].Arguments)
+	if tcs[0].Arguments() != expectedArgs {
+		t.Errorf("expected arguments %q, got %q", expectedArgs, tcs[0].Arguments())
 	}
 
 	clientPayload := buf.String()
@@ -2808,11 +2808,11 @@ func TestStreamSSE_SameIndexOverwrite(t *testing.T) {
 		t.Fatalf("expected 1 tool call in accumulator, got %d (%+v)", len(tcs), tcs)
 	}
 	// The second tool call overwrites the first at the same index.
-	if tcs[0].Name != "second_func" {
-		t.Errorf("expected second_func to overwrite first_func, got %q", tcs[0].Name)
+	if tcs[0].Name() != "second_func" {
+		t.Errorf("expected second_func to overwrite first_func, got %q", tcs[0].Name())
 	}
-	if tcs[0].ID != "call_second" {
-		t.Errorf("expected id call_second, got %q", tcs[0].ID)
+	if tcs[0].ID() != "call_second" {
+		t.Errorf("expected id call_second, got %q", tcs[0].ID())
 	}
 
 	clientPayload := buf.String()
@@ -2833,9 +2833,9 @@ func TestStreamSSE_SameIndexOverwrite(t *testing.T) {
 func TestAppendAssistantMessage_FiltersIncompleteToolCalls(t *testing.T) {
 	base := `{"model":"smart","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	tcs := []streamToolCall{
-		{Index: 0, ID: "complete_1", Type: "function", Name: "read_file", Arguments: `{"path":"/x"}`},
-		{Index: 1, ID: "incomplete_1", Type: "function", Arguments: `{"path":"/y"}`},
-		{Index: 2, ID: "complete_2", Type: "function", Name: "write_file", Arguments: `{"path":"/z"}`},
+		{Index: 0, idB: []byte("complete_1"), typB: []byte("function"), nameB: []byte("read_file"), argsB: []byte(`{"path":"/x"}`)},
+		{Index: 1, idB: []byte("incomplete_1"), typB: []byte("function"), argsB: []byte(`{"path":"/y"}`)},
+		{Index: 2, idB: []byte("complete_2"), typB: []byte("function"), nameB: []byte("write_file"), argsB: []byte(`{"path":"/z"}`)},
 	}
 
 	body := appendAssistantMessage([]byte(base), "partial content", tcs, "")
@@ -3155,7 +3155,7 @@ func TestStreamSSE_BoundedBodyGrowth(t *testing.T) {
 	// Simulate 5 failed streaming attempts, each producing partial output.
 	for i := 0; i < 5; i++ {
 		partial := fmt.Sprintf("partial%d ", i)
-		toolCalls := []streamToolCall{{Index: 0, ID: fmt.Sprintf("call_%d", i), Name: "fn", Arguments: "{}"}}
+		toolCalls := []streamToolCall{{Index: 0, idB: []byte(fmt.Sprintf("call_%d", i)), nameB: []byte("fn"), argsB: []byte("{}")}}
 		body = appendAssistantMessage(body, partial, toolCalls, "")
 	}
 
@@ -6022,19 +6022,19 @@ func refAppendAssistantMessage(body []byte, content string, toolCalls []streamTo
 	if len(toolCalls) > 0 {
 		atcs := make([]map[string]interface{}, 0, len(toolCalls))
 		for _, tc := range toolCalls {
-			if tc.Name == "" {
+			if tc.Name() == "" {
 				continue
 			}
 			m := map[string]interface{}{}
-			if tc.ID != "" {
-				m["id"] = tc.ID
+			if tc.ID() != "" {
+				m["id"] = tc.ID()
 			}
-			if tc.Type != "" {
-				m["type"] = tc.Type
+			if tc.Type() != "" {
+				m["type"] = tc.Type()
 			}
 			m["function"] = map[string]interface{}{
-				"arguments": tc.Arguments,
-				"name":      tc.Name,
+				"arguments": tc.Arguments(),
+				"name":      tc.Name(),
 			}
 			atcs = append(atcs, m)
 		}
@@ -6108,9 +6108,9 @@ func TestInjectMaxTokensMatchesDecoderRoundTrip(t *testing.T) {
 
 func TestAppendAssistantMessageMatchesDecoderRoundTrip(t *testing.T) {
 	tcs := []streamToolCall{
-		{Index: 0, ID: "call_1", Type: "function", Name: "read_file", Arguments: `{"path":"/x"}`},
+		{Index: 0, idB: []byte("call_1"), typB: []byte("function"), nameB: []byte("read_file"), argsB: []byte(`{"path":"/x"}`)},
 		// An incomplete call must be dropped by both implementations.
-		{Index: 1, ID: "call_2", Type: "function", Arguments: `{"path":"/y"}`},
+		{Index: 1, idB: []byte("call_2"), typB: []byte("function"), argsB: []byte(`{"path":"/y"}`)},
 	}
 	for _, body := range rewriteCorpus {
 		want := refAppendAssistantMessage([]byte(body), "partial", tcs)

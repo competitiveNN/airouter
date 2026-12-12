@@ -70,6 +70,19 @@ var markupClosers = []string{
 	"</tool_call>",
 }
 
+// markupMarkerBytes is the byte form of both vocabularies, built once:
+// the per-event gate used to allocate []byte(marker) per check.
+var markupMarkerBytes [][]byte
+
+func init() {
+	for _, m := range markupOpeners {
+		markupMarkerBytes = append(markupMarkerBytes, []byte(m))
+	}
+	for _, m := range markupClosers {
+		markupMarkerBytes = append(markupMarkerBytes, []byte(m))
+	}
+}
+
 func classifyMarkupTag(s string) (isMarkup bool, closer bool) {
 	for _, t := range markupTags {
 		if strings.HasPrefix(s, t) {
@@ -84,49 +97,54 @@ func classifyMarkupTag(s string) (isMarkup bool, closer bool) {
 // from an earlier chunk could complete one here. A bare '<' (HTML, generics,
 // comparisons) is not markup and must not force a decode: the completion
 // and per-chunk scrubbers decode the whole body just to read two fields.
+//
+// One '<' sweep serves every marker: the old per-marker bytes.Contains
+// re-scanned the whole payload once per vocabulary entry (13 passes per
+// event) and rebuilt []byte(marker) on every fragment check.
 func payloadMarkupPossible(payload []byte, held bool) bool {
 	if held {
 		return true
 	}
-	for _, m := range markupOpeners {
-		if bytes.Contains(payload, []byte(m)) {
-			return true
-		}
-	}
-	for _, m := range markupClosers {
-		if bytes.Contains(payload, []byte(m)) {
-			return true
-		}
-	}
-	// A marker split across chunks: some '<' in this chunk begins a proper
-	// prefix of a marker (the '<' included), so the next chunk may complete
-	// it. The payload is JSON, so the fragment ends at the string's closing
-	// quote (or an escape): truncate there before comparing. Every '<' is
-	// checked, not just the last: one field's prose '<' must not mask
-	// another field's held-back fragment. Decode now so the scrubber can
-	// hold it instead of leaking it.
 	for from := 0; ; {
 		i := bytes.IndexByte(payload[from:], '<')
 		if i < 0 {
 			return false
 		}
 		i += from
-		frag := payload[i:]
-		if j := bytes.IndexAny(frag[1:], `"\`); j >= 0 {
-			frag = frag[:j+1]
-		}
-		for _, m := range markupOpeners {
-			if len(frag) < len(m) && bytes.HasPrefix([]byte(m), frag) {
-				return true
-			}
-		}
-		for _, m := range markupClosers {
-			if len(frag) < len(m) && bytes.HasPrefix([]byte(m), frag) {
-				return true
-			}
+		if markupAt(payload, i) {
+			return true
 		}
 		from = i + 1
 	}
+}
+
+// markupAt reports whether the '<' at payload[i] begins a complete marker,
+// or a fragment that could still grow into one (the payload is JSON, so the
+// fragment ends at the string's closing quote or an escape).
+func markupAt(payload []byte, i int) bool {
+	rest := payload[i:]
+	for _, m := range markupMarkerBytes {
+		if bytes.HasPrefix(rest, m) {
+			return true
+		}
+	}
+	// Fragment check: truncate at the JSON string end before comparing.
+	// Every '<' is checked, not just the last: one field's prose '<' must
+	// not mask another field's held-back fragment. Decode now so the
+	// scrubber can hold it instead of leaking it.
+	frag := rest
+	for j := 1; j < len(frag); j++ {
+		if frag[j] == '"' || frag[j] == '\\' {
+			frag = frag[:j]
+			break
+		}
+	}
+	for _, m := range markupMarkerBytes {
+		if len(frag) < len(m) && bytes.HasPrefix(m, frag) {
+			return true
+		}
+	}
+	return false
 }
 
 // markupFieldState holds the scrubbing state for one streamed field.
