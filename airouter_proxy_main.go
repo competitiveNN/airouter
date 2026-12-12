@@ -366,7 +366,7 @@ func (s *providerServer) forwardChat(w http.ResponseWriter, r *http.Request, bod
 		ep := endpoint
 		ep.setKeyIndex(idx)
 
-		resp, release, err := s.gateway.proxy.Forward(ctx, body, ep, sessionID)
+		resp, release, err := s.gateway.proxy.Forward(ctx, body, ep, sessionID, nil)
 		if err != nil {
 			lastErr = err
 			var pErr *ProxyError
