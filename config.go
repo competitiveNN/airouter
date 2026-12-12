@@ -1003,6 +1003,15 @@ type ModelEndpoint struct {
 	// The value is the maximum number of different proxies to try on this
 	// endpoint before falling back to the next model in the chain.
 	Proxy int `yaml:"proxy,omitempty" json:"proxy,omitempty"`
+
+	// key and modelKey are the precomputed Key()/ModelKey() strings,
+	// populated by prepareEndpoints at config load and copied along with
+	// every endpoint copy. Empty means "not prepared" — Key() falls back
+	// to computing, which keeps endpoints built ad hoc in tests and in the
+	// commandcode/opencode shims correct without an allocation on the
+	// config-loaded hot path.
+	key      string `yaml:"-" json:"-"`
+	modelKey string `yaml:"-" json:"-"`
 }
 
 // UpstreamProtocol resolves the configured Protocol, defaulting to chat.
@@ -1025,6 +1034,12 @@ func (e ModelEndpoint) IntelligenceEqual(other ModelEndpoint) bool {
 }
 
 func (e ModelEndpoint) Key() string {
+	// The cached key is the APIKeyIndex-0 form (see prepareEndpoints), so
+	// it is only valid verbatim for a key-0 endpoint. An expanded copy
+	// carrying a nonzero index must recompute.
+	if e.APIKeyIndex == 0 && e.key != "" {
+		return e.key
+	}
 	if e.APIKeyIndex > 0 {
 		// Concatenation, not fmt.Sprintf: this is called for every endpoint
 		// of every chain on every selection, and the sort comparator below
@@ -1032,6 +1047,32 @@ func (e ModelEndpoint) Key() string {
 		return e.Provider + ":" + e.Model + ":" + strconv.Itoa(e.APIKeyIndex)
 	}
 	return e.Provider + ":" + e.Model
+}
+
+// prepareEndpoints precomputes the APIKeyIndex-0 key of every chain
+// endpoint (and the modelKey used for vision/protocol state). Called once
+// per config load so the hot selection path reads the strings back instead
+// of re-concatenating them per attempt. Copies carrying a nonzero
+// APIKeyIndex ignore the cached key, so an expanded endpoint still
+// recomputes — only the common key-0 endpoint pays the cache hit.
+func prepareEndpoints(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	for name, m := range cfg.Models {
+		chain := m.Chain
+		for i := range chain {
+			ep := &chain[i]
+			if ep.Provider == "" {
+				continue
+			}
+			mk := ep.Provider + ":" + ep.Model
+			ep.modelKey = mk
+			ep.key = mk
+		}
+		m.Chain = chain
+		cfg.Models[name] = m
+	}
 }
 
 // appendEndpointKey appends the endpoint's key to buf without building a
@@ -1052,6 +1093,9 @@ func appendEndpointKey(buf []byte, ep *ModelEndpoint) []byte {
 // is used. This is used for properties that are model-level (vision support,
 // protocol) rather than key-level (cooldowns, circuits).
 func (e ModelEndpoint) ModelKey() string {
+	if e.modelKey != "" {
+		return e.modelKey
+	}
 	return e.Provider + ":" + e.Model
 }
 
@@ -1296,6 +1340,7 @@ func LoadConfig(path string) (*Config, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	prepareEndpoints(&cfg)
 	return &cfg, nil
 }
 

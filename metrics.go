@@ -375,11 +375,28 @@ func (m *Metrics) counterFailure(key labelKey) *atomic.Int64 {
 // Request records a successful or failed request.
 func (m *Metrics) Request(model string, status int, latency time.Duration) {
 	m.requestsTotal.Add(1)
-	m.counterModel(singleLabelKey("model", model)).Add(1)
-	m.counterStatus(singleLabelKey("status", strconv.Itoa(status))).Add(1)
+	// Hot path: a tracked model/status is looked up from a stack buffer
+	// (labelKeyHitCounter/Status) instead of building the pre-rendered
+	// label string only to find it in the map. The miss path (a new
+	// label, or one needing escape) still goes through the admitting
+	// counterModel/counterStatus with the materialized key.
+	if c, ok := m.labelKeyHitCounter(m.requestsByModel, "model", model); ok {
+		c.Add(1)
+	} else {
+		m.counterModel(singleLabelKey("model", model)).Add(1)
+	}
+	if c, ok := m.labelKeyHitStatus(m.requestsByStatus, status); ok {
+		c.Add(1)
+	} else {
+		m.counterStatus(singleLabelKey("status", strconv.Itoa(status))).Add(1)
+	}
 	if status >= 400 {
 		m.failuresTotal.Add(1)
-		m.counterFailure(singleLabelKey("status", strconv.Itoa(status))).Add(1)
+		if c, ok := m.labelKeyHitStatus(m.failuresByStatus, status); ok {
+			c.Add(1)
+		} else {
+			m.counterFailure(singleLabelKey("status", strconv.Itoa(status))).Add(1)
+		}
 	}
 	secs := latency.Seconds()
 	m.latencySumNS.Add(latency.Nanoseconds())
@@ -1038,6 +1055,56 @@ type labelKey string
 // assertion that matters here, not "it parses".
 func singleLabelKey(name, value string) labelKey {
 	return bareKey(name, labelEscape(value))
+}
+
+// labelKeyHitCounter looks up the one-label key for (name, value) in store
+// without building the pre-rendered string. Every client request pays a
+// lookup for a logical-model/status value that is already tracked; building
+// `model="smart"` only to find it in the map costs 2-3 allocations per
+// request. Go's map lookup with a string([]byte) conversion does not
+// allocate, so the whole check is: assemble the would-be key in a stack
+// buffer and look it up under the read lock. The escaped form must match
+// exactly what singleLabelKey stores, so a value needing escape is never a
+// hit here — it takes the allocating admit path. Values longer than the
+// stack buffer also take it.
+func (m *Metrics) labelKeyHitCounter(store map[labelKey]*atomic.Int64, name, value string) (*atomic.Int64, bool) {
+	if strings.ContainsAny(value, "\\\"\n") {
+		return nil, false
+	}
+	var buf [160]byte
+	if len(name)+len(value)+3 > len(buf) {
+		return nil, false
+	}
+	n := copy(buf[:], name)
+	buf[n] = '='
+	n++
+	buf[n] = '"'
+	n++
+	n += copy(buf[n:], value)
+	buf[n] = '"'
+	n++
+	m.mu.RLock()
+	c, ok := store[labelKey(buf[:n])]
+	m.mu.RUnlock()
+	return c, ok
+}
+
+// labelKeyHitStatus is labelKeyHitCounter for an integer status code: the
+// key is `status="<code>"`, assembled with AppendInt so no Itoa string is
+// built on the hit path.
+func (m *Metrics) labelKeyHitStatus(store map[labelKey]*atomic.Int64, status int) (*atomic.Int64, bool) {
+	var buf [32]byte
+	n := copy(buf[:], "status")
+	buf[n] = '='
+	n++
+	buf[n] = '"'
+	n++
+	b := strconv.AppendInt(buf[:n], int64(status), 10)
+	b = append(b, '"')
+	m.mu.RLock()
+	c, ok := store[labelKey(b)]
+	m.mu.RUnlock()
+	return c, ok
 }
 
 // bareKey builds a key for a one-label series from a value that is already in
