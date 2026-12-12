@@ -3308,7 +3308,7 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 		// upstream produced it.
 		if g.proxy.ToolCallsEnabled() {
 			if patch := modelPatchFor(ep.Model); patch != nil {
-				respBody = patch.TransformCompletion(respBody)
+				respBody = patchWithSchemas(patch, parseToolSchemas(body)).TransformCompletion(respBody)
 			}
 			// Drop leaked tool-call markup from the content field, whatever
 			// the model: it is garbage to the client and never executes.
@@ -3689,6 +3689,9 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 				// for the OpenCode conversation anchor instead of re-scanning
 				// the whole document on every attempt.
 				Scan: bs,
+				// Tool schemas for the Step-5 patch's typed arguments;
+				// parsed once per attempt from the body the walk forwards.
+				ToolsSchema: parseToolSchemas(body),
 			}
 			if tokens >= largeContextTokens {
 				// Prefill can run for minutes; raise the attempt ceiling. The

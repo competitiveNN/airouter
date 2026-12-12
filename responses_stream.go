@@ -301,6 +301,12 @@ func (s *responsesStreamWriter) fail(code, message, errType string) {
 // lifecycle events (response.created / response.in_progress) have already been
 // written by newResponsesStreamWriter before this is called.
 func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel string, toolCalls bool, reasoning *strings.Builder) (string, []streamToolCall, error) {
+	return translateChatSSETools(r, sw, upstreamModel, toolCalls, reasoning, nil)
+}
+
+// translateChatSSETools is translateChatSSE with the client's tool schemas,
+// so a model patch can coerce rescued arguments to their declared types.
+func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel string, toolCalls bool, reasoning *strings.Builder, schemas *toolSchemaSet) (string, []streamToolCall, error) {
 	var buffered bytes.Buffer
 	released := false
 	var acc strings.Builder
@@ -327,6 +333,9 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 	}
 	var patchState PatchStreamState
 	if patch != nil {
+		if sb, ok := patch.(interface{ SetToolSchemas(*toolSchemaSet) }); ok {
+			sb.SetToolSchemas(schemas)
+		}
 		patchState = patch.BeginStream()
 	}
 	// markupState scrubs leaked tool-call markup out of the content
