@@ -411,16 +411,16 @@ func foldToolCallDeltasOracle(t *testing.T, payload []byte, pending map[int]*pen
 				pending[d.Index] = ptc
 			}
 			if d.ID != "" {
-				ptc.id = d.ID
+				ptc.idB = []byte(d.ID)
 			}
 			if d.Function.Name != "" {
-				ptc.name = d.Function.Name
+				ptc.nameB = []byte(d.Function.Name)
 			}
 			if d.Function.Name != "" || d.Function.Arguments != "" {
 				ptc.argsReceived = true
 			}
-			ptc.args += d.Function.Arguments
-			if ptc.name != "" && ptc.argsReceived {
+			ptc.argsB = append(ptc.argsB, d.Function.Arguments...)
+			if len(ptc.nameB) > 0 && ptc.argsReceived {
 				ptc.complete = true
 			}
 		}
@@ -465,13 +465,20 @@ func sseEventIsToolDeltaOnlyOracle(payload []byte) bool {
 	return false
 }
 
+func sameStreamToolCall(a, b streamToolCall) bool {
+	return a.Index == b.Index && bytes.Equal(a.idB, b.idB) && bytes.Equal(a.typB, b.typB) && bytes.Equal(a.nameB, b.nameB) &&
+		bytes.Equal(a.argsB, b.argsB)
+}
+
 func samePendingToolCalls(a, b map[int]*pendingTC) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for k, va := range a {
 		vb, ok := b[k]
-		if !ok || *va != *vb {
+		if !ok || !bytes.Equal(va.idB, vb.idB) || !bytes.Equal(va.nameB, vb.nameB) ||
+			!bytes.Equal(va.argsB, vb.argsB) ||
+			va.argsReceived != vb.argsReceived || va.complete != vb.complete {
 			return false
 		}
 	}
@@ -487,7 +494,7 @@ func dumpPendingToolCalls(m map[int]*pendingTC) string {
 	var b strings.Builder
 	for _, k := range idx {
 		p := m[k]
-		fmt.Fprintf(&b, "[%d id=%s name=%q args=%q received=%v complete=%v] ", k, p.id, p.name, p.args, p.argsReceived, p.complete)
+		fmt.Fprintf(&b, "[%d id=%s name=%q args=%q received=%v complete=%v] ", k, p.idB, p.nameB, p.argsB, p.argsReceived, p.complete)
 	}
 	return b.String()
 }
@@ -550,11 +557,11 @@ func TestStreamSSEToolCallsStillCoalesces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("streamSSE: %v", err)
 	}
-	if len(tcs) != 1 || tcs[0].Name != "read" {
+	if len(tcs) != 1 || tcs[0].Name() != "read" {
 		t.Fatalf("accumulator = %+v, want the folded read call", tcs)
 	}
-	if want := `{"p":1}{"q":2}`; tcs[0].Arguments != want {
-		t.Errorf("folded arguments = %q, want %q", tcs[0].Arguments, want)
+	if want := `{"p":1}{"q":2}`; tcs[0].Arguments() != want {
+		t.Errorf("folded arguments = %q, want %q", tcs[0].Arguments(), want)
 	}
 	stream := w.String()
 	if strings.Count(stream, "[DONE]") != 1 {
@@ -894,7 +901,7 @@ func TestPayloadHelpersMatchTheFramingWalk(t *testing.T) {
 			t.Fatalf("toolcall count mismatch for %q: %d vs %d", c, len(tcsF), len(tcsP))
 		}
 		for i := range tcsF {
-			if tcsF[i] != tcsP[i] {
+			if !sameStreamToolCall(tcsF[i], tcsP[i]) {
 				t.Errorf("toolcall[%d] mismatch for %q: %+v vs %+v", i, c, tcsF[i], tcsP[i])
 			}
 		}
@@ -2294,7 +2301,7 @@ func TestStreamSSEContentBeforeToolCallsNotDuplicated(t *testing.T) {
 		if acc != "HELLO" {
 			t.Errorf("%s: acc = %q, want exactly %q (duplicated content)", name, acc, "HELLO")
 		}
-		if len(tcs) != 1 || tcs[0].Name != "f" || tcs[0].Arguments != "{}" {
+		if len(tcs) != 1 || tcs[0].Name() != "f" || tcs[0].Arguments() != "{}" {
 			t.Errorf("%s: tcs = %+v, want one f/{} call", name, tcs)
 		}
 	}
@@ -2383,15 +2390,15 @@ func TestAccumulateChunkPayloadSpanEquivalence(t *testing.T) {
 						target = &tcsB[len(tcsB)-1]
 					}
 					if tc.ID != "" {
-						target.ID = tc.ID
+						target.setID([]byte(tc.ID))
 					}
 					if tc.Type != "" {
-						target.Type = tc.Type
+						target.setType([]byte(tc.Type))
 					}
 					if tc.Function.Name != "" {
-						target.Name = tc.Function.Name
+						target.setName([]byte(tc.Function.Name))
 					}
-					target.Arguments += tc.Function.Arguments
+					target.appendArgs([]byte(tc.Function.Arguments))
 				}
 			}
 		}
@@ -2406,7 +2413,7 @@ func TestAccumulateChunkPayloadSpanEquivalence(t *testing.T) {
 			continue
 		}
 		for i := range tcsA {
-			if tcsA[i] != tcsB[i] {
+			if !sameStreamToolCall(tcsA[i], tcsB[i]) {
 				t.Errorf("%q: toolcall[%d] = %+v, want %+v", payload, i, tcsA[i], tcsB[i])
 			}
 		}
@@ -2553,7 +2560,7 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 			t.Errorf("%q: tcs fused=%+v legacy=%+v", c.raw, tcsF, tcsL)
 		} else {
 			for i := range tcsF {
-				if tcsF[i] != tcsL[i] {
+				if !sameStreamToolCall(tcsF[i], tcsL[i]) {
 					t.Errorf("%q: tc[%d] fused=%+v legacy=%+v", c.raw, i, tcsF[i], tcsL[i])
 				}
 			}
@@ -2564,6 +2571,28 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 		}
 		if !bytes.Equal(forwardedF, wantFwd) {
 			t.Errorf("%q: forwarded fused=%q legacy=%q", c.raw, forwardedF, wantFwd)
+		}
+		// OFF-path parity (Round 24): the fused index inserts must
+		// reproduce normalizeToolCallIndicesPayload byte-for-byte on
+		// every shape the fused walk owns. Escaped keys decline to the
+		// decode, which is the same result production forwards.
+		var offF []byte
+		switch {
+		case f.declines:
+			offF = normalizeToolCallIndicesDecode(raw, payload)
+		case len(f.inserts) == 0:
+			offF = raw
+		default:
+			if edits, okEdits := f.indexInserts(); okEdits {
+				var buf bytes.Buffer
+				spliceStrippedEvent(&buf, raw, at, lead, stop, ds, de, edits)
+				offF = buf.Bytes()
+			} else {
+				offF = normalizeToolCallIndicesDecode(raw, payload)
+			}
+		}
+		if want := normalizeToolCallIndicesPayload(raw, payload); !bytes.Equal(offF, want) {
+			t.Errorf("%q: OFF forwarded fused=%q legacy=%q", c.raw, offF, want)
 		}
 	}
 	if fusedOK < 25 {

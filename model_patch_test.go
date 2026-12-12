@@ -345,7 +345,7 @@ func TestStreamSSE_DotsThinkingOnlyStream(t *testing.T) {
 		}
 		// And the fallback accumulator carries it, so a
 		// mid-stream failure replays it.
-		if len(tcs) != 1 || tcs[0].Name != "bg_status" {
+		if len(tcs) != 1 || tcs[0].Name() != "bg_status" {
 			t.Errorf("fallback accumulator = %+v, want one bg_status call", tcs)
 		}
 	})
@@ -375,7 +375,7 @@ func TestStreamSSE_DotsStreamWithContent(t *testing.T) {
 	if !strings.Contains(clientPayload, `"name":"f"`) {
 		t.Errorf("rescued tool call missing:\n%s", clientPayload)
 	}
-	if len(tcs) != 1 || tcs[0].Name != "f" {
+	if len(tcs) != 1 || tcs[0].Name() != "f" {
 		t.Errorf("fallback accumulator = %+v, want one f call", tcs)
 	}
 }
@@ -417,11 +417,11 @@ func TestTranslateChatSSE_DotsThinkingCall(t *testing.T) {
 	if len(tcs) != 1 {
 		t.Fatalf("translated tool calls = %+v, want one rescued call", tcs)
 	}
-	if tcs[0].Name != "bg_status" {
-		t.Errorf("tool name = %q, want bg_status", tcs[0].Name)
+	if tcs[0].Name() != "bg_status" {
+		t.Errorf("tool name = %q, want bg_status", tcs[0].Name())
 	}
-	if tcs[0].Arguments != `{"read":"true"}` {
-		t.Errorf("tool arguments = %q", tcs[0].Arguments)
+	if tcs[0].Arguments() != `{"read":"true"}` {
+		t.Errorf("tool arguments = %q", tcs[0].Arguments())
 	}
 }
 
@@ -479,7 +479,7 @@ func TestTranslateChatSSE_ToolCallDeltasKeepIdleWatchdogAlive(t *testing.T) {
 	if idle.idle.Load() {
 		t.Fatal("the idle watchdog fired while the upstream was streaming tool-call deltas")
 	}
-	if len(tcs) != 1 || tcs[0].Arguments != `{"command":"ls"}` {
+	if len(tcs) != 1 || tcs[0].Arguments() != `{"command":"ls"}` {
 		t.Fatalf("tool calls = %+v, want one coalesced bash call", tcs)
 	}
 }

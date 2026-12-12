@@ -543,6 +543,15 @@ var step5TagPrefixes = []string{
 	step5FunctionOpen, step5FunctionClose, step5ParameterOpen, step5ParameterClose,
 }
 
+// step5TagPrefixBytes is the byte form of step5TagPrefixes, built once.
+var step5TagPrefixBytes [][]byte
+
+func init() {
+	for _, p := range step5TagPrefixes {
+		step5TagPrefixBytes = append(step5TagPrefixBytes, []byte(p))
+	}
+}
+
 // step5CouldStartTag reports whether the trailing fragment s could
 // still grow into a vocabulary tag, so it must be held back.
 func step5CouldStartTag(s string) bool {
@@ -807,14 +816,12 @@ func step5TagAttrName(tag string) (string, bool) {
 // step5PayloadPossible reports whether a payload could contain Step-5
 // vocabulary: a complete tag prefix, a split-tag fragment, or state held
 // from an earlier chunk.
+//
+// One '<' sweep serves every prefix (the old gate re-scanned the whole
+// payload once per prefix and rebuilt []byte(prefix) per check).
 func step5PayloadPossible(payload []byte, held bool) bool {
 	if held {
 		return true
-	}
-	for _, p := range step5TagPrefixes {
-		if bytes.Contains(payload, []byte(p)) {
-			return true
-		}
 	}
 	for from := 0; ; {
 		i := bytes.IndexByte(payload[from:], '<')
@@ -822,17 +829,33 @@ func step5PayloadPossible(payload []byte, held bool) bool {
 			return false
 		}
 		i += from
-		frag := payload[i:]
-		if j := bytes.IndexAny(frag[1:], `"\`); j >= 0 {
-			frag = frag[:j+1]
-		}
-		for _, p := range step5TagPrefixes {
-			if len(frag) < len(p) && bytes.HasPrefix([]byte(p), frag) {
-				return true
-			}
+		if step5At(payload, i) {
+			return true
 		}
 		from = i + 1
 	}
+}
+
+func step5At(payload []byte, i int) bool {
+	rest := payload[i:]
+	for _, m := range step5TagPrefixBytes {
+		if bytes.HasPrefix(rest, m) {
+			return true
+		}
+	}
+	frag := rest
+	for j := 1; j < len(frag); j++ {
+		if frag[j] == '"' || frag[j] == '\\' {
+			frag = frag[:j]
+			break
+		}
+	}
+	for _, m := range step5TagPrefixBytes {
+		if len(frag) < len(m) && bytes.HasPrefix(m, frag) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- ModelPatch streaming surface ---

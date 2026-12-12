@@ -3150,11 +3150,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			"content": nil,
 			"tool_calls": []map[string]any{{
 				"index": index,
-				"id":    tc.id,
+				"id":    tc.id(),
 				"type":  "function",
 				"function": map[string]any{
-					"name":      tc.name,
-					"arguments": tc.args,
+					"name":      tc.name(),
+					"arguments": tc.args(),
 				},
 			}},
 		}
@@ -3225,9 +3225,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			for _, c := range extracted {
 				idx := takePendingToolCallIndex(pendingToolCalls)
 				pendingToolCalls[idx] = &pendingTC{
-					id:           c.ID,
-					name:         c.Name,
-					args:         c.Arguments,
+					idB:          []byte(c.ID),
+					nameB:        []byte(c.Name),
+					argsB:        []byte(c.Arguments),
 					argsReceived: true,
 					complete:     true,
 				}
@@ -3235,12 +3235,12 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// mid-stream failure must replay an already-
 				// extracted call via appendAssistantMessage.
 				tcs = append(tcs, streamToolCall{
-					Index:     idx,
-					ID:        c.ID,
-					Type:      "function",
-					Name:      c.Name,
-					Arguments: c.Arguments,
+					Index: idx,
+					idB:   []byte(c.ID),
+					typB:  []byte("function"),
+					nameB: []byte(c.Name),
 				})
+				tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 			}
 			if !bytes.Equal(cleaned, payload) {
 				raw = rewriteSSEEventData(raw, cleaned)
@@ -3257,8 +3257,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {
 					for _, c := range calls {
 						idx := takePendingToolCallIndex(pendingToolCalls)
-						pendingToolCalls[idx] = &pendingTC{id: c.ID, name: c.Name, args: c.Arguments, argsReceived: true, complete: true}
-						tcs = append(tcs, streamToolCall{Index: idx, ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+						pendingToolCalls[idx] = &pendingTC{idB: []byte(c.ID), nameB: []byte(c.Name), argsB: []byte(c.Arguments), argsReceived: true, complete: true}
+						tcs = append(tcs, streamToolCall{Index: idx, idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
+						tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 					}
 					raw = rewriteSSEEventData(raw, cleaned)
 					finalPayload = cleaned
@@ -3454,23 +3455,66 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// Tool calls disabled: forward all events verbatim to the client.
 				// "Verbatim" still normalizes the one field strict clients
 				// require and some upstreams omit (tool_calls[].index).
-				forwarded := raw
-				if hasToolCallsNeedle {
-					forwarded = normalizeToolCallIndicesPayload(raw, finalPayload)
+				//
+				// One fused span walk reads the event for the replay fold
+				// and the index inserts together (Round 24): the normalize
+				// walk used to scan the event separately and its span
+				// slices dominated the OFF path's allocations. The inserts
+				// splice into the event as it is written, exactly as the
+				// ON path's strip spans do. A shape the fused walk declines
+				// runs the legacy sequence verbatim.
+				fused := false
+				var spanStart, spanEnd, spanAt, spanLead, spanStop int
+				if s0, s1, a0, l0, t0, spanOK := sseDataSpan(raw); spanOK && bytes.Equal(raw[s0:s1], finalPayload) {
+					spanStart, spanEnd, spanAt, spanLead, spanStop = s0, s1, a0, l0, t0
+					evFold.reset()
+					if scanEventFold(raw[spanStart:spanEnd], &evFold, reasoning != nil) {
+						fused = true
+						evFold.commitAccumulate(&acc, &tcs, reasoning)
+						out.Reset()
+						switch {
+						case len(evFold.inserts) == 0 && !evFold.declines:
+							out.Write(raw)
+						case evFold.declines:
+							// An escaped key on a tool-call object: the
+							// decode sees an index the span walk missed,
+							// so forward the decode's result verbatim.
+							// The replay fold above already read the
+							// original payload identically.
+							out.Write(normalizeToolCallIndicesDecode(raw, finalPayload))
+						default:
+							if edits, okEdits := evFold.indexInserts(); okEdits {
+								spliceStrippedEvent(out, raw, spanAt, spanLead, spanStop, spanStart, spanEnd, edits)
+							} else {
+								out.Write(normalizeToolCallIndicesDecode(raw, finalPayload))
+							}
+						}
+						out.WriteByte('\n')
+						if _, err := w.Write(out.Bytes()); err != nil {
+							return err
+						}
+						flusher.Flush()
+					}
 				}
-				if bytes.Equal(forwarded, raw) {
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
-				} else {
-					accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch, &fold)
+				if !fused {
+					forwarded := raw
+					if hasToolCallsNeedle {
+						forwarded = normalizeToolCallIndicesPayload(raw, finalPayload)
+					}
+					if bytes.Equal(forwarded, raw) {
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, &scratch, &fold)
+					} else {
+						accumulateDelta(&acc, &tcs, forwarded, reasoning, &scratch, &fold)
+					}
+					// One write per event: see the tool-call branch above.
+					out.Reset()
+					out.Write(forwarded)
+					out.WriteByte('\n')
+					if _, err := w.Write(out.Bytes()); err != nil {
+						return err
+					}
+					flusher.Flush()
 				}
-				// One write per event: see the tool-call branch above.
-				out.Reset()
-				out.Write(forwarded)
-				out.WriteByte('\n')
-				if _, err := w.Write(out.Bytes()); err != nil {
-					return err
-				}
-				flusher.Flush()
 			}
 		} else {
 			buffered.Write(raw)
@@ -3548,19 +3592,19 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		for _, c := range extracted {
 			idx := takePendingToolCallIndex(pendingToolCalls)
 			pendingToolCalls[idx] = &pendingTC{
-				id:           c.ID,
-				name:         c.Name,
-				args:         c.Arguments,
+				idB:          []byte(c.ID),
+				nameB:        []byte(c.Name),
+				argsB:        []byte(c.Arguments),
 				argsReceived: true,
 				complete:     true,
 			}
 			tcs = append(tcs, streamToolCall{
-				Index:     idx,
-				ID:        c.ID,
-				Type:      "function",
-				Name:      c.Name,
-				Arguments: c.Arguments,
+				Index: idx,
+				idB:   []byte(c.ID),
+				typB:  []byte("function"),
+				nameB: []byte(c.Name),
 			})
+			tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 		}
 		if final != nil {
 			if _, err := w.Write([]byte("data: " + string(final) + "\n\n")); err != nil {
@@ -3577,8 +3621,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	tail := markupState.scrubMarkupTail()
 	for _, c := range tail.calls {
 		idx := takePendingToolCallIndex(pendingToolCalls)
-		pendingToolCalls[idx] = &pendingTC{id: c.ID, name: c.Name, args: c.Arguments, argsReceived: true, complete: true}
-		tcs = append(tcs, streamToolCall{Index: idx, ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+		pendingToolCalls[idx] = &pendingTC{idB: []byte(c.ID), nameB: []byte(c.Name), argsB: []byte(c.Arguments), argsReceived: true, complete: true}
+		tcs = append(tcs, streamToolCall{Index: idx, idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
+		tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 	}
 	// Text the scrubber held back is text the upstream sent: the client
 	// must receive it (and the fallback replay must carry it) or the
@@ -3629,7 +3674,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			// simply slow, the next Read would have given us more data; if it
 			// genuinely omitted them, emitting empty args would break the
 			// client parser.
-			if ptc.name == "" || !ptc.complete {
+			if len(ptc.nameB) == 0 || !ptc.complete {
 				continue
 			}
 			synth := synthesizeToolCallEvent(idx, ptc, streamModel)
@@ -3700,7 +3745,103 @@ func normalizeToolCallIndicesNeedle(raw []byte, hasToolCalls bool) []byte {
 
 // normalizeToolCallIndicesPayload is normalizeToolCallIndicesNeedle for a
 // caller that already holds the event's payload.
+//
+// The span path inserts "index":<position> into every tool-call object
+// that lacks one, splicing it at the object's opening brace -- one splice
+// per event instead of the decode->mutate->remarshal the fallback below
+// still pays. Any shape the walker cannot prove (unscannable payload, a
+// choice/delta/tool-call that is not an object, an escaped "index" key)
+// declines to the decode, whose semantics it preserves byte-for-byte.
 func normalizeToolCallIndicesPayload(raw, payload []byte) []byte {
+	if edits, ok := indexInsertEdits(payload); ok {
+		if len(edits) == 0 {
+			return raw
+		}
+		out := applyJSONEdits(payload, edits)
+		if !bytes.Equal(out, payload) {
+			return rewriteSSEEventData(raw, out)
+		}
+		return raw
+	}
+	return normalizeToolCallIndicesDecode(raw, payload)
+}
+
+// indexInsertEdits walks choices[].delta.tool_calls[] structurally and
+// returns insert edits for the tool calls without an index member.
+func indexInsertEdits(payload []byte) ([]jsonEdit, bool) {
+	root, ok := scanJSONObject(payload)
+	if !ok {
+		return nil, false
+	}
+	choicesSpan, found := findJSONMember(root, "choices")
+	if !found {
+		return nil, true
+	}
+	choices, ok := jsonArrayElements(payload, choicesSpan)
+	if !ok {
+		return nil, false
+	}
+	var edits []jsonEdit
+	for _, chSpan := range choices {
+		choice, ok := scanJSONObjectAt(payload, chSpan.Start, nil)
+		if !ok {
+			return nil, false
+		}
+		deltaSpan, found := findJSONMember(choice, "delta")
+		if !found {
+			continue
+		}
+		delta, ok := scanJSONObjectAt(payload, deltaSpan.Start, nil)
+		if !ok {
+			return nil, false
+		}
+		tcsSpan, found := findJSONMember(delta, "tool_calls")
+		if !found {
+			continue
+		}
+		tcs, ok := jsonArrayElements(payload, tcsSpan)
+		if !ok {
+			return nil, false
+		}
+		for i, tcSpan := range tcs {
+			tc, ok := scanJSONObjectAt(payload, tcSpan.Start, nil)
+			if !ok {
+				return nil, false
+			}
+			if _, has := findJSONMember(tc, "index"); has {
+				continue
+			}
+			// Member presence via the raw key understates an escaped
+			// "index" key (\u0069ndex): the decode would see one and
+			// skip the insert. Decline instead of double-indexing.
+			if hasEscapedKey(payload, tc) {
+				return nil, false
+			}
+			at := tcSpan.Start + 1
+			member := []byte(`"index":` + strconv.Itoa(i))
+			if len(tc.Spans) > 0 {
+				// Insert after the opening brace: the first member
+				// follows, so the new member needs its trailing comma.
+				member = append(member, ',')
+			}
+			edits = append(edits, jsonEdit{Start: at, End: at, Replacement: member})
+		}
+	}
+	return edits, true
+}
+
+func hasEscapedKey(payload []byte, obj jsonObject) bool {
+	for _, sp := range obj.Spans {
+		if bytes.IndexByte(sp.Key, '\\') >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeToolCallIndicesDecode is the decode this replaced, kept for
+// every shape the span walker declines.
+func normalizeToolCallIndicesDecode(raw, payload []byte) []byte {
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err != nil {
 		return raw
@@ -3883,12 +4024,21 @@ func sseDataPayload(raw []byte) []byte {
 // so we can measure TPS for streaming requests. The needle presence must be
 // precomputed by the caller (scanKeyNeedles), which is what keeps the per-event
 // path memchr-cheap.
+//
+// The span path reads the usage object structurally and declines every
+// shape it cannot prove (non-object usage, a non-integer count, a span
+// failure), falling back to the decode that answered before.
 func extractStreamUsage(payload []byte, hasUsageNeedle bool) int {
 	if !hasUsageNeedle {
 		return 0
 	}
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return 0
+	}
+	if span, _, found, ok := scanTopLevelMember(payload, "usage"); ok && found {
+		if ct, cok := completionTokensSpan(payload, span); cok {
+			return ct
+		}
 	}
 	var out struct {
 		Usage *struct {
@@ -3904,28 +4054,122 @@ func extractStreamUsage(payload []byte, hasUsageNeedle bool) int {
 	return 0
 }
 
+// completionTokensSpan reads completion_tokens from the usage object at
+// payload[span.Start:span.End]. Returns ok=false for any shape the decoder
+// judges differently (non-object, missing member, non-integer or negative
+// count, duplicate resolved differently), so the caller falls back.
+func completionTokensSpan(payload []byte, span jsonSpan) (int, bool) {
+	i := skipJSONSpace(payload, span.Start)
+	if i >= span.End || payload[i] != '{' {
+		return 0, false
+	}
+	i++
+	ct := 0
+	found := false
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		if payload[i] == '}' {
+			return ct, found
+		}
+		if payload[i] != '"' {
+			return 0, false
+		}
+		keyStart := i
+		keyEnd, kok := scanJSONString(payload, i)
+		if !kok {
+			return 0, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		if len(key) == 16 && bytes.Equal(key, needleCTKey) {
+			end := i
+			for end < len(payload) && payload[end] >= '0' && payload[end] <= '9' {
+				end++
+			}
+			if end == i {
+				return 0, false
+			}
+			nv, nok := parseSmallInt(payload[i:end])
+			if !nok {
+				return 0, false
+			}
+			ct = nv
+			found = true
+			i = end
+		} else {
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			return ct, found
+		default:
+			return 0, false
+		}
+	}
+}
+
+var needleCTKey = []byte("completion_tokens")
+
 // streamToolCall accumulates a streamed tool_call across multiple SSE deltas so
 // it can be replayed as part of an assistant message when resuming after a
 // mid-stream failure. Arguments are concatenated across deltas for the same
-// index (matching how providers stream them).
+// index (matching how providers stream them). All values accumulate as
+// bytes (copies owned by the call); the string accessors materialize once
+// for the consumers that need them.
 type streamToolCall struct {
-	Index     int
-	ID        string
-	Type      string
-	Name      string
-	Arguments string
+	Index int
+	idB   []byte
+	typB  []byte
+	nameB []byte
+	argsB []byte
 }
+
+func (t *streamToolCall) ID() string          { return string(t.idB) }
+func (t *streamToolCall) Type() string        { return string(t.typB) }
+func (t *streamToolCall) Name() string        { return string(t.nameB) }
+func (t *streamToolCall) Arguments() string   { return string(t.argsB) }
+func (t *streamToolCall) appendArgs(b []byte) { t.argsB = append(t.argsB, b...) }
+func (t *streamToolCall) setID(b []byte)      { t.idB = append(t.idB[:0], b...) }
+func (t *streamToolCall) setType(b []byte)    { t.typB = append(t.typB[:0], b...) }
+func (t *streamToolCall) setName(b []byte)    { t.nameB = append(t.nameB[:0], b...) }
 
 // pendingTC is the in-flight accumulator used by streamSSE to coalesce tool
 // call deltas before forwarding them to the client. A pending tool call is
 // only emitted to the client once complete=true, which means we have the
 // name and have received at least one arguments chunk (even if it's empty
 // string — some functions legitimately take no arguments).
+// argsB accumulates the arguments as bytes: a streamed call's arguments
+// arrive in many deltas, and string += reallocates the whole prefix each
+// time, while a byte slice appends amortized. args() materializes the
+// string once, at synthesis time.
 type pendingTC struct {
-	id, name, args string
-	argsReceived   bool
-	complete       bool
+	idB, nameB   []byte
+	argsB        []byte
+	argsReceived bool
+	complete     bool
 }
+
+func (p *pendingTC) id() string   { return string(p.idB) }
+func (p *pendingTC) name() string { return string(p.nameB) }
+
+func (p *pendingTC) args() string { return string(p.argsB) }
 
 // chunkDecode is the part of one chat.completion.chunk the replay accumulator
 // reads. It is named (and reused per stream) because a fresh anonymous value
@@ -4008,16 +4252,16 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 				*tcs = append(*tcs, streamToolCall{Index: f.index})
 				target = &(*tcs)[len(*tcs)-1]
 			}
-			if f.id != "" {
-				target.ID = f.id
+			if len(f.idB) > 0 {
+				target.setID(f.idB)
 			}
-			if f.typ != "" {
-				target.Type = f.typ
+			if len(f.typB) > 0 {
+				target.setType(f.typB)
 			}
-			if f.name != "" {
-				target.Name = f.name
+			if len(f.nameB) > 0 {
+				target.setName(f.nameB)
 			}
-			target.Arguments += f.args
+			target.appendArgs(f.argsB)
 		}
 		return
 	}
@@ -4047,15 +4291,15 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 				target = &(*tcs)[len(*tcs)-1]
 			}
 			if tc.ID != "" {
-				target.ID = tc.ID
+				target.setID([]byte(tc.ID))
 			}
 			if tc.Type != "" {
-				target.Type = tc.Type
+				target.setType([]byte(tc.Type))
 			}
 			if tc.Function.Name != "" {
-				target.Name = tc.Function.Name
+				target.setName([]byte(tc.Function.Name))
 			}
-			target.Arguments += tc.Function.Arguments
+			target.appendArgs([]byte(tc.Function.Arguments))
 		}
 	}
 }
@@ -4158,16 +4402,16 @@ func mergeToolDeltas(payload []byte, pending map[int]*pendingTC, t *toolDecode) 
 				pending[d.Index] = ptc
 			}
 			if d.ID != "" {
-				ptc.id = d.ID
+				ptc.idB = []byte(d.ID)
 			}
 			if d.Function.Name != "" {
-				ptc.name = d.Function.Name
+				ptc.nameB = []byte(d.Function.Name)
 			}
 			if d.Function.Name != "" || d.Function.Arguments != "" {
 				ptc.argsReceived = true
 			}
-			ptc.args += d.Function.Arguments
-			if ptc.name != "" && ptc.argsReceived {
+			ptc.argsB = append(ptc.argsB, d.Function.Arguments...)
+			if len(ptc.nameB) > 0 && ptc.argsReceived {
 				ptc.complete = true
 			}
 		}
@@ -4277,17 +4521,17 @@ scan:
 			ptc = &pendingTC{}
 			pending[f.index] = ptc
 		}
-		if f.id != "" {
-			ptc.id = f.id
+		if len(f.idB) > 0 {
+			ptc.idB = append(ptc.idB[:0], f.idB...)
 		}
-		if f.name != "" {
-			ptc.name = f.name
+		if len(f.nameB) > 0 {
+			ptc.nameB = append(ptc.nameB[:0], f.nameB...)
 		}
-		if f.name != "" || f.argsPresent {
+		if len(f.nameB) > 0 || f.argsPresent {
 			ptc.argsReceived = true
 		}
-		ptc.args += f.args
-		if ptc.name != "" && ptc.argsReceived {
+		ptc.argsB = append(ptc.argsB, f.argsB...)
+		if len(ptc.nameB) > 0 && ptc.argsReceived {
 			ptc.complete = true
 		}
 	}
@@ -4297,13 +4541,33 @@ scan:
 
 // toolDeltaFold is one folded tool-call delta, collected by the span
 // walk and applied to pending only after the whole event scanned clean.
+// idB, typB, nameB, argsB carry the string values as bytes: unescaped
+// spans point into the scanned payload (zero-copy, valid until that
+// event is processed), escaped ones are materialized once. The string
+// forms are derived in the commits (id, typ, name) or not at all (args,
+// appended as bytes to both accumulators), so one unescape per delta
+// serves the pending and replay folds instead of two.
 type toolDeltaFold struct {
 	index       int
-	id, typ     string
-	name        string
-	args        string
+	idB, typB   []byte
+	nameB       []byte
+	argsB       []byte
 	argsPresent bool // function.arguments member present (even empty) or name non-empty
+	// Index-normalizer facts for the -tool-calls OFF path (Round 24):
+	// present reports an "index" member was seen; pos is the tool call's
+	// array position; start is the offset of the object's opening brace
+	// in the scanned payload; anyEscapedKey reports some member key
+	// carried a backslash (the normalize walk declines on those).
+	present       bool
+	pos           int
+	start         int
+	anyEscapedKey bool
+	haveFirstKey  bool
 }
+
+func (f *toolDeltaFold) id() string   { return string(f.idB) }
+func (f *toolDeltaFold) typ() string  { return string(f.typB) }
+func (f *toolDeltaFold) name() string { return string(f.nameB) }
 
 // eventFold collects one event's reads for the -tool-calls branch of
 // streamSSE in a single structural walk: the replay fold
@@ -4325,6 +4589,12 @@ type eventFold struct {
 	reasoning strings.Builder
 	tools     []toolDeltaFold
 	strip     []jsonEdit // tool_calls members at delta positions, document order
+	inserts   []jsonEdit // index inserts at delta tool calls, document order (OFF path)
+	// declines report shapes the index walker declines that the fold
+	// walker tolerates: an escaped key on a tool-call object. With
+	// inserts they send the event to the decode fallback; without,
+	// the forwarded bytes are unchanged and no fallback is needed.
+	declines bool
 
 	sawChoices        bool
 	firstHasTools     bool
@@ -4337,10 +4607,35 @@ func (f *eventFold) reset() {
 	f.reasoning.Reset()
 	f.tools = f.tools[:0]
 	f.strip = f.strip[:0]
+	f.inserts = f.inserts[:0]
+	f.declines = false
 	f.sawChoices = false
 	f.firstHasTools = false
 	f.firstContentEmpty = true
 	f.hasUsage = false
+}
+
+// indexInserts derives the OFF-path index insert edits from the folds the
+// fused walk collected: one `"index":<pos>` insert (plus comma, unless the
+// object is empty) after the opening brace of every tool call without an
+// index member, in document order. It reports false when any tool call
+// carried an escaped key — the decode sees an index there that the raw
+// key missed, so the span splice would double-index.
+func (f *eventFold) indexInserts() (edits []jsonEdit, ok bool) {
+	for _, fd := range f.tools {
+		if fd.anyEscapedKey {
+			return nil, false
+		}
+		if fd.present {
+			continue
+		}
+		member := []byte(`"index":` + strconv.Itoa(fd.pos))
+		if fd.haveFirstKey {
+			member = append(member, ',')
+		}
+		edits = append(edits, jsonEdit{Start: fd.start + 1, End: fd.start + 1, Replacement: member})
+	}
+	return edits, true
 }
 
 // toolDeltaOnly is mergeToolDeltasFast's predicate over the collected facts.
@@ -4357,17 +4652,17 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC) {
 			ptc = &pendingTC{}
 			pending[fd.index] = ptc
 		}
-		if fd.id != "" {
-			ptc.id = fd.id
+		if len(fd.idB) > 0 {
+			ptc.idB = append(ptc.idB[:0], fd.idB...)
 		}
-		if fd.name != "" {
-			ptc.name = fd.name
+		if len(fd.nameB) > 0 {
+			ptc.nameB = append(ptc.nameB[:0], fd.nameB...)
 		}
-		if fd.name != "" || fd.argsPresent {
+		if len(fd.nameB) > 0 || fd.argsPresent {
 			ptc.argsReceived = true
 		}
-		ptc.args += fd.args
-		if ptc.name != "" && ptc.argsReceived {
+		ptc.argsB = append(ptc.argsB, fd.argsB...)
+		if len(ptc.nameB) > 0 && ptc.argsReceived {
 			ptc.complete = true
 		}
 	}
@@ -4394,16 +4689,16 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 			*tcs = append(*tcs, streamToolCall{Index: fd.index})
 			target = &(*tcs)[len(*tcs)-1]
 		}
-		if fd.id != "" {
-			target.ID = fd.id
+		if len(fd.idB) > 0 {
+			target.setID(fd.idB)
 		}
-		if fd.typ != "" {
-			target.Type = fd.typ
+		if len(fd.typB) > 0 {
+			target.setType(fd.typB)
 		}
-		if fd.name != "" {
-			target.Name = fd.name
+		if len(fd.nameB) > 0 {
+			target.setName(fd.nameB)
 		}
-		target.Arguments += fd.args
+		target.appendArgs(fd.argsB)
 	}
 }
 
@@ -4741,9 +5036,25 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 			}
 			i = end
 		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+			before := len(fold.tools)
 			te, tok := scanToolCallsForMerge(payload, i, &fold.tools)
 			if !tok {
 				return 0, false, false, false
+			}
+			// OFF-path facts (Round 24): index inserts and escaped-key
+			// declines ride the same folded tool calls. The ON path
+			// ignores both; the facts cost nothing there beyond the
+			// slice appends a declined event would have paid anyway.
+			for _, fd := range fold.tools[before:] {
+				if fd.anyEscapedKey {
+					fold.declines = true
+				} else if !fd.present {
+					member := []byte(`"index":` + strconv.Itoa(fd.pos))
+					if fd.haveFirstKey {
+						member = append(member, ',')
+					}
+					fold.inserts = append(fold.inserts, jsonEdit{Start: fd.start + 1, End: fd.start + 1, Replacement: member})
+				}
 			}
 			if n := skipJSONSpace(payload, i+1); n < len(payload) && payload[n] != ']' {
 				hasTools = true
@@ -4804,7 +5115,8 @@ func sseDataSpan(raw []byte) (payloadStart, payloadEnd, at, lead, lineStop int, 
 	return
 }
 
-// spliceStrippedEvent writes raw with the payload's removal edits applied,
+// spliceStrippedEvent writes raw with the payload's edits applied
+// (removals carry a nil Replacement, inserts an empty range),
 // byte-identical to rewriteSSEEventData(raw, applyJSONEdits(payload,
 // edits)): the bytes before the data line's leading whitespace, the
 // literal "data: ", the edited payload, then the rest of the event. The
@@ -4815,6 +5127,7 @@ func spliceStrippedEvent(out *bytes.Buffer, raw []byte, at, lead, lineStop, payl
 	last := 0
 	for _, e := range edits {
 		out.Write(raw[payloadStart+last : payloadStart+e.Start])
+		out.Write(e.Replacement)
 		last = e.End
 	}
 	out.Write(raw[payloadStart+last : payloadEnd])
@@ -5024,6 +5337,7 @@ func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int
 		return 0, false
 	}
 	i++
+	pos := 0
 	for {
 		i = skipJSONSpace(payload, i)
 		if i >= len(payload) {
@@ -5032,10 +5346,11 @@ func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int
 		if payload[i] == ']' {
 			return i + 1, true
 		}
-		te, tok := scanToolCallForMerge(payload, i, scratch)
+		te, tok := scanToolCallForMerge(payload, i, scratch, pos)
 		if !tok {
 			return 0, false
 		}
+		pos++
 		i = skipJSONSpace(payload, te)
 		if i >= len(payload) {
 			return 0, false
@@ -5051,12 +5366,15 @@ func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int
 	}
 }
 
-func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int, bool) {
+func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos int) (int, bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false
 	}
+	start := i
 	i++
 	var f toolDeltaFold
+	f.start = start
+	f.pos = pos
 	for {
 		i = skipJSONSpace(payload, i)
 		if i >= len(payload) {
@@ -5075,6 +5393,12 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int,
 			return 0, false
 		}
 		key := payload[keyStart+1 : keyEnd-1]
+		if !f.haveFirstKey {
+			f.haveFirstKey = true
+		}
+		if bytes.IndexByte(key, '\\') >= 0 {
+			f.anyEscapedKey = true
+		}
 		i = skipJSONSpace(payload, keyEnd)
 		if i >= len(payload) || payload[i] != ':' {
 			return 0, false
@@ -5100,28 +5424,29 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int,
 				n = nv
 			}
 			f.index = n
+			f.present = true
 			i = end
 		case len(key) == 2 && key[0] == 'i' && bytes.Equal(key, []byte("id")):
-			s, end, sok := mergeStringValue(payload, i)
+			b, endv, sok := mergeBytesValue(payload, i)
 			if !sok {
 				return 0, false
 			}
-			f.id = s
-			i = end
+			f.idB = b
+			i = endv
 		case len(key) == 4 && key[0] == 't' && bytes.Equal(key, []byte("type")):
-			str, end, sok := mergeStringValue(payload, i)
+			b, endv, sok := mergeBytesValue(payload, i)
 			if !sok {
 				return 0, false
 			}
-			f.typ = str
-			i = end
+			f.typB = b
+			i = endv
 		case len(key) == 8 && key[0] == 'f' && bytes.Equal(key, []byte("function")):
-			fe, fn, fa, fargsOK, fok := scanFunctionForMerge(payload, i)
+			fe, fb, fa, fargsOK, fok := scanFunctionForMerge(payload, i)
 			if !fok {
 				return 0, false
 			}
-			f.name = fn
-			f.args = fa
+			f.nameB = fb
+			f.argsB = fa
 			if fargsOK {
 				f.argsPresent = true
 			}
@@ -5153,67 +5478,73 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int,
 // arguments strings, and whether arguments was present at all (the
 // no-arg completion rule: a function member with an empty arguments
 // string still completes the call).
-func scanFunctionForMerge(payload []byte, i int) (end int, name, args string, argsPresent bool, ok bool) {
+// scanFunctionForMerge reads one tool-call function object: name and
+// arguments strings, and whether arguments was present at all (the
+// no-arg completion rule: a function member with an empty arguments
+// string still completes the call). argsB carries the same arguments as
+// bytes: unescaped spans point into payload (zero-copy), escaped ones are
+// materialized, so the caller can append without a string conversion.
+func scanFunctionForMerge(payload []byte, i int) (end int, nameB, args []byte, argsPresent bool, ok bool) {
 	if i >= len(payload) || payload[i] != '{' {
-		return 0, "", "", false, false
+		return 0, nil, nil, false, false
 	}
 	i++
 	for {
 		i = skipJSONSpace(payload, i)
 		if i >= len(payload) {
-			return 0, "", "", false, false
+			return 0, nil, nil, false, false
 		}
 		if payload[i] == '}' {
-			return i + 1, name, args, argsPresent, true
+			return i + 1, nameB, args, argsPresent, true
 		}
 		if payload[i] != '"' {
-			return 0, "", "", false, false
+			return 0, nil, nil, false, false
 		}
 		keyStart := i
 		keyEnd, kok := scanJSONString(payload, i)
 		if !kok {
-			return 0, "", "", false, false
+			return 0, nil, nil, false, false
 		}
 		key := payload[keyStart+1 : keyEnd-1]
 		i = skipJSONSpace(payload, keyEnd)
 		if i >= len(payload) || payload[i] != ':' {
-			return 0, "", "", false, false
+			return 0, nil, nil, false, false
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
 		case len(key) == 4 && key[0] == 'n' && bytes.Equal(key, []byte("name")):
-			s, endv, sok := mergeStringValue(payload, i)
+			b, endv, sok := mergeBytesValue(payload, i)
 			if !sok {
-				return 0, "", "", false, false
+				return 0, nil, nil, false, false
 			}
-			name = s
+			nameB = b
 			i = endv
 		case len(key) == 9 && key[0] == 'a' && bytes.Equal(key, []byte("arguments")):
-			s, endv, sok := mergeStringValue(payload, i)
+			a, endv, sok := mergeBytesValue(payload, i)
 			if !sok {
-				return 0, "", "", false, false
+				return 0, nil, nil, false, false
 			}
-			args = s
+			args = a
 			argsPresent = true
 			i = endv
 		default:
 			endv, vok := scanJSONValue(payload, i)
 			if !vok {
-				return 0, "", "", false, false
+				return 0, nil, nil, false, false
 			}
 			i = endv
 		}
 		i = skipJSONSpace(payload, i)
 		if i >= len(payload) {
-			return 0, "", "", false, false
+			return 0, nil, nil, false, false
 		}
 		switch payload[i] {
 		case ',':
 			i++
 		case '}':
-			return i + 1, name, args, argsPresent, true
+			return i + 1, nameB, args, argsPresent, true
 		default:
-			return 0, "", "", false, false
+			return 0, nil, nil, false, false
 		}
 	}
 }
@@ -5235,6 +5566,26 @@ func mergeStringValue(payload []byte, i int) (string, int, bool) {
 	return s, end, true
 }
 
+// mergeBytesValue is mergeStringValue for a caller that only ever appends
+// the value to a []byte: an unescaped span is returned zero-copy, an
+// escaped one still materializes. Callers that would copy the unescaped
+// bytes into a string anyway (pending/accumulate arg concat) avoid the
+// string(text) allocation this way.
+func mergeBytesValue(payload []byte, i int) ([]byte, int, bool) {
+	text, escaped, end, ok := fastJSONString(payload, i)
+	if !ok {
+		return nil, 0, false
+	}
+	if !escaped {
+		return text, end, true
+	}
+	b, uok := unescapeJSONStringBytes(payload, i, end)
+	if !uok {
+		return nil, 0, false
+	}
+	return b, end, true
+}
+
 // unescapeJSONStringSpan decodes the escaped JSON string at
 // payload[start:end] (quotes included) without encoding/json: the
 // decoder allocated a decodeState and copied the string twice per
@@ -5245,8 +5596,18 @@ func mergeStringValue(payload []byte, i int) (string, int, bool) {
 // falls back to the decoder oracle. Span boundaries were already
 // validated by scanJSONString.
 func unescapeJSONStringSpan(payload []byte, start, end int) (string, bool) {
-	if start+2 > end || payload[start] != '"' || payload[end-1] != '"' {
+	b, ok := unescapeJSONStringBytes(payload, start, end)
+	if !ok {
 		return "", false
+	}
+	return string(b), true
+}
+
+// unescapeJSONStringBytes is unescapeJSONStringSpan returning bytes: one
+// allocation (the decoded buffer) instead of two (buffer + string copy).
+func unescapeJSONStringBytes(payload []byte, start, end int) ([]byte, bool) {
+	if start+2 > end || payload[start] != '"' || payload[end-1] != '"' {
+		return nil, false
 	}
 	raw := payload[start+1 : end-1]
 	// Size bound: decoded length <= raw length (escapes only shrink,
@@ -5256,7 +5617,7 @@ func unescapeJSONStringSpan(payload []byte, start, end int) (string, bool) {
 		c := raw[j]
 		if c == '\\' {
 			if j+1 >= len(raw) {
-				return "", false
+				return nil, false
 			}
 			switch e := raw[j+1]; e {
 			case '"', '\\', '/':
@@ -5279,35 +5640,35 @@ func unescapeJSONStringSpan(payload []byte, start, end int) (string, bool) {
 				j += 2
 			case 'u':
 				if j+6 > len(raw) {
-					return "", false
+					return nil, false
 				}
 				v, vok := hex4(raw[j+2 : j+6])
 				if !vok {
-					return "", false
+					return nil, false
 				}
 				j += 6
 				if v >= 0xD800 && v <= 0xDBFF {
 					// High surrogate: must pair with \uDC00-\uDFFF.
 					if j+6 > len(raw) || raw[j] != '\\' || raw[j+1] != 'u' {
-						return "", false
+						return nil, false
 					}
 					lo, lok := hex4(raw[j+2 : j+6])
 					if !lok || lo < 0xDC00 || lo > 0xDFFF {
-						return "", false
+						return nil, false
 					}
 					j += 6
 					v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
 				} else if v >= 0xDC00 && v <= 0xDFFF {
-					return "", false
+					return nil, false
 				}
 				buf = appendUTF8(buf, v)
 			default:
-				return "", false
+				return nil, false
 			}
 			continue
 		}
 		if c < 0x20 {
-			return "", false
+			return nil, false
 		}
 		// Copy one UTF-8 rune (or one byte of an invalid sequence,
 		// declined: encoding/json replaces invalid bytes with U+FFFD
@@ -5319,16 +5680,16 @@ func unescapeJSONStringSpan(payload []byte, start, end int) (string, bool) {
 		}
 		n := utf8SeqLen(c)
 		if n == 0 || j+n > len(raw) {
-			return "", false
+			return nil, false
 		}
 		r := raw[j : j+n]
 		if !validUTF8Seq(r) {
-			return "", false
+			return nil, false
 		}
 		buf = append(buf, r...)
 		j += n
 	}
-	return string(buf), true
+	return buf, true
 }
 
 // parseSmallInt reads a tool-call index without the decoder: a decimal

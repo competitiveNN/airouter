@@ -235,13 +235,13 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 	}
 	for i, tc := range toolCalls {
 		itemID := newCorrelationID("fc")
-		callID := firstNonEmpty(tc.ID, fmt.Sprintf("call_%d", i))
+		callID := firstNonEmpty(tc.ID(), fmt.Sprintf("call_%d", i))
 		fc := item{
 			Type:      "function_call",
 			ID:        itemID,
 			CallID:    callID,
-			Name:      tc.Name,
-			Arguments: tc.Arguments,
+			Name:      tc.Name(),
+			Arguments: tc.Arguments(),
 		}
 		s.emit(evOutputItemAdded, map[string]any{
 			"output_index": base + i,
@@ -250,8 +250,8 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 		s.emit(evFunctionCallArgsDone, map[string]any{
 			"item_id":   itemID,
 			"call_id":   callID,
-			"name":      tc.Name,
-			"arguments": tc.Arguments,
+			"name":      tc.Name(),
+			"arguments": tc.Arguments(),
 		})
 		s.emit(evOutputItemDone, map[string]any{"output_index": base + i, "item": fc})
 		output = append(output, fc)
@@ -387,7 +387,8 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			// disabled stream flushes an empty tail.
 			tail := markupState.scrubMarkupTail()
 			for _, c := range tail.calls {
-				tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+				tcs = append(tcs, streamToolCall{idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
+				tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 			}
 			release()
 			// Text the scrubber held back is text the upstream sent: it
@@ -432,7 +433,8 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			if cleaned, calls := scrubMarkupChunk(markupState, raw); !bytes.Equal(cleaned, raw) {
 				raw = cleaned
 				for _, c := range calls {
-					tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+					tcs = append(tcs, streamToolCall{idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
+					tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 				}
 			}
 		}
@@ -513,7 +515,8 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	}
 	tail := markupState.scrubMarkupTail()
 	for _, c := range tail.calls {
-		tcs = append(tcs, streamToolCall{ID: c.ID, Type: "function", Name: c.Name, Arguments: c.Arguments})
+		tcs = append(tcs, streamToolCall{idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
+		tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 	}
 	release()
 	// Text the scrubber held back is text the upstream sent: it must reach
@@ -634,16 +637,16 @@ func accumulateResponsesToolCall(tcs *[]streamToolCall, idx int, id, typ, name, 
 		target = &(*tcs)[len(*tcs)-1]
 	}
 	if id != "" {
-		target.ID = id
+		target.setID([]byte(id))
 	}
 	if typ != "" {
-		target.Type = typ
+		target.setType([]byte(typ))
 	}
 	if name != "" {
-		target.Name = name
+		target.setName([]byte(name))
 	}
 	if args != "" {
-		target.Arguments += args
+		target.appendArgs([]byte(args))
 	}
 }
 

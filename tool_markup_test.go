@@ -606,7 +606,7 @@ func TestStreamSSE_ScrubsLeakedMarkupWithoutAPatch(t *testing.T) {
 	if !strings.Contains(client, `"arguments":"{\"term\":\"go\"}"`) {
 		t.Errorf("client stream missing the rescued arguments:\n%s", client)
 	}
-	if len(tcs) != 1 || tcs[0].Name != "lookup" {
+	if len(tcs) != 1 || tcs[0].Name() != "lookup" {
 		t.Errorf("fallback accumulator = %+v, want one lookup call", tcs)
 	}
 }

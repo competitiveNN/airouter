@@ -464,7 +464,7 @@ func TestStep5StreamSSEEndToEnd(t *testing.T) {
 	if !strings.Contains(client, `\"days\":7`) {
 		t.Errorf("client stream arguments not typed as a number:\n%s", client)
 	}
-	if len(tcs) != 1 || tcs[0].Name != "get_weather" {
+	if len(tcs) != 1 || tcs[0].Name() != "get_weather" {
 		t.Errorf("fallback accumulator = %+v, want one get_weather", tcs)
 	}
 	if n := strings.Count(client, "[DONE]"); n != 1 {
