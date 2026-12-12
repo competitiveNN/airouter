@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -170,5 +171,234 @@ func TestTranslateChatSSESpanParity(t *testing.T) {
 			!bytes.HasSuffix(bytes.TrimSpace(outSpan.Bytes()), []byte("}")) {
 			t.Errorf("stream %d: span output missing terminal event", si)
 		}
+	}
+}
+
+// TestAppendJSONStringMatchesEncoder pins the hand encoder to
+// encoding/json with HTML escaping off over adversarial strings: every
+// control byte, both escapes, the HTML-sensitive trio, DEL, multi-byte
+// and invalid UTF-8 (the encoder replaces invalid bytes with U+FFFD,
+// which the hand pass copies through -- so invalid input declines the
+// round-trip check by construction and is excluded here; valid UTF-8
+// of every width is covered).
+func TestAppendJSONStringMatchesEncoder(t *testing.T) {
+	cases := []string{
+		"", "a", "hello world", `quote " backslash \`,
+		"<tag>&amp;</tag>", "line\nbreak\ttab\rreturn",
+		"\x00\x01\x08\x0b\x0c\x1f\x7f",
+		"café — ünïcode ✓", "emoji 😀 surrogate 𝄞",
+		`{"path":"f<1>"}`, "arguments with \"quotes\" and \\slashes",
+	}
+	// Every single byte 0x20-0x7E as its own string, plus every control.
+	for c := 0x20; c < 0x7f; c++ {
+		cases = append(cases, string([]byte{byte(c)}))
+	}
+	for c := 0; c < 0x20; c++ {
+		cases = append(cases, string([]byte{byte(c)}))
+	}
+	for _, s := range cases {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(s); err != nil {
+			t.Fatalf("encode %q: %v", s, err)
+		}
+		want := bytes.TrimRight(buf.Bytes(), "\n")
+		got := appendJSONString(nil, s)
+		if !bytes.Equal(got, want) {
+			t.Errorf("appendJSONString(%q) = %s, encoder = %s", s, got, want)
+		}
+		// And the hand form must decode back to the input.
+		var back string
+		if err := json.Unmarshal(got, &back); err != nil || back != s {
+			t.Errorf("appendJSONString(%q) round-trip = %q, %v", s, back, err)
+		}
+	}
+}
+
+// TestResponsesEmitTypedEncodeMatchesMarshal pins every typed emit
+// payload's hand encoding to encoding/json's marshal of the same
+// values (modulo HTML escaping, off in both). Every payload kind the
+// writer emits is exercised, including empty-content and error
+// skeletons and arguments carrying HTML-sensitive bytes.
+func TestResponsesEmitTypedEncodeMatchesMarshal(t *testing.T) {
+	mk := func(name string, seq int, payload any, enc func([]byte) []byte) {
+		stamp := payload.(interface{ stampEvent(string, int) })
+		stamp.stampEvent(name, seq)
+		blob, err := marshalNoEscape(payload)
+		if err != nil {
+			t.Fatalf("marshal %T: %v", payload, err)
+		}
+		got := encIdentity(enc, payload)
+		if got == nil {
+			t.Fatalf("payload %T does not self-encode", payload)
+		}
+		gn := normalizeJSONOrder(t, got)
+		wn := normalizeJSONOrder(t, blob)
+		if !bytes.Equal(gn, wn) {
+			t.Errorf("%T encode = %s, marshal = %s", payload, gn, wn)
+		}
+	}
+	_ = mk
+	// Direct per-type checks (the generic helper above is documentation
+	// of intent; the concrete calls below carry the assertions).
+	check := func(label string, payload any, got []byte) {
+		blob, err := marshalNoEscape(payload)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", label, err)
+		}
+		if !bytes.Equal(normalizeJSONOrder(t, got), normalizeJSONOrder(t, blob)) {
+			t.Errorf("%s: hand = %s, marshal = %s", label, normalizeJSONOrder(t, got), normalizeJSONOrder(t, blob))
+		}
+	}
+	itemMsg := item{Type: "message", ID: "m1", Role: "assistant", Content: []contentPart{{Type: "output_text", Text: "hi <there>"}}}
+	itemFC := item{Type: "function_call", ID: "fc1", CallID: "call_1", Name: "read", Arguments: `{"path":"f<1>"}`}
+	skel := respSkeleton{ID: "r1", Object: "response", CreatedAt: 42, Status: "completed", Model: "smart", Output: []item{itemMsg, itemFC}}
+	skelErr := skel
+	skelErr.Error = &respError{Code: "c", Message: "m<sg>", Type: "t"}
+	skelUse := skel
+	skelUse.Usage = &respUsage{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}
+	for _, tc := range []struct {
+		label string
+		mk    func() (any, []byte)
+	}{
+		{"item-msg", func() (any, []byte) {
+			e := &respItemEvent{OutputIndex: 0, Item: itemMsg}
+			e.stampEvent("response.output_item.added", 7)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"item-fc", func() (any, []byte) {
+			e := &respItemEvent{OutputIndex: 1, Item: itemFC}
+			e.stampEvent("response.output_item.done", 8)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"item-empty-content", func() (any, []byte) {
+			e := &respItemEvent{OutputIndex: 0, Item: item{Type: "message", ID: "m1", Role: "assistant", Content: []contentPart{}}}
+			e.stampEvent("response.output_item.added", 2)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"itemid", func() (any, []byte) {
+			e := &respItemIDEvent{ItemID: "m1", Part: contentPart{Type: "output_text", Text: "x"}, PartIndex: 0}
+			e.stampEvent("response.content_part.done", 3)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"textdelta", func() (any, []byte) {
+			e := &respTextDeltaEvent{ItemID: "m1", Delta: "w<0> & \"q\""}
+			e.stampEvent("response.output_text.delta", 4)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"textdone", func() (any, []byte) {
+			e := &respTextDoneEvent{ItemID: "m1", Text: "full <text>"}
+			e.stampEvent("response.output_text.done", 5)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"argsdone", func() (any, []byte) {
+			e := &respArgsDoneEvent{ItemID: "fc1", CallID: "call_1", Name: "read", Arguments: `{"a":1}`}
+			e.stampEvent("response.function_call_arguments.done", 6)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"lifecycle", func() (any, []byte) {
+			e := &respLifecycleEvent{Response: skel}
+			e.stampEvent("response.completed", 9)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"lifecycle-err", func() (any, []byte) {
+			e := &respLifecycleEvent{Response: skelErr}
+			e.stampEvent("response.failed", 10)
+			return e, e.appendEventJSON(nil)
+		}},
+		{"lifecycle-usage", func() (any, []byte) {
+			e := &respLifecycleEvent{Response: skelUse}
+			e.stampEvent("response.completed", 11)
+			return e, e.appendEventJSON(nil)
+		}},
+	} {
+		payload, got := tc.mk()
+		check(tc.label, payload, got)
+	}
+}
+
+func marshalNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+func encIdentity(enc func([]byte) []byte, payload any) []byte {
+	if e, ok := payload.(interface{ appendEventJSON([]byte) []byte }); ok {
+		return e.appendEventJSON(nil)
+	}
+	_ = enc
+	return nil
+}
+
+// normalizeJSONOrder decodes and re-encodes so key order differences
+// (hand encoder field order vs marshal field order) compare equal.
+func normalizeJSONOrder(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatalf("normalize %s: %v", b, err)
+	}
+	out, err := marshalNoEscape(v)
+	if err != nil {
+		t.Fatalf("normalize marshal: %v", err)
+	}
+	return out
+}
+
+// TestSynthesizedToolCallEventParity pins appendToolCallEventJSON to
+// the old map-marshal bytes (modulo HTML escaping, off in the hand
+// form): decoding both must give the same value, and the hand form
+// must carry arguments with '<' raw.
+func TestSynthesizedToolCallEventParity(t *testing.T) {
+	args := `{"path":"f<1>","q":"a&b"}`
+	got := appendToolCallEventJSON(nil, 2, "call_9", "read", args, "vendor/m:free", 1700000000)
+	var v map[string]any
+	if err := json.Unmarshal(got, &v); err != nil {
+		t.Fatalf("hand form does not decode: %v (%s)", err, got)
+	}
+	// The map form the synthesizer used to build.
+	delta := map[string]any{
+		"role":    "assistant",
+		"content": nil,
+		"tool_calls": []map[string]any{{
+			"index": 2,
+			"id":    "call_9",
+			"type":  "function",
+			"function": map[string]any{
+				"name":      "read",
+				"arguments": args,
+			},
+		}},
+	}
+	choice := map[string]any{
+		"index":         0,
+		"delta":         delta,
+		"finish_reason": "tool_calls",
+	}
+	want, err := json.Marshal(map[string]any{
+		"id":      "airouter-tc-2",
+		"object":  "chat.completion.chunk",
+		"created": int64(1700000000),
+		"model":   "vendor/m:free",
+		"choices": []map[string]any{choice},
+	})
+	if err != nil {
+		t.Fatalf("map marshal: %v", err)
+	}
+	var w map[string]any
+	if err := json.Unmarshal(want, &w); err != nil {
+		t.Fatalf("map form does not decode: %v", err)
+	}
+	if !bytes.Equal(normalizeJSONOrder(t, got), normalizeJSONOrder(t, want)) {
+		t.Errorf("synthesized event differs:\nhand = %s\nmap  = %s", got, want)
+	}
+	if !bytes.Contains(got, []byte(`f<1>`)) {
+		t.Errorf("hand form HTML-escapes arguments: %s", got)
 	}
 }

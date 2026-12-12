@@ -94,11 +94,19 @@ func scanRequestBody(body []byte) *bodyScan {
 // multi-value body would forward something the upstream cannot parse as a
 // request.
 func scanJSONObject(body []byte) (jsonObject, bool) {
+	return scanJSONObjectScratch(body, nil)
+}
+
+// scanJSONObjectScratch is scanJSONObject with a caller-owned spans
+// scratch, for loops over many objects (the Responses chunk walk) that
+// otherwise pay the spans growth per object. The caller must not retain
+// the object past the next use of the same scratch.
+func scanJSONObjectScratch(body []byte, scratch []jsonSpan) (jsonObject, bool) {
 	i := skipJSONSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return jsonObject{}, false
 	}
-	obj, ok := scanJSONObjectAt(body, i, nil)
+	obj, ok := scanJSONObjectAt(body, i, scratch)
 	if !ok {
 		return jsonObject{}, false
 	}
@@ -1398,6 +1406,45 @@ func encodeJSONString(s string) []byte {
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n")
 }
+
+// appendJSONString appends s as a JSON string (HTML escaping off, the
+// emit path's wire form) to dst.
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		if start < i {
+			dst = append(dst, s[start:i]...)
+		}
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hexDigit[c>>4], hexDigit[c&0xF])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+const hexDigit = "0123456789abcdef"
 
 // deltaFields locates choices[0].delta in a chat-completion chunk payload
 // and returns that delta's object plus the spans of its text members

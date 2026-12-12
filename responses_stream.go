@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -62,6 +63,9 @@ type responsesStreamWriter struct {
 	// path, where a second attempt's usage must overwrite rather than add to
 	// the first — see setUsage.
 	usage int
+	// frame is the reused emit scratch: one buffer holds the framing and
+	// the payload of the next event, so a text delta costs no allocation.
+	frame []byte
 	// onProgress is called once when the first text delta is emitted, so the
 	// caller can reset its interruption budget (markProgress).
 	onProgress func()
@@ -153,6 +157,12 @@ type respEventBase struct {
 // a map. Marshal output is byte-identical to the map's for the same
 // field set: encoding/json sorts map keys, and the struct field order
 // below reproduces that order for every payload shape emitted here.
+//
+// The typed payloads below encode themselves with appendEventJSON: the
+// reflection marshal allocated a fresh buffer and walked the struct per
+// event, which was the translate path's largest remaining allocation
+// (one marshal + one framing buffer per text delta). Encoding straight
+// into the reused frame buffer removes both.
 func (s *responsesStreamWriter) emit(name string, payload any) {
 	stamp, ok := payload.(interface{ stampEvent(string, int) })
 	if !ok {
@@ -160,19 +170,23 @@ func (s *responsesStreamWriter) emit(name string, payload any) {
 	}
 	stamp.stampEvent(name, s.seq)
 	s.seq++
-	blob, err := json.Marshal(payload)
-	if err != nil {
-		return
+	enc, isEnc := payload.(interface{ appendEventJSON([]byte) []byte })
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, name...)
+	frame = append(frame, "\ndata: "...)
+	if isEnc {
+		frame = enc.appendEventJSON(frame)
+	} else {
+		blob, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		frame = append(frame, blob...)
 	}
-	// One write for framing and payload: two writes crossed the
-	// keepalive mutex and the chunked writer twice per event.
-	var frame bytes.Buffer
-	frame.WriteString("event: ")
-	frame.WriteString(name)
-	frame.WriteString("\ndata: ")
-	frame.Write(blob)
-	frame.WriteString("\n\n")
-	if _, err := s.w.Write(frame.Bytes()); err != nil {
+	frame = append(frame, "\n\n"...)
+	s.frame = frame
+	if _, err := s.w.Write(frame); err != nil {
 		return
 	}
 	s.flusher.Flush()
@@ -224,6 +238,170 @@ type respLifecycleEvent struct {
 func (e *respEventBase) stampEvent(name string, seq int) {
 	e.Type = name
 	e.SequenceNumber = seq
+}
+
+// appendEventJSON writes the envelope head shared by every payload:
+// {"type":...,"sequence_number":N
+func (e respEventBase) appendEventJSON(dst []byte) []byte {
+	dst = append(dst, `{"type":`...)
+	dst = appendJSONString(dst, e.Type)
+	dst = append(dst, `,"sequence_number":`...)
+	dst = strconv.AppendInt(dst, int64(e.SequenceNumber), 10)
+	return dst
+}
+
+// appendContentPartJSON encodes one content part exactly as the struct
+// marshals: type always, text and image_url only when non-empty.
+func appendContentPartJSON(dst []byte, p contentPart) []byte {
+	dst = append(dst, `{"type":`...)
+	dst = appendJSONString(dst, p.Type)
+	if p.Text != "" {
+		dst = append(dst, `,"text":`...)
+		dst = appendJSONString(dst, p.Text)
+	}
+	if p.ImageURL != "" {
+		dst = append(dst, `,"image_url":`...)
+		dst = appendJSONString(dst, string(p.ImageURL))
+	}
+	return append(dst, '}')
+}
+
+func appendItemJSON(dst []byte, it item) []byte {
+	dst = append(dst, `{"type":`...)
+	dst = appendJSONString(dst, it.Type)
+	if it.ID != "" {
+		dst = append(dst, `,"id":`...)
+		dst = appendJSONString(dst, it.ID)
+	}
+	if it.Role != "" {
+		dst = append(dst, `,"role":`...)
+		dst = appendJSONString(dst, it.Role)
+	}
+	if len(it.Content) > 0 {
+		dst = append(dst, `,"content":[`...)
+		for i, p := range it.Content {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendContentPartJSON(dst, p)
+		}
+		dst = append(dst, ']')
+	}
+	if it.CallID != "" {
+		dst = append(dst, `,"call_id":`...)
+		dst = appendJSONString(dst, it.CallID)
+	}
+	if it.Name != "" {
+		dst = append(dst, `,"name":`...)
+		dst = appendJSONString(dst, it.Name)
+	}
+	if it.Arguments != "" {
+		dst = append(dst, `,"arguments":`...)
+		dst = appendJSONString(dst, it.Arguments)
+	}
+	if it.Output != "" {
+		dst = append(dst, `,"output":`...)
+		dst = appendJSONString(dst, it.Output)
+	}
+	return append(dst, '}')
+}
+
+func appendRespSkeletonJSON(dst []byte, sk respSkeleton) []byte {
+	dst = append(dst, `{"id":`...)
+	dst = appendJSONString(dst, sk.ID)
+	dst = append(dst, `,"object":`...)
+	dst = appendJSONString(dst, sk.Object)
+	dst = append(dst, `,"created_at":`...)
+	dst = strconv.AppendInt(dst, sk.CreatedAt, 10)
+	dst = append(dst, `,"status":`...)
+	dst = appendJSONString(dst, sk.Status)
+	dst = append(dst, `,"model":`...)
+	dst = appendJSONString(dst, sk.Model)
+	dst = append(dst, `,"output":[`...)
+	for i, it := range sk.Output {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendItemJSON(dst, it)
+	}
+	dst = append(dst, ']')
+	if sk.Usage != nil {
+		dst = append(dst, `,"usage":{"input_tokens":`...)
+		dst = strconv.AppendInt(dst, int64(sk.Usage.InputTokens), 10)
+		dst = append(dst, `,"output_tokens":`...)
+		dst = strconv.AppendInt(dst, int64(sk.Usage.OutputTokens), 10)
+		dst = append(dst, `,"total_tokens":`...)
+		dst = strconv.AppendInt(dst, int64(sk.Usage.TotalTokens), 10)
+		dst = append(dst, '}')
+	}
+	if sk.Error != nil {
+		dst = append(dst, `,"error":{"code":`...)
+		dst = appendJSONString(dst, sk.Error.Code)
+		dst = append(dst, `,"message":`...)
+		dst = appendJSONString(dst, sk.Error.Message)
+		dst = append(dst, `,"type":`...)
+		dst = appendJSONString(dst, sk.Error.Type)
+		dst = append(dst, '}')
+	}
+	return append(dst, '}')
+}
+
+func (e *respItemEvent) appendEventJSON(dst []byte) []byte {
+	dst = e.respEventBase.appendEventJSON(dst)
+	dst = append(dst, `,"output_index":`...)
+	dst = strconv.AppendInt(dst, int64(e.OutputIndex), 10)
+	dst = append(dst, `,"item":`...)
+	dst = appendItemJSON(dst, e.Item)
+	return append(dst, '}')
+}
+
+func (e *respItemIDEvent) appendEventJSON(dst []byte) []byte {
+	dst = e.respEventBase.appendEventJSON(dst)
+	dst = append(dst, `,"item_id":`...)
+	dst = appendJSONString(dst, e.ItemID)
+	dst = append(dst, `,"part":`...)
+	dst = appendContentPartJSON(dst, e.Part)
+	dst = append(dst, `,"part_index":`...)
+	dst = strconv.AppendInt(dst, int64(e.PartIndex), 10)
+	return append(dst, '}')
+}
+
+func (e *respTextDeltaEvent) appendEventJSON(dst []byte) []byte {
+	dst = e.respEventBase.appendEventJSON(dst)
+	dst = append(dst, `,"item_id":`...)
+	dst = appendJSONString(dst, e.ItemID)
+	dst = append(dst, `,"delta":`...)
+	dst = appendJSONString(dst, e.Delta)
+	return append(dst, '}')
+}
+
+func (e *respTextDoneEvent) appendEventJSON(dst []byte) []byte {
+	dst = e.respEventBase.appendEventJSON(dst)
+	dst = append(dst, `,"item_id":`...)
+	dst = appendJSONString(dst, e.ItemID)
+	dst = append(dst, `,"text":`...)
+	dst = appendJSONString(dst, e.Text)
+	return append(dst, '}')
+}
+
+func (e *respArgsDoneEvent) appendEventJSON(dst []byte) []byte {
+	dst = e.respEventBase.appendEventJSON(dst)
+	dst = append(dst, `,"item_id":`...)
+	dst = appendJSONString(dst, e.ItemID)
+	dst = append(dst, `,"call_id":`...)
+	dst = appendJSONString(dst, e.CallID)
+	dst = append(dst, `,"name":`...)
+	dst = appendJSONString(dst, e.Name)
+	dst = append(dst, `,"arguments":`...)
+	dst = appendJSONString(dst, e.Arguments)
+	return append(dst, '}')
+}
+
+func (e *respLifecycleEvent) appendEventJSON(dst []byte) []byte {
+	dst = e.respEventBase.appendEventJSON(dst)
+	dst = append(dst, `,"response":`...)
+	dst = appendRespSkeletonJSON(dst, e.Response)
+	return append(dst, '}')
 }
 
 // openTextItem lazily opens the assistant message + its text part. It is
@@ -487,7 +665,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// model: silently ignoring it would surface an empty response.completed
 		// to the client, i.e. a successful-looking but contentless answer,
 		// which hides the upstream error entirely.
-		if code, msg, isErr := parseSSEError(raw); isErr {
+		if code, msg, isErr := parseSSEErrorScratch(raw, &spanScratch); isErr {
 			return acc.String(), tcs, &ProviderError{
 				StatusCode: statusForStreamError(code),
 				Body:       []byte(msg),
@@ -658,10 +836,11 @@ func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
 // are materialized copies), so one scratch serves a whole stream.
 func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan) (respChunkChoice, int, bool) {
 	var out respChunkChoice
-	root, ok := scanJSONObject(raw)
+	root, ok := scanJSONObjectScratch(raw, *scratch)
 	if !ok {
 		return out, 0, false
 	}
+	*scratch = root.Spans
 	usage := 0
 	if span, found := findJSONMember(root, "usage"); found {
 		if ct, cok := completionTokensSpan(raw, span); cok {
@@ -682,29 +861,40 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan) (respChunkChoice, int
 	if !found {
 		return out, usage, true
 	}
-	elems, ok := jsonArrayElements(raw, choicesSpan)
-	if !ok {
-		return out, 0, false
-	}
-	if len(elems) == 0 {
-		return out, usage, true
-	}
-	// Only the first element is read, exactly as the old decode did.
-	// A later element carrying a delta is a shape the walker cannot
-	// prove it skipped identically, so decline rather than guess.
-	for _, el := range elems[1:] {
-		if el.Start < len(raw) && raw[el.Start] == '{' {
-			obj, ok := scanJSONObjectAt(raw, el.Start, *scratch)
+	// Walk the choices without materializing their spans: the first
+	// element is read and every later element must be scanned only to
+	// prove it carries no delta. jsonArrayElementSpans streams the
+	// elements with no slice allocation.
+	var firstSpan jsonSpan
+	haveFirst := false
+	declined := false
+	jsonArrayElementSpans(raw, choicesSpan, func(start, end int) bool {
+		if !haveFirst {
+			haveFirst = true
+			firstSpan = jsonSpan{Start: start, End: end}
+			return true
+		}
+		if start < len(raw) && raw[start] == '{' {
+			obj, ok := scanJSONObjectAt(raw, start, *scratch)
 			if !ok {
-				return out, 0, false
+				declined = true
+				return false
 			}
 			*scratch = obj.Spans
 			if _, has := findJSONMember(obj, "delta"); has {
-				return out, 0, false
+				declined = true
+				return false
 			}
 		}
+		return true
+	})
+	if declined {
+		return out, 0, false
 	}
-	first := elems[0]
+	if !haveFirst {
+		return out, usage, true
+	}
+	first := firstSpan
 	if first.Start >= len(raw) || raw[first.Start] != '{' {
 		return out, 0, false
 	}
@@ -763,72 +953,79 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan) ([]respTo
 	if span.Start >= len(raw) || raw[span.Start] != '[' {
 		return nil, false
 	}
-	elems, ok := jsonArrayElements(raw, span)
-	if !ok {
-		return nil, false
-	}
-	if len(elems) == 0 {
-		return nil, true
-	}
-	out := make([]respToolCallDelta, 0, len(elems))
-	for _, el := range elems {
-		if el.Start >= len(raw) || raw[el.Start] != '{' {
-			return nil, false
+	var out []respToolCallDelta
+	declined := false
+	jsonArrayElementSpans(raw, span, func(start, end int) bool {
+		if start >= len(raw) || raw[start] != '{' {
+			declined = true
+			return false
 		}
-		obj, ok := scanJSONObjectAt(raw, el.Start, *scratch)
+		obj, ok := scanJSONObjectAt(raw, start, *scratch)
 		if !ok {
-			return nil, false
+			declined = true
+			return false
 		}
 		*scratch = obj.Spans
 		var d respToolCallDelta
 		if sp, found := findJSONMember(obj, "index"); found {
 			n, nok := spanIndexValue(raw, sp)
 			if !nok {
-				return nil, false
+				declined = true
+				return false
 			}
 			d.Index = n
 		}
 		if sp, found := findJSONMember(obj, "id"); found {
 			s, sok := spanStringValue(raw, sp)
 			if !sok {
-				return nil, false
+				declined = true
+				return false
 			}
 			d.ID = s
 		}
 		if sp, found := findJSONMember(obj, "type"); found {
 			s, sok := spanStringValue(raw, sp)
 			if !sok {
-				return nil, false
+				declined = true
+				return false
 			}
 			d.Type = s
 		}
 		if sp, found := findJSONMember(obj, "function"); found {
 			if sp.Start >= len(raw) || raw[sp.Start] != '{' {
-				return nil, false
+				declined = true
+				return false
 			}
 			// fobj reads from the same scratch: obj was already consumed
 			// above, and nothing past here needs its spans.
 			fobj, ok := scanJSONObjectAt(raw, sp.Start, *scratch)
 			if !ok {
-				return nil, false
+				declined = true
+				return false
 			}
 			*scratch = fobj.Spans
 			if nsp, found := findJSONMember(fobj, "name"); found {
 				s, sok := spanStringValue(raw, nsp)
 				if !sok {
-					return nil, false
+					declined = true
+					return false
 				}
 				d.FunctionName = s
 			}
 			if asp, found := findJSONMember(fobj, "arguments"); found {
 				s, sok := spanStringValue(raw, asp)
 				if !sok {
-					return nil, false
+					declined = true
+					return false
 				}
 				d.FunctionArgs = s
 			}
 		}
 		out = append(out, d)
+		return true
+	})
+	if declined {
+		return nil, false
 	}
 	return out, true
 }
@@ -941,7 +1138,23 @@ func decodeRespChunk(raw []byte) (respChunk, error) {
 // walk cannot scan (not a whole-document object, a member it cannot
 // bound) takes the decode, whose verdict is unchanged.
 func parseSSEError(raw []byte) (code, message string, ok bool) {
-	root, scanOK := scanJSONObject(raw)
+	return parseSSEErrorScratch(raw, nil)
+}
+
+// parseSSEErrorScratch is parseSSEError with a caller-owned spans
+// scratch, so the gate scan reuses the stream's span capacity instead
+// of allocating a fresh spans slice per event.
+func parseSSEErrorScratch(raw []byte, scratch *[]jsonSpan) (code, message string, ok bool) {
+	var root jsonObject
+	var scanOK bool
+	if scratch != nil {
+		root, scanOK = scanJSONObjectScratch(raw, *scratch)
+		if scanOK {
+			*scratch = root.Spans
+		}
+	} else {
+		root, scanOK = scanJSONObject(raw)
+	}
 	if scanOK {
 		if _, hasError := findJSONMember(root, "error"); hasError {
 			return decodeSSEError(raw)
