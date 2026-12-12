@@ -260,7 +260,8 @@ go vet clean, and pass `go test -race -count=1 ./...`.
 - `idleTimeoutReader` uses a safe stop-then-reschedule timer; `firstByteReader` 
   closes the underlying reader on first-byte timeout (no goroutine leak). Watchdog 
   goroutines must exit on Close.
-- Keep streaming clients alive during silence (keepalives / SSE comments every 10s).
+- Keep streaming clients alive during silence (keepalives / SSE comments at
+  least once per second).
 
 ## 4. Error-driven priority ranking
 

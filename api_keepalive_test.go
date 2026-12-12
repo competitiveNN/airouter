@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -76,5 +77,78 @@ func TestIdleKeepaliveStaysQuietWhileDataFlows(t *testing.T) {
 
 	if n := strings.Count(rec.Body.String(), ": keepalive"); n != 0 {
 		t.Fatalf("wrote %d comments while data was flowing every 4ms", n)
+	}
+}
+
+func TestMeetHoldDeadline(t *testing.T) {
+	now := time.Now()
+	if meetHoldDeadline(now, time.Time{}, false) {
+		t.Fatal("no hold, no deadline")
+	}
+	if meetHoldDeadline(now, now, true) {
+		t.Fatal("held at t0 must not meet the deadline")
+	}
+	if !meetHoldDeadline(now.Add(maxPreReleaseHold), now, true) {
+		t.Fatal("held for maxPreReleaseHold must meet the deadline")
+	}
+	if !meetHoldDeadline(now.Add(2*maxPreReleaseHold), now, true) {
+		t.Fatal("held past maxPreReleaseHold must meet the deadline")
+	}
+	if meetHoldDeadline(now.Add(maxPreReleaseHold-time.Nanosecond), now, true) {
+		t.Fatal("held just under maxPreReleaseHold must not meet it")
+	}
+}
+
+// TestStreamSSEHeldPrefixFlushesAfterOneSecond: a stream that never
+// releases (role-only preamble only) must still flush the held events to
+// the client after maxPreReleaseHold, so the client sees an update at
+// least once per second. The held bytes must arrive BEFORE any later
+// content (same ordering guarantee as the release flush).
+func TestStreamSSEHeldPrefixFlushesAfterOneSecond(t *testing.T) {
+	pre := `data: {"choices":[{"delta":{"role":"assistant","content":""}}]}` + "\n\n"
+	content := `data: {"choices":[{"delta":{"content":"hello"}}]}` + "\n\n"
+	// Interleave pre-release events so the hold clock starts early; the
+	// content event arrives after the deadline, so the prefix is flushed
+	// by the hold, then the content event releases normally.
+	var sb strings.Builder
+	sb.WriteString(pre)
+	time.Sleep(maxPreReleaseHold + 50*time.Millisecond)
+	sb.WriteString(content)
+	sb.WriteString("data: [DONE]\n\n")
+
+	buf := &bytes.Buffer{}
+	flusher := &testFlusher{buf}
+	p := &Proxy{}
+	if _, _, _, err := p.streamSSE(flusher, flusher, strings.NewReader(sb.String()), "", nil); err != nil {
+		t.Fatalf("streamSSE: %v", err)
+	}
+	out := buf.String()
+	role := strings.Index(out, `"role":"assistant"`)
+	firstContent := strings.Index(out, `"content":"hello"`)
+	if role < 0 || firstContent < 0 {
+		t.Fatalf("missing role or content in output:\n%s", out)
+	}
+	if role > firstContent {
+		t.Fatalf("held role prefix emitted at %d AFTER first content at %d:\n%s", role, firstContent, out)
+	}
+}
+
+// TestStreamSSEEarlyErrorStillDiscarded: the time-boxed hold must not
+// weaken the discard guarantee -- an upstream error arriving before the
+// hold deadline (and before any content) still discards the buffered
+// prefix and returns the error for fallback.
+func TestStreamSSEEarlyErrorStillDiscarded(t *testing.T) {
+	pre := `data: {"choices":[{"delta":{"role":"assistant","content":""}}]}` + "\n\n"
+	errEv := `data: {"error":{"message":"boom"}}` + "\n\n"
+	buf := &bytes.Buffer{}
+	flusher := &testFlusher{buf}
+	p := &Proxy{}
+	errStream := pre + errEv
+	_, _, _, err := p.streamSSE(flusher, flusher, strings.NewReader(errStream), "", nil)
+	if err == nil {
+		t.Fatal("want error from pre-release SSE error event")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("client saw %d bytes before the discarded error, want 0:\n%s", buf.Len(), buf.String())
 	}
 }

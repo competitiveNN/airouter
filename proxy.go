@@ -182,6 +182,18 @@ func (k keepaliveResponseWriter) Write(p []byte) (int, error) { return k.keepali
 // The interval must stay well below the client's per-read timeout (maki:
 // 30s). Without this, silence is indistinguishable from a dead connection and
 // surfaces as "connection error" even though the gateway is still working.
+// maxPreReleaseHold bounds how long streamSSE may hold the pre-release
+// prefix (role-only / reasoning-only openers) before flushing it to the
+// client. The hold exists so an early upstream error can be discarded
+// before the client sees anything, but a long reasoning preamble must
+// not delay the first visible byte: the client sees an update at least
+// once a second. meetHoldDeadline is the pure decision, unit-tested.
+const maxPreReleaseHold = time.Second
+
+func meetHoldDeadline(now, heldSince time.Time, held bool) bool {
+	return held && !now.Before(heldSince.Add(maxPreReleaseHold))
+}
+
 type idleKeepaliveWriter struct {
 	w        io.Writer
 	flusher  http.Flusher
@@ -3162,6 +3174,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	emittedTC := map[int]bool{}
 	pendingToolCalls := map[int]*pendingTC{}
 
+	// buffered is the pre-release prefix. flushBuffered folds it into the
+	// accumulator and writes it, in that order, so the fallback replay sees
+	// exactly what the client received. heldSince is when the FIRST held
+	// event arrived; the hold is time-boxed by maxPreReleaseHold so the
+	// client sees an update at least once per second even when the stream
+	// never releases.
+	heldSince := time.Time{}
 	flushBuffered := func() error {
 		if buffered.Len() == 0 {
 			return nil
@@ -3171,13 +3190,10 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			return err
 		}
 		buffered.Reset()
+		heldSince = time.Time{}
 		flusher.Flush()
 		return nil
 	}
-	// buffered is the pre-release prefix. flushBuffered folds it into the
-	// accumulator and writes it, in that order, so the fallback replay sees
-	// exactly what the client received.
-
 	// synthesizeToolCallEvent builds a single SSE event that represents a
 	// complete tool call, ready to be flushed to the client. It mirrors the
 	// shape of the upstream deltas so client-side parsers see the same
@@ -3602,6 +3618,21 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		} else {
 			buffered.Write(raw)
 			buffered.Write(newlineBytes)
+			if heldSince.IsZero() {
+				heldSince = time.Now()
+			}
+			// The pre-release hold exists so an early upstream error can be
+			// discarded before the client sees it, but it is time-boxed:
+			// a reasoning/role preamble lasting past maxPreReleaseHold is
+			// released as-is, so the client sees an update at least once a
+			// second. markFirstOutput is NOT fired here: no real content
+			// token has reached the client yet.
+			if !released && meetHoldDeadline(time.Now(), heldSince, true) {
+				released = true
+				if err := flushBuffered(); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	}
