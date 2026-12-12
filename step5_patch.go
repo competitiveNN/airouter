@@ -871,6 +871,74 @@ func (p *step5ToolCallPatch) TransformStreamChunk(st PatchStreamState, payload [
 	if !step5PayloadPossible(payload, held) {
 		return payload, nil
 	}
+	delta, fields, ok := deltaFields(payload)
+	if !ok {
+		return p.transformStreamChunkDecode(state, payload)
+	}
+	textOf := func(name string) string {
+		if span, found := fields[name]; found {
+			s, _ := spanStringValue(payload, span)
+			return s
+		}
+		return ""
+	}
+	content, reasoning, reasoningContent := textOf("content"), textOf("reasoning"), textOf("reasoning_content")
+
+	emitContent, thinkFromContent, c1 := state.content.feed(content, state.schemas, state.mint)
+	emitReasoning, thinkFromReasoning, c2 := state.reasoning.feed(reasoning, state.schemas, state.mint)
+	emitRC, thinkFromRC, c3 := state.reasoningContent.feed(reasoningContent, state.schemas, state.mint)
+
+	var calls []PatchToolCall
+	calls = append(calls, c1...)
+	calls = append(calls, c2...)
+	calls = append(calls, c3...)
+
+	// Think text diverted out of content/reasoning lands in
+	// reasoning_content; the upstream's own reasoning fields keep
+	// theirs. A field the upstream did not send stays absent unless
+	// diverted text needs it.
+	if emitContent == content && emitReasoning == reasoning && emitRC == reasoningContent &&
+		thinkFromContent == "" && thinkFromReasoning == "" && thinkFromRC == "" && len(calls) == 0 {
+		return payload, nil
+	}
+	mergedRC := emitRC + thinkFromContent + thinkFromReasoning + thinkFromRC
+	var edits []jsonEdit
+	var inserted [][]byte
+	setField := func(name, emit string) {
+		if span, found := fields[name]; found {
+			if emit != textOf(name) {
+				edits = append(edits, jsonEdit{Start: span.Start, End: span.End, Replacement: encodeJSONString(emit)})
+			}
+			return
+		}
+		if emit != "" {
+			inserted = append(inserted, append([]byte(`"`+name+`":`), encodeJSONString(emit)...))
+		}
+	}
+	setField("content", emitContent)
+	setField("reasoning", emitReasoning)
+	setField("reasoning_content", mergedRC)
+	if len(inserted) > 0 {
+		at, sep := jsonObjectInsertion(payload, delta)
+		var repl []byte
+		for i, member := range inserted {
+			if i > 0 || sep == "," {
+				repl = append(repl, ',')
+			}
+			repl = append(repl, member...)
+		}
+		edits = append(edits, jsonEdit{Start: at, End: at, Replacement: repl})
+	}
+	cleaned := applyJSONEdits(payload, edits)
+	if len(calls) > 0 {
+		log.Printf("[debug] step5 patch: extracted %d tool call(s) from markup", len(calls))
+	}
+	return cleaned, calls
+}
+
+// transformStreamChunkDecode is the map decode this replaced, kept for
+// every payload shape the span walk declines.
+func (p *step5ToolCallPatch) transformStreamChunkDecode(state *step5StreamState, payload []byte) ([]byte, []PatchToolCall) {
 	var doc map[string]any
 	if err := json.Unmarshal(payload, &doc); err != nil {
 		return payload, nil

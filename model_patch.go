@@ -293,6 +293,69 @@ func (p *dotsFunctionCallPatch) TransformStreamChunk(st PatchStreamState, payloa
 	if !held && !bytes.Contains(payload, []byte("<")) {
 		return payload, nil
 	}
+	delta, fields, ok := deltaFields(payload)
+	if !ok {
+		return p.transformStreamChunkDecode(state, payload)
+	}
+	textOf := func(name string) string {
+		if span, found := fields[name]; found {
+			s, _ := spanStringValue(payload, span)
+			return s
+		}
+		return ""
+	}
+	content, reasoning, reasoningContent := textOf("content"), textOf("reasoning"), textOf("reasoning_content")
+	emitContent, c1 := state.content.feed(content)
+	emitReasoning, c2 := state.reasoning.feed(reasoning)
+	emitRC, c3 := state.reasoningContent.feed(reasoningContent)
+	var parsed []dotsParsedCall
+	parsed = append(parsed, c1...)
+	parsed = append(parsed, c2...)
+	parsed = append(parsed, c3...)
+	if emitContent == content && emitReasoning == reasoning && emitRC == reasoningContent && len(parsed) == 0 {
+		return payload, nil
+	}
+	var edits []jsonEdit
+	var inserted [][]byte
+	setField := func(name, emit string) {
+		if span, found := fields[name]; found {
+			if emit != textOf(name) {
+				edits = append(edits, jsonEdit{Start: span.Start, End: span.End, Replacement: encodeJSONString(emit)})
+			}
+			return
+		}
+		if emit != "" {
+			inserted = append(inserted, append([]byte(`"`+name+`":`), encodeJSONString(emit)...))
+		}
+	}
+	setField("content", emitContent)
+	setField("reasoning", emitReasoning)
+	setField("reasoning_content", emitRC)
+	if len(inserted) > 0 {
+		at, sep := jsonObjectInsertion(payload, delta)
+		var repl []byte
+		for i, member := range inserted {
+			if i > 0 || sep == "," {
+				repl = append(repl, ',')
+			}
+			repl = append(repl, member...)
+		}
+		edits = append(edits, jsonEdit{Start: at, End: at, Replacement: repl})
+	}
+	cleaned := applyJSONEdits(payload, edits)
+	var calls []PatchToolCall
+	for _, c := range parsed {
+		calls = append(calls, state.mint(c))
+	}
+	if len(calls) > 0 {
+		log.Printf("[debug] dots patch: extracted %d tool call(s) from a thinking block", len(calls))
+	}
+	return cleaned, calls
+}
+
+// transformStreamChunkDecode is the map decode this replaced, kept for
+// every payload shape the span walk declines.
+func (p *dotsFunctionCallPatch) transformStreamChunkDecode(state *dotsStreamState, payload []byte) ([]byte, []PatchToolCall) {
 	var doc map[string]any
 	if err := json.Unmarshal(payload, &doc); err != nil {
 		return payload, nil
