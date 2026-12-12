@@ -1386,6 +1386,98 @@ func jsonLiteralValue(body []byte, span jsonSpan, found bool) []byte {
 	return bytes.TrimSpace(body[span.Start:span.End])
 }
 
+// encodeJSONString encodes s as a JSON string with HTML escaping off:
+// a rewritten field must not inflate '<' to < on the wire, and
+// every consumer decodes either form identically.
+func encodeJSONString(s string) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return []byte(`""`)
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n")
+}
+
+// deltaFields locates choices[0].delta in a chat-completion chunk payload
+// and returns that delta's object plus the spans of its text members
+// (content, reasoning, reasoning_content; last occurrence wins, as the
+// decoder resolves duplicates). ok=false for every shape the span walk
+// cannot prove the decoder reads identically -- a missing or duplicated
+// "choices"/"delta" key, an escaped key at any level read, a non-object
+// first choice or delta, a text member that is not a decodable string --
+// and the caller runs its map decode instead. A later choice carrying a
+// delta also declines: the walk read only the first choice, the decoder
+// read every choice before resolving [0].
+func deltaFields(payload []byte) (jsonObject, map[string]jsonSpan, bool) {
+	root, ok := scanJSONObject(payload)
+	if !ok || hasEscapedKey(payload, root) {
+		return jsonObject{}, nil, false
+	}
+	choicesSpan, found := findJSONMember(root, "choices")
+	if !found || countJSONMember(root, "choices") != 1 {
+		return jsonObject{}, nil, false
+	}
+	elems, ok := jsonArrayElements(payload, choicesSpan)
+	if !ok || len(elems) == 0 {
+		return jsonObject{}, nil, false
+	}
+	for _, el := range elems[1:] {
+		if el.Start < len(payload) && payload[el.Start] == '{' {
+			obj, ok := scanJSONObjectAt(payload, el.Start, nil)
+			if !ok {
+				return jsonObject{}, nil, false
+			}
+			if _, has := findJSONMember(obj, "delta"); has {
+				return jsonObject{}, nil, false
+			}
+		}
+	}
+	first := elems[0]
+	if first.Start >= len(payload) || payload[first.Start] != '{' {
+		return jsonObject{}, nil, false
+	}
+	choice, ok := scanJSONObjectAt(payload, first.Start, nil)
+	if !ok || hasEscapedKey(payload, choice) || countJSONMember(choice, "delta") > 1 {
+		return jsonObject{}, nil, false
+	}
+	deltaSpan, found := findJSONMember(choice, "delta")
+	if !found || deltaSpan.Start >= len(payload) || payload[deltaSpan.Start] != '{' {
+		return jsonObject{}, nil, false
+	}
+	delta, ok := scanJSONObjectAt(payload, deltaSpan.Start, nil)
+	if !ok || hasEscapedKey(payload, delta) {
+		return jsonObject{}, nil, false
+	}
+	fields := make(map[string]jsonSpan, 3)
+	for _, name := range []string{"content", "reasoning", "reasoning_content"} {
+		if span, found := findJSONMember(delta, name); found {
+			// spanStringValue reads null as "" -- the map decode's
+			// zero value for a failed string assertion -- so a null
+			// text member stays on the span path (its span is
+			// replaced only if the feed emits text). Any other
+			// non-string declines.
+			if _, sok := spanStringValue(payload, span); !sok {
+				return jsonObject{}, nil, false
+			}
+			fields[name] = span
+		}
+	}
+	return delta, fields, true
+}
+
+// countJSONMember counts the members of obj named key.
+func countJSONMember(obj jsonObject, key string) int {
+	n := 0
+	keyB := []byte(key)
+	for _, s := range obj.Spans {
+		if bytes.Equal(s.Key, keyB) {
+			n++
+		}
+	}
+	return n
+}
+
 // jsonObjectInsertion returns the offset at which another member can be
 // written into obj and the separator that must precede it ("," unless the
 // object is empty). The whitespace between the last member and the closing

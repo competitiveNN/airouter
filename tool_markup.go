@@ -521,6 +521,80 @@ func scrubMarkupChunk(st *markupStreamState, payload []byte) ([]byte, []hermesTo
 		// so a lone "/parameter>" closer still has to be decoded.
 		return payload, nil
 	}
+	if out, calls, ok := scrubMarkupChunkSpan(st, payload); ok {
+		return out, calls
+	}
+	return scrubMarkupChunkDecode(st, payload)
+}
+
+// scrubMarkupChunkSpan is scrubMarkupChunk against byte spans: the text
+// fields are located and replaced in place, leaving every other member
+// byte-identical. ok=false declines to the map decode below.
+func scrubMarkupChunkSpan(st *markupStreamState, payload []byte) ([]byte, []hermesToolCall, bool) {
+	delta, fields, ok := deltaFields(payload)
+	if !ok {
+		return nil, nil, false
+	}
+	// A completion (non-streaming) chunk nests its message under the
+	// delta; the fields then live there. A message member the walk
+	// cannot take over declines to the decode.
+	if msgSpan, has := findJSONMember(delta, "message"); has {
+		if countJSONMember(delta, "message") != 1 || msgSpan.Start >= len(payload) || payload[msgSpan.Start] != '{' {
+			return nil, nil, false
+		}
+		msgObj, mok := scanJSONObjectAt(payload, msgSpan.Start, nil)
+		if !mok || hasEscapedKey(payload, msgObj) {
+			return nil, nil, false
+		}
+		delta = msgObj
+		fields = make(map[string]jsonSpan, 2)
+		for _, name := range []string{"content", "reasoning_content"} {
+			if span, found := findJSONMember(msgObj, name); found {
+				if _, sok := spanStringValue(payload, span); !sok {
+					return nil, nil, false
+				}
+				fields[name] = span
+			}
+		}
+	}
+	scrub := func(name string, fn func(string) string) (string, bool) {
+		span, found := fields[name]
+		if !found {
+			return "", false
+		}
+		text, _ := spanStringValue(payload, span)
+		if text == "" {
+			return "", false
+		}
+		if cleaned := fn(text); cleaned != text {
+			return cleaned, true
+		}
+		return "", false
+	}
+	cleanedContent, contentChanged := scrub("content", st.scrubMarkupStream)
+	cleanedReasoning, reasoningChanged := scrub("reasoning_content", st.scrubReasoningStream)
+	// A held-back fragment is a change too: the text the client sees this
+	// chunk is not the text the upstream sent, even though no tag was
+	// consumed yet. gating on tag consumption alone returned the raw
+	// payload, prefix included.
+	if !contentChanged && !reasoningChanged && len(st.pending) == 0 {
+		return payload, nil, true
+	}
+	var edits []jsonEdit
+	if contentChanged {
+		span := fields["content"]
+		edits = append(edits, jsonEdit{Start: span.Start, End: span.End, Replacement: encodeJSONString(cleanedContent)})
+	}
+	if reasoningChanged {
+		span := fields["reasoning_content"]
+		edits = append(edits, jsonEdit{Start: span.Start, End: span.End, Replacement: encodeJSONString(cleanedReasoning)})
+	}
+	return applyJSONEdits(payload, edits), st.takeCalls(), true
+}
+
+// scrubMarkupChunkDecode is the map decode this replaced, kept for every
+// payload shape the span walk declines.
+func scrubMarkupChunkDecode(st *markupStreamState, payload []byte) ([]byte, []hermesToolCall) {
 	var doc map[string]any
 	if err := json.Unmarshal(payload, &doc); err != nil {
 		return payload, nil
