@@ -370,6 +370,27 @@ func TestPreviewTagsExcludePunctuationOnlyTokens(t *testing.T) {
 	}
 }
 
+// TestPreviewTagsExcludeNumericOnlyTokens pins the numeric half of the
+// tag-content contract: a token whose trimmed core has no letter (123,
+// 2026, 3.14159, 1,000) carries no topic information, so it must never
+// become a tag, however often it repeats. Mixed alphanumeric tokens
+// (abc123, v2) keep their shape, and the windows stay verbatim.
+func TestPreviewTagsExcludeNumericOnlyTokens(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":"123 2026 3.14159 1,000 123 2026 3.14159 1,000 rocket abc123"}]}`)
+	f30, _, tags := previewSnippets(body)
+	for _, tag := range tags {
+		if tag == "123" || tag == "2026" || tag == "3.14159" || tag == "1,000" {
+			t.Errorf("numeric-only token became a tag: %v", tags)
+		}
+	}
+	if len(tags) != 2 {
+		t.Errorf("tags = %v, want [abc123 rocket] (2)", tags)
+	}
+	if len(strings.Fields(f30)) != 10 {
+		t.Errorf("first-30 window changed: %q, want the 10 tokens verbatim", f30)
+	}
+}
+
 // TestPreviewTagsTrimEdgePunctuation pins the other half of the contract:
 // edge punctuation is stripped so `\"hello,\"`, `(world).` and `---rocket---`
 // tag as their letter cores, punctuation splits no longer split one word
@@ -383,7 +404,7 @@ func TestPreviewTagsTrimEdgePunctuation(t *testing.T) {
 	for _, w := range []string{
 		`"hello,",`, `(world).`, `---rocket---`, `Foo,`, `FOO!`, `"the"`,
 		`don't`, `state-of-the-art`, `c++`, `...!?!`, `++`, `@@@`,
-		`[bracket]`, `http://example.com`, `café`,
+		`[bracket]`, `http://example.com`, `café`, `123`, `3.14159`, `koala42`, `v2x`,
 	} {
 		addPreviewWord(&acc, []byte(w))
 	}
@@ -392,18 +413,20 @@ func TestPreviewTagsTrimEdgePunctuation(t *testing.T) {
 	for _, tg := range tags {
 		got[tg] = true
 	}
-	// Nine distinct cores, but the tag list is capped at maxPreviewTags (8):
-	// the count-1 ties break alphabetically, so "world" sorts last and is
-	// the one dropped. The other eight must all be present.
+	// Ten distinct count-1 cores would qualify, but the tag list is capped
+	// at maxPreviewTags (8): foo leads with count 2, then the count-1 ties
+	// break alphabetically, dropping the last three alphabetically
+	// (state-of-the-art, v2x, world). Numeric `123`/`3.14159` never enter
+	// the table, and mixed `koala42` does.
 	want := []string{
 		"hello",
 		"rocket",
 		"foo",
 		"don't",
-		"state-of-the-art",
 		"bracket",
 		"http://example.com",
 		"café",
+		"koala42",
 	}
 	if len(tags) != maxPreviewTags {
 		t.Fatalf("tags = %v, want %d entries", tags, maxPreviewTags)

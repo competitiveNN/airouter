@@ -1769,7 +1769,7 @@ func previewTags(acc *previewAcc) []string {
 		for len(core) > 0 && isPreviewEdgePunct(core[len(core)-1]) {
 			core = core[:len(core)-1]
 		}
-		if len(core) <= 2 || previewStopWord(core) {
+		if len(core) <= 2 || !previewCoreHasLetter(core) || previewStopWord(core) {
 			return
 		}
 		if hasASCIIUpper(core) {
@@ -1885,6 +1885,18 @@ func isPreviewEdgePunct(c byte) bool {
 	if c >= 0x21 && c <= 0x2f || c >= 0x3a && c <= 0x40 ||
 		c >= 0x5b && c <= 0x60 || c >= 0x7b && c <= 0x7e {
 		return true
+	}
+	return false
+}
+
+// previewCoreHasLetter reports whether a trimmed tag core contains an ASCII
+// letter. A core without one is digits/punctuation only (123, 3.14159) and
+// carries no more topic information than a punctuation-only token does.
+func previewCoreHasLetter(core []byte) bool {
+	for _, c := range core {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			return true
+		}
 	}
 	return false
 }
