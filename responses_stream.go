@@ -1053,6 +1053,15 @@ func spanStringValue(raw []byte, span jsonSpan) (string, bool) {
 // scratch: an escaped value decodes into it (capacity reused across
 // members) and is copied to the returned string before the next call, so
 // the scratch never aliases a result. nil scratch allocates per call.
+//
+// Zero-copy contract: with a non-nil scratch the UNESCAPED path returns a
+// view into raw (no allocation). Every caller with a scratch copies the
+// value out within the same event -- translateChatSSETools folds fields
+// into builders and accumulator []byte fields before the next read -- so
+// the view never outlives the scanner buffer it aliases. The no-scratch
+// path (spanStringValue: model patches, the markup scrubber) copies,
+// because those readers retain substrings across events (the scrubber's
+// held fragment) and must not alias the line buffer.
 func spanStringValueScratch(raw []byte, span jsonSpan, esc *[]byte) (string, bool) {
 	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End {
 		return "", false
@@ -1071,6 +1080,9 @@ func spanStringValueScratch(raw []byte, span jsonSpan, esc *[]byte) (string, boo
 		return "", false
 	}
 	if !escaped {
+		if esc != nil {
+			return unsafe.String(unsafe.SliceData(text), len(text)), true
+		}
 		return string(text), true
 	}
 	if esc == nil {
