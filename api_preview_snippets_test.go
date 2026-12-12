@@ -418,3 +418,51 @@ func TestPreviewTagsTrimEdgePunctuation(t *testing.T) {
 		t.Errorf("tags = %v, want foo first (count 2)", tags)
 	}
 }
+
+// TestPreviewWordScanMatchesByteOracle pins the word scan to its
+// byte-loop semantics: same word boundaries (preview-space set only),
+// same backslash detection, at every offset alignment.
+func TestPreviewWordScanMatchesByteOracle(t *testing.T) {
+	oracleSkip := func(raw []byte, i int) int {
+		for i < len(raw) && isPreviewSpace(raw[i]) {
+			i++
+		}
+		return i
+	}
+	oracleWord := func(raw []byte, i int) (int, bool) {
+		hasEsc := false
+		for i < len(raw) && !isPreviewSpace(raw[i]) {
+			if raw[i] == '\\' {
+				hasEsc = true
+			}
+			i++
+		}
+		return i, hasEsc
+	}
+	alphabet := []byte{'a', 'b', ' ', '\t', '\n', '\r', '\\', 'n', '"', 0x80, 0xff}
+	// Deterministic LCG so the case set is stable across runs.
+	seed := uint64(0x9e3779b97f4a7c15)
+	next := func(n int) int {
+		seed = seed*6364136223846793005 + 1442695040888963407
+		return int(seed>>33) % n
+	}
+	for trial := 0; trial < 4000; trial++ {
+		n := next(80)
+		raw := make([]byte, n)
+		for i := range raw {
+			raw[i] = alphabet[next(len(alphabet))]
+		}
+		for start := 0; start <= n; start++ {
+			if got, want := previewSkipSpaces(raw, start), oracleSkip(raw, start); got != want {
+				t.Fatalf("trial %d raw=%q start=%d: skipSpaces=%d oracle=%d", trial, raw, start, got, want)
+			}
+			if start < n && !isPreviewSpace(raw[start]) {
+				ge, gh := previewWordEnd(raw, start)
+				we, wh := oracleWord(raw, start)
+				if ge != we || gh != wh {
+					t.Fatalf("trial %d raw=%q start=%d: wordEnd=(%d,%v) oracle=(%d,%v)", trial, raw, start, ge, gh, we, wh)
+				}
+			}
+		}
+	}
+}

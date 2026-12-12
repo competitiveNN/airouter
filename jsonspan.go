@@ -86,7 +86,7 @@ func scanJSONObject(body []byte) (jsonObject, bool) {
 	if i >= len(body) || body[i] != '{' {
 		return jsonObject{}, false
 	}
-	obj, ok := scanJSONObjectAt(body, i)
+	obj, ok := scanJSONObjectAt(body, i, nil)
 	if !ok {
 		return jsonObject{}, false
 	}
@@ -98,12 +98,19 @@ func scanJSONObject(body []byte) (jsonObject, bool) {
 
 // scanJSONObjectAt scans the JSON object that starts at body[i]. It does not
 // check that the object ends the document: callers that need that use
-// scanJSONObject, which does.
-func scanJSONObjectAt(body []byte, i int) (jsonObject, bool) {
+// scanJSONObject, which does. scratch, when non-nil, backs the returned
+// spans so a loop over many objects (preview feed, session anchor) pays the
+// slice growth once instead of per object; the caller must not retain the
+// returned object past the next use of the same scratch.
+func scanJSONObjectAt(body []byte, i int, scratch []jsonSpan) (jsonObject, bool) {
 	if i >= len(body) || body[i] != '{' {
 		return jsonObject{}, false
 	}
-	obj := jsonObject{Spans: make([]jsonSpan, 0, 4)}
+	spans := scratch[:0]
+	if spans == nil {
+		spans = make([]jsonSpan, 0, 4)
+	}
+	obj := jsonObject{Spans: spans}
 	i++
 object:
 	for {
@@ -393,6 +400,29 @@ func hasControlByte(b []byte) bool {
 		}
 	}
 	return false
+}
+
+// previewSkipSpaces advances i past preview-space bytes.
+func previewSkipSpaces(raw []byte, i int) int {
+	for i < len(raw) && isPreviewSpace(raw[i]) {
+		i++
+	}
+	return i
+}
+
+// previewWordEnd returns the end of the raw word starting at i (raw[i] is
+// not a preview-space byte) and whether the word holds a backslash. The
+// scan records the backslash as it walks, so the caller does not re-scan
+// the word for one.
+func previewWordEnd(raw []byte, i int) (int, bool) {
+	hasEsc := false
+	for i < len(raw) && !isPreviewSpace(raw[i]) {
+		if raw[i] == '\\' {
+			hasEsc = true
+		}
+		i++
+	}
+	return i, hasEsc
 }
 
 // skipJSONSpace returns the offset of the first byte at or after i that is
@@ -1042,11 +1072,22 @@ func encodeJSONArray(values [][]byte) []byte {
 // when the value is not exactly one object (a scalar, or an object followed by
 // something else).
 func jsonObjectAt(body []byte, span jsonSpan) (jsonObject, bool) {
-	obj, ok := scanJSONObjectAt(body, span.Start)
+	obj, ok := scanJSONObjectAt(body, span.Start, nil)
 	if !ok || obj.End+1 != span.End {
 		return jsonObject{}, false
 	}
 	return obj, true
+}
+
+// jsonObjectAtScratch is jsonObjectAt with a caller-owned spans scratch for
+// loops over many objects; the returned slice is the scratch to pass to the
+// next call. The object must not be retained past that next call.
+func jsonObjectAtScratch(body []byte, span jsonSpan, scratch []jsonSpan) (jsonObject, []jsonSpan, bool) {
+	obj, ok := scanJSONObjectAt(body, span.Start, scratch)
+	if !ok || obj.End+1 != span.End {
+		return jsonObject{}, obj.Spans, false
+	}
+	return obj, obj.Spans, true
 }
 
 // jsonToolName returns the name a Chat Completions tool object declares under

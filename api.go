@@ -951,8 +951,10 @@ func bodySessionIDScanned(body []byte, s *bodyScan) string {
 				// malformed element aborts the walk (the slice version set
 				// elems=nil and fell through to the whole-array hash with
 				// whatever anchor was already found).
+				var scratch []jsonSpan
 				jsonArrayElementSpans(body, msgsSpan, func(start, end int) bool {
-					m, ok := jsonObjectAt(body, jsonSpan{Start: start, End: end})
+					m, scr, ok := jsonObjectAtScratch(body, jsonSpan{Start: start, End: end}, scratch)
+					scratch = scr
 					if !ok {
 						return false
 					}
@@ -1636,7 +1638,8 @@ func previewSnippetsScanned(body []byte, s *bodyScan) (string, string, []string)
 // system prompt is identical across sessions); a message whose object cannot
 // be scanned contributes nothing.
 func feedPreviewMessage(body []byte, elem jsonSpan, acc *previewAcc) {
-	m, ok := jsonObjectAt(body, elem)
+	m, scr, ok := jsonObjectAtScratch(body, elem, acc.scratch)
+	acc.scratch = scr
 	if !ok {
 		return
 	}
@@ -1661,7 +1664,8 @@ func feedPreviewMessage(body []byte, elem jsonSpan, acc *previewAcc) {
 			return
 		}
 		for _, ae := range arrElems {
-			am, ok := jsonObjectAt(body, ae)
+			am, scr2, ok := jsonObjectAtScratch(body, ae, acc.scratch)
+			acc.scratch = scr2
 			if !ok {
 				continue
 			}
@@ -1749,6 +1753,9 @@ type previewAcc struct {
 	firstN  int
 	lastPos int
 	total   int
+	// scratch backs the message-object scans in feedPreviewMessage: one
+	// allocation per preview walk instead of one per message object.
+	scratch []jsonSpan
 }
 
 // addPreviewWords feeds the JSON string at span through the first/last word
@@ -1762,22 +1769,18 @@ func addPreviewWords(body []byte, span jsonSpan, acc *previewAcc) {
 	}
 	raw := body[span.Start+1 : span.End-1]
 	for i := 0; i < len(raw); {
-		// skip whitespace
-		for i < len(raw) && isPreviewSpace(raw[i]) {
-			i++
-		}
-		start := i
-		for i < len(raw) && !isPreviewSpace(raw[i]) {
-			i++
-		}
-		if start == i {
+		i = previewSkipSpaces(raw, i)
+		if i >= len(raw) {
 			break
 		}
+		start := i
+		var hasEsc bool
+		i, hasEsc = previewWordEnd(raw, i)
 		w := raw[start:i]
 		// Escaped words are rare in prose; unescaping one is needed so the
 		// window carries the decoded text. A decoded word may contain
 		// whitespace (\t, \n, ...), which Fields treats as a separator.
-		if bytes.IndexByte(w, '\\') >= 0 {
+		if hasEsc {
 			var s string
 			if err := json.Unmarshal(append(append([]byte{'"'}, w...), '"'), &s); err != nil {
 				continue
