@@ -370,9 +370,9 @@ func (r *Router) rankPenaltyLocked(cfg *Config, provider string) (penalty, modif
 		r.rankPenaltyLast = pair
 		return pair.penalty, pair.modifier
 	}
-	modifier = ProviderPriorityModifier(cfg, provider)
+	hk, modifier := r.providerStaticLocked(cfg, provider)
 	penalty = 1.0
-	if hk := r.hostKeyLocked(cfg, provider); hk != "" {
+	if hk != "" {
 		penalty = r.hostPenaltyLocked(hk)
 	}
 	if r.rankPenaltyMemo == nil {
