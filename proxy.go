@@ -3262,7 +3262,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		if buffered.Len() == 0 {
 			return nil
 		}
-		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, scratch, fold)
+		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, scratch, fold, &ss.argsGrow)
 		if _, err := w.Write(buffered.Bytes()); err != nil {
 			return err
 		}
@@ -3597,7 +3597,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				} else if hasToolCallsNeedle {
 					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, scratchTool)
 					if !toolDeltaOnly {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow)
 						// If this content-bearing event also carries tool call
 						// deltas, strip them before forwarding. The client would
 						// otherwise see a partial delta (e.g. empty arguments)
@@ -3618,13 +3618,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						}
 						flusher.Flush()
 					} else {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow)
 					}
 				} else {
 					// No tool_calls needle and no fused walk: nothing to
 					// fold on the pending side, but the replay fold still
 					// runs, exactly as before.
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold)
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow)
 					out.Reset()
 					out.Write(raw)
 					out.WriteByte('\n')
@@ -3678,9 +3678,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						forwarded = normalizeToolCallIndicesPayload(raw, finalPayload)
 					}
 					if bytes.Equal(forwarded, raw) {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow)
 					} else {
-						accumulateDelta(&acc, &tcs, forwarded, reasoning, scratch, fold)
+						accumulateDelta(&acc, &tcs, forwarded, reasoning, scratch, fold, &ss.argsGrow)
 					}
 					// One write per event: see the tool-call branch above.
 					out.Reset()
@@ -4538,11 +4538,11 @@ func (c *chunkDecode) reset() {
 // replay accumulator without re-walking the event framing. streamSSE knows
 // the payload of the event it is holding, so the accumulator does not walk
 // the bytes a second time to find it.
-func accumulateDeltaPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold) {
+func accumulateDeltaPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int) {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return
 	}
-	accumulateChunkPayload(acc, tcs, payload, reasoning, obj, fold)
+	accumulateChunkPayload(acc, tcs, payload, reasoning, obj, fold, argsGrow)
 }
 
 // accumulateChunkPayload is the per-event body of accumulateDelta.
@@ -4553,7 +4553,7 @@ func accumulateDeltaPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 // shapes the walker declines. Both paths must produce identical folds
 // (TestAccumulateChunkPayloadSpanEquivalence pins that to the decoder
 // oracle); a bail leaves acc/tcs/reasoning untouched (fastChunkFold).
-func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold) {
+func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int) {
 	fold.reset()
 	if fastChunkContent(payload, fold, reasoning) {
 		for _, piece := range fold.content {
@@ -4570,7 +4570,8 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 					break
 				}
 			}
-			if target == nil {
+			fresh := target == nil
+			if fresh {
 				*tcs = append(*tcs, streamToolCall{Index: f.index})
 				target = &(*tcs)[len(*tcs)-1]
 			}
@@ -4583,7 +4584,17 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 			if len(f.nameB) > 0 {
 				target.setName(f.nameB)
 			}
+			// Fresh-target peak pre-grow only, mirroring
+			// commitAccumulate (Round 39): an existing target's
+			// length IS the peak, so a length-guarded grow would
+			// copy the prefix on every delta.
+			if fresh && argsGrow != nil && *argsGrow > 0 {
+				target.argsB = make([]byte, 0, *argsGrow)
+			}
 			target.appendArgs(f.argsB)
+			if argsGrow != nil && len(target.argsB) > *argsGrow {
+				*argsGrow = len(target.argsB)
+			}
 		}
 		return
 	}
@@ -4630,7 +4641,7 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 // events and appends them to acc / tcs, so a mid-stream fallback can resume on
 // the next model by replaying what the client already received as an assistant
 // message. It safely ignores [DONE] sentinels and unparseable events.
-func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold) {
+func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int) {
 	// Walk the event separators instead of bytes.Split: this runs for every
 	// streamed event (almost always exactly one), and Split allocated a fresh
 	// slice per call -- 84% of the accumulator's allocations.
@@ -4645,7 +4656,7 @@ func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, re
 		if len(bytes.TrimSpace(ev)) == 0 {
 			continue
 		}
-		accumulateDeltaPayload(acc, tcs, sseDataPayload(ev), reasoning, obj, fold)
+		accumulateDeltaPayload(acc, tcs, sseDataPayload(ev), reasoning, obj, fold, argsGrow)
 	}
 }
 
@@ -5050,7 +5061,8 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 				break
 			}
 		}
-		if target == nil {
+		fresh := target == nil
+		if fresh {
 			*tcs = append(*tcs, streamToolCall{Index: fd.index})
 			target = &(*tcs)[len(*tcs)-1]
 		}
@@ -5063,16 +5075,18 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 		if len(fd.nameB) > 0 {
 			target.setName(fd.nameB)
 		}
-		if argsGrow != nil && len(target.argsB)+len(fd.argsB) > *argsGrow {
-			// Grow straight to the stream peak (which tracks the
-			// final length), with headroom for the piece about to
-			// land: exactly-peak capacity would reallocate on the
-			// very next append, trading the ladder for a per-event
-			// exact-fit churn. Capacity above the peak is fine --
-			// peak membership is what the guard tests, not cap.
-			grown := make([]byte, len(target.argsB), *argsGrow+len(fd.argsB))
-			copy(grown, target.argsB)
-			target.argsB = grown
+		if fresh && argsGrow != nil && *argsGrow > 0 {
+			// Pre-grow a NEW accumulator to the stream peak (the
+			// largest arguments length seen so far) so its append
+			// ladder does not re-double from zero event by event.
+			// An EXISTING target keeps plain append: its length is
+			// already the peak by construction, so a length-guarded
+			// pre-grow would fire -- and copy the whole prefix --
+			// on every delta (quadratic; measured 207 allocs/op on
+			// the tool-bearing OFF bench). Geometric append growth
+			// is the right answer once the buffer exists, and the
+			// peak only sizes first allocations.
+			target.argsB = make([]byte, 0, *argsGrow)
 		}
 		target.appendArgs(fd.argsB)
 		if argsGrow != nil && len(target.argsB) > *argsGrow {
