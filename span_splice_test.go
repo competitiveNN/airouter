@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -325,5 +326,41 @@ func BenchmarkStep5TransformDecode(b *testing.B) {
 		st, _ := p.BeginStream().(*step5StreamState)
 		st.schemas = p.schemas
 		_, _ = p.transformStreamChunkDecode(st, payload)
+	}
+}
+
+// TestScanJSONStringFactMatchesOracle pins scanJSONStringFact's escape
+// fact (and fastJSONString, which consumes it) to a direct backslash
+// scan over the string interior, including even-run backslashes before
+// the closing quote and control-byte rejections.
+func TestScanJSONStringFactMatchesOracle(t *testing.T) {
+	cases := []string{
+		`""`, `"a"`, `"choices"`, `"user"`, `"reasoning_content"`,
+		`"a\"b"`, `"a\\b"`, `"a\\"`, `"\\\\"`, `"x\\\\\""`,
+		`"a` + "\x01" + `b"`, "\"a\tb\"", `"unterminated`,
+		`"` + strings.Repeat("x", 100) + `"`,
+		`"` + strings.Repeat("word ", 10) + `"`,
+		`"esc\"aped"`, `"back\\slash"`, `"ctrl\x1f"`,
+		"\"é\"",
+		`"\n"`, `"\u0041"`, `"a\nb\"c"`,
+	}
+	for _, s := range cases {
+		body := []byte(s)
+		end, esc, ok := scanJSONStringFact(body, 0)
+		wantEnd, wantOK := scanJSONString(body, 0)
+		if end != wantEnd || ok != wantOK {
+			t.Errorf("scanJSONStringFact(%q) = (%d,%v,%v), scanJSONString = (%d,%v)", s, end, esc, ok, wantEnd, wantOK)
+			continue
+		}
+		if ok {
+			wantEsc := bytes.IndexByte(body[1:len(body)-1], '\\') >= 0
+			if esc != wantEsc {
+				t.Errorf("scanJSONStringFact(%q) escaped=%v, direct=%v", s, esc, wantEsc)
+			}
+			raw, gotEsc, gotEnd, gotOK := fastJSONString(body, 0)
+			if gotEnd != end || gotOK != ok || gotEsc != esc || !bytes.Equal(raw, body[1:len(body)-1]) {
+				t.Errorf("fastJSONString(%q) = (%q,%v,%d,%v)", s, raw, gotEsc, gotEnd, gotOK)
+			}
+		}
 	}
 }

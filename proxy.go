@@ -4899,7 +4899,7 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC) {
 		if len(fd.nameB) > 0 || fd.argsPresent {
 			ptc.argsReceived = true
 		}
-		ptc.argsB = append(ptc.argsB, fd.argsB...)
+		ptc.argsB = growAppend(ptc.argsB, fd.argsB)
 		if len(ptc.nameB) > 0 && ptc.argsReceived {
 			ptc.complete = true
 		}
@@ -5733,7 +5733,7 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 			return 0, false
 		}
 		keyStart := i
-		keyEnd, kok := scanJSONString(payload, i)
+		keyEnd, keyEscaped, kok := scanJSONStringFact(payload, i)
 		if !kok {
 			return 0, false
 		}
@@ -5741,7 +5741,7 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 		if !f.haveFirstKey {
 			f.haveFirstKey = true
 		}
-		if bytes.IndexByte(key, '\\') >= 0 {
+		if keyEscaped {
 			f.anyEscapedKey = true
 		}
 		i = skipJSONSpace(payload, keyEnd)
@@ -6823,10 +6823,10 @@ func fastJSONString(payload []byte, i int) ([]byte, bool, int, bool) {
 	if i >= len(payload) || payload[i] != '"' {
 		return nil, false, 0, false
 	}
-	end, ok := scanJSONString(payload, i)
+	end, escaped, ok := scanJSONStringFact(payload, i)
 	if !ok {
 		return nil, false, 0, false
 	}
 	raw := payload[i+1 : end-1]
-	return raw, bytes.IndexByte(raw, '\\') >= 0, end, true
+	return raw, escaped, end, true
 }

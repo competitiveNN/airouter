@@ -348,8 +348,19 @@ func scanJSONValue(body []byte, i int) (int, bool) {
 // scanJSONString returns the offset just past the closing quote of the JSON
 // string that starts at body[i].
 func scanJSONString(body []byte, i int) (int, bool) {
+	end, _, ok := scanJSONStringFact(body, i)
+	return end, ok
+}
+
+// scanJSONStringFact is scanJSONString's logic plus the string's exact
+// escape fact (whether the interior holds a backslash). fastJSONString
+// reads it instead of running a second memchr for '\\' over the value,
+// which the scan had already walked. The fact is derived at the points
+// the walk itself visits a backslash (the fused short-span pass, the
+// memchr gate, and the escape-aware walk).
+func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 	if i >= len(body) || body[i] != '"' {
-		return 0, false
+		return 0, false, false
 	}
 	j := i + 1
 	for j < len(body) {
@@ -359,7 +370,7 @@ func scanJSONString(body []byte, i int) (int, bool) {
 		// rewriting the model name (measured 80% of a 1 MiB attempt).
 		q := bytes.IndexByte(body[j:], '"')
 		if q < 0 {
-			return 0, false
+			return 0, false, false
 		}
 		q += j
 		// A backslash may escape the quote just found. IndexByte for '\\'
@@ -377,27 +388,29 @@ func scanJSONString(body []byte, i int) (int, bool) {
 		span := body[j:q]
 		if len(span) <= 32 {
 			if !hasEscapeOrControl(span) {
-				return q + 1, true
+				return q + 1, false, true
 			}
 		} else if bytes.IndexByte(span, '\\') < 0 && !hasControlByte(span) {
-			return q + 1, true
+			return q + 1, false, true
 		}
+		sawEsc := false
 		for m := j; m < len(body); {
 			switch body[m] {
 			case '\\':
+				sawEsc = true
 				m += 2
 			case '"':
-				return m + 1, true
+				return m + 1, sawEsc, true
 			default:
 				if body[m] < 0x20 {
-					return 0, false
+					return 0, false, false
 				}
 				m++
 			}
 		}
-		return 0, false
+		return 0, false, false
 	}
-	return 0, false
+	return 0, false, false
 }
 
 // hasEscapeOrControl reports whether b holds a backslash or a control byte
