@@ -3162,7 +3162,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// upstream tool call, so it is synthesized at [DONE] time
 		// (see the post-loop code below).
 		if patch != nil {
-			payload := sseDataPayload(raw)
+			payload := finalPayload
 			cleaned, extracted := patch.TransformStreamChunk(patchState, payload)
 			for _, c := range extracted {
 				idx := takePendingToolCallIndex(pendingToolCalls)
@@ -3195,7 +3195,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// only while tool-call handling is enabled: with the feature off
 		// the client's stream is forwarded untouched.
 		if toolCalls {
-			if payload := sseDataPayload(raw); len(payload) > 0 {
+			if payload := finalPayload; len(payload) > 0 {
 				if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {
 					for _, c := range calls {
 						idx := takePendingToolCallIndex(pendingToolCalls)

@@ -1950,3 +1950,98 @@ func TestParseToolSchemasScannedBodyVersion(t *testing.T) {
 		t.Errorf("stale scan (built from a tools body) returned %v on a tools-free body, want nil", got)
 	}
 }
+
+// TestPayloadMarkupPossibleGate pins the scrubber fast-gate: ordinary HTML/
+// generics code must not force a decode, while complete vocabulary markers
+// and cross-chunk fragments must.
+func TestPayloadMarkupPossibleGate(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"plain prose", "hello world", false},
+		{"html tags", "<div>hello</div>", false},
+		{"generics", "vec<Vec<T>>::new()", false},
+		{"comparison", "if a < b && c > d {}", false},
+		{"tool_call open", "x<tool_call>y", true},
+		{"function open", "<function=read>", true},
+		{"invoke bare", "<invoke>", true},
+		{"parameter closer", "</parameter>", true},
+		{"tool_call closer", "</tool_call>", true},
+		{"fragment only", "<tool_", true},
+	}
+	for _, c := range cases {
+		if got := payloadMarkupPossible([]byte(c.body), false); got != c.want {
+			t.Errorf("%s: payloadMarkupPossible(%q) = %v, want %v", c.name, c.body, got, c.want)
+		}
+	}
+	if !payloadMarkupPossible([]byte("call>y"), true) {
+		t.Error("held fragment continuation must be possible")
+	}
+}
+
+// TestScrubMarkupBodySkipsPlainAngleBrackets pins the completion gate: a
+// body with '<' but no vocabulary marker is returned untouched (same slice),
+// and a body with a marker still rescues its call.
+func TestScrubMarkupBodySkipsPlainAngleBrackets(t *testing.T) {
+	plain := []byte(`{"choices":[{"message":{"content":"<div>if (a < b) { x = a >> 2; }</div>"}}]}`)
+	got, calls := ScrubMarkupBody(plain)
+	if len(calls) != 0 || !bytes.Equal(got, plain) {
+		t.Errorf("plain body changed: calls=%d equal=%v", len(calls), bytes.Equal(got, plain))
+	}
+
+	marked := []byte(`{"choices":[{"message":{"content":"<tool_call><function=read><parameter=path>/etc/hostname</parameter></function></tool_call>"}}]}`)
+	got, calls = ScrubMarkupBody(marked)
+	if len(calls) != 1 || calls[0].Name != "read" {
+		t.Fatalf("marker body: calls=%+v", calls)
+	}
+	if bytes.Contains(got, []byte("<tool_call>")) {
+		t.Errorf("marker body still leaks markup: %s", got)
+	}
+}
+
+// TestScrubMarkupChunkHeldFragment pins the chunk gate: a marker split
+// across chunks still decodes through the held-fragment override.
+func TestScrubMarkupChunkHeldFragment(t *testing.T) {
+	st := newMarkupStreamState()
+	first := []byte(`{"choices":[{"delta":{"content":"pre <tool_"}}]}`)
+	if _, calls := scrubMarkupChunk(st, first); len(calls) != 0 {
+		t.Fatalf("first chunk calls=%+v", calls)
+	}
+	if !st.holdsFragment() {
+		t.Fatal("fragment was not held after first chunk")
+	}
+	second := []byte(`{"choices":[{"delta":{"content":"call><function=read><parameter=path>/etc/hostname</parameter></function></tool_call>post"}}]}`)
+	cleaned, calls := scrubMarkupChunk(st, second)
+	if len(calls) != 1 || calls[0].Name != "read" {
+		t.Fatalf("second chunk calls=%+v cleaned=%s", calls, cleaned)
+	}
+	if bytes.Contains(cleaned, []byte("<tool_call>")) || bytes.Contains(cleaned, []byte("<tool_")) {
+		t.Errorf("second chunk still leaks markup: %s", cleaned)
+	}
+}
+
+// TestStep5PayloadPossibleGate pins the step5 fast-gate.
+func TestStep5PayloadPossibleGate(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"plain", "hello <b>world</b>", false},
+		{"think", "<think>reasoning</think>", true},
+		{"tool_call", "<tool_call>", true},
+		{"function attr", "<function=read>", true},
+		{"parameter attr", "<parameter=path>", true},
+		{"closer only", "</tool_call>", true},
+	}
+	for _, c := range cases {
+		if got := step5PayloadPossible([]byte(c.body), false); got != c.want {
+			t.Errorf("%s: step5PayloadPossible(%q) = %v, want %v", c.name, c.body, got, c.want)
+		}
+	}
+	if !step5PayloadPossible(nil, true) {
+		t.Error("held step5 state must be possible")
+	}
+}

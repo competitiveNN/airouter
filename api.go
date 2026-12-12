@@ -3948,6 +3948,10 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 				}
 			}
 			body = appendAssistantMessage(body, contentDelta, accumulatedTCs, attemptReasoning.String())
+			// The appended message shifts every span after the insertion
+			// point, so the cached scan no longer describes this body:
+			// drop it instead of handing stale offsets to the next attempt.
+			bs = nil
 			accumulatedContent = partial
 		}
 		continue

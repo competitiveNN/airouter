@@ -804,6 +804,37 @@ func step5TagAttrName(tag string) (string, bool) {
 	return name, name != ""
 }
 
+// step5PayloadPossible reports whether a payload could contain Step-5
+// vocabulary: a complete tag prefix, a split-tag fragment, or state held
+// from an earlier chunk.
+func step5PayloadPossible(payload []byte, held bool) bool {
+	if held {
+		return true
+	}
+	for _, p := range step5TagPrefixes {
+		if bytes.Contains(payload, []byte(p)) {
+			return true
+		}
+	}
+	for from := 0; ; {
+		i := bytes.IndexByte(payload[from:], '<')
+		if i < 0 {
+			return false
+		}
+		i += from
+		frag := payload[i:]
+		if j := bytes.IndexAny(frag[1:], `"\`); j >= 0 {
+			frag = frag[:j+1]
+		}
+		for _, p := range step5TagPrefixes {
+			if len(frag) < len(p) && bytes.HasPrefix([]byte(p), frag) {
+				return true
+			}
+		}
+		from = i + 1
+	}
+}
+
 // --- ModelPatch streaming surface ---
 
 func (p *step5ToolCallPatch) TransformStreamChunk(st PatchStreamState, payload []byte) ([]byte, []PatchToolCall) {
@@ -814,7 +845,7 @@ func (p *step5ToolCallPatch) TransformStreamChunk(st PatchStreamState, payload [
 	held := state.content.pending != "" || state.content.mode != step5Text ||
 		state.reasoning.pending != "" || state.reasoning.mode != step5Text ||
 		state.reasoningContent.pending != "" || state.reasoningContent.mode != step5Text
-	if !held && !bytes.Contains(payload, []byte("<")) {
+	if !step5PayloadPossible(payload, held) {
 		return payload, nil
 	}
 	var doc map[string]any
@@ -978,7 +1009,7 @@ func (s *step5StreamState) salvageCall(f *step5FieldState) (PatchToolCall, bool)
 // naming no function is prose and is preserved verbatim, as is any
 // text this pass cannot turn into a call.
 func (p *step5ToolCallPatch) TransformCompletion(body []byte) []byte {
-	if !bytes.Contains(body, []byte("<")) {
+	if !step5PayloadPossible(body, false) {
 		return body
 	}
 	var doc map[string]any

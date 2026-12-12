@@ -79,6 +79,56 @@ func classifyMarkupTag(s string) (isMarkup bool, closer bool) {
 	return false, false
 }
 
+// payloadMarkupPossible reports whether markup scrubbing could change
+// payload: it carries a complete vocabulary marker, or a fragment held
+// from an earlier chunk could complete one here. A bare '<' (HTML, generics,
+// comparisons) is not markup and must not force a decode: the completion
+// and per-chunk scrubbers decode the whole body just to read two fields.
+func payloadMarkupPossible(payload []byte, held bool) bool {
+	if held {
+		return true
+	}
+	for _, m := range markupOpeners {
+		if bytes.Contains(payload, []byte(m)) {
+			return true
+		}
+	}
+	for _, m := range markupClosers {
+		if bytes.Contains(payload, []byte(m)) {
+			return true
+		}
+	}
+	// A marker split across chunks: some '<' in this chunk begins a proper
+	// prefix of a marker (the '<' included), so the next chunk may complete
+	// it. The payload is JSON, so the fragment ends at the string's closing
+	// quote (or an escape): truncate there before comparing. Every '<' is
+	// checked, not just the last: one field's prose '<' must not mask
+	// another field's held-back fragment. Decode now so the scrubber can
+	// hold it instead of leaking it.
+	for from := 0; ; {
+		i := bytes.IndexByte(payload[from:], '<')
+		if i < 0 {
+			return false
+		}
+		i += from
+		frag := payload[i:]
+		if j := bytes.IndexAny(frag[1:], `"\`); j >= 0 {
+			frag = frag[:j+1]
+		}
+		for _, m := range markupOpeners {
+			if len(frag) < len(m) && bytes.HasPrefix([]byte(m), frag) {
+				return true
+			}
+		}
+		for _, m := range markupClosers {
+			if len(frag) < len(m) && bytes.HasPrefix([]byte(m), frag) {
+				return true
+			}
+		}
+		from = i + 1
+	}
+}
+
 // markupFieldState holds the scrubbing state for one streamed field.
 // Text is held back only while a trailing '<' could still grow into a
 // marker token; everything else is emitted or dropped as it arrives.
@@ -446,14 +496,11 @@ func scrubMarkupChunk(st *markupStreamState, payload []byte) ([]byte, []hermesTo
 	if st == nil || !bytes.Contains(payload, []byte("content")) {
 		return payload, nil
 	}
-	if bytes.IndexByte(payload, '<') < 0 && !st.holdsFragment() {
-		// No possible marker start, and nothing held back from an earlier
-		// chunk: the common case stays untouched. The gate is the mere '<':
-		// every opener and closer begins with one, and a narrower list (say
-		// "<f") let a chunk carrying only a bare opener through unscrubbed,
-		// leaking its text to the client. A held fragment overrides the
-		// gate: its '<' is in the state, not in this chunk, so payloads
-		// like a lone "/parameter>" closer still have to be decoded.
+	if !payloadMarkupPossible(payload, st.holdsFragment()) {
+		// No complete marker in this chunk and nothing held back from an
+		// earlier chunk: the common case stays untouched. A held fragment
+		// overrides the gate: its '<' is in the state, not in this chunk,
+		// so a lone "/parameter>" closer still has to be decoded.
 		return payload, nil
 	}
 	var doc map[string]any
@@ -545,7 +592,7 @@ func (s *markupStreamState) scrubMarkupTail() markupTail {
 // same rescue the dots patch performs: a call the client cannot see is no
 // rescue at all.
 func ScrubMarkupBody(body []byte) ([]byte, []hermesToolCall) {
-	if bytes.IndexByte(body, '<') < 0 {
+	if !payloadMarkupPossible(body, false) {
 		// The same gate as the stream scrubber, for the same reason.
 		return body, nil
 	}

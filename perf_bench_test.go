@@ -405,3 +405,25 @@ func BenchmarkLargeBodyToolSchemas(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkCompletionTransforms measures the non-streaming success-path
+// transforms on a code-bearing completion (~3 KB, full of '<' but no leaked
+// markup): both transforms used to whole-body decode it to discover there
+// was nothing to rewrite.
+func BenchmarkCompletionTransforms(b *testing.B) {
+	code := strings.Repeat("if (a < b && c > d) { el.innerHTML = \"<div>\" + x + \"</div>\"; }\n", 40)
+	body := []byte(fmt.Sprintf(`{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}`, code))
+	p := &step5ToolCallPatch{}
+	if got := p.TransformCompletion(body); len(got) != len(body) {
+		b.Fatal("step5 transform changed a markup-free body")
+	}
+	if got, calls := ScrubMarkupBody(body); len(calls) != 0 || len(got) != len(body) {
+		b.Fatal("markup scrub changed a markup-free body")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = p.TransformCompletion(body)
+		_, _ = ScrubMarkupBody(body)
+	}
+}
