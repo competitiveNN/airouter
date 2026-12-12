@@ -103,7 +103,7 @@ func scanJSONObjectAt(body []byte, i int) (jsonObject, bool) {
 	if i >= len(body) || body[i] != '{' {
 		return jsonObject{}, false
 	}
-	obj := jsonObject{}
+	obj := jsonObject{Spans: make([]jsonSpan, 0, 4)}
 	i++
 object:
 	for {
@@ -368,6 +368,18 @@ func scanJSONString(body []byte, i int) (int, bool) {
 func hasControlByte(b []byte) bool {
 	const ones = 0x0101010101010101
 	const highs = 0x8080808080808080
+	// Four words per iteration: the single-word loop is latency-bound on
+	// the subtract-and-mask chain, and independent words overlap.
+	for len(b) >= 32 {
+		v0 := binary.LittleEndian.Uint64(b)
+		v1 := binary.LittleEndian.Uint64(b[8:])
+		v2 := binary.LittleEndian.Uint64(b[16:])
+		v3 := binary.LittleEndian.Uint64(b[24:])
+		if ((v0-0x20*ones)&^v0|((v1-0x20*ones)&^v1)|((v2-0x20*ones)&^v2)|((v3-0x20*ones)&^v3))&highs != 0 {
+			return true
+		}
+		b = b[32:]
+	}
 	for len(b) >= 8 {
 		v := binary.LittleEndian.Uint64(b)
 		if (v-0x20*ones)&^v&highs != 0 {

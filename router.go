@@ -250,7 +250,11 @@ type Router struct {
 	// actually asking for.
 	learnedProtocol map[string]protocol
 
-	tps        map[string]float64
+	tps map[string]float64
+	// tpsSum is the running sum of each key's retained samples, kept in
+	// step by RecordTPS so the average is O(1) instead of re-summing up to
+	// maxTPSamples values under the router lock on every answered request.
+	tpsSum     map[string]float64
 	tpsSamples map[string][]tpsSample
 	latencies  map[string][]time.Duration // recent latencies per endpoint
 	// Ranking scratch buffers. The ranking runs under r.mu on every
@@ -354,6 +358,7 @@ func NewRouter(cfg *Config, cooldownPath string) *Router {
 		noVision:            make(map[string]bool),
 		learnedProtocol:     make(map[string]protocol),
 		tps:                 make(map[string]float64),
+		tpsSum:              make(map[string]float64),
 		tpsSamples:          make(map[string][]tpsSample),
 		latencies:           make(map[string][]time.Duration),
 		hostCooldowns:       make(map[string]CooldownEntry),
@@ -446,6 +451,7 @@ func (r *Router) cleanupStaleEntries() {
 	for k := range r.tpsSamples {
 		if !valid[k] {
 			delete(r.tpsSamples, k)
+			delete(r.tpsSum, k)
 		}
 	}
 	// The latency window is guarded by its own lock, so it is pruned under it:
@@ -732,6 +738,7 @@ func (r *Router) RecordTPS(ep ModelEndpoint, tps float64) {
 	key := ep.Key()
 	now := time.Now()
 	samples := append(r.tpsSamples[key], tpsSample{Timestamp: now, Value: tps})
+	sum := r.tpsSum[key] + tps
 	// Prune samples outside the 24h window and compute the rolling average.
 	// Samples are appended in time order, so the expired ones are a prefix:
 	// they are dropped in place. The list used to be rebuilt on every call,
@@ -743,19 +750,22 @@ func (r *Router) RecordTPS(ep ModelEndpoint, tps float64) {
 		drop++
 	}
 	if drop > 0 {
+		for _, s := range samples[:drop] {
+			sum -= s.Value
+		}
 		samples = samples[:copy(samples, samples[drop:])]
 	}
 	// Keep the most recent measurements only. The average is a rolling
 	// estimate of the endpoint's current throughput, not a lifetime
 	// statistic, and the list is re-scanned on every ranking.
 	if len(samples) > maxTPSamples {
+		for _, s := range samples[:len(samples)-maxTPSamples] {
+			sum -= s.Value
+		}
 		samples = samples[:copy(samples, samples[len(samples)-maxTPSamples:])]
 	}
-	var sum float64
-	for _, s := range samples {
-		sum += s.Value
-	}
 	r.tpsSamples[key] = samples
+	r.tpsSum[key] = sum
 	if len(samples) > 0 {
 		r.tps[key] = sum / float64(len(samples))
 	}
