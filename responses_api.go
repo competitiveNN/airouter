@@ -740,6 +740,12 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 			isMidStreamProxy := pErr != nil && pErr.MidStream
 			if hasPartial && (isEndpointErr || isMidStreamProxy) {
 				retryBody = appendAssistantMessage(retryBody, text, toolCalls, attemptReasoning.String())
+				// retryBody changed: its scan and the CC parts cached on
+				// it describe the pre-replay messages, so both drop --
+				// otherwise ccPartsForBody serves the original parts
+				// and the partial assistant message never reaches the
+				// next Command Code attempt (mirrors api.go).
+				bs = nil
 				ccParts = nil
 			}
 			continue

@@ -2206,3 +2206,60 @@ func TestCCEnvelopePreparedEquivalence(t *testing.T) {
 		t.Errorf("ccPartsForBody with nil scan: %v", err)
 	}
 }
+
+// TestCCPartsForBodyScanInvalidation pins the body-version discipline
+// both stream walks rely on: parts cached on a scan describe the exact
+// bytes they were prepared from, so a mid-stream replay that grows the
+// body must drop the scan (bs = nil) before the next attempt. The chat
+// stream walk drops it at its growth site (api.go); the Responses
+// stream walk now does too (responses_api.go). With a stale scan,
+// ccPartsForBody returns the ORIGINAL parts and the partial assistant
+// message appended by appendAssistantMessage never reaches the next
+// Command Code envelope, so the resumed answer loses the already-
+// streamed prefix. The test pins both halves: the trap (stale scan
+// serves pre-replay parts) and the live path (dropped scan re-prepares
+// from the grown body, partial included).
+func TestCCPartsForBodyScanInvalidation(t *testing.T) {
+	original := []byte(`{"model":"work","messages":[{"role":"user","content":"hello"}]}`)
+	bs := scanRequestBody(original)
+	if bs == nil || !bs.ok {
+		t.Fatal("fixture body did not scan")
+	}
+	parts, err := ccPartsForBody(original, bs)
+	if err != nil {
+		t.Fatalf("ccPartsForBody: %v", err)
+	}
+	if bs.ccParts != parts {
+		t.Fatal("parts were not cached on the scan")
+	}
+
+	// The replay appends the partial assistant turn, exactly as the
+	// stream walks do mid-failover.
+	grown := appendAssistantMessage(original, "PARTIAL_PREFIX", nil, "")
+
+	// The trap: a stale scan still describes the original bytes, so it
+	// serves the pre-replay parts -- the partial is dropped. This is
+	// why the walks must drop the scan at the growth site.
+	got, err := ccPartsForBody(grown, bs)
+	if err != nil {
+		t.Fatalf("ccPartsForBody(grown, stale scan): %v", err)
+	}
+	if got != parts {
+		t.Error("ccPartsForBody with a stale scan no longer serves the cached parts; the invalidation contract changed -- re-check the walk growth sites")
+	}
+	envStale, _, _ := ccAssembleEnvelope(got, "m", ccTestAPIKey, nil)
+	if strings.Contains(string(envStale), "PARTIAL_PREFIX") {
+		t.Error("stale-scan envelope unexpectedly carries the partial; appendAssistantMessage or the fixture changed")
+	}
+
+	// The live path: scan dropped, the next attempt re-prepares from
+	// the grown body and the envelope carries the partial.
+	fresh, err := ccPartsForBody(grown, nil)
+	if err != nil {
+		t.Fatalf("ccPartsForBody(grown, nil): %v", err)
+	}
+	env, _, _ := ccAssembleEnvelope(fresh, "m", ccTestAPIKey, nil)
+	if !strings.Contains(string(env), "PARTIAL_PREFIX") {
+		t.Errorf("re-prepared envelope lost the partial assistant message:\n%s", env)
+	}
+}
