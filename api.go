@@ -1585,14 +1585,62 @@ func previewSnippetsScanned(body []byte, s *bodyScan) (string, string, []string)
 	// single trailing message that alone cannot fill the ring simply leaves
 	// the window short, which is the documented best-effort contract.
 	var tail previewAcc
+	// Only the walked tail's last 30 words survive in the ring, so feeding
+	// every word of every kept message through it (30 messages x ~360
+	// words on a long conversation) mostly writes words to evict them.
+	// Collect newest-first instead: gather words from the newest kept
+	// message backward until 30 are held, then install that window in
+	// chronological order — the identical ring contents and lastPos the
+	// forward feed produced (older words occupied the slots before the
+	// window and were overwritten by it). tail.total is exact when the
+	// walk reached the array start (older kept messages are counted, not
+	// fed); on a long conversation the caller replaces it with a sentinel
+	// and only the ring matters, so older messages are not even counted.
+	var kept []jsonSpan
 	tailWalkedAll := jsonArrayLastElementSpans(body, msgsSpan, 30, func(start, end int) bool {
-		feedPreviewMessage(body, jsonSpan{Start: start, End: end}, &tail)
-		// Never stop on ring fill: a huge trailing message fills the ring
-		// before later (newer) messages are fed, and the window must end at
-		// the conversation's actual tail. The ring keeps only the newest 30
-		// words, so feeding everything kept is still bounded.
+		kept = append(kept, jsonSpan{Start: start, End: end})
 		return true
 	})
+	{
+		var rev [][]byte // newest word first, capped at n
+		var msgWords [][]byte
+		fedWords := 0
+		var csc []jsonSpan
+		for i := len(kept) - 1; i >= 0 && len(rev) < n; i-- {
+			msgWords, csc = collectPreviewWordsInMessage(body, kept[i], msgWords[:0], csc)
+			fedWords += len(msgWords)
+			for j := len(msgWords) - 1; j >= 0 && len(rev) < n; j-- {
+				rev = append(rev, msgWords[j])
+			}
+		}
+		// Install the window: rev[:n] is newest-first; chronological order
+		// is its reverse. tail.lastPos lands where the forward feed left
+		// it: with only the window fed, slots are 0..len-1 chronological
+		// and lastPos == len(window)%n (0 when full), so the reader's
+		// (lastPos+i)%n walk yields the window in order.
+		win := len(rev)
+		if win > n {
+			win = n
+		}
+		for j := 0; j < win; j++ {
+			tail.last[j] = rev[win-1-j]
+		}
+		tail.lastPos = win % n
+		tail.total = fedWords
+		if tailWalkedAll {
+			// fedWords counts only retained words; the true total needs
+			// every kept word: the unretained prefix of fed messages and
+			// all of the older kept messages. Count them (counts only —
+			// no ring writes); this runs only when the tail walk reached
+			// the array start, i.e. short conversations.
+			tail.total = 0
+			for i := range kept {
+				c, scr := countPreviewWordsInMessage(body, kept[i], csc)
+				csc = scr
+				tail.total += c
+			}
+		}
+	}
 	if tail.total > 0 {
 		copy(acc.last[:], tail.last[:])
 		acc.lastPos = tail.lastPos
