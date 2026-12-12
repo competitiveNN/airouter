@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"hash"
+	"math/bits"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -363,6 +364,30 @@ func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 		return 0, false, false
 	}
 	j := i + 1
+	// First-word fused test, inline: a string that closes or fails inside
+	// its first 8 bytes -- most object keys, ids and short names on a span
+	// walk -- is decided by one load and one combined hit mask, without
+	// paying the word-loop call below. The first interesting byte decides
+	// in byte order, exactly as scanStringShort's slow path: a quote with
+	// no escape or control byte before it closes the string, a control
+	// byte fails the scan, a backslash defers to the escape-aware path.
+	if j+8 <= len(body) {
+		v := binary.LittleEndian.Uint64(body[j : j+8])
+		xq := v ^ 0x2222222222222222 // '"' broadcast
+		xb := v ^ 0x5c5c5c5c5c5c5c5c // '\\' broadcast
+		hits := ((xq-0x0101010101010101)&^xq | (xb-0x0101010101010101)&^xb | (v-0x20*0x0101010101010101)&^v) & 0x8080808080808080
+		if hits != 0 {
+			k := bits.TrailingZeros64(hits) >> 3
+			switch c := body[j+k]; {
+			case c == '"':
+				return j + k + 1, false, true
+			case c < 0x20:
+				return 0, false, false
+			}
+			// c == '\\': an escaped quote is possible; fall through to
+			// scanStringShort (which defers) and the SIMD pair below.
+		}
+	}
 	// Short strings (object keys, ids, names: the overwhelming majority
 	// of calls on span walks) take one fused word pass from the opening
 	// quote: it finds the close quote and the escape/control fact in the
@@ -394,7 +419,10 @@ func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 		// hit falls back to the escape-aware byte walk, which returns
 		// the same offsets and rejects control bytes.
 		span := body[j:q]
-		if bytes.IndexByte(span, '\\') < 0 && !hasControlByte(span) {
+		// One fused word pass derives both facts (a backslash may escape
+		// the quote just found, a control byte is invalid): the separate
+		// IndexByte + hasControlByte pair walked the span twice.
+		if !hasEscapeOrControl(span) {
 			return q + 1, false, true
 		}
 		sawEsc := false
@@ -501,13 +529,28 @@ func scanStringShort(body []byte, i int) (end int, escaped bool, ok bool, done b
 // (< 0x20): the two conditions that disqualify a JSON string from the plain
 // fast path. One word-at-a-time pass tests both: backslash is a zero-byte
 // match on (w ^ broadcast('\\')) via the (x-ones)&^x&highs trick, control
-// bytes borrow into the high bit under (w-0x20*ones)&^w&highs. Only called
-// on short spans (scanJSONString's <=32B gate), where the fused pass beats
-// two memchr setups; past ~48B the SIMD pair is faster and grows the gap.
+// bytes borrow into the high bit under (w-0x20*ones)&^w&highs. Four words
+// per iteration on long spans (the single-word loop is latency-bound on the
+// subtract-and-mask chain, and independent words overlap).
 func hasEscapeOrControl(b []byte) bool {
 	const ones = 0x0101010101010101
 	const highs = 0x8080808080808080
 	const bs = 0x5c5c5c5c5c5c5c5c // '\\' broadcast
+	for len(b) >= 32 {
+		v0 := binary.LittleEndian.Uint64(b)
+		v1 := binary.LittleEndian.Uint64(b[8:])
+		v2 := binary.LittleEndian.Uint64(b[16:])
+		v3 := binary.LittleEndian.Uint64(b[24:])
+		x0 := v0 ^ bs
+		x1 := v1 ^ bs
+		x2 := v2 ^ bs
+		x3 := v3 ^ bs
+		if ((x0-ones)&^x0|(x1-ones)&^x1|(x2-ones)&^x2|(x3-ones)&^x3|
+			(v0-0x20*ones)&^v0|(v1-0x20*ones)&^v1|(v2-0x20*ones)&^v2|(v3-0x20*ones)&^v3)&highs != 0 {
+			return true
+		}
+		b = b[32:]
+	}
 	for len(b) >= 8 {
 		v := binary.LittleEndian.Uint64(b)
 		x := v ^ bs
@@ -796,13 +839,17 @@ func previewWordEnd(raw []byte, i int) (int, bool) {
 }
 
 // skipJSONSpace returns the offset of the first byte at or after i that is
-// not JSON whitespace.
+// not JSON whitespace. Every JSON whitespace byte is <= ' ' (space, tab,
+// LF, CR), so the common non-space byte is one compare; the slow arm keeps
+// the exact verdict for control bytes, which are not whitespace and stop
+// the skip too.
 func skipJSONSpace(body []byte, i int) int {
 	for i < len(body) {
-		switch body[i] {
-		case ' ', '\t', '\n', '\r':
+		if c := body[i]; c > ' ' {
+			return i
+		} else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
 			i++
-		default:
+		} else {
 			return i
 		}
 	}
