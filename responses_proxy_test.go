@@ -3,10 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -337,4 +339,139 @@ func TestResponsesStream_MandatoryProxyRefusalFallsOverInsteadOfPanicking(t *tes
 		t.Errorf("dead proxy %s was not cooled down after its CONNECT was refused", dead.URL)
 	}
 	assertProxyFaultEndpointsUndemoted(t, router)
+}
+
+// TestResponsesStreamCCMidStreamFailoverCarriesPartial pins the Round 19
+// follow-up on the Responses stream walk: when a mid-stream failure grows
+// retryBody it must drop the cached scan (bs) along with the Command Code
+// parts (ccParts). The chat stream walk dropped bs at its growth site from
+// the start; the Responses walk dropped only ccParts, so
+// ccPartsForBody still served the PRE-REPLAY parts cached on the stale
+// scan and the partial assistant message never reached the next Command
+// Code envelope -- the resumed model restarted instead of continuing the
+// answer the first one already produced.
+func TestResponsesStreamCCMidStreamFailoverCarriesPartial(t *testing.T) {
+	t.Setenv("TEST_CC_KEY", "sk-cc")
+	var mu sync.Mutex
+	var envelopes []string
+	capture := func(r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		envelopes = append(envelopes, string(b))
+		mu.Unlock()
+	}
+	// sseChunk is one chat-completions content chunk, which the Command
+	// Code NDJSON shim upstreams speak for this test: the surface only
+	// reads the envelope it forwards, so a successful SSE answer is enough.
+	sseChunk := func(w http.ResponseWriter, text string) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\","+
+			"\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":%q},\"finish_reason\":null}]}\n\n", text)
+	}
+	sseDone := func(w http.ResponseWriter) {
+		fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\","+
+			"\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}
+
+	// The first endpoint renders a partial answer and drops the connection
+	// mid-body: the walk must fail over, not surface an error.
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/alpha/generate" {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, "{}")
+			return
+		}
+		capture(r)
+		sseChunk(w, "PARTIAL_PREFIX")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				conn.Close()
+				return
+			}
+		}
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(first.Close)
+	// The second endpoint answers normally; its envelope is the one that
+	// must carry the partial assistant message.
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/alpha/generate" {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, "{}")
+			return
+		}
+		capture(r)
+		sseChunk(w, "RESUMED")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		sseDone(w)
+	}))
+	t.Cleanup(second.Close)
+
+	cfg := &Config{
+		// k=1 is strictly best-first: the first pick is the head of the
+		// chain, which is the endpoint that must fail mid-stream.
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers: map[string]ProviderConfig{
+			"cc1": {URL: first.URL, APIKeyEnv: "TEST_CC_KEY"},
+			"cc2": {URL: second.URL, APIKeyEnv: "TEST_CC_KEY"},
+		},
+		Models: map[string]ModelConfig{
+			"work": {Chain: []ModelEndpoint{
+				{Provider: "cc1", Model: "m1", Protocol: "commandcode"},
+				{Provider: "cc2", Model: "m2", Protocol: "commandcode"},
+			}},
+		},
+	}
+	proxy := NewProxy(cfg)
+	router := NewRouter(cfg, "")
+	t.Cleanup(router.Close)
+	g := NewGatewayContext(router, proxy, cfg, "", testGatewayKey, false)
+	srv := httptest.NewServer(http.HandlerFunc(g.HandleResponses))
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequest("POST", srv.URL+"/v1/responses",
+		strings.NewReader(`{"model":"work","input":"Say hi","stream":true}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testGatewayKey)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	body := readAllString(t, resp)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 (the failover must be invisible): %s", resp.StatusCode, body)
+	}
+	// The failed attempt's events are buffered and discarded, so the
+	// client sees exactly one lifecycle.
+	if n := strings.Count(body, "event: "+evResponseCreated); n != 1 {
+		t.Errorf("response.created count = %d, want 1; got:\n%s", n, body)
+	}
+	if n := strings.Count(body, "event: response.completed"); n != 1 {
+		t.Errorf("response.completed count = %d, want 1; got:\n%s", n, body)
+	}
+	if !strings.Contains(body, "RESUMED") {
+		t.Errorf("the resumed answer is missing; got:\n%s", body)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(envelopes) != 2 {
+		t.Fatalf("envelope count = %d, want 2 (one per chain member)", len(envelopes))
+	}
+	if strings.Contains(envelopes[0], "PARTIAL_PREFIX") {
+		t.Error("the first envelope already carries the partial before the failover")
+	}
+	if !strings.Contains(envelopes[1], "PARTIAL_PREFIX") {
+		t.Errorf("the second envelope lost the partial assistant message: the stale scan served the pre-replay parts\n%s", envelopes[1])
+	}
 }
