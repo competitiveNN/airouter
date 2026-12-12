@@ -236,7 +236,7 @@ func (s *osProviderServer) forwardChat(w http.ResponseWriter, r *http.Request, b
 		ep := endpoint
 		ep.setKeyIndex(idx)
 
-		resp, release, err := s.proxy.Forward(ctx, body, ep, sessionID)
+		resp, release, err := s.proxy.Forward(ctx, body, ep, sessionID, nil)
 		if err != nil {
 			lastErr = err
 			log.Printf("[opencode-serve] %s/%s (key %d) forward failed: %v", endpoint.Provider, endpoint.Model, idx, err)
