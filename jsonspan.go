@@ -67,6 +67,14 @@ type bodyScan struct {
 	hasMsgs  bool
 	vision   bool // requestHasVision verdict for these exact bytes
 	visDone  bool
+	// ccParts is the Command Code envelope parts prepared from these exact
+	// bytes (see ccPrepareEnvelope), filled lazily by the handlers on the
+	// first Command Code attempt so one decode+convert serves the whole
+	// walk. A body rebuild (mid-stream replay) invalidates it by dropping
+	// the whole scan (bs = nil), exactly like vision/visDone. Only
+	// read/written from the one request goroutine that owns this scan, so
+	// no locking.
+	ccParts *ccEnvelopeParts
 }
 
 func scanRequestBody(body []byte) *bodyScan {

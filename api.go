@@ -3080,8 +3080,12 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			maxProxyTries = 1
 		}
 		var usedProxy bool
+		var ccParts *ccEnvelopeParts
+		if g.proxy.effectiveProtocol(ep) == protocolCommandCode {
+			ccParts, _ = ccPartsForBody(body, bs)
+		}
 		for proxyTry := 0; proxyTry < maxProxyTries; proxyTry++ {
-			r, fc, err := g.proxy.Forward(reqCtx, body, *ep, sessionID, bs)
+			r, fc, err := g.proxy.ForwardOpts(reqCtx, body, *ep, sessionID, bs, ccParts)
 			fwdCancel = fc
 			if err != nil {
 				if errors.Is(err, ErrUpstreamSaturated) {
@@ -3736,6 +3740,10 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 		// refuse a replayed turn that does not echo it. Reset per proxy try so
 		// a failed transport does not concatenate two attempts' thinking.
 		var attemptReasoning strings.Builder
+		var ccParts *ccEnvelopeParts
+		if g.proxy.effectiveProtocol(ep) == protocolCommandCode {
+			ccParts, _ = ccPartsForBody(body, bs)
+		}
 		directNext := false
 		var usedProxy bool
 		for proxyTry := 0; proxyTry < maxProxyTries; proxyTry++ {
@@ -3771,6 +3779,11 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 				// tools array never changes during the walk (only messages
 				// grow), so it is parsed once per request, span-scoped.
 				ToolsSchema: toolsSchemas,
+				// Command Code envelope parts prepared once from the
+				// original body. streamOpts is rebuilt per attempt, so a
+				// mid-stream replay that grew body drops this (see the
+				// body-growth site below) and the attempt re-prepares.
+				CCParts: ccParts,
 			}
 			if tokens >= largeContextTokens {
 				// Prefill can run for minutes; raise the attempt ceiling. The
@@ -3952,6 +3965,7 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 			// point, so the cached scan no longer describes this body:
 			// drop it instead of handing stale offsets to the next attempt.
 			bs = nil
+			ccParts = nil
 			accumulatedContent = partial
 		}
 		continue

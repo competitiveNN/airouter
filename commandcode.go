@@ -461,6 +461,10 @@ func ccPostJSON(ctx context.Context, client *http.Client, url string, headers ma
 // the CLI puts in the envelope's threadId.
 var ccWireUUIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// ccDateRe matches the envelope config date value (wall clock); tests
+// normalizing two builds mask it so a midnight straddle cannot flake.
+var ccDateRe = regexp.MustCompile(`"date":"[^"]*"`)
+
 func ccIsWireUUID(v string) bool {
 	return ccWireUUIDRe.MatchString(strings.ToLower(strings.TrimSpace(v)))
 }
@@ -579,28 +583,37 @@ type ccClientRequest struct {
 	PromptCacheKey    string            `json:"prompt_cache_key"`
 }
 
-// ccBuildEnvelope converts an OpenAI Chat Completions request into the
-// Command Code /alpha/generate envelope. It returns the envelope and
-// the resolved session id (the caller needs it for the x-session-id
-// header and the envelope's threadId).
-//
-// The envelope's top-level key order is load-bearing -- the CLI emits
-// config, memory, taste, skills, permissionMode, threadId, mode,
-// params -- so the JSON object is built in that order. Go's encoding/
-// json marshals a map in key-sorted order, so the ordered envelope is
-// assembled as a json.RawMessage via an ordered encoder.
-func ccBuildEnvelope(clientBody []byte, model, apiKey string, clientHeaders map[string]string) (envelope []byte, sessionID string, err error) {
+// ccEnvelopeParts is the body-only result of decoding and converting a
+// chat-completions request for the Command Code envelope: everything
+// that does not depend on the endpoint (model, apiKey, client headers).
+// The converted structures are READ-ONLY after construction --
+// ccAssembleEnvelope only marshals them (encoding/json never mutates),
+// so one prep can serve every fallback attempt of a request; the
+// per-attempt cost drops to resolving the model/session and marshaling
+// the wire bytes, which is irreducible (params.model names the endpoint
+// and the session id derives from params + apiKey).
+type ccEnvelopeParts struct {
+	model             string // req.Model, fallback applied per attempt
+	systemBlocks      []map[string]any
+	ccMessages        []any
+	maxTokens         int
+	temperature       *float64
+	reasoningEffort   *string
+	tools             []any
+	toolChoice        any // nil = absent; false = "none" (tools cleared)
+	parallelToolCalls *bool
+	promptCacheKey    string
+}
+
+// ccPrepareEnvelope decodes the client body and converts it to CC wire
+// shape. It is the expensive half of ccBuildEnvelope (a whole-body
+// decode of every message) and must run at most once per request; the
+// cheap, endpoint-dependent assembly is ccAssembleEnvelope.
+func ccPrepareEnvelope(clientBody []byte) (*ccEnvelopeParts, error) {
 	var req ccClientRequest
 	if err := json.Unmarshal(clientBody, &req); err != nil {
-		return nil, "", fmt.Errorf("decode chat request: %w", err)
+		return nil, fmt.Errorf("decode chat request: %w", err)
 	}
-	if model == "" {
-		model = req.Model
-	}
-	if model == "" {
-		model = "deepseek/deepseek-v4-flash"
-	}
-
 	// System prompt: OpenAI system/developer messages become an array
 	// of text blocks. Every block but the last gets a trailing newline
 	// (the CLI's toWireSystem), and per-block cache_control is kept.
@@ -669,36 +682,74 @@ func ccBuildEnvelope(clientBody []byte, model, apiKey string, clientHeaders map[
 		systemBlocks[len(systemBlocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
 
+	return &ccEnvelopeParts{
+		model:             req.Model,
+		systemBlocks:      systemBlocks,
+		ccMessages:        ccMessages,
+		maxTokens:         ccMaxTokens(req.MaxTokens),
+		temperature:       req.Temperature,
+		reasoningEffort:   req.ReasoningEffort,
+		tools:             ccConvertTools(req.Tools),
+		toolChoice:        ccConvertToolChoice(req.ToolChoice),
+		parallelToolCalls: req.ParallelToolCalls,
+		promptCacheKey:    req.PromptCacheKey,
+	}, nil
+}
+
+// ccBuildEnvelope converts an OpenAI Chat Completions request into the
+// Command Code /alpha/generate envelope. It returns the envelope and
+// the resolved session id (the caller needs it for the x-session-id
+// header and the envelope's threadId).
+//
+// The envelope's top-level key order is load-bearing -- the CLI emits
+// config, memory, taste, skills, permissionMode, threadId, mode,
+// params -- so the JSON object is built in that order. Go's encoding/
+// json marshals a map in key-sorted order, so the ordered envelope is
+// assembled as a json.RawMessage via an ordered encoder.
+//
+// The function is split in two: ccPrepareEnvelope does the body-only
+// decode+convert (the expensive half, once per request), and
+// ccAssembleEnvelope stamps the per-attempt fields (model, session id,
+// threadId). parts is only read by the assembly, never mutated.
+func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHeaders map[string]string) (envelope []byte, sessionID string, resultModel string) {
+	if model == "" {
+		model = parts.model
+	}
+	if model == "" {
+		model = "deepseek/deepseek-v4-flash"
+	}
+	resultModel = model
+
 	params := map[string]any{
 		"model":      model,
-		"messages":   ccMessages,
-		"max_tokens": ccMaxTokens(req.MaxTokens),
+		"messages":   parts.ccMessages,
+		"max_tokens": parts.maxTokens,
 		"stream":     true, // the CC API always streams
 	}
-	if len(systemBlocks) > 0 {
-		params["system"] = systemBlocks
+	if len(parts.systemBlocks) > 0 {
+		params["system"] = parts.systemBlocks
 	} else if ccEmptySystemPlaceholder() {
 		params["system"] = []any{map[string]any{"type": "text", "text": " "}}
 	}
-	if req.Temperature != nil {
-		params["temperature"] = *req.Temperature
+	if parts.temperature != nil {
+		params["temperature"] = *parts.temperature
 	}
-	if req.ReasoningEffort != nil {
-		params["reasoning_effort"] = *req.ReasoningEffort
+	if parts.reasoningEffort != nil {
+		params["reasoning_effort"] = *parts.reasoningEffort
 	}
 	// The CLI always sends tools (empty array when there are none).
-	params["tools"] = ccConvertTools(req.Tools)
-	if tc := ccConvertToolChoice(req.ToolChoice); tc != nil {
-		if cleared, ok := tc.(bool); ok && !cleared {
+	params["tools"] = parts.tools
+	if parts.toolChoice != nil {
+		if cleared, ok := parts.toolChoice.(bool); ok && !cleared {
 			// "none": CC's tool_choice enum is auto/any/tool, so "none"
 			// is expressed by clearing tools and omitting tool_choice.
 			params["tools"] = []any{}
 		} else {
-			params["tool_choice"] = tc
+			params["tool_choice"] = parts.toolChoice
 		}
 	}
-	if req.ParallelToolCalls != nil {
-		params["parallel_tool_calls"] = *req.ParallelToolCalls
+	if parts.parallelToolCalls != nil {
+		params["parallel_tool_calls"] = *parts.parallelToolCalls
 	}
 
 	// Resolve the session id now that params is built, so threadId and
@@ -747,7 +798,16 @@ func ccBuildEnvelope(clientBody []byte, model, apiKey string, clientHeaders map[
 	writeKV("params", params, &first)
 	buf.WriteString("}")
 
-	return buf.Bytes(), sessionID, nil
+	return buf.Bytes(), sessionID, resultModel
+}
+
+func ccBuildEnvelope(clientBody []byte, model, apiKey string, clientHeaders map[string]string) (envelope []byte, sessionID string, err error) {
+	parts, err := ccPrepareEnvelope(clientBody)
+	if err != nil {
+		return nil, "", err
+	}
+	envelope, sessionID, _ = ccAssembleEnvelope(parts, model, apiKey, clientHeaders)
+	return envelope, sessionID, nil
 }
 
 // ccSystemBlocks extracts the text blocks of one system/developer
