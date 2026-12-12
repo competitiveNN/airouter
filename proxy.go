@@ -3234,6 +3234,14 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// finally forwards it, and every check below reads it instead of
 		// re-walking the framing to find the data line.
 		finalPayload := sseDataPayload(raw)
+		// Framing span of the payload inside raw, computed once: the needle
+		// scan, the payload gates and both fused folds read it instead of
+		// re-walking the framing. Recomputed when the patch or scrubber
+		// rewrites raw (rewriteSSEEventData returns a fresh event).
+		spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK := sseDataSpan(raw)
+		if spanOK && !bytes.Equal(raw[spanStart:spanEnd], finalPayload) {
+			spanOK = false
+		}
 		// A model patch rewrites the event before anything else
 		// sees it: tags are stripped from the thinking fields and
 		// any tool call the event completes is registered like an
@@ -3265,15 +3273,36 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			if !bytes.Equal(cleaned, payload) {
 				raw = rewriteSSEEventData(raw, cleaned)
 				finalPayload = cleaned
+				spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK = sseDataSpan(raw)
+				if spanOK && !bytes.Equal(raw[spanStart:spanEnd], finalPayload) {
+					spanOK = false
+				}
 			}
+		}
+		// One needle scan per event, shared by the scrub gate, the error
+		// check, the usage counter and the tool-call index normalizer. Each
+		// of them used to scan the whole event on its own. Over the payload
+		// span (not the framing) when the span is proven: the framing's own
+		// bytes can carry a needle-shaped substring only as a server-sent
+		// field name, which the old whole-event scan also saw -- the span
+		// walk drops that false-positive class identically on every
+		// consumer.
+		var hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens bool
+		if spanOK {
+			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw[spanStart:spanEnd])
+		} else {
+			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw)
 		}
 		// Leaked Hermes-style tool markup in the content field is garbage
 		// to the client and never executes: drop it, and re-emit the call.
 		// It runs for every upstream model, not only the patched ones, but
 		// only while tool-call handling is enabled: with the feature off
-		// the client's stream is forwarded untouched.
+		// the client's stream is forwarded untouched. The needle verdict
+		// gates it (a content/reasoning key present, or a fragment held
+		// from an earlier chunk): scrubMarkupChunk's own "content"
+		// substring scan answered the same question a second time.
 		if toolCalls {
-			if payload := finalPayload; len(payload) > 0 {
+			if payload := finalPayload; len(payload) > 0 && (hasTokens || markupState.holdsFragment()) {
 				if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {
 					for _, c := range calls {
 						idx := takePendingToolCallIndex(pendingToolCalls)
@@ -3283,13 +3312,21 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					}
 					raw = rewriteSSEEventData(raw, cleaned)
 					finalPayload = cleaned
+					spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK = sseDataSpan(raw)
+					if spanOK && !bytes.Equal(raw[spanStart:spanEnd], finalPayload) {
+						spanOK = false
+					}
+					// The scrub changed the payload: re-derive the needle
+					// verdict over the rewritten span so the gates below
+					// read the event as forwarded.
+					if spanOK {
+						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw[spanStart:spanEnd])
+					} else {
+						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw)
+					}
 				}
 			}
 		}
-		// One needle scan per event, shared by the error check, the usage
-		// counter and the tool-call index normalizer. Each of them used to
-		// scan the whole event on its own.
-		hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens := scanKeyNeedles(raw)
 		// The needle scan only proves a token KEY is present, not that it
 		// carries a model token: one role-only preamble arrives as
 		// "content":"". That chatty-but-empty traffic is exactly the stall
@@ -3409,9 +3446,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// sequence verbatim.
 				toolDeltaOnly := false
 				fused := false
-				var spanStart, spanEnd, spanAt, spanLead, spanStop int
-				if s0, s1, a0, l0, t0, spanOK := sseDataSpan(raw); spanOK && bytes.Equal(raw[s0:s1], finalPayload) {
-					spanStart, spanEnd, spanAt, spanLead, spanStop = s0, s1, a0, l0, t0
+				if spanOK {
 					evFold.reset()
 					if scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil) {
 						fused = true
@@ -3497,9 +3532,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// ON path's strip spans do. A shape the fused walk declines
 				// runs the legacy sequence verbatim.
 				fused := false
-				var spanStart, spanEnd, spanAt, spanLead, spanStop int
-				if s0, s1, a0, l0, t0, spanOK := sseDataSpan(raw); spanOK && bytes.Equal(raw[s0:s1], finalPayload) {
-					spanStart, spanEnd, spanAt, spanLead, spanStop = s0, s1, a0, l0, t0
+				if spanOK {
 					evFold.reset()
 					if scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil) {
 						fused = true
