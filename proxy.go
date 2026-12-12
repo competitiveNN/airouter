@@ -3145,37 +3145,14 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// terminal tool-call response (without it the client keeps waiting for
 	// more deltas and eventually drops the stream).
 	synthesizeToolCallEvent := func(index int, tc *pendingTC, model string) []byte {
-		delta := map[string]any{
-			"role":    "assistant",
-			"content": nil,
-			"tool_calls": []map[string]any{{
-				"index": index,
-				"id":    tc.id(),
-				"type":  "function",
-				"function": map[string]any{
-					"name":      tc.name(),
-					"arguments": tc.args(),
-				},
-			}},
-		}
-		choice := map[string]any{
-			"index":         0,
-			"delta":         delta,
-			"finish_reason": "tool_calls",
-		}
-		payload, err := json.Marshal(map[string]any{
-			"id":      "airouter-tc-" + strconv.Itoa(index),
-			"object":  "chat.completion.chunk",
-			"created": time.Now().Unix(),
-			"model":   model,
-			"choices": []map[string]any{choice},
-		})
-		if err != nil {
-			// Should never happen with a literal map; fall back to the
-			// upstream raw bytes the caller already had buffered.
-			return nil
-		}
-		return []byte("data: " + string(payload) + "\n\n")
+		// Typed encode (appendToolCallEventJSON): the old map marshal
+		// allocated three nested maps plus the payload and its string
+		// copy per synthesized call -- once per tool call in the turn.
+		var buf []byte
+		buf = append(buf, "data: "...)
+		buf = appendToolCallEventJSON(buf, index, tc.id(), tc.name(), tc.args(), model, time.Now().Unix())
+		buf = append(buf, "\n\n"...)
+		return buf
 	}
 
 	// synthesizeTextDelta builds one SSE event carrying a text or reasoning
@@ -4150,6 +4127,29 @@ func (t *streamToolCall) setID(b []byte)      { t.idB = append(t.idB[:0], b...) 
 func (t *streamToolCall) setType(b []byte)    { t.typB = append(t.typB[:0], b...) }
 func (t *streamToolCall) setName(b []byte)    { t.nameB = append(t.nameB[:0], b...) }
 
+// appendToolCallEventJSON encodes the synthesized complete-tool-call
+// chunk streamSSE emits at [DONE] time: exactly the bytes the old
+// map marshal produced (sorted keys), minus HTML escaping ('<' in
+// arguments travels raw, as it does on every span-spliced field).
+func appendToolCallEventJSON(dst []byte, index int, id, name, args, model string, created int64) []byte {
+	dst = append(dst, `{"choices":[{"delta":{"content":null,"role":"assistant","tool_calls":[{"function":{"arguments":`...)
+	dst = appendJSONString(dst, args)
+	dst = append(dst, `,"name":`...)
+	dst = appendJSONString(dst, name)
+	dst = append(dst, `},"id":`...)
+	dst = appendJSONString(dst, id)
+	dst = append(dst, `,"index":`...)
+	dst = strconv.AppendInt(dst, int64(index), 10)
+	dst = append(dst, `,"type":"function"}]},"finish_reason":"tool_calls","index":0}],"created":`...)
+	dst = strconv.AppendInt(dst, created, 10)
+	dst = append(dst, `,"id":`...)
+	dst = appendJSONString(dst, "airouter-tc-"+strconv.Itoa(index))
+	dst = append(dst, `,"model":`...)
+	dst = appendJSONString(dst, model)
+	dst = append(dst, `,"object":"chat.completion.chunk"}`...)
+	return dst
+}
+
 // pendingTC is the in-flight accumulator used by streamSSE to coalesce tool
 // call deltas before forwarding them to the client. A pending tool call is
 // only emitted to the client once complete=true, which means we have the
@@ -4450,6 +4450,7 @@ func mergeToolDeltasFast(payload []byte, pending map[int]*pendingTC) (bool, bool
 	firstHasTools := false
 	hasUsage := false
 	var scratch []toolDeltaFold
+	var esc []byte
 scan:
 	for {
 		i = skipJSONSpace(payload, i)
@@ -4476,7 +4477,7 @@ scan:
 		switch {
 		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("choices")):
 			sawChoices = true
-			ce, tools, contentEmpty, cok := scanChoicesForMerge(payload, i, &scratch)
+			ce, tools, contentEmpty, cok := scanChoicesForMerge(payload, i, &scratch, &esc)
 			if !cok {
 				return false, false
 			}
@@ -4590,6 +4591,12 @@ type eventFold struct {
 	tools     []toolDeltaFold
 	strip     []jsonEdit // tool_calls members at delta positions, document order
 	inserts   []jsonEdit // index inserts at delta tool calls, document order (OFF path)
+	// esc is the unescape scratch shared by this event's members: one
+	// buffer reused across every escaped string instead of a fresh
+	// allocation per arguments/name/content value. Retained across
+	// events (reset only zeroes its length), so capacity is paid once
+	// per stream rather than per event.
+	esc []byte
 	// declines report shapes the index walker declines that the fold
 	// walker tolerates: an escaped key on a tool-call object. With
 	// inserts they send the event to the decode fallback; without,
@@ -4608,6 +4615,7 @@ func (f *eventFold) reset() {
 	f.tools = f.tools[:0]
 	f.strip = f.strip[:0]
 	f.inserts = f.inserts[:0]
+	f.esc = f.esc[:0]
 	f.declines = false
 	f.sawChoices = false
 	f.firstHasTools = false
@@ -5037,7 +5045,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 			i = end
 		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
 			before := len(fold.tools)
-			te, tok := scanToolCallsForMerge(payload, i, &fold.tools)
+			te, tok := scanToolCallsForMerge(payload, i, &fold.tools, &fold.esc)
 			if !tok {
 				return 0, false, false, false
 			}
@@ -5138,7 +5146,7 @@ func spliceStrippedEvent(out *bytes.Buffer, raw []byte, at, lead, lineStop, payl
 // delta.tool_calls folds into scratch; the FIRST choice's content
 // emptiness and tool-call presence are reported (the tool-delta-only
 // predicate).
-func scanChoicesForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (end int, firstHasTools, firstContentEmpty bool, ok bool) {
+func scanChoicesForMerge(payload []byte, i int, scratch *[]toolDeltaFold, esc *[]byte) (end int, firstHasTools, firstContentEmpty bool, ok bool) {
 	if i >= len(payload) || payload[i] != '[' {
 		return 0, false, false, false
 	}
@@ -5152,7 +5160,7 @@ func scanChoicesForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (end i
 		if payload[i] == ']' {
 			return i + 1, firstHasTools, firstContentEmpty || first, true
 		}
-		ce, hasTools, contentEmpty, cok := scanChoiceForMerge(payload, i, scratch, first)
+		ce, hasTools, contentEmpty, cok := scanChoiceForMerge(payload, i, scratch, first, esc)
 		if !cok {
 			return 0, false, false, false
 		}
@@ -5176,7 +5184,7 @@ func scanChoicesForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (end i
 	}
 }
 
-func scanChoiceForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFirst bool) (int, bool, bool, bool) {
+func scanChoiceForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFirst bool, esc *[]byte) (int, bool, bool, bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false, false, false
 	}
@@ -5206,7 +5214,7 @@ func scanChoiceForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFi
 		}
 		i = skipJSONSpace(payload, i+1)
 		if len(key) == 5 && key[0] == 'd' && bytes.Equal(key, []byte("delta")) {
-			de, ht, ce, dok := scanDeltaForMerge(payload, i, scratch, trackFirst)
+			de, ht, ce, dok := scanDeltaForMerge(payload, i, scratch, trackFirst, esc)
 			if !dok {
 				return 0, false, false, false
 			}
@@ -5240,7 +5248,7 @@ func scanChoiceForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFi
 // content shape (array, object, number) declines -- the decoder's
 // Content string field had its own opinions there and re-folding must
 // match it exactly.
-func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFirst bool) (int, bool, bool, bool) {
+func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFirst bool, esc *[]byte) (int, bool, bool, bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false, false, false
 	}
@@ -5271,7 +5279,7 @@ func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFir
 		i = skipJSONSpace(payload, i+1)
 		switch {
 		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
-			te, dok := scanToolCallsForMerge(payload, i, scratch)
+			te, dok := scanToolCallsForMerge(payload, i, scratch, esc)
 			if !dok {
 				return 0, false, false, false
 			}
@@ -5332,7 +5340,7 @@ func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFir
 	}
 }
 
-func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int, bool) {
+func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold, esc *[]byte) (int, bool) {
 	if i >= len(payload) || payload[i] != '[' {
 		return 0, false
 	}
@@ -5346,7 +5354,7 @@ func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int
 		if payload[i] == ']' {
 			return i + 1, true
 		}
-		te, tok := scanToolCallForMerge(payload, i, scratch, pos)
+		te, tok := scanToolCallForMerge(payload, i, scratch, pos, esc)
 		if !tok {
 			return 0, false
 		}
@@ -5366,13 +5374,36 @@ func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int
 	}
 }
 
-func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos int) (int, bool) {
+func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos int, esc *[]byte) (int, bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false
 	}
 	start := i
 	i++
-	var f toolDeltaFold
+	// Reuse the fold slot at this position when the scratch already
+	// has one past pos (reset only zeroes the length, so capacities
+	// persist across events): its buffers then survive with their
+	// capacity, and the copy-outs below append into them instead of
+	// allocating fresh per delta. The slot is zeroed like the old
+	// `var f`, but the buffers are kept (zero length): the function
+	// scan has no other owner for the name/args backing arrays, and
+	// the escaped forms decode into the shared esc scratch, so
+	// nothing here aliases a previous event's payload.
+	var f *toolDeltaFold
+	if len(*scratch) > pos {
+		f = &(*scratch)[pos]
+		// Save the buffers: zeroing must not drop their capacity, or the
+		// copy-out below allocates fresh every delta (the buffers ARE the
+		// point of reusing the slot).
+		idB, typB := f.idB, f.typB
+		nameB, argsB := f.nameB, f.argsB
+		*f = toolDeltaFold{}
+		f.idB, f.typB = idB[:0], typB[:0]
+		f.nameB, f.argsB = nameB[:0], argsB[:0]
+	} else {
+		*scratch = append(*scratch, toolDeltaFold{})
+		f = &(*scratch)[len(*scratch)-1]
+	}
 	f.start = start
 	f.pos = pos
 	for {
@@ -5381,7 +5412,6 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 			return 0, false
 		}
 		if payload[i] == '}' {
-			*scratch = append(*scratch, f)
 			return i + 1, true
 		}
 		if payload[i] != '"' {
@@ -5427,26 +5457,29 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 			f.present = true
 			i = end
 		case len(key) == 2 && key[0] == 'i' && bytes.Equal(key, []byte("id")):
-			b, endv, sok := mergeBytesValue(payload, i)
+			// Copy out: the escaped form lives in the shared scratch,
+			// which the next member overwrites.
+			b, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
 				return 0, false
 			}
-			f.idB = b
+			f.idB = append(f.idB[:0], b...)
 			i = endv
 		case len(key) == 4 && key[0] == 't' && bytes.Equal(key, []byte("type")):
-			b, endv, sok := mergeBytesValue(payload, i)
+			b, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
 				return 0, false
 			}
-			f.typB = b
+			f.typB = append(f.typB[:0], b...)
 			i = endv
 		case len(key) == 8 && key[0] == 'f' && bytes.Equal(key, []byte("function")):
-			fe, fb, fa, fargsOK, fok := scanFunctionForMerge(payload, i)
+			// The function scan writes name/args straight into this
+			// slot's buffers (reusing their capacity); a declined
+			// scan declines the event, so partial writes never commit.
+			fe, fargsOK, fok := scanFunctionForMerge(payload, i, esc, &f.nameB, &f.argsB)
 			if !fok {
 				return 0, false
 			}
-			f.nameB = fb
-			f.argsB = fa
 			if fargsOK {
 				f.argsPresent = true
 			}
@@ -5466,7 +5499,6 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 		case ',':
 			i++
 		case '}':
-			*scratch = append(*scratch, f)
 			return i + 1, true
 		default:
 			return 0, false
@@ -5477,74 +5509,72 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 // scanFunctionForMerge reads one tool-call function object: name and
 // arguments strings, and whether arguments was present at all (the
 // no-arg completion rule: a function member with an empty arguments
-// string still completes the call).
-// scanFunctionForMerge reads one tool-call function object: name and
-// arguments strings, and whether arguments was present at all (the
-// no-arg completion rule: a function member with an empty arguments
-// string still completes the call). argsB carries the same arguments as
-// bytes: unescaped spans point into payload (zero-copy), escaped ones are
-// materialized, so the caller can append without a string conversion.
-func scanFunctionForMerge(payload []byte, i int) (end int, nameB, args []byte, argsPresent bool, ok bool) {
+// string still completes the call). nameB/argsB are caller buffers the
+// values decode into (the escaped form via the shared esc scratch, then
+// copied out, so neither buffer aliases esc); an unescaped span is
+// copied too -- the slot buffers are reused across events and must not
+// retain a slice of one event's payload.
+func scanFunctionForMerge(payload []byte, i int, esc *[]byte, nameB, args *[]byte) (end int, argsPresent bool, ok bool) {
 	if i >= len(payload) || payload[i] != '{' {
-		return 0, nil, nil, false, false
+		return 0, false, false
 	}
 	i++
 	for {
 		i = skipJSONSpace(payload, i)
 		if i >= len(payload) {
-			return 0, nil, nil, false, false
+			return 0, false, false
 		}
 		if payload[i] == '}' {
-			return i + 1, nameB, args, argsPresent, true
+			return i + 1, argsPresent, true
 		}
 		if payload[i] != '"' {
-			return 0, nil, nil, false, false
+			return 0, false, false
 		}
 		keyStart := i
 		keyEnd, kok := scanJSONString(payload, i)
 		if !kok {
-			return 0, nil, nil, false, false
+			return 0, false, false
 		}
 		key := payload[keyStart+1 : keyEnd-1]
 		i = skipJSONSpace(payload, keyEnd)
 		if i >= len(payload) || payload[i] != ':' {
-			return 0, nil, nil, false, false
+			return 0, false, false
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
 		case len(key) == 4 && key[0] == 'n' && bytes.Equal(key, []byte("name")):
-			b, endv, sok := mergeBytesValue(payload, i)
+			b, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
-				return 0, nil, nil, false, false
+				return 0, false, false
 			}
-			nameB = b
+			*nameB = append((*nameB)[:0], b...)
 			i = endv
 		case len(key) == 9 && key[0] == 'a' && bytes.Equal(key, []byte("arguments")):
-			a, endv, sok := mergeBytesValue(payload, i)
+			a, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
-				return 0, nil, nil, false, false
+				return 0, false, false
 			}
-			args = a
+			*args = append((*args)[:0], a...)
 			argsPresent = true
 			i = endv
 		default:
 			endv, vok := scanJSONValue(payload, i)
 			if !vok {
-				return 0, nil, nil, false, false
+				return 0, false, false
 			}
 			i = endv
 		}
 		i = skipJSONSpace(payload, i)
 		if i >= len(payload) {
-			return 0, nil, nil, false, false
+			return 0, false, false
 		}
 		switch payload[i] {
 		case ',':
 			i++
 		case '}':
-			return i + 1, nameB, args, argsPresent, true
+			return i + 1, argsPresent, true
 		default:
-			return 0, nil, nil, false, false
+			return 0, false, false
 		}
 	}
 }
@@ -5572,6 +5602,15 @@ func mergeStringValue(payload []byte, i int) (string, int, bool) {
 // bytes into a string anyway (pending/accumulate arg concat) avoid the
 // string(text) allocation this way.
 func mergeBytesValue(payload []byte, i int) ([]byte, int, bool) {
+	return mergeBytesValueScratch(payload, i, nil)
+}
+
+// mergeBytesValueScratch is mergeBytesValue with caller-owned unescape
+// scratch: an escaped value decodes into scratch (its backing array is
+// reused across members) instead of a fresh allocation. The returned
+// bytes are valid only until the next scratch use -- callers copies them
+// out (the fold commits do) before scanning the next member.
+func mergeBytesValueScratch(payload []byte, i int, scratch *[]byte) ([]byte, int, bool) {
 	text, escaped, end, ok := fastJSONString(payload, i)
 	if !ok {
 		return nil, 0, false
@@ -5579,10 +5618,18 @@ func mergeBytesValue(payload []byte, i int) ([]byte, int, bool) {
 	if !escaped {
 		return text, end, true
 	}
-	b, uok := unescapeJSONStringBytes(payload, i, end)
+	if scratch == nil {
+		b, uok := unescapeJSONStringBytes(payload, i, end)
+		if !uok {
+			return nil, 0, false
+		}
+		return b, end, true
+	}
+	b, uok := unescapeJSONStringInto((*scratch)[:0], payload, i, end)
 	if !uok {
 		return nil, 0, false
 	}
+	*scratch = b
 	return b, end, true
 }
 
@@ -5603,16 +5650,26 @@ func unescapeJSONStringSpan(payload []byte, start, end int) (string, bool) {
 	return string(b), true
 }
 
-// unescapeJSONStringBytes is unescapeJSONStringSpan returning bytes: one
-// allocation (the decoded buffer) instead of two (buffer + string copy).
-func unescapeJSONStringBytes(payload []byte, start, end int) ([]byte, bool) {
+// unescapeJSONStringInto appends the decoded form of the escaped JSON
+// string at payload[start:end] to dst and returns it. dst is caller-owned
+// scratch, so the chat fold path can reuse one buffer across every escaped
+// member instead of allocating a fresh decoded []byte (and, for the string
+// form, a second copy) per arguments/name/content value. Semantics match
+// unescapeJSONStringBytes exactly; on decline dst is untouched.
+func unescapeJSONStringInto(dst, payload []byte, start, end int) ([]byte, bool) {
 	if start+2 > end || payload[start] != '"' || payload[end-1] != '"' {
 		return nil, false
 	}
 	raw := payload[start+1 : end-1]
 	// Size bound: decoded length <= raw length (escapes only shrink,
 	// except \uXXXX -> up to 3 bytes from 6, still a shrink).
-	buf := make([]byte, 0, len(raw))
+	base := len(dst)
+	if cap(dst)-len(dst) < len(raw) {
+		grown := make([]byte, len(dst), len(dst)+len(raw))
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:base]
 	for j := 0; j < len(raw); {
 		c := raw[j]
 		if c == '\\' {
@@ -5621,22 +5678,22 @@ func unescapeJSONStringBytes(payload []byte, start, end int) ([]byte, bool) {
 			}
 			switch e := raw[j+1]; e {
 			case '"', '\\', '/':
-				buf = append(buf, e)
+				dst = append(dst, e)
 				j += 2
 			case 'b':
-				buf = append(buf, '\b')
+				dst = append(dst, '\b')
 				j += 2
 			case 'f':
-				buf = append(buf, '\f')
+				dst = append(dst, '\f')
 				j += 2
 			case 'n':
-				buf = append(buf, '\n')
+				dst = append(dst, '\n')
 				j += 2
 			case 'r':
-				buf = append(buf, '\r')
+				dst = append(dst, '\r')
 				j += 2
 			case 't':
-				buf = append(buf, '\t')
+				dst = append(dst, '\t')
 				j += 2
 			case 'u':
 				if j+6 > len(raw) {
@@ -5661,7 +5718,7 @@ func unescapeJSONStringBytes(payload []byte, start, end int) ([]byte, bool) {
 				} else if v >= 0xDC00 && v <= 0xDFFF {
 					return nil, false
 				}
-				buf = appendUTF8(buf, v)
+				dst = appendUTF8(dst, v)
 			default:
 				return nil, false
 			}
@@ -5674,7 +5731,7 @@ func unescapeJSONStringBytes(payload []byte, start, end int) ([]byte, bool) {
 		// declined: encoding/json replaces invalid bytes with U+FFFD
 		// rather than erroring, and the span walk must not guess).
 		if c < 0x80 {
-			buf = append(buf, c)
+			dst = append(dst, c)
 			j++
 			continue
 		}
@@ -5686,10 +5743,17 @@ func unescapeJSONStringBytes(payload []byte, start, end int) ([]byte, bool) {
 		if !validUTF8Seq(r) {
 			return nil, false
 		}
-		buf = append(buf, r...)
+		dst = append(dst, r...)
 		j += n
 	}
-	return buf, true
+	return dst, true
+}
+
+// unescapeJSONStringBytes is unescapeJSONStringSpan returning bytes: one
+// allocation (the decoded buffer) instead of two (buffer + string copy).
+// It delegates to unescapeJSONStringInto with a nil scratch.
+func unescapeJSONStringBytes(payload []byte, start, end int) ([]byte, bool) {
+	return unescapeJSONStringInto(nil, payload, start, end)
 }
 
 // parseSmallInt reads a tool-call index without the decoder: a decimal
@@ -6150,12 +6214,16 @@ type fastChunkFold struct {
 	content   [][]byte
 	reasoning strings.Builder
 	toolCalls []toolDeltaFold
+	// esc is the shared unescape scratch for this event's escaped
+	// members, retained across events like content's capacity.
+	esc []byte
 }
 
 func (f *fastChunkFold) reset() {
 	f.content = f.content[:0]
 	f.reasoning.Reset()
 	f.toolCalls = f.toolCalls[:0]
+	f.esc = f.esc[:0]
 }
 
 func fastChunkContent(payload []byte, fold *fastChunkFold, reasoning *strings.Builder) bool {
@@ -6406,7 +6474,7 @@ func fastChunkDelta(payload []byte, i int, fold *fastChunkFold, reasoning *strin
 			// folding here means the accumulator never full-decodes a
 			// tool-bearing chunk. Anything they decline bails to the
 			// decoder with fold untouched (writes are deferred).
-			te, tok := scanToolCallsForMerge(payload, i, &fold.toolCalls)
+			te, tok := scanToolCallsForMerge(payload, i, &fold.toolCalls, &fold.esc)
 			if !tok {
 				return 0, false
 			}

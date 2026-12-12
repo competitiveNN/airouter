@@ -705,9 +705,9 @@ func TestTranslateChatSSE_DeliversAHeldMarkupTailFragment(t *testing.T) {
 	if acc != "answer: 2 <" {
 		t.Errorf("translated text = %q, want the held fragment delivered", acc)
 	}
-	// The Responses writer escapes '<' in its JSON ("<"), so the
-	// fragment reaches the client in that spelling.
-	if !strings.Contains(buf.String(), "answer: 2 \\u003c") {
+	// The Responses writer emits '<' raw (HTML escaping off, like the
+	// span splices), so the fragment reaches the client in that spelling.
+	if !strings.Contains(buf.String(), "answer: 2 <") {
 		t.Errorf("client stream lost the held fragment:\n%s", buf.String())
 	}
 }
