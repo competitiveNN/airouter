@@ -144,7 +144,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
-	needsVision := requestHasVision(body)
+	needsVision := requestHasVisionScanned(body, bs)
 
 	for {
 		if ctx.Err() != nil {
@@ -321,7 +321,7 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			tried[ep.Key()] = true
 			g.recordFallback(ep, lastErr, 0, lastErr.Error(), usedProxy)
 			isSaturated := errors.Is(lastErr, ErrUpstreamSaturated)
-			if !errors.As(lastErr, &pErr) && !isSaturated {
+			if !errors.As(lastErr, &pErr) && !isSaturated && !isAuthShapeError(lastErr) {
 				// Only demote the endpoint for non-proxy errors; a proxy
 				// fault already landed on the proxy via MarkProxyDown above.
 				// Upstream saturation is a gateway-wide concurrency limit, not
@@ -385,9 +385,13 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			g.recordFallback(ep, nil, resp.StatusCode, string(respBody), usedProxy)
 			// RecordError is the single accounting point: it increments the
 			// endpoint's error count, which demotes it in the ranking. Nothing
-			// else is charged for this failure.
-			g.router.RecordError(ep, resp.StatusCode, string(respBody))
-			g.recordEndpointError()
+			// else is charged for this failure. An auth-shape refusal skips
+			// it: the retry in the proxy already re-presented the key
+			// correctly, and the refusal says nothing about this endpoint.
+			if !isAuthShapeFailure(resp.StatusCode, respBody) {
+				g.router.RecordError(ep, resp.StatusCode, string(respBody))
+				g.recordEndpointError()
+			}
 			// Attempt-level status, not the client-facing one: the walk continues.
 			continue
 		}
@@ -516,7 +520,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
-	needsVision := requestHasVision(body)
+	needsVision := requestHasVisionScanned(body, bs)
 
 	// retryBody is the upstream body for the current attempt. After a
 	// mid-stream failure it is rebuilt with the partial assistant output
@@ -691,7 +695,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 			g.recordFallback(ep, err, 0, err.Error(), usedProxy)
 			var pErr *ProxyError
 			isSaturated := errors.Is(err, ErrUpstreamSaturated)
-			if !errors.As(err, &pErr) && !isSaturated {
+			if !errors.As(err, &pErr) && !isSaturated && !isAuthShapeError(err) {
 				// Only the endpoint is at fault when no proxy was in the path.
 				// Upstream saturation is a gateway-wide concurrency limit, not
 				// an endpoint fault, so it must not demote or skip the endpoint.
