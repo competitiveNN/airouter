@@ -892,8 +892,8 @@ func TestPayloadHelpersMatchTheFramingWalk(t *testing.T) {
 		var tcsF, tcsP []streamToolCall
 		var scratchF, scratchP chunkDecode
 		var foldF, foldP fastChunkFold
-		accumulateDelta(&accF, &tcsF, raw, nil, &scratchF, &foldF)
-		accumulateDeltaPayload(&accP, &tcsP, payload, nil, &scratchP, &foldP)
+		accumulateDelta(&accF, &tcsF, raw, nil, &scratchF, &foldF, nil)
+		accumulateDeltaPayload(&accP, &tcsP, payload, nil, &scratchP, &foldP, nil)
 		if accF.String() != accP.String() {
 			t.Errorf("accumulate mismatch for %q: %q vs %q", c, accF.String(), accP.String())
 		}
@@ -2364,7 +2364,7 @@ func TestAccumulateChunkPayloadSpanEquivalence(t *testing.T) {
 		var reasonA strings.Builder
 		var obj chunkDecode
 		var foldA fastChunkFold
-		accumulateChunkPayload(&accA, &tcsA, []byte(payload), &reasonA, &obj, &foldA)
+		accumulateChunkPayload(&accA, &tcsA, []byte(payload), &reasonA, &obj, &foldA, nil)
 
 		// Decode oracle: the pre-Round-21 fallback body, verbatim.
 		var accB strings.Builder
@@ -2507,7 +2507,7 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 		var reasonL strings.Builder
 		var decL chunkDecode
 		var foldL fastChunkFold
-		accumulateDeltaPayload(&accL, &tcsL, payload, &reasonL, &decL, &foldL)
+		accumulateDeltaPayload(&accL, &tcsL, payload, &reasonL, &decL, &foldL, nil)
 		forwardedL := raw
 		if hasTC && !onlyL {
 			forwardedL = stripToolCallDeltas(raw)
