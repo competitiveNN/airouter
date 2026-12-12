@@ -352,6 +352,10 @@ func TestMergeToolDeltasMatchesTheTwoDecoders(t *testing.T) {
 		`data: {"choices":[{"delta":{"role":"assistant","content":"text","tool_calls":[{"index":0,"id":"c","function":{"name":"f"}}]}}]}`,
 		// Usage alongside the tool call: still forwarded.
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c"}]}}],"usage":{"completion_tokens":5}}`,
+		// Usage null is no usage (decoder Usage == nil).
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c"}]}}],"usage":null}`,
+		// Empty tool_calls array is no tool call (len(ToolCalls) == 0).
+		`data: {"choices":[{"delta":{"tool_calls":[]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}`,
 		`data: {"choices":[{"delta":{"content":""}}]}`,
 		`data: [DONE]`,

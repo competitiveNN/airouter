@@ -4186,7 +4186,9 @@ scan:
 			firstContentEmpty = contentEmpty
 			i = ce
 		case len(key) == 5 && key[0] == 'u' && bytes.Equal(key, []byte("usage")):
-			hasUsage = true
+			if !(i+4 <= len(payload) && string(payload[i:i+4]) == "null") {
+				hasUsage = true
+			}
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
 				return false, false
@@ -4390,7 +4392,9 @@ func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFir
 			if !dok {
 				return 0, false, false, false
 			}
-			hasTools = true
+			if n := skipJSONSpace(payload, i+1); n < len(payload) && payload[n] != ']' {
+				hasTools = true
+			}
 			i = te
 		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("content")):
 			if i < len(payload) && payload[i] == '"' {
