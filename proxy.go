@@ -121,11 +121,22 @@ type keepaliveWriter struct {
 	w    io.Writer
 	stop func()
 	once sync.Once
+	// active reports whether the prefill keepalive is still running and
+	// stamps the shared last-write clock on its own comments, so the
+	// handler-level idle keepalive does not double-suppress with it
+	// (two independent 1s writers each reset the other's silence clock,
+	// landing comments every 2s instead of 1s).
+	active  func() bool
+	onWrite func()
 }
 
 func (k *keepaliveWriter) Write(p []byte) (int, error) {
 	k.once.Do(k.stop)
-	return k.w.Write(p)
+	n, err := k.w.Write(p)
+	if n > 0 && k.onWrite != nil {
+		k.onWrite()
+	}
+	return n, err
 }
 
 // startSSEKeepalive returns a writer that emits ": keepalive\n\n" every
@@ -160,7 +171,26 @@ func startSSEKeepalive(w io.Writer, flusher http.Flusher, interval time.Duration
 			<-done
 		})
 	}
-	return &keepaliveWriter{w: w, stop: stop}, stop
+	kw := &keepaliveWriter{w: w, stop: stop}
+	kw.active = func() bool {
+		select {
+		case <-stopCh:
+			return false
+		default:
+			return true
+		}
+	}
+	// When this writer wraps the handler-level idle keepalive, the two
+	// tickers would otherwise suppress each other (each comment resets
+	// the other's silence clock, landing comments every 2x interval).
+	// Detect the nesting here, at construction: hand the outer writer
+	// this writer's liveness as its suppressor and this writer the
+	// outer's clock-stamp hook.
+	if outer, ok := w.(*idleKeepaliveWriter); ok {
+		outer.suppress = kw.active
+		kw.onWrite = outer.markWrite
+	}
+	return kw, stop
 }
 
 // keepaliveResponseWriter is an http.ResponseWriter whose body writes go
@@ -200,6 +230,19 @@ type idleKeepaliveWriter struct {
 	interval time.Duration
 	mu       sync.Mutex
 	last     time.Time
+	// suppress, when set, reports that another keepalive writer owns the
+	// cadence (the per-attempt prefill keepalive); this ticker then stays
+	// quiet until that writer stops.
+	suppress func() bool
+}
+
+// markWrite stamps the shared activity clock; the inner prefill
+// keepalive calls it through keepaliveWriter.onWrite so both writers
+// agree on when the client last saw a byte.
+func (k *idleKeepaliveWriter) markWrite() {
+	k.mu.Lock()
+	k.last = time.Now()
+	k.mu.Unlock()
 }
 
 // startSSEIdleKeepalive wraps w. stop is idempotent and waits for the ticker
@@ -220,6 +263,18 @@ func startSSEIdleKeepalive(w io.Writer, flusher http.Flusher, interval time.Dura
 			case <-stopCh:
 				return
 			case now := <-t.C:
+				k.mu.Lock()
+				// While an inner prefill keepalive is running it owns the
+				// 1s cadence; emitting here as well would reset its
+				// ticker-visible activity and halve the rate (see
+				// keepaliveWriter.active). The suppress hook is installed
+				// under the same lock from StreamToClient, so reading it
+				// here is race-free.
+				sup := k.suppress
+				k.mu.Unlock()
+				if sup != nil && sup() {
+					continue
+				}
 				k.mu.Lock()
 				if now.Sub(k.last) >= interval {
 					if _, err := io.WriteString(k.w, ": keepalive\n\n"); err != nil {
@@ -2342,6 +2397,16 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 	if opts.KeepaliveInterval > 0 {
 		keepalive, stop := startSSEKeepalive(w, flusher, opts.KeepaliveInterval)
 		defer stop()
+		// If the caller's writer already carries the handler-level idle
+		// keepalive, hand it the suppression hook so the two writers keep one
+		// cadence instead of resetting each other's silence clock (which
+		// halves the comment rate on long prefills).
+		if ik, ok := w.(idleKeepaliveResponseWriter); ok && ik.keepalive != nil {
+			ik.keepalive.mu.Lock()
+			ik.keepalive.suppress = keepalive.active
+			ik.keepalive.mu.Unlock()
+			keepalive.onWrite = ik.keepalive.markWrite
+		}
 		w = keepalive
 	}
 

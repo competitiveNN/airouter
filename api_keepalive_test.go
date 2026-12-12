@@ -152,3 +152,31 @@ func TestStreamSSEEarlyErrorStillDiscarded(t *testing.T) {
 		t.Fatalf("client saw %d bytes before the discarded error, want 0:\n%s", buf.Len(), buf.String())
 	}
 }
+
+// TestStackedKeepalivesKeepOneSecondCadence: with BOTH keepalives active
+// (handler-level idle + per-attempt prefill), comments must land at the
+// 1s-interval cadence, not every other tick. Before the suppression
+// wiring two independent writers each reset the other's silence clock
+// and comments arrived every 2x interval on long prefills.
+func TestStackedKeepalivesKeepOneSecondCadence(t *testing.T) {
+	rec := httptest.NewRecorder()
+	// Outer (handler-level) idle keepalive -- the one with a silence clock.
+	outer, stopOuter := startSSEIdleKeepalive(rec, rec, 20*time.Millisecond)
+	defer stopOuter()
+	// Inner (per-attempt prefill) keepalive writing through the outer.
+	inner, stopInner := startSSEKeepalive(outer, rec, 20*time.Millisecond)
+	// Wire the suppression hook under the idle writer's lock, exactly as
+	// StreamToClient does for the handler-level idle writer.
+	outer.mu.Lock()
+	outer.suppress = inner.active
+	outer.mu.Unlock()
+	inner.onWrite = outer.markWrite
+
+	// Simulate the prefill window: no real writes for ~110ms.
+	time.Sleep(110 * time.Millisecond)
+	stopInner()
+	stopOuter() // join both tickers before reading the recorder
+	if n := strings.Count(rec.Body.String(), ": keepalive"); n < 3 || n > 8 {
+		t.Fatalf("stacked keepalives wrote %d comments over 110ms at 20ms, want ~5 (one cadence)", n)
+	}
+}

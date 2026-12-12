@@ -494,7 +494,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 
 	// Same pre-output protection as the chat stream: a client's per-read
 	// timeout must not fire while the fallback walk is choosing an endpoint.
-	// The first comment is at 10s, so fast failures
+	// The first comment is at 1s, so fast failures
 	// still return a real HTTP status.
 	keepalive, stopKeepalive := startSSEIdleKeepalive(w, flusher, prefillKeepalive)
 	defer stopKeepalive()
