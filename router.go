@@ -1285,33 +1285,62 @@ func (r *Router) hostKeyForProviderLocked(provider string) string {
 // so a ranking pass loads the atomic config pointer once instead of once per
 // endpoint.
 func (r *Router) hostKeyLocked(cfg *Config, provider string) string {
-	if cfg == nil {
-		return ""
-	}
-	c := r.hostKeys.Load()
-	if c == nil || c.cfg != cfg {
-		// The cache belongs to the config that was loaded when it was built.
-		// A reload swaps the config pointer, so the mapping is rebuilt and
-		// published atomically: the map is immutable once it is stored, so
-		// readers under the read lock never see a half-built one.
-		byProvider := make(map[string]string, len(cfg.Providers))
-		for name, pc := range cfg.Providers {
-			url := normalizeUpstreamURL(pc.URL)
-			if url == "" {
-				continue
-			}
-			byProvider[name] = "host:" + url
-		}
-		c = &hostKeyCache{cfg: cfg, byProvider: byProvider}
-		r.hostKeys.Store(c)
-	}
-	return c.byProvider[provider]
+	hk, _ := r.providerStaticLocked(cfg, provider)
+	return hk
 }
 
-// hostKeyCache is the provider -> host key mapping of one config version.
+// providerStaticLocked resolves a provider's two config-generation-static
+// values — its upstream host key and its priority modifier — in one map
+// lookup. Both are pure functions of the loaded config, so they are resolved
+// once per generation into an immutable cache published atomically; the
+// ranking pass used to pay a cfg.Providers lookup for the modifier plus a
+// cache lookup for the host key per distinct provider per pass. A provider
+// absent from the config (or a nil config) reads as ("", 1.0), matching
+// ProviderPriorityModifier's neutral resolution.
+func (r *Router) providerStaticLocked(cfg *Config, provider string) (string, float64) {
+	if cfg == nil {
+		return "", 1.0
+	}
+	c := r.providerCache(cfg)
+	modifier, ok := c.modifiers[provider]
+	if !ok {
+		modifier = 1.0
+	}
+	return c.byProvider[provider], modifier
+}
+
+// providerCache returns the statics cache for cfg, building and publishing
+// it on first use after a reload.
+func (r *Router) providerCache(cfg *Config) *hostKeyCache {
+	c := r.hostKeys.Load()
+	if c != nil && c.cfg == cfg {
+		return c
+	}
+	// The cache belongs to the config that was loaded when it was built.
+	// A reload swaps the config pointer, so the mapping is rebuilt and
+	// published atomically: the maps are immutable once stored, so readers
+	// under the read lock never see a half-built one.
+	byProvider := make(map[string]string, len(cfg.Providers))
+	modifiers := make(map[string]float64, len(cfg.Providers))
+	for name, pc := range cfg.Providers {
+		modifiers[name] = ProviderPriorityModifier(cfg, name)
+		url := normalizeUpstreamURL(pc.URL)
+		if url == "" {
+			continue
+		}
+		byProvider[name] = "host:" + url
+	}
+	c = &hostKeyCache{cfg: cfg, byProvider: byProvider, modifiers: modifiers}
+	r.hostKeys.Store(c)
+	return c
+}
+
+// hostKeyCache is the provider -> host key / priority-modifier mapping of one
+// config version. Both maps are immutable once published.
 type hostKeyCache struct {
 	cfg        *Config
 	byProvider map[string]string
+	modifiers  map[string]float64
 }
 
 // normalizeUpstreamURL reduces a provider URL to the thing two providers share

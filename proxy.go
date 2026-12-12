@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -423,8 +424,21 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens boo
 	// descends into the needle check when the byte after a quote names a
 	// suspicious family, so a content-only event costs quote positions, not
 	// comparisons.
+	//
+	// Short events take a word-at-a-time quote finder instead: a chunk is
+	// ~100-200 bytes with a quote every dozen bytes, so the memchr call
+	// setup per quote costs more than the scan itself. Past the threshold
+	// the finder switches back to memchr, which clears long string values
+	// at memory bandwidth the scalar word loop cannot match (measured
+	// ~100x slower on a 2KB event).
+	findQuote := func(b []byte) int {
+		if len(b) <= 256 {
+			return indexQuoteSWAR(b)
+		}
+		return bytes.IndexByte(b, '"')
+	}
 	for i := 0; i < len(raw); {
-		j := bytes.IndexByte(raw[i:], '"')
+		j := findQuote(raw[i:])
 		if j < 0 {
 			return
 		}
@@ -511,6 +525,32 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens boo
 // which is the only place a quoted needle can hide inside a string value.
 func escapedNeedle(raw []byte, i int) bool {
 	return i > 0 && raw[i-1] == '\\'
+}
+
+// indexQuoteSWAR returns the offset of the next '"' in b, or -1. It scans
+// eight bytes at a time with the classic zero-byte test on b XOR the
+// broadcast quote byte. Only called on short slices (see scanKeyNeedles).
+func indexQuoteSWAR(b []byte) int {
+	const ones = 0x0101010101010101
+	const highs = 0x8080808080808080
+	const quote = uint64('"') * ones
+	for len(b) >= 8 {
+		z := binary.LittleEndian.Uint64(b) ^ quote
+		if (z-ones)&^z&highs != 0 {
+			for k := 0; k < 8; k++ {
+				if b[k] == '"' {
+					return k
+				}
+			}
+		}
+		b = b[8:]
+	}
+	for k, c := range b {
+		if c == '"' {
+			return k
+		}
+	}
+	return -1
 }
 
 // needleIsJSONKey reports whether the needle occurrence is a JSON KEY rather
@@ -2872,6 +2912,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// that terminates it, in a single write.
 	var out bytes.Buffer
 	var acc strings.Builder
+	// The accumulator holds the whole streamed reply for a possible
+	// mid-stream replay; most replies fit in a few KiB, so pre-growing it
+	// saves the early doublings (each copies everything accumulated so
+	// far) on the common path.
+	acc.Grow(4096)
 	// One decode target for the whole stream: the events it is fed arrive
 	// one at a time, and reusing it keeps the decoder's slice capacity.
 	var scratch chunkDecode
