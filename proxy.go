@@ -4004,7 +4004,14 @@ func sseDataPayload(raw []byte) []byte {
 //
 // The span path reads the usage object structurally and declines every
 // shape it cannot prove (non-object usage, a non-integer count, a span
-// failure), falling back to the decode that answered before.
+// failure), falling back to the decode that answered before. The one
+// decline that does NOT fall back: the span walk proves there is no
+// top-level "usage" member at all (found=false with ok=true), in which
+// case the decode can only answer 0 too -- a nested or in-string "usage"
+// is exactly what the needle over-reports. Without the fast-out, a
+// content event whose text merely contains the word "usage" paid a full
+// json.Unmarshal per event (the 2026-12-12 ON profile: Unmarshal was
+// ~1.3 allocs/op on a stream with exactly one usage event).
 func extractStreamUsage(payload []byte, hasUsageNeedle bool) int {
 	if !hasUsageNeedle {
 		return 0
@@ -4012,7 +4019,13 @@ func extractStreamUsage(payload []byte, hasUsageNeedle bool) int {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return 0
 	}
-	if span, _, found, ok := scanTopLevelMember(payload, "usage"); ok && found {
+	if span, _, found, ok := scanTopLevelMember(payload, "usage"); ok {
+		if !found {
+			// Proven absent at the top level: the decode below can
+			// only answer 0, and a nested/in-string needle hit is
+			// not a usage payload.
+			return 0
+		}
 		if ct, cok := completionTokensSpan(payload, span); cok {
 			return ct
 		}
@@ -5053,11 +5066,14 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 			// declines ride the same folded tool calls. The ON path
 			// ignores both; the facts cost nothing there beyond the
 			// slice appends a declined event would have paid anyway.
+			// fd.pos is the slot index into fold.tools (base+array
+			// position from scanToolCallsForMerge), so recover the
+			// array position by subtracting the member's base.
 			for _, fd := range fold.tools[before:] {
 				if fd.anyEscapedKey {
 					fold.declines = true
 				} else if !fd.present {
-					member := []byte(`"index":` + strconv.Itoa(fd.pos))
+					member := []byte(`"index":` + strconv.Itoa(fd.pos-before))
 					if fd.haveFirstKey {
 						member = append(member, ',')
 					}
@@ -5345,6 +5361,7 @@ func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold, esc 
 		return 0, false
 	}
 	i++
+	base := len(*scratch)
 	pos := 0
 	for {
 		i = skipJSONSpace(payload, i)
@@ -5354,7 +5371,7 @@ func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold, esc 
 		if payload[i] == ']' {
 			return i + 1, true
 		}
-		te, tok := scanToolCallForMerge(payload, i, scratch, pos, esc)
+		te, tok := scanToolCallForMerge(payload, i, scratch, base+pos, esc)
 		if !tok {
 			return 0, false
 		}
@@ -5380,26 +5397,30 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 	}
 	start := i
 	i++
-	// Reuse the fold slot at this position when the scratch already
-	// has one past pos (reset only zeroes the length, so capacities
-	// persist across events): its buffers then survive with their
-	// capacity, and the copy-outs below append into them instead of
-	// allocating fresh per delta. The slot is zeroed like the old
+	// The fold slot is taken from CAPACITY space, not length space:
+	// eventFold.reset truncates tools to length 0 between events, so a
+	// reused slot lived past the length and a `len > pos` guard could
+	// never see it -- every delta allocated its name/args buffers fresh
+	// (the 2026-12-12 StreamSSEToolBearing profile: scanFunctionForMerge
+	// was 53% of allocs, scanToolCallForMerge 36%). pos is base+index
+	// within this event's scan (see scanToolCallsForMerge), so reusing
+	// slots by position within one event is also what keeps a second
+	// tool_calls member in the same event from overwriting the first
+	// member's collected folds. The slot is zeroed like the old
 	// `var f`, but the buffers are kept (zero length): the function
 	// scan has no other owner for the name/args backing arrays, and
-	// the escaped forms decode into the shared esc scratch, so
-	// nothing here aliases a previous event's payload.
+	// the escaped forms decode into the shared esc scratch, so nothing
+	// here aliases a previous event's payload.
 	var f *toolDeltaFold
-	if len(*scratch) > pos {
-		f = &(*scratch)[pos]
-		// Save the buffers: zeroing must not drop their capacity, or the
-		// copy-out below allocates fresh every delta (the buffers ARE the
-		// point of reusing the slot).
+	if cap(*scratch) > pos {
+		slots := (*scratch)[:pos+1]
+		f = &slots[pos]
 		idB, typB := f.idB, f.typB
 		nameB, argsB := f.nameB, f.argsB
 		*f = toolDeltaFold{}
 		f.idB, f.typB = idB[:0], typB[:0]
 		f.nameB, f.argsB = nameB[:0], argsB[:0]
+		*scratch = slots
 	} else {
 		*scratch = append(*scratch, toolDeltaFold{})
 		f = &(*scratch)[len(*scratch)-1]
