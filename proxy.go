@@ -3148,7 +3148,10 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// Typed encode (appendToolCallEventJSON): the old map marshal
 		// allocated three nested maps plus the payload and its string
 		// copy per synthesized call -- once per tool call in the turn.
-		var buf []byte
+		// Pre-size from the pending byte lengths (no string() copies):
+		// literal ~190B + escaped args/name/id/model; 2x headroom for
+		// escapes makes growth rare in one pass.
+		buf := make([]byte, 0, 256+2*(len(tc.argsB)+len(tc.nameB)+len(tc.idB))+len(model))
 		buf = append(buf, "data: "...)
 		buf = appendToolCallEventJSON(buf, index, tc.id(), tc.name(), tc.args(), model, time.Now().Unix())
 		buf = append(buf, "\n\n"...)
@@ -3321,11 +3324,24 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// Capture the model name from the first chunk that carries it, so
 		// synthesized tool call events can mirror it back to the client.
 		if streamModel == "" {
-			var mv struct {
-				Model string `json:"model"`
+			// Span read first: the top-level "model" member as a plain JSON
+			// string. Any shape the span walk declines (escaped key,
+			// duplicate member, non-string value, malformed payload) runs
+			// the decode below with its original semantics; a proven-equal
+			// string value answers identically (decoder resolves
+			// duplicates last-wins, the walk walks to the end too).
+			if span, _, found, sok := scanTopLevelMember(finalPayload, "model"); sok && found {
+				if s, uok := jsonStringValue(finalPayload, span, true); uok && s != "" {
+					streamModel = s
+				}
 			}
-			if err := json.Unmarshal(finalPayload, &mv); err == nil && mv.Model != "" {
-				streamModel = mv.Model
+			if streamModel == "" {
+				var mv struct {
+					Model string `json:"model"`
+				}
+				if err := json.Unmarshal(finalPayload, &mv); err == nil && mv.Model != "" {
+					streamModel = mv.Model
+				}
 			}
 		}
 		if released {
@@ -4078,7 +4094,7 @@ func completionTokensSpan(payload []byte, span jsonSpan) (int, bool) {
 			return 0, false
 		}
 		i = skipJSONSpace(payload, i+1)
-		if len(key) == 16 && bytes.Equal(key, needleCTKey) {
+		if len(key) == len(needleCTKey) && bytes.Equal(key, needleCTKey) {
 			end := i
 			for end < len(payload) && payload[end] >= '0' && payload[end] <= '9' {
 				end++

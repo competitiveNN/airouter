@@ -2757,3 +2757,36 @@ func TestParseSmallIntMatchesDecoder(t *testing.T) {
 		}
 	}
 }
+
+// TestExtractStreamUsageSpanMatchesDecoder pins the usage fast path,
+// including the completion_tokens key-length gate: a span walk that
+// declines a well-formed usage object must still answer via the decode
+// fallback, and a well-formed one must answer from the span.
+func TestExtractStreamUsageSpanMatchesDecoder(t *testing.T) {
+	cases := []string{
+		`{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1234,"total_tokens":1244}}`,
+		`{"usage":{"completion_tokens":0}}`,
+		`{"usage":{"completion_tokens":42}}`,
+		`{"choices":[{"delta":{"content":"usage completion_tokens"}}]}`,
+		`{"usage":null}`,
+		`{"usage":{"completion_tokens":1.5}}`,
+		`{"usage":{"completion_tokens":"9"}}`,
+		`{"usage":{"completion_tokens":-3}}`,
+		`{"usage":{"other":1}}`,
+		`{"id":"x"}`,
+	}
+	for _, c := range cases {
+		var out struct {
+			Usage *struct {
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		want := 0
+		if err := json.Unmarshal([]byte(c), &out); err == nil && out.Usage != nil {
+			want = out.Usage.CompletionTokens
+		}
+		if got := extractStreamUsage([]byte(c), true); got != want {
+			t.Errorf("extractStreamUsage(%q) = %d, decoder %d", c, got, want)
+		}
+	}
+}
