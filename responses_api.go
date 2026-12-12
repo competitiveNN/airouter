@@ -264,11 +264,15 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			maxProxyTries = 1
 		}
 		var usedProxy bool
+		var ccParts *ccEnvelopeParts
+		if g.proxy.effectiveProtocol(ep) == protocolCommandCode {
+			ccParts, _ = ccPartsForBody(body, bs)
+		}
 		for proxyTry := 0; proxyTry < maxProxyTries; proxyTry++ {
 			// bs is the scan of this exact body (the non-stream walk re-sends
 			// it unchanged on every attempt; only the stream walk rebuilds
 			// bodies via appendAssistantMessage, hence nil there).
-			r, fc, err := g.proxy.Forward(reqCtx, body, *ep, sessionID, bs)
+			r, fc, err := g.proxy.ForwardOpts(reqCtx, body, *ep, sessionID, bs, ccParts)
 			fwdCancel = fc
 			if err != nil {
 				var pErr *ProxyError
@@ -530,6 +534,11 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	// mid-stream failure it is rebuilt with the partial assistant output
 	// appended, so the next model continues the answer.
 	retryBody := body
+	// Command Code envelope parts prepared once from the original body,
+	// like toolsSchemas above. A mid-stream replay that grows retryBody
+	// invalidates them (dropped at the growth site): the parts describe
+	// the original messages only, so the next attempt re-prepares.
+	var ccParts *ccEnvelopeParts
 
 	for {
 		if ctx.Err() != nil {
@@ -662,6 +671,15 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 				err = context.DeadlineExceeded
 				break
 			}
+			// Prepare the Command Code parts lazily on the first CC
+			// attempt of this walk (the endpoint -- hence the protocol --
+			// is only known inside the loop); ccPartsForBody caches them
+			// on bs, so later attempts reuse the one decode+convert.
+			// A replay that grew retryBody above dropped ccParts, and
+			// this re-prepares from the grown body on the next attempt.
+			if ccParts == nil && retryBody != nil && g.proxy.effectiveProtocol(ep) == protocolCommandCode {
+				ccParts, _ = ccPartsForBody(retryBody, bs)
+			}
 			buf.Reset()
 			attempt = newResponsesStreamWriter(&buf, nopFlusher{}, req.Model)
 			// Wire progress callback so the walk budget resets on first token.
@@ -671,7 +689,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 				walk.markProgress()
 				g.inflight.MarkOutput(sessionID)
 			})
-			text, toolCalls, err = g.streamResponsesAttempt(ctx, retryBody, *ep, sessionID, attempt, proxyTimeout, walk.markProgress, &attemptReasoning, toolsSchemas)
+			text, toolCalls, err = g.streamResponsesAttempt(ctx, retryBody, *ep, sessionID, attempt, proxyTimeout, walk.markProgress, &attemptReasoning, toolsSchemas, ccParts)
 			if err == nil {
 				break
 			}
@@ -722,6 +740,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 			isMidStreamProxy := pErr != nil && pErr.MidStream
 			if hasPartial && (isEndpointErr || isMidStreamProxy) {
 				retryBody = appendAssistantMessage(retryBody, text, toolCalls, attemptReasoning.String())
+				ccParts = nil
 			}
 			continue
 		}
@@ -756,7 +775,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 // streamResponsesAttempt runs one upstream attempt through the Responses
 // translator, writing into sw. It returns the accumulated text, tool calls,
 // and reasoning so a failure can carry them into the retry.
-func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte, ep ModelEndpoint, sessionID string, sw *responsesStreamWriter, timeout time.Duration, onProgress func(), reasoning *strings.Builder, schemas *toolSchemaSet) (string, []streamToolCall, error) {
+func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte, ep ModelEndpoint, sessionID string, sw *responsesStreamWriter, timeout time.Duration, onProgress func(), reasoning *strings.Builder, schemas *toolSchemaSet, ccParts *ccEnvelopeParts) (string, []streamToolCall, error) {
 	providerCfg, ok := g.proxy.config.Load().Providers[ep.Provider]
 	if !ok {
 		return "", nil, fmt.Errorf("unknown provider: %s", ep.Provider)
@@ -767,7 +786,7 @@ func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte
 	// time-to-first-byte bound.
 	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := g.proxy.buildRequest(attemptCtx, body, ep, &providerCfg, true, sessionID, nil)
+	req, err := g.proxy.buildRequestOpts(attemptCtx, body, ep, &providerCfg, true, sessionID, nil, ccParts)
 	if err != nil {
 		return "", nil, err
 	}

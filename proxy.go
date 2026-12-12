@@ -81,6 +81,16 @@ type StreamAttemptOptions struct {
 	// it to coerce XML parameter values to their declared JSON types; nil
 	// means strings. Other patches ignore it.
 	ToolsSchema *toolSchemaSet
+	// CCParts, when non-nil, is the request's Command Code envelope parts
+	// prepared once from the ORIGINAL client body (see ccPrepareEnvelope):
+	// the expensive whole-body decode+convert runs once per request instead
+	// of once per fallback attempt, and buildRequest only marshals the
+	// per-attempt assembly. buildRequest falls back to preparing from the
+	// attempt body when nil (single-attempt paths, tests). Body-version
+	// discipline, like Scan: CCParts is valid only for the exact bytes it was
+	// prepared from -- the stream walk rebuilds bodies mid-stream (partial
+	// replay), so it must drop the field there and let the attempt re-prepare.
+	CCParts *ccEnvelopeParts
 }
 
 // progressWriter observes successful writes to the client. It is deliberately
@@ -1365,6 +1375,31 @@ func (p *Proxy) ToolCallsEnabled() bool {
 }
 
 func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEndpoint, providerCfg *ProviderConfig, stream bool, sessionID string, bs *bodyScan) (*http.Request, error) {
+	return p.buildRequestOpts(ctx, body, endpoint, providerCfg, stream, sessionID, bs, nil)
+}
+
+// ccPartsForBody returns the envelope parts for body: it reuses the
+// parts cached on the body's scan (prepared once per request) and
+// prepares lazily into the scan when absent. A nil/invalid scan (a body
+// the scanner does not understand, or a mid-stream rebuild) prepares
+// without caching. The returned parts must only be READ by the caller
+// (ccAssembleEnvelope), never mutated.
+func ccPartsForBody(body []byte, bs *bodyScan) (*ccEnvelopeParts, error) {
+	if bs != nil && bs.ok {
+		if bs.ccParts != nil {
+			return bs.ccParts, nil
+		}
+		parts, err := ccPrepareEnvelope(body)
+		if err != nil {
+			return nil, err
+		}
+		bs.ccParts = parts
+		return parts, nil
+	}
+	return ccPrepareEnvelope(body)
+}
+
+func (p *Proxy) buildRequestOpts(ctx context.Context, body []byte, endpoint ModelEndpoint, providerCfg *ProviderConfig, stream bool, sessionID string, bs *bodyScan, ccParts *ccEnvelopeParts) (*http.Request, error) {
 	backendBody, err := ReplaceModelName(body, endpoint.Model)
 	if err != nil {
 		return nil, fmt.Errorf("replace model name: %w", err)
@@ -1393,17 +1428,27 @@ func (p *Proxy) buildRequest(ctx context.Context, body []byte, endpoint ModelEnd
 
 	// Command Code: translate the Chat Completions request into the
 	// /alpha/generate envelope and fire the per-key device-fingerprint
-	// and lifecycle pre-requests. The envelope is built from the model-
-	// substituted body so params.model names the endpoint's model, and
-	// the session id is derived from the request content so one logical
-	// conversation pins to one upstream thread (prompt-cache affinity).
+	// and lifecycle pre-requests. The envelope is assembled from parts
+	// prepared once per request when available (ccParts); otherwise the
+	// attempt body is prepared here as before. params.model names the
+	// endpoint's model, and the session id is derived from the request
+	// content so one logical conversation pins to one upstream thread
+	// (prompt-cache affinity). The model-name substitution above is
+	// redundant on this path (the preparer reads req.Model itself and
+	// the assembly takes endpoint.Model) but harmless: backendBody is
+	// replaced wholesale by the envelope.
 	var ccSessionID string
 	apiKey := providerCfg.APIKeyAt(endpoint.APIKeyIndex)
 	if proto == protocolCommandCode {
-		envelope, sid, terr := ccBuildEnvelope(backendBody, endpoint.Model, apiKey, nil)
-		if terr != nil {
-			return nil, terr
+		parts := ccParts
+		if parts == nil {
+			var terr error
+			parts, terr = ccPartsForBody(backendBody, bs)
+			if terr != nil {
+				return nil, terr
+			}
 		}
+		envelope, sid, _ := ccAssembleEnvelope(parts, endpoint.Model, apiKey, nil)
 		backendBody = envelope
 		ccSessionID = sid
 		ccEnsureInitialized(ctx, p.commandCodeClient(), providerCfg.URL, apiKey)
@@ -1735,15 +1780,23 @@ func tlsIntercepted(err error) bool {
 // Forward executes a non-streaming request with request coalescing.
 // Identical concurrent requests (same body + endpoint) share a single upstream call.
 func (p *Proxy) Forward(ctx context.Context, body []byte, endpoint ModelEndpoint, sessionID string, bs *bodyScan) (*http.Response, context.CancelFunc, error) {
+	return p.ForwardOpts(ctx, body, endpoint, sessionID, bs, nil)
+}
+
+// ForwardOpts is Forward with the request's prepared Command Code parts
+// (see ccPrepareEnvelope): a non-nil ccParts makes every CC attempt of
+// this request reuse the one body decode+convert instead of redoing it
+// per attempt. Nil keeps the per-attempt build.
+func (p *Proxy) ForwardOpts(ctx context.Context, body []byte, endpoint ModelEndpoint, sessionID string, bs *bodyScan, ccParts *ccEnvelopeParts) (*http.Response, context.CancelFunc, error) {
 	key := p.coalesceKey(body, endpoint, false)
 	resp, _, cancel, err := p.doCoalesced(ctx, key, func(ctx context.Context) (*http.Response, []byte, context.CancelFunc, error) {
-		return p.forwardUncoalesced(ctx, body, endpoint, sessionID, bs)
+		return p.forwardUncoalesced(ctx, body, endpoint, sessionID, bs, ccParts)
 	})
 	return resp, cancel, err
 }
 
 // forwardUncoalesced is the original Forward implementation without coalescing.
-func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint ModelEndpoint, sessionID string, bs *bodyScan) (*http.Response, []byte, context.CancelFunc, error) {
+func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint ModelEndpoint, sessionID string, bs *bodyScan, ccParts *ccEnvelopeParts) (*http.Response, []byte, context.CancelFunc, error) {
 	release, err := p.acquireUpstream(ctx)
 	if err != nil {
 		return nil, nil, func() {}, err
@@ -1765,7 +1818,7 @@ func (p *Proxy) forwardUncoalesced(ctx context.Context, body []byte, endpoint Mo
 		cancel = c
 	}
 
-	req, err := p.buildRequest(ctx, body, endpoint, &providerCfg, false, sessionID, bs)
+	req, err := p.buildRequestOpts(ctx, body, endpoint, &providerCfg, false, sessionID, bs, ccParts)
 	if err != nil {
 		cancel()
 		return nil, nil, func() {}, err
@@ -2259,7 +2312,7 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 	// connection/header phase. It is cancelled on timeout, but NOT when the
 	// first output arrives: only the timer is stopped then, so a long body
 	// phase stays alive.
-	req, err := p.buildRequest(attemptCtx, body, endpoint, &providerCfg, true, sessionID, opts.Scan)
+	req, err := p.buildRequestOpts(attemptCtx, body, endpoint, &providerCfg, true, sessionID, opts.Scan, opts.CCParts)
 	if err != nil {
 		return "", nil, 0, err
 	}

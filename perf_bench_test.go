@@ -454,3 +454,43 @@ func BenchmarkOpencodeGateBody(b *testing.B) {
 		_ = opencodeGateBody(body)
 	}
 }
+
+// BenchmarkCCEnvelopePerAttempt measures the Command Code envelope build
+// the OLD way: decode+convert+assemble on every fallback attempt. On the
+// 550 KB body that decode is ~5 ms and ~4700 allocs, paid once per
+// endpoint the walk tries.
+func BenchmarkCCEnvelopePerAttempt(b *testing.B) {
+	body := largeChatBody()
+	if _, _, err := ccBuildEnvelope(body, "deepseek/deepseek-v4-flash", ccTestAPIKey, nil); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := ccBuildEnvelope(body, "deepseek/deepseek-v4-flash", ccTestAPIKey, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkCCEnvelopePrepared measures the Round 19 path: the parts are
+// prepared once per request (ccPrepareEnvelope) and each attempt only
+// assembles (model/session/marshal), the irreducible remainder. The A/B
+// against BenchmarkCCEnvelopePerAttempt is the point of running both.
+func BenchmarkCCEnvelopePrepared(b *testing.B) {
+	body := largeChatBody()
+	parts, err := ccPrepareEnvelope(body)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if env, sid, _ := ccAssembleEnvelope(parts, "deepseek/deepseek-v4-flash", ccTestAPIKey, nil); len(env) == 0 || sid == "" {
+		b.Fatal("empty envelope")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if env, sid, _ := ccAssembleEnvelope(parts, "deepseek/deepseek-v4-flash", ccTestAPIKey, nil); len(env) == 0 || sid == "" {
+			b.Fatal("empty envelope")
+		}
+	}
+}

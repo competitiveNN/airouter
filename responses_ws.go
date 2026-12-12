@@ -208,6 +208,9 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	// Tool schemas for the Step-5 patch: the WS turn body never grows, so
 	// one span-scoped parse covers every attempt of this turn.
 	toolsSchemas := parseToolSchemasScanned(body, bs)
+	// Command Code envelope parts for this turn's body, prepared once
+	// (the turn body never grows, like toolsSchemas above).
+	var ccParts *ccEnvelopeParts
 
 	// wsEvents is a flushWriter that ships each Responses event to the client
 	// as a single WebSocket text message, tagged with the correlation id.
@@ -319,7 +322,10 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			g.inflight.MarkOutput(sessionID)
 		})
 		var attemptReasoning strings.Builder
-		_, _, err := g.streamResponsesAttempt(ctx, body, *ep, sessionID, attempt, attemptTimeout, walk.markProgress, &attemptReasoning, toolsSchemas)
+		if ccParts == nil && g.proxy.effectiveProtocol(ep) == protocolCommandCode {
+			ccParts, _ = ccPartsForBody(body, bs)
+		}
+		_, _, err := g.streamResponsesAttempt(ctx, body, *ep, sessionID, attempt, attemptTimeout, walk.markProgress, &attemptReasoning, toolsSchemas, ccParts)
 		if err != nil {
 			tried[ep.Key()] = true
 			isSaturated := errors.Is(err, ErrUpstreamSaturated)

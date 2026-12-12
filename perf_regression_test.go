@@ -2114,3 +2114,95 @@ func TestOpencodeGateMessagesFastPath(t *testing.T) {
 			strings.Count(string(got), `"content"`), want+1)
 	}
 }
+
+// TestCCEnvelopePreparedEquivalence pins the Round 19 split: assembling
+// an envelope from parts prepared once (ccPrepareEnvelope +
+// ccAssembleEnvelope) must produce byte-identical output to the
+// one-shot ccBuildEnvelope for every attempt shape -- different
+// endpoint models, different API keys (the session id derives from
+// params + apiKey), the model-less fallback, and the tool_choice
+// variants that mutate the tools array. The assembled date/config
+// fields come from ccNewDeviceProfile + the wall clock, which are
+// stable within a test run but could in principle straddle midnight;
+// the comparison therefore normalizes only the date value, since
+// everything else the split touches is deterministic.
+func TestCCEnvelopePreparedEquivalence(t *testing.T) {
+	bodies := map[string][]byte{
+		"tools+toolchoice": []byte(`{"model":"work","messages":[` +
+			`{"role":"system","content":"You are terse."},` +
+			`{"role":"user","content":"weather in Oslo?"},` +
+			`{"role":"assistant","content":"checking"},` +
+			`{"role":"tool","tool_call_id":"c1","content":"sunny"}` +
+			`],"max_tokens":64,"temperature":0.5,"tool_choice":"auto",` +
+			`"tools":[{"type":"function","function":{"name":"get_weather","description":"w","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`),
+		"toolchoice-none": []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],` +
+			`"tool_choice":"none","tools":[{"name":"f","input_schema":{"type":"object"}}]}`),
+		"no-model":           []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		"large-conversation": largeChatBody(),
+	}
+	type attempt struct{ model, key string }
+	attempts := []attempt{
+		{"deepseek/deepseek-v4-flash", ccTestAPIKey},
+		{"deepseek/deepseek-v4-flash", "another-key-67890"},
+		{"qwen/qwen3-coder", ccTestAPIKey},
+		{"", ccTestAPIKey}, // model-less: falls back to req.Model/default
+	}
+	normalize := func(env []byte) string {
+		// Only the date is wall-clock dependent; mask its value so a
+		// midnight straddle between the two builds cannot flake.
+		return ccDateRe.ReplaceAllString(string(env), `"date":"<date>"`)
+	}
+	for name, body := range bodies {
+		parts, err := ccPrepareEnvelope(body)
+		if err != nil {
+			t.Fatalf("%s: prepare: %v", name, err)
+		}
+		for _, a := range attempts {
+			want, wantSID, err := ccBuildEnvelope(body, a.model, a.key, nil)
+			if err != nil {
+				t.Fatalf("%s model=%q key=%q: build: %v", name, a.model, a.key, err)
+			}
+			got, gotSID, gotModel := ccAssembleEnvelope(parts, a.model, a.key, nil)
+			if normalize(got) != normalize(want) {
+				t.Errorf("%s model=%q key=%q: prepared envelope differs from one-shot:\ngot:  %s\nwant: %s",
+					name, a.model, a.key, normalize(got), normalize(want))
+			}
+			if gotSID != wantSID {
+				t.Errorf("%s model=%q key=%q: session id = %q, want %q", name, a.model, a.key, gotSID, wantSID)
+			}
+			// The result model must match the one-shot params.model.
+			if a.model != "" && gotModel != a.model {
+				t.Errorf("%s model=%q: result model = %q, want %q", name, a.model, gotModel, a.model)
+			}
+			if a.model != "" && !strings.Contains(string(want), `"model":"`+a.model+`"`) {
+				t.Errorf("%s model=%q: one-shot envelope lost params.model", name, a.model)
+			}
+		}
+		// Reuse across attempts must not have mutated the parts: a
+		// fresh assembly for the first attempt still matches a fresh
+		// one-shot build.
+		again, againSID, _ := ccAssembleEnvelope(parts, attempts[0].model, attempts[0].key, nil)
+		want, wantSID, _ := ccBuildEnvelope(body, attempts[0].model, attempts[0].key, nil)
+		if normalize(again) != normalize(want) || againSID != wantSID {
+			t.Errorf("%s: parts mutated by assembly (reuse diverged)", name)
+		}
+	}
+
+	// The parts cache on the scan: first call prepares, later calls
+	// return the same pointer, and a nil scan prepares uncached.
+	bs := scanRequestBody(bodies["tools+toolchoice"])
+	p1, err := ccPartsForBody(bodies["tools+toolchoice"], bs)
+	if err != nil {
+		t.Fatalf("ccPartsForBody: %v", err)
+	}
+	p2, err := ccPartsForBody(bodies["tools+toolchoice"], bs)
+	if err != nil {
+		t.Fatalf("ccPartsForBody (cached): %v", err)
+	}
+	if p1 != p2 {
+		t.Error("ccPartsForBody did not reuse the scan-cached parts")
+	}
+	if _, err := ccPartsForBody(bodies["tools+toolchoice"], nil); err != nil {
+		t.Errorf("ccPartsForBody with nil scan: %v", err)
+	}
+}
