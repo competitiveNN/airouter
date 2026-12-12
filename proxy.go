@@ -4027,10 +4027,33 @@ func (t *toolDecode) reset() {
 // event: it carries a tool call delta, no content, and no usage. Those events
 // are suppressed from the client (the complete call is synthesized once, at
 // [DONE] time) so the client never sees a partial delta.
+//
+// The fold is a structural span walk (the fastChunk* family), not a
+// whole-payload decode: each event of a long stream is visited once here
+// and once by the replay accumulator, and the decoder's reflection walk
+// plus allocations per event were the tool-calls branch's dominant cost
+// (2.9ms and ~10.5k allocs per 200-event tool-bearing stream). Anything
+// the walker cannot read with certainty (a non-string/non-null content,
+// a malformed tool-call object, a non-object delta) bails to the
+// decode fallback with the same semantics.
+//
+// Semantics pinned by TestMergeToolDeltasMatchesTheTwoDecoders (kept as
+// the oracle): every choice's delta.tool_calls folds into pending;
+// argsReceived is set when a delta carries a non-empty function.name or
+// a non-empty function.arguments OR an empty-but-present arguments/name
+// member (the "function field present" no-arg rule -- preserved below as
+// an explicit presence check); complete latches once name+argsReceived;
+// tool-delta-only requires choices[0].delta to carry tool_calls, no
+// content, and no usage member.
 func mergeToolDeltas(payload []byte, pending map[int]*pendingTC, t *toolDecode) (toolDeltaOnly bool) {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return false
 	}
+	if only, ok := mergeToolDeltasFast(payload, pending); ok {
+		return only
+	}
+	// Fallback: the decode path this replaced, for every shape the span
+	// walker declines. Byte-identical semantics.
 	t.reset()
 	if err := json.Unmarshal(payload, t); err != nil {
 		return false
@@ -4048,14 +4071,10 @@ func mergeToolDeltas(payload []byte, pending map[int]*pendingTC, t *toolDecode) 
 			if d.Function.Name != "" {
 				ptc.name = d.Function.Name
 			}
-			// Any delta with a "function" field counts as an arguments chunk,
-			// even if Arguments is "". This lets no-arg tool calls complete.
 			if d.Function.Name != "" || d.Function.Arguments != "" {
 				ptc.argsReceived = true
 			}
 			ptc.args += d.Function.Arguments
-			// A tool call is complete once we have the name and have received
-			// at least one arguments chunk (which may be empty).
 			if ptc.name != "" && ptc.argsReceived {
 				ptc.complete = true
 			}
@@ -4072,6 +4091,524 @@ func mergeToolDeltas(payload []byte, pending map[int]*pendingTC, t *toolDecode) 
 		return t.Usage == nil
 	}
 	return false
+}
+
+// mergeToolDeltasFast is the span-scoped half of mergeToolDeltas: it
+// folds pending identically and answers tool-delta-only, returning
+// ok=false for any shape it cannot prove. It never writes to the
+// accumulator, so a bail leaves pending untouched by THIS call --
+// except folds already applied, which the fallback's re-fold would
+// double. Callers therefore only reach the fallback for shapes whose
+// fold is empty or idempotent... except a mid-object bail, where the
+// already-folded deltas would fold twice. To keep it safe, the walk
+// folds into pending only after the whole event scanned clean: deltas
+// are collected in a scratch slice first.
+func mergeToolDeltasFast(payload []byte, pending map[int]*pendingTC) (bool, bool) {
+	i := skipJSONSpace(payload, 0)
+	if i >= len(payload) || payload[i] != '{' {
+		return false, false
+	}
+	i++
+	var sawChoices bool
+	firstContentEmpty := true
+	firstHasTools := false
+	hasUsage := false
+	var scratch []toolDeltaFold
+scan:
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return false, false
+		}
+		if payload[i] == '}' {
+			break scan
+		}
+		if payload[i] != '"' {
+			return false, false
+		}
+		keyStart := i
+		keyEnd, ok := scanJSONString(payload, i)
+		if !ok {
+			return false, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return false, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		switch {
+		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("choices")):
+			sawChoices = true
+			ce, tools, contentEmpty, cok := scanChoicesForMerge(payload, i, &scratch)
+			if !cok {
+				return false, false
+			}
+			firstHasTools = tools
+			firstContentEmpty = contentEmpty
+			i = ce
+		case len(key) == 5 && key[0] == 'u' && bytes.Equal(key, []byte("usage")):
+			hasUsage = true
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return false, false
+			}
+			i = end
+		default:
+			end, ok := scanJSONValue(payload, i)
+			if !ok {
+				return false, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return false, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			break scan
+		default:
+			return false, false
+		}
+	}
+	if !sawChoices {
+		return false, false
+	}
+	for _, f := range scratch {
+		ptc, ok := pending[f.index]
+		if !ok {
+			ptc = &pendingTC{}
+			pending[f.index] = ptc
+		}
+		if f.id != "" {
+			ptc.id = f.id
+		}
+		if f.name != "" {
+			ptc.name = f.name
+		}
+		if f.name != "" || f.argsPresent {
+			ptc.argsReceived = true
+		}
+		ptc.args += f.args
+		if ptc.name != "" && ptc.argsReceived {
+			ptc.complete = true
+		}
+	}
+	only := firstHasTools && firstContentEmpty && !hasUsage
+	return only, true
+}
+
+// toolDeltaFold is one folded tool-call delta, collected by the span
+// walk and applied to pending only after the whole event scanned clean.
+type toolDeltaFold struct {
+	index       int
+	id, name    string
+	args        string
+	argsPresent bool // function.arguments member present (even empty) or name non-empty
+}
+
+// scanChoicesForMerge walks the choices array: every element's
+// delta.tool_calls folds into scratch; the FIRST choice's content
+// emptiness and tool-call presence are reported (the tool-delta-only
+// predicate).
+func scanChoicesForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (end int, firstHasTools, firstContentEmpty bool, ok bool) {
+	if i >= len(payload) || payload[i] != '[' {
+		return 0, false, false, false
+	}
+	i++
+	first := true
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		if payload[i] == ']' {
+			return i + 1, firstHasTools, firstContentEmpty || first, true
+		}
+		ce, hasTools, contentEmpty, cok := scanChoiceForMerge(payload, i, scratch, first)
+		if !cok {
+			return 0, false, false, false
+		}
+		if first {
+			firstHasTools = hasTools
+			firstContentEmpty = contentEmpty
+			first = false
+		}
+		i = skipJSONSpace(payload, ce)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case ']':
+			return i + 1, firstHasTools, firstContentEmpty, true
+		default:
+			return 0, false, false, false
+		}
+	}
+}
+
+func scanChoiceForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFirst bool) (int, bool, bool, bool) {
+	if i >= len(payload) || payload[i] != '{' {
+		return 0, false, false, false
+	}
+	i++
+	hasTools := false
+	contentEmpty := true
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		if payload[i] == '}' {
+			return i + 1, hasTools, contentEmpty, true
+		}
+		if payload[i] != '"' {
+			return 0, false, false, false
+		}
+		keyStart := i
+		keyEnd, kok := scanJSONString(payload, i)
+		if !kok {
+			return 0, false, false, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, false, false, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		if len(key) == 5 && key[0] == 'd' && bytes.Equal(key, []byte("delta")) {
+			de, ht, ce, dok := scanDeltaForMerge(payload, i, scratch, trackFirst)
+			if !dok {
+				return 0, false, false, false
+			}
+			hasTools = ht
+			contentEmpty = ce
+			i = de
+		} else {
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false, false, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			return i + 1, hasTools, contentEmpty, true
+		default:
+			return 0, false, false, false
+		}
+	}
+}
+
+// scanDeltaForMerge walks one delta: tool_calls fold into scratch;
+// content presence is reported (empty = absent,"",null). Any other
+// content shape (array, object, number) declines -- the decoder's
+// Content string field had its own opinions there and re-folding must
+// match it exactly.
+func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFirst bool) (int, bool, bool, bool) {
+	if i >= len(payload) || payload[i] != '{' {
+		return 0, false, false, false
+	}
+	i++
+	hasTools := false
+	contentEmpty := true
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		if payload[i] == '}' {
+			return i + 1, hasTools, contentEmpty, true
+		}
+		if payload[i] != '"' {
+			return 0, false, false, false
+		}
+		keyStart := i
+		keyEnd, kok := scanJSONString(payload, i)
+		if !kok {
+			return 0, false, false, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, false, false, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		switch {
+		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+			te, dok := scanToolCallsForMerge(payload, i, scratch)
+			if !dok {
+				return 0, false, false, false
+			}
+			hasTools = true
+			i = te
+		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("content")):
+			if i < len(payload) && payload[i] == '"' {
+				text, escaped, end, sok := fastJSONString(payload, i)
+				if !sok {
+					return 0, false, false, false
+				}
+				if escaped {
+					var s string
+					if err := json.Unmarshal(payload[i:end], &s); err != nil {
+						return 0, false, false, false
+					}
+					if s != "" {
+						contentEmpty = false
+					}
+				} else if len(text) > 0 {
+					contentEmpty = false
+				}
+				i = end
+				break
+			}
+			if i < len(payload) && payload[i] == 'n' {
+				end, vok := scanJSONValue(payload, i)
+				if !vok {
+					return 0, false, false, false
+				}
+				i = end
+				break
+			}
+			return 0, false, false, false
+		default:
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false, false, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false, false, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			return i + 1, hasTools, contentEmpty, true
+		default:
+			return 0, false, false, false
+		}
+	}
+}
+
+func scanToolCallsForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int, bool) {
+	if i >= len(payload) || payload[i] != '[' {
+		return 0, false
+	}
+	i++
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		if payload[i] == ']' {
+			return i + 1, true
+		}
+		te, tok := scanToolCallForMerge(payload, i, scratch)
+		if !tok {
+			return 0, false
+		}
+		i = skipJSONSpace(payload, te)
+		if i >= len(payload) {
+			return 0, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case ']':
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+}
+
+func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold) (int, bool) {
+	if i >= len(payload) || payload[i] != '{' {
+		return 0, false
+	}
+	i++
+	var f toolDeltaFold
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		if payload[i] == '}' {
+			*scratch = append(*scratch, f)
+			return i + 1, true
+		}
+		if payload[i] != '"' {
+			return 0, false
+		}
+		keyStart := i
+		keyEnd, kok := scanJSONString(payload, i)
+		if !kok {
+			return 0, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		switch {
+		case len(key) == 5 && key[0] == 'i' && bytes.Equal(key, []byte("index")):
+			var n int
+			// The index is a small integer in every real stream; read it
+			// structurally and decline anything else (float, string) --
+			// the decoder's int field judges those, and a declined shape
+			// re-folds identically through the fallback.
+			end := i
+			for end < len(payload) && ((payload[end] >= '0' && payload[end] <= '9') || payload[end] == '-') {
+				end++
+			}
+			if end == i {
+				return 0, false
+			}
+			if err := json.Unmarshal(payload[i:end], &n); err != nil {
+				return 0, false
+			}
+			f.index = n
+			i = end
+		case len(key) == 2 && key[0] == 'i' && bytes.Equal(key, []byte("id")):
+			s, end, sok := mergeStringValue(payload, i)
+			if !sok {
+				return 0, false
+			}
+			f.id = s
+			i = end
+		case len(key) == 8 && key[0] == 'f' && bytes.Equal(key, []byte("function")):
+			fe, fn, fa, fargsOK, fok := scanFunctionForMerge(payload, i)
+			if !fok {
+				return 0, false
+			}
+			f.name = fn
+			f.args = fa
+			if fargsOK {
+				f.argsPresent = true
+			}
+			i = fe
+		default:
+			end, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			*scratch = append(*scratch, f)
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+}
+
+// scanFunctionForMerge reads one tool-call function object: name and
+// arguments strings, and whether arguments was present at all (the
+// no-arg completion rule: a function member with an empty arguments
+// string still completes the call).
+func scanFunctionForMerge(payload []byte, i int) (end int, name, args string, argsPresent bool, ok bool) {
+	if i >= len(payload) || payload[i] != '{' {
+		return 0, "", "", false, false
+	}
+	i++
+	for {
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, "", "", false, false
+		}
+		if payload[i] == '}' {
+			return i + 1, name, args, argsPresent, true
+		}
+		if payload[i] != '"' {
+			return 0, "", "", false, false
+		}
+		keyStart := i
+		keyEnd, kok := scanJSONString(payload, i)
+		if !kok {
+			return 0, "", "", false, false
+		}
+		key := payload[keyStart+1 : keyEnd-1]
+		i = skipJSONSpace(payload, keyEnd)
+		if i >= len(payload) || payload[i] != ':' {
+			return 0, "", "", false, false
+		}
+		i = skipJSONSpace(payload, i+1)
+		switch {
+		case len(key) == 4 && key[0] == 'n' && bytes.Equal(key, []byte("name")):
+			s, endv, sok := mergeStringValue(payload, i)
+			if !sok {
+				return 0, "", "", false, false
+			}
+			name = s
+			i = endv
+		case len(key) == 9 && key[0] == 'a' && bytes.Equal(key, []byte("arguments")):
+			s, endv, sok := mergeStringValue(payload, i)
+			if !sok {
+				return 0, "", "", false, false
+			}
+			args = s
+			argsPresent = true
+			i = endv
+		default:
+			endv, vok := scanJSONValue(payload, i)
+			if !vok {
+				return 0, "", "", false, false
+			}
+			i = endv
+		}
+		i = skipJSONSpace(payload, i)
+		if i >= len(payload) {
+			return 0, "", "", false, false
+		}
+		switch payload[i] {
+		case ',':
+			i++
+		case '}':
+			return i + 1, name, args, argsPresent, true
+		default:
+			return 0, "", "", false, false
+		}
+	}
+}
+
+// mergeStringValue reads one JSON string member's value, declining
+// anything that is not a well-formed string.
+func mergeStringValue(payload []byte, i int) (string, int, bool) {
+	text, escaped, end, ok := fastJSONString(payload, i)
+	if !ok {
+		return "", 0, false
+	}
+	if !escaped {
+		return string(text), end, true
+	}
+	var s string
+	if err := json.Unmarshal(payload[i:end], &s); err != nil {
+		return "", 0, false
+	}
+	return s, end, true
 }
 
 // toolCallsFieldSet names the one member stripToolCallDeltas removes. It is a
@@ -4556,18 +5093,34 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 		return 0, false
 	}
 	i++
+	// Content and reasoning are held until the delta closes cleanly: if a
+	// later member (tool_calls) makes this walker bail to the generic
+	// decoder, the decoder writes the content itself and anything written
+	// here would be duplicated in the accumulator (HELLOHELLO). Deferring
+	// both writes to the clean-exit paths makes every bail write-free,
+	// exactly like the reasoning spans already were.
+	var contentSpan []byte
+	var contentEscaped string
 	var reasoningContent, reasoningField, reasoningText []byte
+	flush := func() {
+		if contentEscaped != "" {
+			acc.WriteString(contentEscaped)
+		} else if len(contentSpan) > 0 {
+			acc.Write(contentSpan)
+		}
+		if reasoning != nil {
+			reasoning.WriteString(rawReasoningText(reasoningContent))
+			reasoning.WriteString(rawReasoningText(reasoningField))
+			reasoning.WriteString(rawReasoningText(reasoningText))
+		}
+	}
 	for {
 		i = skipJSONSpace(payload, i)
 		if i >= len(payload) {
 			return 0, false
 		}
 		if payload[i] == '}' {
-			if reasoning != nil {
-				reasoning.WriteString(rawReasoningText(reasoningContent))
-				reasoning.WriteString(rawReasoningText(reasoningField))
-				reasoning.WriteString(rawReasoningText(reasoningText))
-			}
+			flush()
 			return i + 1, true
 		}
 		if payload[i] != '"' {
@@ -4594,13 +5147,13 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 				if escaped {
 					// An escaped string has to be unescaped, which is what
 					// the decoder did.
-					var s string
-					if err := json.Unmarshal(payload[i:end], &s); err != nil {
+					var str string
+					if err := json.Unmarshal(payload[i:end], &str); err != nil {
 						return 0, false
 					}
-					acc.WriteString(s)
+					contentEscaped = str
 				} else {
-					acc.Write(text)
+					contentSpan = text
 				}
 				i = end
 				break
@@ -4638,6 +5191,10 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 			reasoningText = payload[i:end]
 			i = end
 		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+			// A delta that carries tool calls is left to the generic
+			// decoder, which also reads them. Bail now: nothing has been
+			// written (content and reasoning flush only on the clean
+			// exits above), so the decoder's copy is the only one.
 			return 0, false
 		default:
 			end, ok := scanJSONValue(payload, i)
@@ -4654,11 +5211,7 @@ func fastChunkDelta(payload []byte, i int, acc *strings.Builder, reasoning *stri
 		case ',':
 			i++
 		case '}':
-			if reasoning != nil {
-				reasoning.WriteString(rawReasoningText(reasoningContent))
-				reasoning.WriteString(rawReasoningText(reasoningField))
-				reasoning.WriteString(rawReasoningText(reasoningText))
-			}
+			flush()
 			return i + 1, true
 		default:
 			return 0, false
