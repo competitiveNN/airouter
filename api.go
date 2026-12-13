@@ -3515,8 +3515,14 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	needsVision := requestHasVisionScanned(body, bs)
 	// Tool schemas for the Step-5 patch: the walk's mid-stream replay only
 	// appends messages, so the tools array is immutable across attempts and
-	// parsing it once per request answers every attempt.
-	toolsSchemas := parseToolSchemasScanned(body, bs)
+	// parsing it once per request answers every attempt. Gated on the
+	// flag (Round 61): with -tool-calls off no patch consumes schemas, so
+	// the parse -- and its whole-body fallback on unusable scans -- is
+	// pure waste on the OFF path.
+	var toolsSchemas *toolSchemaSet
+	if g.proxy.ToolCallsEnabled() {
+		toolsSchemas = parseToolSchemasScanned(body, bs)
+	}
 
 	// doneSent tracks whether we've already written the [DONE] sentinel to
 	// the client. We must always send it before returning so the client

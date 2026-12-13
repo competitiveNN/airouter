@@ -528,8 +528,12 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 
 	// Tool schemas for the Step-5 patch: retryBody only grows messages
 	// (mid-stream replay), so the tools array is immutable across the walk
-	// and this parse covers every attempt.
-	toolsSchemas := parseToolSchemasScanned(body, bs)
+	// and this parse covers every attempt. Gated on the flag (Round 61):
+	// with -tool-calls off no patch consumes schemas.
+	var toolsSchemas *toolSchemaSet
+	if g.proxy.ToolCallsEnabled() {
+		toolsSchemas = parseToolSchemasScanned(body, bs)
+	}
 	// retryBody is the upstream body for the current attempt. After a
 	// mid-stream failure it is rebuilt with the partial assistant output
 	// appended, so the next model continues the answer.

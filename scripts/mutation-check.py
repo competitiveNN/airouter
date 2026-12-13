@@ -485,19 +485,19 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "responses_ws.go failed turn stops recording endpoint errors",
         "responses_ws.go",
-        "\t\t\t\t} else {\n\t\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\t}",
-        "\t\t\t\t} else {\n\t\t\t\t}",
+        "\t\t\t\t} else if !isAuthShapeError(err) {\n\t\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\t}",
+        "\t\t\t\t} else if !isAuthShapeError(err) {\n\t\t\t\t}",
         "A failed WebSocket turn would never demote the endpoint that failed, "
         "so the ranking would keep aiming every turn at a provider that is "
         "already refusing them, and the dashboard would report a clean chain "
-        "while clients are being failed over. The anchor moved when the proxy "
-        "guard landed: the recording is the else branch now, not the first "
-        "statement in the block.",
+        "while clients are being failed over. The anchor moved again when the "
+        "auth-shape guard landed: the recording is the guarded else-if branch "
+        "now, not a bare else.",
     ),
     Mutation(
         "responses_ws.go failed turn charges a proxy fault to the endpoint",
         "responses_ws.go",
-        "\t\t\t\tvar pErr *ProxyError\n\t\t\t\tif errors.As(err, &pErr) {\n\t\t\t\t\tif url := pErr.ProxyURL(); url != \"\" {\n\t\t\t\t\t\tg.proxy.MarkProxyDown(url, proxyCooldown)\n\t\t\t\t\t}\n\t\t\t\t} else {\n\t\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\t}",
+        "\t\t\t\tvar pErr *ProxyError\n\t\t\t\tif errors.As(err, &pErr) {\n\t\t\t\t\tif url := pErr.ProxyURL(); url != \"\" {\n\t\t\t\t\t\tg.proxy.MarkProxyDown(url, proxyCooldown)\n\t\t\t\t\t}\n\t\t\t\t} else if !isAuthShapeError(err) {\n\t\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\t}",
         "\t\t\t\tg.router.RecordErrorFromError(ep, err)",
         "The WS turn loop was the only fallback loop with no *ProxyError guard, "
         "so a pool proxy that refused the tunnel demoted the healthy endpoint "
