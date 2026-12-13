@@ -475,6 +475,7 @@ var (
 	needleError     = []byte(`"error"`)
 	needleUsage     = []byte(`"usage"`)
 	needleToolCalls = []byte(`"tool_calls"`)
+	needleMessage   = []byte(`"message"`)
 	// The three fields that carry model output. A delta that carries only
 	// these still means the upstream is producing: the stream watchdog is fed
 	// by them even when the event is buffered or suppressed client-side.
@@ -507,7 +508,9 @@ var (
 // hasTokens covers the content / reasoning / tool_calls families: the fields
 // that may carry model output. Presence alone is only a cheap pre-filter; an
 // empty content field is not output (see sseEventCarriesModelOutput).
-func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens bool) {
+// hasMessage is the flat-error family's key (the Responses gate's second
+// needle); the chat path ignores it.
+func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens, hasMessage bool) {
 	// A single memchr pass over every '"' in the event. The common case is a
 	// content chunk whose keys are all benign; the walk below only ever
 	// descends into the needle check when the byte after a quote names a
@@ -583,6 +586,14 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens boo
 						}
 					}
 				}
+			case 'm':
+				if !hasMessage {
+					if bytes.HasPrefix(raw[i:], needleMessage) {
+						if needleIsJSONKey(raw[i+len(needleMessage):]) {
+							hasMessage = true
+						}
+					}
+				}
 			case 'r':
 				if !hasTokens {
 					switch {
@@ -602,7 +613,7 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens boo
 				}
 			}
 		}
-		if hasError && hasUsage && hasToolCalls && hasTokens {
+		if hasError && hasUsage && hasToolCalls && hasTokens && hasMessage {
 			return
 		}
 		i++
@@ -3398,9 +3409,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		if foldPayload {
 			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = evFold.needleError, evFold.needleUsage, evFold.needleToolCalls, evFold.needleTokens
 		} else if spanOK {
-			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw[spanStart:spanEnd])
+			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedles(raw[spanStart:spanEnd])
 		} else {
-			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw)
+			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedles(raw)
 		}
 		// Leaked Hermes-style tool markup in the content field is garbage
 		// to the client and never executes: drop it, and re-emit the call.
@@ -3438,9 +3449,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					if foldPayload {
 						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = evFold.needleError, evFold.needleUsage, evFold.needleToolCalls, evFold.needleTokens
 					} else if spanOK {
-						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw[spanStart:spanEnd])
+						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedles(raw[spanStart:spanEnd])
 					} else {
-						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = scanKeyNeedles(raw)
+						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedles(raw)
 					}
 				}
 			}
@@ -3923,7 +3934,7 @@ func rawReasoningText(raw json.RawMessage) string {
 // index 0. Chunks that already carry an index are returned untouched, so this
 // costs one needle check + one Unmarshal only on the offending shape.
 func normalizeToolCallIndices(raw []byte) []byte {
-	_, _, hasToolCalls, _ := scanKeyNeedles(raw)
+	_, _, hasToolCalls, _, _ := scanKeyNeedles(raw)
 	return normalizeToolCallIndicesNeedle(raw, hasToolCalls)
 }
 

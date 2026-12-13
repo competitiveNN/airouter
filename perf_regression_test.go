@@ -239,9 +239,10 @@ func TestScanKeyNeedlesFindsTheSuspiciousKeys(t *testing.T) {
 	cases := []struct {
 		raw                        string
 		err, usage, toolCalls, tok bool
+		msg                        bool
 	}{
 		{raw: `data: {"id":"x","choices":[]}`},
-		{raw: `data: {"error":{"message":"boom"}}`, err: true},
+		{raw: `data: {"error":{"message":"boom"}}`, err: true, msg: true},
 		{raw: `data: {"usage":{"completion_tokens":7}}`, usage: true},
 		{raw: `data: {"choices":[{"delta":{"tool_calls":[]}}]}`, toolCalls: true},
 		{raw: `data: {"id":"\"error\" is quoted text"}`, err: true},
@@ -261,12 +262,18 @@ func TestScanKeyNeedlesFindsTheSuspiciousKeys(t *testing.T) {
 		{raw: `data: {"choices":[{"delta":{"reasoning":null}}]}`, tok: true},
 		{raw: `data: {"choices":[{"delta":{"role":"assistant"}}]}`},
 		{raw: `data: {"id":"reasoning is not a field here"}`},
+		// The flat-error family's key (Round 51): a "message" KEY hits, a
+		// "message" VALUE does not.
+		{raw: `data: {"message":"flat failure"}`, msg: true},
+		{raw: `data: {"error":{"message":"boom"}}`, err: true, msg: true},
+		{raw: `data: {"id":"message"}`},
+		{raw: `data: {"choices":[{"delta":{"content":"say \"message\" loudly"}}]}`, tok: true},
 	}
 	for _, tc := range cases {
-		gotErr, gotUsage, gotToolCalls, gotTokens := scanKeyNeedles([]byte(tc.raw))
-		if gotErr != tc.err || gotUsage != tc.usage || gotToolCalls != tc.toolCalls || gotTokens != tc.tok {
-			t.Errorf("scanKeyNeedles(%q) = (%v,%v,%v,%v), want (%v,%v,%v,%v)",
-				tc.raw, gotErr, gotUsage, gotToolCalls, gotTokens, tc.err, tc.usage, tc.toolCalls, tc.tok)
+		gotErr, gotUsage, gotToolCalls, gotTokens, gotMsg := scanKeyNeedles([]byte(tc.raw))
+		if gotErr != tc.err || gotUsage != tc.usage || gotToolCalls != tc.toolCalls || gotTokens != tc.tok || gotMsg != tc.msg {
+			t.Errorf("scanKeyNeedles(%q) = (%v,%v,%v,%v,%v), want (%v,%v,%v,%v,%v)",
+				tc.raw, gotErr, gotUsage, gotToolCalls, gotTokens, gotMsg, tc.err, tc.usage, tc.toolCalls, tc.tok, tc.msg)
 		}
 	}
 }
@@ -1477,7 +1484,7 @@ func TestConsumePayloadMatchesLegacyPair(t *testing.T) {
 // scanKeyNeedlesOracle is the pre-optimization per-quote walk, kept as the
 // test oracle: it tests every quote in the event. The production walk skips
 // string interiors; it must agree on every shape the oracle sees.
-func scanKeyNeedlesOracle(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens bool) {
+func scanKeyNeedlesOracle(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens, hasMessage bool) {
 	for i := 0; i < len(raw); {
 		j := bytes.IndexByte(raw[i:], '"')
 		if j < 0 {
@@ -1524,6 +1531,14 @@ func scanKeyNeedlesOracle(raw []byte) (hasError, hasUsage, hasToolCalls, hasToke
 						}
 					}
 				}
+			case 'm':
+				if !hasMessage {
+					if bytes.HasPrefix(raw[i:], needleMessage) {
+						if needleIsJSONKey(raw[i+len(needleMessage):]) {
+							hasMessage = true
+						}
+					}
+				}
 			case 'r':
 				if !hasTokens {
 					switch {
@@ -1543,7 +1558,7 @@ func scanKeyNeedlesOracle(raw []byte) (hasError, hasUsage, hasToolCalls, hasToke
 				}
 			}
 		}
-		if hasError && hasUsage && hasToolCalls && hasTokens {
+		if hasError && hasUsage && hasToolCalls && hasTokens && hasMessage {
 			return
 		}
 		i++
@@ -1570,13 +1585,17 @@ func TestScanKeyNeedlesMatchesPerQuoteOracle(t *testing.T) {
 		`{"error":null}`,
 		`data: {"content": " spaced value "}`,
 		`data: {"id":"a\"b","usage":{"x":1}}`, // escaped quote mid-string, then a real key
+		`data: {"message":"flat failure"}`,
+		`data: {"id":"message"}`,
+		`data: {"choices":[{"delta":{"content":"say \"message\" loudly"}}]}`,
+		`{"mess\u0061ge":"x"}`,
 	}
 	for _, raw := range cases {
-		gotE, gotU, gotT, gotTok := scanKeyNeedles([]byte(raw))
-		wantE, wantU, wantT, wantTok := scanKeyNeedlesOracle([]byte(raw))
-		if gotE != wantE || gotU != wantU || gotT != wantT || gotTok != wantTok {
-			t.Errorf("scanKeyNeedles(%q) = (%v,%v,%v,%v), oracle (%v,%v,%v,%v)",
-				raw, gotE, gotU, gotT, gotTok, wantE, wantU, wantT, wantTok)
+		gotE, gotU, gotT, gotTok, gotM := scanKeyNeedles([]byte(raw))
+		wantE, wantU, wantT, wantTok, wantM := scanKeyNeedlesOracle([]byte(raw))
+		if gotE != wantE || gotU != wantU || gotT != wantT || gotTok != wantTok || gotM != wantM {
+			t.Errorf("scanKeyNeedles(%q) = (%v,%v,%v,%v,%v), oracle (%v,%v,%v,%v,%v)",
+				raw, gotE, gotU, gotT, gotTok, gotM, wantE, wantU, wantT, wantTok, wantM)
 		}
 	}
 }
@@ -2495,7 +2514,7 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 		payload := sseDataPayload(raw)
 
 		// Legacy sequence, exactly as processEvent's tool-calls branch ran it.
-		_, _, hasTC, _ := scanKeyNeedles(raw)
+		_, _, hasTC, _, _ := scanKeyNeedles(raw)
 		pendingL := map[int]*pendingTC{}
 		onlyL := false
 		var objL toolDecode
