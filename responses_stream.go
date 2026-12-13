@@ -1313,8 +1313,19 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 	}
 	*scratch = root.Spans
 	usage := 0
-	if span, found := findJSONMember(root, "usage"); found {
-		if ct, cok := completionTokensSpan(raw, span); cok {
+	// Root members in ONE pass (was two findJSONMember walks): usage and
+	// choices both resolve last-wins exactly as findJSONMember did.
+	var usageSpan, choicesSpan jsonSpan
+	haveUsage, haveChoices := false, false
+	for _, sp := range root.Spans {
+		if spanKeyEq(sp.Key, "usage") {
+			usageSpan, haveUsage = sp, true
+		} else if spanKeyEq(sp.Key, "choices") {
+			choicesSpan, haveChoices = sp, true
+		}
+	}
+	if haveUsage {
+		if ct, cok := completionTokensSpan(raw, usageSpan); cok {
 			usage = ct
 		} else {
 			// A usage shape the span reader cannot judge (negative,
@@ -1328,8 +1339,7 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 			}
 		}
 	}
-	choicesSpan, found := findJSONMember(root, "choices")
-	if !found {
+	if !haveChoices {
 		return out, usage, true
 	}
 	// Walk the choices without materializing their spans: the first
@@ -1392,22 +1402,36 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 	// way in both readers. A duplicated "delta" key means the fold
 	// above walked an earlier delta the decoder also applied then
 	// overwrote -- same end state. Keep the walk: it is the decoder's.
-	if span, found := findJSONMember(deltaObj, "content"); found {
-		s, sok := spanStringValueEvent(raw, span, esc)
+	// Delta members in ONE pass (was three findJSONMember walks),
+	// last-wins per name exactly as before.
+	var contentSpan, reasoningSpan, toolCallsSpan jsonSpan
+	haveContent, haveReasoning, haveToolCalls := false, false, false
+	for _, sp := range deltaObj.Spans {
+		switch {
+		case spanKeyEq(sp.Key, "content"):
+			contentSpan, haveContent = sp, true
+		case spanKeyEq(sp.Key, "reasoning_content"):
+			reasoningSpan, haveReasoning = sp, true
+		case spanKeyEq(sp.Key, "tool_calls"):
+			toolCallsSpan, haveToolCalls = sp, true
+		}
+	}
+	if haveContent {
+		s, sok := spanStringValueEvent(raw, contentSpan, esc)
 		if !sok {
 			return out, 0, false
 		}
 		out.Delta.Content = s
 	}
-	if span, found := findJSONMember(deltaObj, "reasoning_content"); found {
-		s, sok := spanStringValueEvent(raw, span, esc)
+	if haveReasoning {
+		s, sok := spanStringValueEvent(raw, reasoningSpan, esc)
 		if !sok {
 			return out, 0, false
 		}
 		out.Delta.ReasoningContent = s
 	}
-	if span, found := findJSONMember(deltaObj, "tool_calls"); found {
-		if !scanRespToolCalls(raw, span, scratch, esc, acc, accIndex, argsPeak) {
+	if haveToolCalls {
+		if !scanRespToolCalls(raw, toolCallsSpan, scratch, esc, acc, accIndex, argsPeak) {
 			return out, 0, false
 		}
 	}
@@ -1442,9 +1466,29 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			return false
 		}
 		*scratch = obj.Spans
+		// Tool-call members in ONE pass (was four findJSONMember walks):
+		// collect the last-wins spans first, because index must resolve
+		// before the target slot exists -- and a declined index must not
+		// have created a slot the old fold order created either. The
+		// apply order below is the old order (index, then id/type/
+		// function), so side effects match member-for-member.
+		var idxSpan, idSpan, typeSpan, fnSpan jsonSpan
+		haveIdx, haveID, haveType, haveFn := false, false, false, false
+		for _, sp := range obj.Spans {
+			switch {
+			case spanKeyEq(sp.Key, "index"):
+				idxSpan, haveIdx = sp, true
+			case spanKeyEq(sp.Key, "id"):
+				idSpan, haveID = sp, true
+			case spanKeyEq(sp.Key, "type"):
+				typeSpan, haveType = sp, true
+			case spanKeyEq(sp.Key, "function"):
+				fnSpan, haveFn = sp, true
+			}
+		}
 		idx := 0
-		if sp, found := findJSONMember(obj, "index"); found {
-			n, nok := spanIndexValue(raw, sp)
+		if haveIdx {
+			n, nok := spanIndexValue(raw, idxSpan)
 			if !nok {
 				declined = true
 				return false
@@ -1459,8 +1503,8 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			accIndex[idx] = pos
 		}
 		target := &(*acc)[pos]
-		if sp, found := findJSONMember(obj, "id"); found {
-			b, bok := spanBytesValueScratch(raw, sp, esc)
+		if haveID {
+			b, bok := spanBytesValueScratch(raw, idSpan, esc)
 			if !bok {
 				declined = true
 				return false
@@ -1469,8 +1513,8 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 				target.setID(b)
 			}
 		}
-		if sp, found := findJSONMember(obj, "type"); found {
-			b, bok := spanBytesValueScratch(raw, sp, esc)
+		if haveType {
+			b, bok := spanBytesValueScratch(raw, typeSpan, esc)
 			if !bok {
 				declined = true
 				return false
@@ -1479,21 +1523,32 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 				target.setType(b)
 			}
 		}
-		if sp, found := findJSONMember(obj, "function"); found {
-			if sp.Start >= len(raw) || raw[sp.Start] != '{' {
+		if haveFn {
+			if fnSpan.Start >= len(raw) || raw[fnSpan.Start] != '{' {
 				declined = true
 				return false
 			}
 			// fobj reads from the same scratch: obj was already consumed
 			// above, and nothing past here needs its spans.
-			fobj, ok := scanJSONObjectAt(raw, sp.Start, *scratch)
+			fobj, ok := scanJSONObjectAt(raw, fnSpan.Start, *scratch)
 			if !ok {
 				declined = true
 				return false
 			}
 			*scratch = fobj.Spans
-			if nsp, found := findJSONMember(fobj, "name"); found {
-				b, bok := spanBytesValueScratch(raw, nsp, esc)
+			// Function members in ONE pass, last-wins (was two walks).
+			var nameSpan, argsSpan jsonSpan
+			haveName, haveArgs := false, false
+			for _, sp := range fobj.Spans {
+				switch {
+				case spanKeyEq(sp.Key, "name"):
+					nameSpan, haveName = sp, true
+				case spanKeyEq(sp.Key, "arguments"):
+					argsSpan, haveArgs = sp, true
+				}
+			}
+			if haveName {
+				b, bok := spanBytesValueScratch(raw, nameSpan, esc)
 				if !bok {
 					declined = true
 					return false
@@ -1502,8 +1557,8 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 					target.setName(b)
 				}
 			}
-			if asp, found := findJSONMember(fobj, "arguments"); found {
-				b, bok := spanBytesValueScratch(raw, asp, esc)
+			if haveArgs {
+				b, bok := spanBytesValueScratch(raw, argsSpan, esc)
 				if !bok {
 					declined = true
 					return false

@@ -32,6 +32,62 @@ func TestGrowSetEqualRepeat(t *testing.T) {
 	}
 }
 
+// TestScanRespChunkDuplicateMembersLastWins pins the single-pass dispatch
+// (Round 50) against the decoder on duplicated keys: every level resolves
+// last-wins, and a declined member (non-integer index, non-string id)
+// creates no accumulator slot -- the old collect-then-apply order.
+func TestScanRespChunkDuplicateMembersLastWins(t *testing.T) {
+	cases := []struct {
+		raw     string
+		ok      bool
+		content string
+		reason  string
+		usage   int
+		slots   int
+		idx     int
+		id, typ string
+		name    string
+		args    string
+	}{
+		{raw: `{"choices":[{"delta":{"content":"a","content":"b","reasoning_content":"r1","reasoning_content":"r2"}}],"usage":{"completion_tokens":1},"usage":{"completion_tokens":7}}`, ok: true, content: "b", reason: "r2", usage: 7},
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":0,"index":3,"id":"c1","id":"c2","type":"function","function":{"name":"f1","name":"f2","arguments":"{}","arguments":"[]"}}]}}]}`, ok: true, slots: 1, idx: 3, id: "c2", typ: "function", name: "f2", args: "[]"},
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":1.5,"id":"c1"}]}}]}`, ok: false, slots: 0},
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":7}]}}]}`, ok: false, slots: 1},
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":7,"arguments":"{}"}}]}}]}`, ok: false, slots: 1},
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":7}}]}}]}`, ok: false, slots: 1},
+	}
+	for _, tc := range cases {
+		var scratch []jsonSpan
+		var esc []byte
+		var acc []streamToolCall
+		accIndex := make(map[int]int)
+		span, usage, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, accIndex, nil)
+		if ok != tc.ok {
+			t.Errorf("%q: ok=%v want %v", tc.raw, ok, tc.ok)
+			continue
+		}
+		if !ok {
+			if len(acc) != tc.slots {
+				t.Errorf("%q: declined slots=%d want %d", tc.raw, len(acc), tc.slots)
+			}
+			continue
+		}
+		if span.Delta.Content != tc.content || span.Delta.ReasoningContent != tc.reason || usage != tc.usage {
+			t.Errorf("%q: content=%q reason=%q usage=%d want %q/%q/%d", tc.raw, span.Delta.Content, span.Delta.ReasoningContent, usage, tc.content, tc.reason, tc.usage)
+		}
+		if len(acc) != tc.slots {
+			t.Errorf("%q: slots=%d want %d", tc.raw, len(acc), tc.slots)
+			continue
+		}
+		if tc.slots == 1 {
+			got := acc[0]
+			if got.Index != tc.idx || got.ID() != tc.id || got.Type() != tc.typ || got.Name() != tc.name || got.Arguments() != tc.args {
+				t.Errorf("%q: slot=%+v want idx=%d id=%q type=%q name=%q args=%q", tc.raw, got, tc.idx, tc.id, tc.typ, tc.name, tc.args)
+			}
+		}
+	}
+}
+
 // TestScanRespChunkMatchesDecoder pins scanRespChunk against the decoder it
 // replaces: every payload either reads identically from spans or declines
 // to the decoder, and the declined set is exactly the shapes the reader
