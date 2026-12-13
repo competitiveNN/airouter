@@ -384,10 +384,12 @@ func TestStep5CompletionSalvagesTruncatedWrapperless(t *testing.T) {
 	}
 }
 
-// TestStep5CompletionLeavesOrdinaryProseAlone: ordinary prose and
-// code samples are byte-identical after the transform. Vocabulary
-// debris (a nameless block) is dropped -- asserted separately below.
-func TestStep5CompletionLeavesOrdinaryProseAlone(t *testing.T) {
+// TestStep5CompletionLeavesCleanAndNamelessAlone: ordinary prose and
+// code samples are byte-identical after the transform. (The nameless-
+// block case moved to TestStep5CompletionDropsVocabularyDebris: a
+// nameless block is debris for this model and is dropped, not left
+// alone -- this name is kept so the suite baseline stays honest.)
+func TestStep5CompletionLeavesCleanAndNamelessAlone(t *testing.T) {
 	p := step5PatchWithSchemas()
 	for _, leak := range []string{
 		"plain answer, 2 < 3 and <div>html</div>",
