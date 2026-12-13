@@ -1713,6 +1713,32 @@ func ReplaceModelName(body []byte, modelName string) ([]byte, error) {
 	return json.Marshal(data)
 }
 
+// ReplaceModelNameScanned is ReplaceModelName against a cached scan: the
+// model span (or the object end, for the insert) comes from bs instead of
+// a fresh top-level walk, which costs a pass over the whole conversation
+// per fallback attempt. The span is trusted only after a local check
+// against body (bodyScanModelSpanOK); the insert path additionally
+// requires the exact scanned length and the closing brace at the cached
+// offset, so the one sanctioned scan-threaded mutation (the
+// injectMaxTokens end-of-object insert) keeps the splice reachable but
+// not the insert. Every doubt falls back to ReplaceModelName unchanged,
+// so the result is byte-identical either way.
+func ReplaceModelNameScanned(body []byte, modelName string, bs *bodyScan) ([]byte, error) {
+	modelJSON, err := json.Marshal(modelName)
+	if err != nil {
+		return nil, err
+	}
+	if bs != nil && bs.ok {
+		if bs.hasModel && bodyScanModelSpanOK(body, bs) {
+			return replaceJSONValuePooled(body, bs.model, modelJSON), nil
+		}
+		if !bs.hasModel && len(body) == bs.bodyLen && bs.obj.End >= 0 && bs.obj.End < len(body) && body[bs.obj.End] == '}' {
+			return insertJSONMember(body, bs.obj.End, "model", modelJSON), nil
+		}
+	}
+	return ReplaceModelName(body, modelName)
+}
+
 func IsValidModel(name string) bool {
 	for _, m := range LogicalModels {
 		if m == name {
