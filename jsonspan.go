@@ -149,7 +149,7 @@ object:
 			return jsonObject{}, false
 		}
 		keyStart := i
-		keyEnd, ok := scanJSONString(body, i)
+		keyEnd, keyEscaped, ok := scanJSONStringFact(body, i)
 		if !ok {
 			return jsonObject{}, false
 		}
@@ -157,8 +157,9 @@ object:
 		// A key carrying escapes must decode to compare equal to a plain
 		// name; such keys are rare (member names are ASCII identifiers), so
 		// only they pay the decode. The decoded bytes live in a small owned
-		// buffer the span keeps.
-		if bytes.IndexByte(rawKey, '\\') >= 0 {
+		// buffer the span keeps. The scan's own escape fact gates the
+		// decode: it already walked the interior for backslashes.
+		if keyEscaped {
 			decoded, good := jsonKeyName(rawKey)
 			if !good {
 				return jsonObject{}, false
@@ -399,48 +400,64 @@ func scanJSONString(body []byte, i int) (int, bool) {
 // which the scan had already walked. The fact is derived at the points
 // the walk itself visits a backslash (the fused short-string pass, the
 // memchr gate, and the escape-aware walk).
+//
+// The fused pass advances j past clean words and defers to the long path
+// on a backslash; the long path restarts at the advanced j, sound because
+// the skipped prefix held no quote, escape, or control byte, and every
+// defer has its backslash at or after j, so the walk visits it itself.
 func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 	if i >= len(body) || body[i] != '"' {
 		return 0, false, false
 	}
+	const ones = 0x0101010101010101
+	const highs = 0x8080808080808080
+	const bs = 0x5c5c5c5c5c5c5c5c // '\\' broadcast
+	const qt = 0x2222222222222222 // '"' broadcast
 	j := i + 1
-	// First-word fused test, inline: a string that closes or fails inside
-	// its first 8 bytes -- most object keys, ids and short names on a span
-	// walk -- is decided by one load and one combined hit mask, without
-	// paying the word-loop call below. The first interesting byte decides
-	// in byte order, exactly as scanStringShort's slow path: a quote with
-	// no escape or control byte before it closes the string, a control
-	// byte fails the scan, a backslash defers to the escape-aware path.
-	if j+8 <= len(body) {
-		v := binary.LittleEndian.Uint64(body[j : j+8])
-		xq := v ^ 0x2222222222222222 // '"' broadcast
-		xb := v ^ 0x5c5c5c5c5c5c5c5c // '\\' broadcast
-		hits := ((xq-0x0101010101010101)&^xq | (xb-0x0101010101010101)&^xb | (v-0x20*0x0101010101010101)&^v) & 0x8080808080808080
-		if hits != 0 {
-			k := bits.TrailingZeros64(hits) >> 3
-			switch c := body[j+k]; {
-			case c == '"':
-				return j + k + 1, false, true
-			case c < 0x20:
+	// Fused short-string pass: one combined mask per word over the first
+	// 49 interior bytes (closing quote included) -- the strings span walks
+	// actually scan (keys, ids, names). A clean word advances; the first
+	// interesting byte decides in byte order (quote closes, control
+	// fails). A backslash defers to the long path below; restarting it at
+	// the advanced j is sound because the skipped prefix held no quote,
+	// escape, or control byte. Past the window the SIMD pair wins
+	// (~48B crossover, measured).
+	window := 49
+fused:
+	for window >= 8 {
+		if j+8 > len(body) {
+			for ; j < len(body) && window > 0; j, window = j+1, window-1 {
+				switch c := body[j]; {
+				case c == '"':
+					return j + 1, false, true
+				case c == '\\':
+					break fused
+				case c < 0x20:
+					return 0, false, false
+				}
+			}
+			if j >= len(body) {
 				return 0, false, false
 			}
-			// c == '\\': an escaped quote is possible; fall through to
-			// scanStringShort (which defers) and the SIMD pair below.
+			break
 		}
-	}
-	// Short strings (object keys, ids, names: the overwhelming majority
-	// of calls on span walks) take one fused word pass from the opening
-	// quote: it finds the close quote and the escape/control fact in the
-	// same read, with no memchr setup and no second span walk. Crossover
-	// against the SIMD pair below is ~48B (2000B: ~92ns vs ~158ns fused);
-	// inside the window the fused pass measured faster and it returns the
-	// same verdicts, including rejecting control bytes and unterminated
-	// strings. The tail past 48B needs the escape-aware walk anyway
-	// (a backslash before the close quote would make the first quote
-	// found a false close), so only the no-escape result is usable
-	// there -- and the pair below already established it.
-	if shortEnd, shortEsc, shortOK, shortDone := scanStringShort(body, i); shortDone {
-		return shortEnd, shortEsc, shortOK
+		v := binary.LittleEndian.Uint64(body[j : j+8])
+		xq := v ^ qt
+		xb := v ^ bs
+		hits := ((xq-ones)&^xq | (xb-ones)&^xb | (v-0x20*ones)&^v) & highs
+		if hits == 0 {
+			j += 8
+			window -= 8
+			continue
+		}
+		k := bits.TrailingZeros64(hits) >> 3
+		switch c := body[j+k]; {
+		case c == '"':
+			return j + k + 1, false, true
+		case c < 0x20:
+			return 0, false, false
+		}
+		break // c == '\\': deferred to the long path
 	}
 	for j < len(body) {
 		// The closing quote is found with IndexByte (SIMD) instead of a
@@ -483,86 +500,6 @@ func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 		return 0, false, false
 	}
 	return 0, false, false
-}
-
-// scanStringShort is scanJSONStringFact's fused word pass for short
-// strings: one word-at-a-time read from just past the opening quote
-// finds the closing quote and derives the escape fact in the same
-// sweep, where the pair below (quote memchr, then a backslash memchr
-// plus a control-byte pass over the span) pays two memchr setups and
-// a second span walk before it can answer. It reports done=false when
-// the string runs past the fused window with no backslash seen -- the
-// long-string case the SIMD pair handles faster (2000B: ~92ns vs
-// ~158ns fused) -- and with the escape flag set when a backslash is
-// seen inside the window: the first quote found could be an escaped
-// one, so the caller must run the escape-aware walk from the start.
-//
-// Verdicts match scanJSONStringFact's walk on every input it decides:
-// a quote with no preceding backslash closes the string (exact
-// offsets, escaped=false); a control byte (< 0x20) anywhere before
-// the close is invalid JSON and fails the scan; running out of body
-// inside the window fails the scan. The window is 48 bytes of
-// interior (through the closing quote): past it, and on a backslash
-// inside it, the caller falls back unchanged.
-func scanStringShort(body []byte, i int) (end int, escaped bool, ok bool, done bool) {
-	const ones = 0x0101010101010101
-	const highs = 0x8080808080808080
-	const bs = 0x5c5c5c5c5c5c5c5c // '\\' broadcast
-	const qt = 0x2222222222222222 // '"' broadcast
-	j := i + 1
-	// Interior bytes still inside the fused window, closing quote
-	// included.
-	window := 49
-	for window >= 8 {
-		if j+8 > len(body) {
-			// Tail shorter than a word (or body end): decide scalar.
-			for ; j < len(body) && window > 0; j, window = j+1, window-1 {
-				switch body[j] {
-				case '"':
-					return j + 1, false, true, true
-				case '\\':
-					return 0, false, false, false
-				default:
-					if body[j] < 0x20 {
-						return 0, false, false, true
-					}
-				}
-			}
-			if j >= len(body) {
-				return 0, false, false, true
-			}
-			return 0, false, false, false
-		}
-		v := binary.LittleEndian.Uint64(body[j : j+8])
-		// Quote and backslash zero-byte matches, control borrow --
-		// the same three facts the pair below derives in two walks.
-		xq := v ^ qt
-		xb := v ^ bs
-		quoteHit := (xq - ones) &^ xq & highs
-		escHit := (xb - ones) &^ xb & highs
-		ctrlHit := (v - 0x20*ones) &^ v & highs
-		if quoteHit == 0 && escHit == 0 && ctrlHit == 0 {
-			j += 8
-			window -= 8
-			continue
-		}
-		// Slow path: the first interesting byte in this word decides,
-		// in byte order, so a control byte before a quote still fails
-		// exactly as the escape-aware walk would fail it.
-		for k := 0; k < 8; k++ {
-			switch c := body[j+k]; {
-			case c == '"':
-				return j + k + 1, false, true, true
-			case c == '\\':
-				return 0, false, false, false
-			case c < 0x20:
-				return 0, false, false, true
-			}
-		}
-	}
-	// Window exhausted with no quote, escape, or control byte: the
-	// caller decides with the SIMD pair.
-	return 0, false, false, false
 }
 
 // hasEscapeOrControl reports whether b holds a backslash or a control byte
@@ -896,14 +833,21 @@ func skipJSONSpace(body []byte, i int) int {
 	return i
 }
 
-// jsonKeyName decodes an object key. The fast path is a key with no escape
-// sequence in it; one with escapes is rare enough to decode properly.
+// jsonKeyName decodes an object key interior (the raw bytes between the
+// quotes). The fast path is a key with no escape sequence in it; one with
+// escapes is rare enough to decode properly, by re-quoting the interior
+// for the decoder -- passing the bare interior to Unmarshal always
+// errored, so every escaped key failed its whole object scan.
 func jsonKeyName(raw []byte) (string, bool) {
 	if bytes.IndexByte(raw, '\\') < 0 {
 		return string(raw), true
 	}
+	quoted := make([]byte, 0, len(raw)+2)
+	quoted = append(quoted, '"')
+	quoted = append(quoted, raw...)
+	quoted = append(quoted, '"')
 	var key string
-	if err := json.Unmarshal(raw, &key); err != nil {
+	if err := json.Unmarshal(quoted, &key); err != nil {
 		return "", false
 	}
 	return key, true
