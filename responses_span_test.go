@@ -9,6 +9,29 @@ import (
 	"testing"
 )
 
+func TestGrowSetEqualRepeat(t *testing.T) {
+	dst := growSet(nil, []byte("call_1"))
+	if string(dst) != "call_1" {
+		t.Fatalf("first set: %q", dst)
+	}
+	for i := 0; i < 3; i++ {
+		again := growSet(dst, []byte("call_1"))
+		if string(again) != "call_1" {
+			t.Fatalf("repeat %d: %q", i, again)
+		}
+		if &again[0] != &dst[0] {
+			t.Fatalf("repeat %d: backing reallocated on equal bytes", i)
+		}
+		dst = again
+	}
+	if got := growSet(dst, []byte("call_2")); string(got) != "call_2" {
+		t.Fatalf("changed set: %q", got)
+	}
+	if got := growSet(dst, []byte("a_much_longer_call_id_value")); string(got) != "a_much_longer_call_id_value" {
+		t.Fatalf("grown set: %q", got)
+	}
+}
+
 // TestScanRespChunkMatchesDecoder pins scanRespChunk against the decoder it
 // replaces: every payload either reads identically from spans or declines
 // to the decoder, and the declined set is exactly the shapes the reader

@@ -467,6 +467,31 @@ func appendJSONBytesString(dst, b []byte) []byte {
 // finish's tool-call events never materialize the id as a string just
 // to re-encode it (output's item keeps string(itemID) once, as before).
 // The RNG-failure fallback matches randomHex's: sixteen '0's.
+// newCorrelationIDBytesInto mints into a caller-owned scratch slot
+// (capacity reused across finish calls), so a warm writer pays no
+// allocation per fc id. Shape and RNG-failure fallback match
+// newCorrelationIDBytes exactly.
+func newCorrelationIDBytesInto(dst []byte, stem string) []byte {
+	if stem == "" {
+		stem = "resp"
+	}
+	dst = dst[:0]
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		dst = append(dst, stem...)
+		dst = append(dst, '_')
+		for i := 0; i < 16; i++ {
+			dst = append(dst, '0')
+		}
+		return dst
+	}
+	dst = append(dst, stem...)
+	dst = append(dst, '_')
+	var hexbuf [16]byte
+	hex.Encode(hexbuf[:], raw[:])
+	return append(dst, hexbuf[:]...)
+}
+
 func newCorrelationIDBytes(stem string) []byte {
 	if stem == "" {
 		stem = "resp"
@@ -817,11 +842,25 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 	}
 	fcIDs := s.fcIDs[:0]
 	if cap(fcIDs) < len(toolCalls) {
-		fcIDs = make([][]byte, 0, len(toolCalls))
+		grown := make([][]byte, len(toolCalls))
+		for j := range grown {
+			grown[j] = make([]byte, 0, len("fc_")+16)
+		}
+		// Carry any warm slots over; grown's fresh slots cover the rest.
+		copy(grown, fcIDs)
+		fcIDs = grown
+	}
+	// Ensure every slot has capacity for "fc_" + 16 hex (warm slots
+	// from a prior finish already do; a grown slice may mix).
+	fcIDs = fcIDs[:len(toolCalls)]
+	for i := range fcIDs {
+		if cap(fcIDs[i]) < len("fc_")+16 {
+			fcIDs[i] = make([]byte, 0, len("fc_")+16)
+		}
 	}
 	for i, tc := range toolCalls {
-		itemID := newCorrelationIDBytes("fc")
-		fcIDs = append(fcIDs, itemID)
+		itemID := newCorrelationIDBytesInto(fcIDs[i], "fc")
+		fcIDs[i] = itemID
 		idx := base + i
 		s.emitFunctionCallItem(evOutputItemAdded, idx, tc, itemID, i)
 		s.emitArgsDone(tc, itemID, i)
