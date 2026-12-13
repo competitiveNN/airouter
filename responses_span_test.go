@@ -66,7 +66,7 @@ func TestScanRespChunkMatchesDecoder(t *testing.T) {
 		var esc []byte
 		var acc []streamToolCall
 		accIndex := make(map[int]int)
-		span, usage, ok := scanRespChunkScratch([]byte(raw), &scratch, &esc, &acc, accIndex)
+		span, usage, ok := scanRespChunkScratch([]byte(raw), &scratch, &esc, &acc, accIndex, nil)
 		decoded, derr := decodeRespChunk([]byte(raw))
 		if !ok {
 			declined++

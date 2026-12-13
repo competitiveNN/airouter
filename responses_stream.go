@@ -691,6 +691,14 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	// path's byte-native fold is O(1) per delta (accumulateResponsesToolCall
 	// linear-scans for the decoder path, which has no index map).
 	tcIndex := make(map[int]int)
+	// argsPeak is the largest arguments length any tool call on this
+	// stream has presented: a fresh accumulator's argsB pre-grows to
+	// it so the append ladder stops re-doubling from zero per call
+	// (mirrors chatStreamScratch.argsGrow on the proxy paths). Only
+	// fresh targets pre-grow -- an existing target's length already
+	// IS the peak, so a length-guarded grow there would copy the
+	// prefix on every delta (quadratic).
+	argsPeak := 0
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -777,7 +785,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// with a non-object element or a non-integer index, a
 		// completion_tokens that is not a plain non-negative integer,
 		// or trailing bytes after the top-level object.
-		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch, &escScratch, &tcs, tcIndex)
+		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch, &escScratch, &tcs, tcIndex, &argsPeak)
 		if !spanOK {
 			decoded, derr := decodeRespChunk(raw)
 			if derr != nil {
@@ -905,7 +913,8 @@ func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
 	var esc []byte
 	var acc []streamToolCall
 	accIndex := make(map[int]int)
-	return scanRespChunkScratch(raw, &scratch, &esc, &acc, accIndex)
+	argsPeak := 0
+	return scanRespChunkScratch(raw, &scratch, &esc, &acc, accIndex, &argsPeak)
 }
 
 // scanRespChunkScratch is scanRespChunk with caller-owned spans,
@@ -913,7 +922,7 @@ func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
 // straight into acc (see scanRespToolCalls), so the returned choice
 // carries no tool_calls: out.Delta.ToolCalls is always empty on this
 // path and the caller must read tool calls from acc.
-func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int) (respChunkChoice, int, bool) {
+func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int, argsPeak *int) (respChunkChoice, int, bool) {
 	var out respChunkChoice
 	root, ok := scanJSONObjectScratch(raw, *scratch)
 	if !ok {
@@ -1015,7 +1024,7 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 		out.Delta.ReasoningContent = s
 	}
 	if span, found := findJSONMember(deltaObj, "tool_calls"); found {
-		if !scanRespToolCalls(raw, span, scratch, esc, acc, accIndex) {
+		if !scanRespToolCalls(raw, span, scratch, esc, acc, accIndex, argsPeak) {
 			return out, 0, false
 		}
 	}
@@ -1030,8 +1039,11 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 // spanBytesValueScratch are copied out before the next field read
 // clobbers them -- no string materializes on the span path at all.
 // accIndex tracks each entry's position in acc so the fold can find
-// its target in O(1) by tool-call index.
-func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int) bool {
+// its target in O(1) by tool-call index. argsPeak (may be nil) is the
+// stream's largest arguments length so far: a fresh entry's argsB
+// pre-grows to it (see translateChatSSETools), an existing entry
+// keeps geometric append.
+func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int, argsPeak *int) bool {
 	if span.Start >= len(raw) || raw[span.Start] != '[' {
 		return false
 	}
@@ -1057,7 +1069,8 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			idx = n
 		}
 		pos, exists := accIndex[idx]
-		if !exists {
+		fresh := !exists
+		if fresh {
 			*acc = append(*acc, streamToolCall{Index: idx})
 			pos = len(*acc) - 1
 			accIndex[idx] = pos
@@ -1113,7 +1126,17 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 					return false
 				}
 				if len(b) > 0 {
+					// Fresh-target peak pre-grow only, mirroring
+					// commitAccumulate (Round 39): an existing
+					// target's length IS the peak, so a guarded
+					// grow there would copy the prefix every delta.
+					if fresh && argsPeak != nil && *argsPeak > 0 {
+						target.argsB = make([]byte, 0, *argsPeak)
+					}
 					target.appendArgs(b)
+					if argsPeak != nil && len(target.argsB) > *argsPeak {
+						*argsPeak = len(target.argsB)
+					}
 				}
 			}
 		}
