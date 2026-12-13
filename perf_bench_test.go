@@ -629,3 +629,47 @@ func BenchmarkStreamSSEToolBearingOff(b *testing.B) {
 		}
 	}
 }
+
+// multiIndexToolChunkStream is the chat twin of the Responses
+// multi-tool fixture: 50 distinct tool-call indices, each over 4
+// deltas, tool-delta-only (no content), so the tool-delta-only
+// suppression path and the replay slot lookup run at scale. The
+// single-index fixtures never exercise a slot search beyond depth 0.
+func multiIndexToolChunkStream(calls, deltas int) string {
+	var sb strings.Builder
+	sb.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n")
+	for c := 0; c < calls; c++ {
+		for d := 0; d < deltas; d++ {
+			fmt.Fprintf(&sb, `data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"id":"call_%d","type":"function","function":{"name":"read","arguments":"{\"path\":\"f%d\"}"}}]}}]}`+"\n\n", c, c, d)
+		}
+	}
+	sb.WriteString("data: [DONE]\n\n")
+	return sb.String()
+}
+
+func BenchmarkStreamSSEMultiIndexOn(b *testing.B) {
+	input := multiIndexToolChunkStream(50, 4)
+	p := &Proxy{}
+	p.toolCalls.Store(true)
+	fl := benchFlusher{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStreamSSEMultiIndexOff(b *testing.B) {
+	input := multiIndexToolChunkStream(50, 4)
+	p := &Proxy{}
+	fl := benchFlusher{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -153,6 +153,76 @@ func TestStreamSSEEarlyErrorStillDiscarded(t *testing.T) {
 	}
 }
 
+// TestIdleKeepaliveMaxGapStaysWithinInterval pins the Round 60
+// reset-on-write timer: a real write landing just after a tick used
+// to push the first silence comment to just under 2x interval (the
+// ticker poll compared tick time against the last write). With the
+// one-shot timer re-armed on every write, every inter-comment gap --
+// including the first write-to-comment gap -- stays within one
+// interval (plus a small scheduling allowance). The writer records
+// arrival times through a channel so the test measures real gaps at
+// the writer, not a body snapshot after the fact.
+func TestIdleKeepaliveMaxGapStaysWithinInterval(t *testing.T) {
+	type timed = timedEvent
+	ch := make(chan timed, 64)
+	rec := &timedWriter{ch: ch}
+	k, stop := startSSEIdleKeepalive(rec, rec, 20*time.Millisecond)
+	defer stop()
+
+	// A real write at t0 (just after construction, i.e. "just after
+	// the old ticker's would-be tick"), then silence. The first
+	// comment must land within ~1.3x interval of the write, not ~2x.
+	start := time.Now()
+	if _, err := k.Write([]byte("data: x\n\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	var gaps []time.Duration
+	prev := start
+	deadline := start.Add(200 * time.Millisecond)
+	for {
+		select {
+		case ev := <-ch:
+			if strings.Contains(ev.data, "data:") {
+				continue // the seed write itself
+			}
+			gaps = append(gaps, ev.at.Sub(prev))
+			prev = ev.at
+			if len(gaps) >= 4 {
+				break
+			}
+		case <-time.After(time.Until(deadline)):
+			t.Fatalf("only %d comments in 200ms at 20ms interval (gaps %v)", len(gaps), gaps)
+		}
+		if len(gaps) >= 4 {
+			break
+		}
+	}
+	for i, g := range gaps {
+		if g > 30*time.Millisecond {
+			t.Fatalf("gap %d = %v, want <= 1.5x interval (30ms) -- the ticker poll allowed ~2x", i, g)
+		}
+	}
+}
+
+// timedWriter stamps each write with its arrival time and forwards it
+// to the test over a channel. Flush is a no-op (the channel is the
+// observation point).
+type timedEvent struct {
+	at   time.Time
+	data string
+}
+
+type timedWriter struct {
+	ch chan timedEvent
+}
+
+func (w *timedWriter) Write(p []byte) (int, error) {
+	w.ch <- timedEvent{time.Now(), string(p)}
+	return len(p), nil
+}
+
+func (w *timedWriter) Flush() {}
+
 // TestStackedKeepalivesKeepOneSecondCadence: with BOTH keepalives active
 // (handler-level idle + per-attempt prefill), comments must land at the
 // 1s-interval cadence, not every other tick. Before the suppression

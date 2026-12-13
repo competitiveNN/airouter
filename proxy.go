@@ -235,35 +235,87 @@ type idleKeepaliveWriter struct {
 	// cadence (the per-attempt prefill keepalive); this ticker then stays
 	// quiet until that writer stops.
 	suppress func() bool
+	// resetCh carries "a real byte just landed" to the timer goroutine,
+	// which re-arms for a full interval so the next comment is never
+	// more than one interval after the last byte. Buffered 1, drained
+	// by the goroutine: concurrent writes coalesce into one re-arm.
+	resetCh chan struct{}
 }
 
 // markWrite stamps the shared activity clock; the inner prefill
 // keepalive calls it through keepaliveWriter.onWrite so both writers
-// agree on when the client last saw a byte.
+// agree on when the client last saw a byte. It also asks the timer
+// goroutine to re-arm for a full interval: the re-arm is what bounds
+// the first post-write silence gap to one interval, not two.
 func (k *idleKeepaliveWriter) markWrite() {
 	k.mu.Lock()
 	k.last = time.Now()
 	k.mu.Unlock()
+	k.pokeReset()
+}
+
+// pokeReset signals the timer goroutine without blocking: at most one
+// pending re-arm is needed, and the goroutine drains it promptly.
+func (k *idleKeepaliveWriter) pokeReset() {
+	if k.resetCh == nil {
+		return
+	}
+	select {
+	case k.resetCh <- struct{}{}:
+	default:
+	}
 }
 
 // startSSEIdleKeepalive wraps w. stop is idempotent and waits for the ticker
 // goroutine to exit, so no comment can be written after the handler returns.
 func startSSEIdleKeepalive(w io.Writer, flusher http.Flusher, interval time.Duration) (*idleKeepaliveWriter, func()) {
-	k := &idleKeepaliveWriter{w: w, flusher: flusher, interval: interval, last: time.Now()}
+	k := &idleKeepaliveWriter{w: w, flusher: flusher, interval: interval, last: time.Now(), resetCh: make(chan struct{}, 1)}
 	if interval <= 0 || flusher == nil {
 		return k, func() {}
 	}
 	stopCh := make(chan struct{})
 	done := make(chan struct{})
+	// A one-shot timer, reset on every real write and on each emitted
+	// comment, replaces the old ticker poll (Round 60): the poll
+	// compared the tick time against the last write, so a real write
+	// landing just after a tick pushed the first silence comment to
+	// just under 2x interval. The timer fires exactly one interval
+	// after the last byte, so the "at least once per second" contract
+	// holds on the first gap too, not only in steady state. A write
+	// during a suppressed (prefill-owned) window still restamps the
+	// clock; the timer then re-arms for a full interval instead of
+	// polling through the suppression.
 	go func() {
 		defer close(done)
-		t := time.NewTicker(interval)
-		defer t.Stop()
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		arm := func(d time.Duration) {
+			if timer == nil {
+				timer = time.NewTimer(d)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(d)
+			}
+			timerCh = timer.C
+		}
+		arm(interval)
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
 		for {
 			select {
 			case <-stopCh:
 				return
-			case now := <-t.C:
+			case <-k.resetCh:
+				arm(interval)
+			case now := <-timerCh:
 				k.mu.Lock()
 				// While an inner prefill keepalive is running it owns the
 				// 1s cadence; emitting here as well would reset its
@@ -274,6 +326,7 @@ func startSSEIdleKeepalive(w io.Writer, flusher http.Flusher, interval time.Dura
 				sup := k.suppress
 				k.mu.Unlock()
 				if sup != nil && sup() {
+					arm(interval)
 					continue
 				}
 				k.mu.Lock()
@@ -286,6 +339,7 @@ func startSSEIdleKeepalive(w io.Writer, flusher http.Flusher, interval time.Dura
 					k.last = now
 				}
 				k.mu.Unlock()
+				arm(interval)
 			}
 		}
 	}()
@@ -299,14 +353,18 @@ func startSSEIdleKeepalive(w io.Writer, flusher http.Flusher, interval time.Dura
 	return k, stop
 }
 
-// Write records the write before returning, so the ticker measures silence
-// from the last real byte (content, an SSE error, or a reconnecting comment).
+// Write records the write before returning, so the timer measures
+// silence from the last real byte (content, an SSE error, or a
+// reconnecting comment), and re-arms for a full interval.
 func (k *idleKeepaliveWriter) Write(p []byte) (int, error) {
 	k.mu.Lock()
-	defer k.mu.Unlock()
 	n, err := k.w.Write(p)
 	if n > 0 {
 		k.last = time.Now()
+	}
+	k.mu.Unlock()
+	if n > 0 {
+		k.pokeReset()
 	}
 	return n, err
 }
@@ -2945,6 +3003,72 @@ var sseScanBufPool = sync.Pool{
 	},
 }
 
+// streamTCIndex maps a tool-call Index to its slot in the replay
+// accumulator slice, so commitAccumulate's per-delta lookup is O(1)
+// instead of a linear scan of *tcs (Round 60: the 50-index fixture
+// showed commitAccumulate at 22% cum; the scan is O(deltas*calls),
+// the map is O(1) per delta). Insertion order is the slice order:
+// the map only records positions, never reorders. A nil map (tests
+// and legacy call sites that pass nil) falls back to the linear scan,
+// which keeps every existing caller byte-identical. Entries are
+// added when a slot is created and never removed (the slice never
+// shrinks inside a stream), so no invalidation is needed. The
+// append sites that grow *tcs outside the folds (patch/scrub tails)
+// must register through streamTCIndexAdd, or the map would miss a
+// live slot; syncForSlot covers the case where they append directly.
+type streamTCIndex map[int]int
+
+// lookup resolves idx to its slot, answering (slot, true) on a hit.
+// It reports false for a miss or a nil map.
+func (m streamTCIndex) lookup(idx int) (int, bool) {
+	if m == nil {
+		return 0, false
+	}
+	pos, ok := m[idx]
+	return pos, ok
+}
+
+// observe records the slice position of a slot created by a caller
+// that appends to *tcs directly (the patch/scrub tails). A nil map
+// is a no-op: the linear scan remains authoritative.
+func (m streamTCIndex) observe(idx, pos int) {
+	if m == nil {
+		return
+	}
+	if _, ok := m[idx]; !ok {
+		m[idx] = pos
+	}
+}
+
+// slotFor returns the position of the slot for idx in *tcs, creating
+// it (appended at the end, exactly as the linear scan did) when
+// absent. fresh reports whether the slot was just created. A nil
+// map scans linearly and records nothing; a map that misses a slot
+// the slice already holds (a direct append that skipped observe)
+// rescues it by scanning and recording before returning, so the map
+// can never answer a wrong slot.
+func (m streamTCIndex) slotFor(tcs *[]streamToolCall, idx int) (pos int, fresh bool) {
+	if m != nil {
+		if p, ok := m[idx]; ok && p < len(*tcs) && (*tcs)[p].Index == idx {
+			return p, false
+		}
+	}
+	for i := range *tcs {
+		if (*tcs)[i].Index == idx {
+			if m != nil {
+				m[idx] = i
+			}
+			return i, false
+		}
+	}
+	*tcs = append(*tcs, streamToolCall{Index: idx})
+	pos = len(*tcs) - 1
+	if m != nil {
+		m[idx] = pos
+	}
+	return pos, true
+}
+
 // chatStreamScratch bundles the per-stream working state both streaming
 // surfaces (streamSSE and the Responses translator) allocate fresh per
 // attempt: the decode targets, the span folds and the markup scrubber.
@@ -3182,6 +3306,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	scratchTool := &ss.scratchTool
 	markupState := &ss.markup
 	tcs := []streamToolCall{}
+	// Slot index for the replay accumulator (Round 60): allocated
+	// lazily on the first tool-bearing fold, so a content-only stream
+	// never pays the map. commitAccumulate and the accumulate* folds
+	// resolve idx -> slot through it; the patch/scrub append sites
+	// below register through observe. The map is stream-local and
+	// dies with the stream; the slice order is unchanged.
+	var tcIndex streamTCIndex
 	released := false
 	completionTokens := 0
 	// onFirstOutput fires once, when the first content-bearing event is
@@ -3275,7 +3406,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		if buffered.Len() == 0 {
 			return nil
 		}
-		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, scratch, fold, &ss.argsGrow)
+		accumulateDelta(&acc, &tcs, buffered.Bytes(), reasoning, scratch, fold, &ss.argsGrow, tcIndex)
 		if _, err := w.Write(buffered.Bytes()); err != nil {
 			return err
 		}
@@ -3378,6 +3509,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					nameB: []byte(c.Name),
 				})
 				tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
+				tcIndex.observe(idx, len(tcs)-1)
 			}
 			if !bytes.Equal(cleaned, payload) {
 				raw = rewriteSSEEventData(raw, cleaned)
@@ -3431,6 +3563,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						pendingToolCalls[idx] = &pendingTC{idB: []byte(c.ID), nameB: []byte(c.Name), argsB: []byte(c.Arguments), argsReceived: true, complete: true}
 						tcs = append(tcs, streamToolCall{Index: idx, idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
 						tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
+						tcIndex.observe(idx, len(tcs)-1)
 					}
 					raw = rewriteSSEEventData(raw, cleaned)
 					finalPayload, spanStart, spanEnd, spanAt, spanLead, spanStop, spanOK = sseFraming(raw)
@@ -3578,8 +3711,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				toolDeltaOnly := false
 				fused := foldPayload
 				if fused {
+					if tcIndex == nil && len(evFold.tools) > 0 {
+						tcIndex = make(streamTCIndex, 16)
+					}
 					evFold.commitPending(pendingToolCalls, &ss.argsGrow)
-					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow)
+					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow, tcIndex)
 					toolDeltaOnly = evFold.toolDeltaOnly()
 				}
 				if fused {
@@ -3610,7 +3746,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				} else if hasToolCallsNeedle {
 					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, scratchTool)
 					if !toolDeltaOnly {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow, tcIndex)
 						// If this content-bearing event also carries tool call
 						// deltas, strip them before forwarding. The client would
 						// otherwise see a partial delta (e.g. empty arguments)
@@ -3631,13 +3767,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						}
 						flusher.Flush()
 					} else {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow, tcIndex)
 					}
 				} else {
 					// No tool_calls needle and no fused walk: nothing to
 					// fold on the pending side, but the replay fold still
 					// runs, exactly as before.
-					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow)
+					accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow, tcIndex)
 					out.Reset()
 					out.Write(raw)
 					out.WriteByte('\n')
@@ -3660,7 +3796,10 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// runs the legacy sequence verbatim.
 				fused := foldPayload
 				if fused {
-					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow)
+					if tcIndex == nil && len(evFold.tools) > 0 {
+						tcIndex = make(streamTCIndex, 16)
+					}
+					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow, tcIndex)
 					out.Reset()
 					switch {
 					case len(evFold.inserts) == 0 && !evFold.declines:
@@ -3691,9 +3830,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						forwarded = normalizeToolCallIndicesPayload(raw, finalPayload)
 					}
 					if bytes.Equal(forwarded, raw) {
-						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow)
+						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow, tcIndex)
 					} else {
-						accumulateDelta(&acc, &tcs, forwarded, reasoning, scratch, fold, &ss.argsGrow)
+						accumulateDelta(&acc, &tcs, forwarded, reasoning, scratch, fold, &ss.argsGrow, tcIndex)
 					}
 					// One write per event: see the tool-call branch above.
 					out.Reset()
@@ -3809,6 +3948,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				nameB: []byte(c.Name),
 			})
 			tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
+			tcIndex.observe(idx, len(tcs)-1)
 		}
 		if final != nil {
 			if _, err := w.Write([]byte("data: " + string(final) + "\n\n")); err != nil {
@@ -3828,6 +3968,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		pendingToolCalls[idx] = &pendingTC{idB: []byte(c.ID), nameB: []byte(c.Name), argsB: []byte(c.Arguments), argsReceived: true, complete: true}
 		tcs = append(tcs, streamToolCall{Index: idx, idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
 		tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
+		tcIndex.observe(idx, len(tcs)-1)
 	}
 	// Text the scrubber held back is text the upstream sent: the client
 	// must receive it (and the fallback replay must carry it) or the
@@ -4544,22 +4685,28 @@ func (c *chunkDecode) reset() {
 // replay accumulator without re-walking the event framing. streamSSE knows
 // the payload of the event it is holding, so the accumulator does not walk
 // the bytes a second time to find it.
-func accumulateDeltaPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int) {
+func accumulateDeltaPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int, index streamTCIndex) {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		return
 	}
-	accumulateChunkPayload(acc, tcs, payload, reasoning, obj, fold, argsGrow)
+	accumulateChunkPayloadIdx(acc, tcs, payload, reasoning, obj, fold, argsGrow, index)
 }
 
-// accumulateChunkPayload is the per-event body of accumulateDelta.
-// accumulateChunkPayload folds one event into acc/tcs/reasoning. The
+// accumulateChunkPayload folds one event's payload into acc/tcs with no
+// slot map (the linear scan stays authoritative; used by tests).
+func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int) {
+	accumulateChunkPayloadIdx(acc, tcs, payload, reasoning, obj, fold, argsGrow, nil)
+}
+
+// accumulateChunkPayloadIdx is the per-event body of accumulateDelta.
+// It folds one event into acc/tcs/reasoning. The
 // span walk (fastChunk*) handles every standard chunk shape --
 // including tool-bearing deltas, which previously bailed to a full
 // json.Unmarshal -- and the decode below remains the fallback for
 // shapes the walker declines. Both paths must produce identical folds
 // (TestAccumulateChunkPayloadSpanEquivalence pins that to the decoder
 // oracle); a bail leaves acc/tcs/reasoning untouched (fastChunkFold).
-func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int) {
+func accumulateChunkPayloadIdx(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int, idxMap streamTCIndex) {
 	fold.reset()
 	if fastChunkContent(payload, fold, reasoning) {
 		for _, piece := range fold.content {
@@ -4569,18 +4716,8 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 			reasoning.WriteString(fold.reasoning.String())
 		}
 		for _, f := range fold.toolCalls {
-			var target *streamToolCall
-			for i := range *tcs {
-				if (*tcs)[i].Index == f.index {
-					target = &(*tcs)[i]
-					break
-				}
-			}
-			fresh := target == nil
-			if fresh {
-				*tcs = append(*tcs, streamToolCall{Index: f.index})
-				target = &(*tcs)[len(*tcs)-1]
-			}
+			pos, fresh := idxMap.slotFor(tcs, f.index)
+			target := &(*tcs)[pos]
 			if len(f.idB) > 0 {
 				target.setID(f.idB)
 			}
@@ -4618,19 +4755,10 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 			reasoning.WriteString(rawReasoningText(ch.Delta.ReasoningText))
 		}
 		for _, tc := range ch.Delta.ToolCalls {
-			var target *streamToolCall
-			for i := range *tcs {
-				if (*tcs)[i].Index == tc.Index {
-					target = &(*tcs)[i]
-					break
-				}
-			}
-			if target == nil {
-				*tcs = append(*tcs, streamToolCall{Index: tc.Index})
-				target = &(*tcs)[len(*tcs)-1]
-				if argsGrow != nil {
-					target.argsB = make([]byte, 0, argsInitCap(argsGrow))
-				}
+			pos, fresh := idxMap.slotFor(tcs, tc.Index)
+			target := &(*tcs)[pos]
+			if fresh && argsGrow != nil {
+				target.argsB = make([]byte, 0, argsInitCap(argsGrow))
 			}
 			if tc.ID != "" {
 				target.setID([]byte(tc.ID))
@@ -4650,7 +4778,7 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 // events and appends them to acc / tcs, so a mid-stream fallback can resume on
 // the next model by replaying what the client already received as an assistant
 // message. It safely ignores [DONE] sentinels and unparseable events.
-func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int) {
+func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int, index streamTCIndex) {
 	// Walk the event separators instead of bytes.Split: this runs for every
 	// streamed event (almost always exactly one), and Split allocated a fresh
 	// slice per call -- 84% of the accumulator's allocations.
@@ -4665,7 +4793,7 @@ func accumulateDelta(acc *strings.Builder, tcs *[]streamToolCall, raw []byte, re
 		if len(bytes.TrimSpace(ev)) == 0 {
 			continue
 		}
-		accumulateDeltaPayload(acc, tcs, sseDataPayload(ev), reasoning, obj, fold, argsGrow)
+		accumulateDeltaPayload(acc, tcs, sseDataPayload(ev), reasoning, obj, fold, argsGrow, index)
 	}
 }
 
@@ -5055,7 +5183,7 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC, argsGrow *int) {
 // accumulator, exactly as accumulateChunkPayload's span commit does.
 // argsGrow is the per-stream arguments peak shared with the pending fold
 // (see chatStreamScratch.argsGrow): nil keeps the plain append ladder.
-func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall, reasoning *strings.Builder, argsGrow *int) {
+func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall, reasoning *strings.Builder, argsGrow *int, m streamTCIndex) {
 	for _, piece := range f.content {
 		acc.Write(piece)
 	}
@@ -5063,18 +5191,8 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 		reasoning.WriteString(f.reasoning.String())
 	}
 	for _, fd := range f.tools {
-		var target *streamToolCall
-		for i := range *tcs {
-			if (*tcs)[i].Index == fd.index {
-				target = &(*tcs)[i]
-				break
-			}
-		}
-		fresh := target == nil
-		if fresh {
-			*tcs = append(*tcs, streamToolCall{Index: fd.index})
-			target = &(*tcs)[len(*tcs)-1]
-		}
+		pos, fresh := m.slotFor(tcs, fd.index)
+		target := &(*tcs)[pos]
 		if len(fd.idB) > 0 {
 			target.setID(fd.idB)
 		}
