@@ -1130,12 +1130,16 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// model: silently ignoring it would surface an empty response.completed
 		// to the client, i.e. a successful-looking but contentless answer,
 		// which hides the upstream error entirely.
-		if code, msg, isErr := parseSSEErrorScratch(raw, &spanScratch); isErr {
-			return acc.String(), tcs, &ProviderError{
-				StatusCode: statusForStreamError(code),
-				Body:       []byte(msg),
-			}
-		}
+		//
+		// Round 67: the gate is judged AFTER the patch/scrub rewrites below,
+		// from the root facts folded out of the chunk scan -- one root scan
+		// per event instead of the needle walk plus a root scan plus the
+		// chunk scan's own. The rewrites touch only thinking fields and
+		// leaked tool markup inside content strings; neither can create or
+		// remove a top-level error/message member, and decodeSSEError reads
+		// the rewritten payload exactly as it read the original there, so
+		// the verdict is byte-identical (pinned by
+		// TestParseSSEErrorGateMatchesScratch).
 
 		// Run the model patch over the chunk: any tool call whose
 		// closing tag arrived here is accumulated like an upstream
@@ -1173,7 +1177,21 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// with a non-object element or a non-integer index, a
 		// completion_tokens that is not a plain non-negative integer,
 		// or trailing bytes after the top-level object.
-		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch, &escScratch, &tcs, tcIndex, &argsPeak)
+		var errFacts respRootErrFacts
+		choice, usage, spanOK := scanRespChunkFacts(raw, &spanScratch, &escScratch, &tcs, tcIndex, &argsPeak, &errFacts)
+		// The error gate (Round 67): an upstream SSE error event aborts the
+		// attempt so the caller falls back -- judging it here, after the
+		// rewrites, from the root facts the chunk scan folded, instead of a
+		// needle walk plus a second root scan before it. A declined chunk
+		// scan (no facts) resolves through parseSSEErrorScratch inside the
+		// gate, exactly as before. The gate runs before any output below is
+		// committed, so an error event still surfaces nothing.
+		if code, msg, isErr := parseSSEErrorGate(raw, &spanScratch, errFacts); isErr {
+			return acc.String(), tcs, &ProviderError{
+				StatusCode: statusForStreamError(code),
+				Body:       []byte(msg),
+			}
+		}
 		if !spanOK {
 			decoded, derr := decodeRespChunk(raw)
 			if derr != nil {
@@ -1311,6 +1329,19 @@ func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
 // carries no tool_calls: out.Delta.ToolCalls is always empty on this
 // path and the caller must read tool calls from acc.
 func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int, argsPeak *int) (respChunkChoice, int, bool) {
+	return scanRespChunkFacts(raw, scratch, esc, acc, accIndex, argsPeak, nil)
+}
+
+// scanRespChunkFacts is scanRespChunkScratch plus the folded error-gate facts
+// of the root scan it already pays: errFacts, when non-nil, receives whether
+// the root carries an exact "error" member, a folded "error" member, or a
+// "message" member with no "choices" member -- the three admissions
+// parseSSEErrorScratch's root scan makes. Fusing them here deletes the
+// per-event needle quote walk and second root scan the stream loop used to
+// pay before this scan ran (Round 67); the caller still judges admission
+// with parseSSEErrorGate, whose pre-filter superset keeps every admission
+// byte-identical.
+func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int, argsPeak *int, errFacts *respRootErrFacts) (respChunkChoice, int, bool) {
 	var out respChunkChoice
 	root, ok := scanJSONObjectScratch(raw, *scratch)
 	if !ok {
@@ -1319,15 +1350,31 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 	*scratch = root.Spans
 	usage := 0
 	// Root members in ONE pass (was two findJSONMember walks): usage and
-	// choices both resolve last-wins exactly as findJSONMember did.
+	// choices both resolve last-wins exactly as findJSONMember did. The
+	// folded error-gate facts ride the same pass (Round 67).
 	var usageSpan, choicesSpan jsonSpan
 	haveUsage, haveChoices := false, false
+	haveExactErr, haveFoldedErr, haveMessage := false, false, false
 	for _, sp := range root.Spans {
 		if spanKeyEq(sp.Key, "usage") {
 			usageSpan, haveUsage = sp, true
 		} else if spanKeyEq(sp.Key, "choices") {
 			choicesSpan, haveChoices = sp, true
+		} else if errFacts != nil {
+			if spanKeyEq(sp.Key, "error") {
+				haveExactErr = true
+			} else if spanKeyEq(sp.Key, "message") {
+				haveMessage = true
+			} else if spanKeyFoldEq(sp.Key, "error") {
+				haveFoldedErr = true
+			}
 		}
+	}
+	if errFacts != nil {
+		errFacts.exactError = haveExactErr
+		errFacts.foldedError = haveFoldedErr
+		errFacts.messageNoChoices = haveMessage && !haveChoices
+		errFacts.hasFacts = true
 	}
 	if haveUsage {
 		if ct, cok := completionTokensSpan(raw, usageSpan); cok {
@@ -1932,6 +1979,38 @@ func hasFoldedMember(obj jsonObject, name string) bool {
 		}
 	}
 	return false
+}
+
+// respRootErrFacts carries the error gate's root-scan admissions folded out
+// of scanRespChunkFacts' root pass (Round 67): exactError is a top-level
+// "error" member, foldedError a case-folded "error" member, and
+// messageNoChoices a top-level "message" member with no "choices" member.
+// hasFacts reports that the fold ran (the root scan succeeded); a declined
+// scan leaves it false and the caller falls back to parseSSEErrorScratch.
+type respRootErrFacts struct {
+	exactError       bool
+	foldedError      bool
+	messageNoChoices bool
+	hasFacts         bool
+}
+
+// parseSSEErrorGate is parseSSEErrorScratch's verdict with the root facts
+// already known: the needle/`\u` pre-filter still admits (its superset covers
+// every escaped or folded spelling the span scan decodes identically), and
+// the root-scan admissions read from facts instead of a second scan. A
+// payload the root scan declined has no facts and resolves through
+// parseSSEErrorScratch exactly as before.
+func parseSSEErrorGate(raw []byte, scratch *[]jsonSpan, facts respRootErrFacts) (code, message string, ok bool) {
+	if !facts.hasFacts {
+		return parseSSEErrorScratch(raw, scratch)
+	}
+	if !bytes.Contains(raw, sseUnicodeEscape) && !sseErrorNeedleHit(raw) {
+		return "", "", false
+	}
+	if facts.exactError || facts.foldedError || facts.messageNoChoices {
+		return decodeSSEError(raw)
+	}
+	return "", "", false
 }
 
 func parseSSEErrorScratch(raw []byte, scratch *[]jsonSpan) (code, message string, ok bool) {

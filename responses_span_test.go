@@ -1002,3 +1002,53 @@ func TestResponsesStreamWriterFrameWarm(t *testing.T) {
 		t.Fatalf("frame cap = %d, want >= 512 (warmed in constructor)", cap(sw.frame))
 	}
 }
+
+// TestParseSSEErrorGateMatchesScratch pins the Round-67 fused error gate:
+// parseSSEErrorGate fed with scanRespChunkFacts' folded root facts must
+// return decodeSSEError's verdict exactly as parseSSEErrorScratch does --
+// across exact/folded/escaped "error" members, the flat message shape, a
+// choices-bearing payload that must NOT admit, and declined root scans
+// (malformed, trailing bytes, non-object), which resolve through the
+// scratch path inside the gate. A drift here either hides a real upstream
+// error (empty response.completed for the client) or aborts a healthy chunk.
+func TestParseSSEErrorGateMatchesScratch(t *testing.T) {
+	cases := []string{
+		`{"error":{"message":"boom","type":"server_error","code":"srv"}}`,
+		`{"error":{"message":"boom"}}`,
+		`{"Error":{"message":"boom"}}`,
+		`{"ERROR":{"message":"boom"}}`,
+		"{\"erro\\u0072\":{\"message\":\"boom\"}}",
+		`{"message":"flat failure","type":"invalid_request","code":"bad"}`,
+		`{"Message":"flat failure"}`,
+		`{"choices":[{"delta":{"content":"hi"}}]}`,
+		`{"choices":[{"delta":{"content":"error message"}}]}`,
+		`{"choices":[],"error":{"message":"boom"}}`,
+		`{"choices":[],"message":"not an error shape"}`,
+		`{"usage":{"completion_tokens":3}}`,
+		`{}`,
+		`{"error":null}`,
+		`{"error":"boom"}`,
+		`{"error":{"message":"boom"},}`,
+		`{"error":{"message":"boom"}} trailing`,
+		`[1,2,3]`,
+		`"just a string"`,
+		`not json at all`,
+		`{"choices":[{"delta":{"content":"a<\/b> error"}}]}`,
+		`{"choices":[{"delta":{"reasoning_content":"thinking about error handling"}}]}`,
+	}
+	for _, raw := range cases {
+		var scratch []jsonSpan
+		var esc []byte
+		var acc []streamToolCall
+		accIndex := make(map[int]int)
+		var facts respRootErrFacts
+		scanRespChunkFacts([]byte(raw), &scratch, &esc, &acc, accIndex, nil, &facts)
+		var gateScratch []jsonSpan
+		gcode, gmsg, gok := parseSSEErrorGate([]byte(raw), &gateScratch, facts)
+		var wantScratch []jsonSpan
+		wcode, wmsg, wok := parseSSEErrorScratch([]byte(raw), &wantScratch)
+		if gok != wok || gcode != wcode || gmsg != wmsg {
+			t.Errorf("%q: gate=(%q,%q,%v) scratch=(%q,%q,%v) facts=%+v", raw, gcode, gmsg, gok, wcode, wmsg, wok, facts)
+		}
+	}
+}
