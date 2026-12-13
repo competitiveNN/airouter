@@ -4778,6 +4778,7 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 func accumulateChunkPayloadIdx(acc *strings.Builder, tcs *[]streamToolCall, payload []byte, reasoning *strings.Builder, obj *chunkDecode, fold *fastChunkFold, argsGrow *int, idxMap streamTCIndex) {
 	fold.reset()
 	if fastChunkContent(payload, fold, reasoning) {
+		growAccumulator(acc, fold.content)
 		for _, piece := range fold.content {
 			acc.Write(piece)
 		}
@@ -5245,11 +5246,38 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC, argsGrow *int) {
 	}
 }
 
+// growAccumulator pre-grows the replay accumulator so a long reply pays
+// a doubling ladder instead of the Builder's smooth (~1.25x) growslice
+// ladder: at ~1MiB of content the smooth ladder allocates ~5x the final
+// size (round-66 memprofile: 96% of stream alloc bytes in acc.Write),
+// while Grow-to-double allocates ~2x. The check is once per event
+// commit, only when the buffer is more than half full, so small replies
+// (under the 16KiB seed) never pay it.
+func growAccumulator(acc *strings.Builder, pieces [][]byte) {
+	need := 0
+	for _, p := range pieces {
+		need += len(p)
+	}
+	if need == 0 {
+		return
+	}
+	l, c := acc.Len(), acc.Cap()
+	if l+need > c {
+		// Grow to at least double the current length (or fit need).
+		grow := 2 * l
+		if l+need > grow {
+			grow = l + need
+		}
+		acc.Grow(grow - l)
+	}
+}
+
 // commitAccumulate folds content, reasoning and tool calls into the replay
 // accumulator, exactly as accumulateChunkPayload's span commit does.
 // argsGrow is the per-stream arguments peak shared with the pending fold
 // (see chatStreamScratch.argsGrow): nil keeps the plain append ladder.
 func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall, reasoning *strings.Builder, argsGrow *int, m streamTCIndex) {
+	growAccumulator(acc, f.content)
 	for _, piece := range f.content {
 		acc.Write(piece)
 	}

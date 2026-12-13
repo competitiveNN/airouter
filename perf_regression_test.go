@@ -341,6 +341,37 @@ func TestStreamSSEAllocationCeiling(t *testing.T) {
 	}
 }
 
+// TestStreamSSELongStreamAllocCeiling pins the replay-accumulator growth
+// ladder on a ~1MiB reply: the Builder's smooth growslice ladder allocated
+// ~5x the content (round-66 memprofile), growAccumulator's doubling
+// ladder ~2x. A ceiling at 3x content catches a return to either smooth
+// growth or per-event allocation on long streams.
+func TestStreamSSELongStreamAllocCeiling(t *testing.T) {
+	input := buildChunkStream(20000)
+	p := &Proxy{}
+	fl := benchFlusher{}
+	for i := 0; i < 2; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			t.Fatalf("streamSSE: %v", err)
+		}
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const runs = 3
+	for i := 0; i < runs; i++ {
+		if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+			t.Fatalf("streamSSE: %v", err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	perRun := (after.TotalAlloc - before.TotalAlloc) / runs
+	content := uint64(len(input))
+	if perRun > content*3 {
+		t.Errorf("long streamSSE allocated %d bytes for a %d-byte stream (limit %d): the accumulator ladder is back", perRun, content, content*3)
+	}
+}
+
 // TestMergeToolDeltasMatchesTheTwoDecoders pins the merged one-decode fold
 // against the two json.Unmarshal calls it replaced: one that folded the
 // deltas into the pending map and one that answered "is this event a
