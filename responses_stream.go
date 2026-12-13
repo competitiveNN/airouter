@@ -1456,18 +1456,29 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 // pre-grows to it (see translateChatSSETools), an existing entry
 // keeps geometric append.
 func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int, argsPeak *int) bool {
-	if span.Start >= len(raw) || raw[span.Start] != '[' {
+	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End || raw[span.Start] != '[' {
 		return false
 	}
-	declined := false
-	jsonArrayElementSpans(raw, span, func(start, end int) bool {
-		if start >= len(raw) || raw[start] != '{' {
-			declined = true
+	arrEnd := span.End - 1 // the ']' the span's End sits just past
+	if raw[arrEnd] != ']' {
+		return false
+	}
+	// Cursor walk driven by scanJSONObjectAt's own object end: the
+	// element scan IS the bound scan. jsonArrayElementSpans first ran
+	// scanJSONValue over each element (a depth walk plus a string scan
+	// of every byte) and scanJSONObjectAt then re-walked the same bytes
+	// building spans -- two passes over every tool-call object per
+	// event. Parity notes versus that walk: a structural failure stops
+	// the walk keeping the folds so far (jsonArrayElementSpans's false
+	// was ignored here), while a callback decline (non-object element,
+	// malformed member) declines the whole call.
+	j := skipJSONSpace(raw, span.Start+1)
+	for j < arrEnd {
+		if raw[j] != '{' {
 			return false
 		}
-		obj, ok := scanJSONObjectAt(raw, start, *scratch)
+		obj, ok := scanJSONObjectAt(raw, j, *scratch)
 		if !ok {
-			declined = true
 			return false
 		}
 		*scratch = obj.Spans
@@ -1495,7 +1506,6 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 		if haveIdx {
 			n, nok := spanIndexValue(raw, idxSpan)
 			if !nok {
-				declined = true
 				return false
 			}
 			idx = n
@@ -1511,7 +1521,6 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 		if haveID {
 			b, bok := spanBytesValueScratch(raw, idSpan, esc)
 			if !bok {
-				declined = true
 				return false
 			}
 			if len(b) > 0 {
@@ -1521,7 +1530,6 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 		if haveType {
 			b, bok := spanBytesValueScratch(raw, typeSpan, esc)
 			if !bok {
-				declined = true
 				return false
 			}
 			if len(b) > 0 {
@@ -1530,14 +1538,12 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 		}
 		if haveFn {
 			if fnSpan.Start >= len(raw) || raw[fnSpan.Start] != '{' {
-				declined = true
 				return false
 			}
 			// fobj reads from the same scratch: obj was already consumed
 			// above, and nothing past here needs its spans.
 			fobj, ok := scanJSONObjectAt(raw, fnSpan.Start, *scratch)
 			if !ok {
-				declined = true
 				return false
 			}
 			*scratch = fobj.Spans
@@ -1555,7 +1561,6 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			if haveName {
 				b, bok := spanBytesValueScratch(raw, nameSpan, esc)
 				if !bok {
-					declined = true
 					return false
 				}
 				if len(b) > 0 {
@@ -1565,7 +1570,6 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			if haveArgs {
 				b, bok := spanBytesValueScratch(raw, argsSpan, esc)
 				if !bok {
-					declined = true
 					return false
 				}
 				if len(b) > 0 {
@@ -1583,10 +1587,19 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 				}
 			}
 		}
-		return true
-	})
-	if declined {
-		return false
+		// Advance past this element: obj.End is its closing brace, so
+		// the next cursor is End+1, then the ',' or ']' separator --
+		// exactly jsonArrayElementSpans's post-element checks. A
+		// structural failure here keeps the folds so far (true), a
+		// decline above already returned false.
+		j = skipJSONSpace(raw, obj.End+1)
+		if j >= arrEnd {
+			break
+		}
+		if raw[j] != ',' {
+			break
+		}
+		j = skipJSONSpace(raw, j+1)
 	}
 	return true
 }
