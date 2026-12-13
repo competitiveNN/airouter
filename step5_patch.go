@@ -57,6 +57,17 @@ import (
 //
 // Delete the registry entry in modelPatches to retire this hotfix once
 // NVIDIA serves parsed tool_calls for this model.
+//
+// Residual spurious tags: this model also emits orphan vocabulary
+// (stray closers, a truncated opener at the token cap, an abandoned
+// name-only stub) OUTSIDE any call. For this one model those fragments
+// are never prose -- the vocabulary is its tool syntax, not English --
+// so they are dropped, not restored: a stray closer reaching the
+// client is broken markup, and restoring it is the leak. This cannot
+// hurt prefix/context caching: caching keys on the REQUEST prompt the
+// gateway forwards (unchanged), never on the response text it already
+// rewrites (rescued calls, diverted thinking); the only history a
+// later turn re-sends is the structured tool_calls this patch minted.
 
 const (
 	step5ToolCallOpen   = "<tool_call>"
@@ -646,18 +657,17 @@ func (f *step5FieldState) feed(text string, schemas *toolSchemaSet, mint func(na
 					f.resetCall()
 					f.callBuf.WriteString(tag)
 				default:
-					// A stray vocabulary closer with nothing open is
-					// prose the client is owed (the scrubber's rule).
-					// A stray opener-less function/parameter tag is
-					// held back: opencode#13762 shows it arriving with
-					// its wrapper missing, so treat it as a call start.
+					// A stray opener-less function/parameter tag is held
+					// back: opencode#13762 shows it arriving with its
+					// wrapper missing, so treat it as a call start. A
+					// stray vocabulary closer with nothing open is
+					// debris for this model (its vocabulary is tool
+					// syntax, never prose): dropped, not emitted.
 					if kind == step5TagFunctionOpen || kind == step5TagParameterOpen {
 						f.mode = step5Call
 						f.resetCall()
 						f.callBuf.WriteString(tag)
 						f.absorbCallTag(tag, schemas, mint, &calls)
-					} else {
-						emit += tag
 					}
 				}
 				continue
@@ -776,6 +786,25 @@ func init() {
 	for _, p := range step5TagPrefixes {
 		step5TagPrefixBytes = append(step5TagPrefixBytes, []byte(p))
 	}
+}
+
+// step5IsVocabFragment reports whether text is a fragment of Step-5
+// vocabulary: a prefix of a tag, a tag prefix with its '=' arrived
+// ("<function=get_wea"), or a stray closer. Ordinary prose -- a
+// trailing "<", "2 < 3", a code sample -- is not.
+func step5IsVocabFragment(s string) bool {
+	if s == "" || s[0] != '<' {
+		return false
+	}
+	for _, p := range step5TagPrefixes {
+		if strings.HasPrefix(p, s) || strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	if strings.HasPrefix(s, step5FunctionOpen) || strings.HasPrefix(s, step5ParameterOpen) {
+		return !strings.Contains(s, ">")
+	}
+	return false
 }
 
 // step5CouldStartTag reports whether the trailing fragment s could
@@ -923,15 +952,10 @@ func (f *step5FieldState) finishParam() {
 }
 
 // completeCall mints the call if the block named a function. A block
-// naming no function is not a call: its raw text is returned to the
-// caller as prose by the completion path; on the stream path the
-// caller drops it only when a call was minted (see feedCall: a
-// nameless block's text is lost there -- matching the generic
-// scrubber, a nameless closed block is put back by closeBlock; here
-// the stream path returns emit="" and drops it. That matches the
-// scrubber's restored-block contract only for non-streaming; for
-// streaming, dropping a nameless block is the documented trade-off in
-// scrubMarkupTail's comment.)
+// naming no function mints nothing; on the stream path its text is
+// dropped when the block closes (this model's vocabulary is tool
+// syntax, never prose -- see the file header). The completion path
+// makes the same choice explicitly in step5ExtractText.
 func (f *step5FieldState) completeCall(schemas *toolSchemaSet, mint func(name, args string) PatchToolCall) (PatchToolCall, bool) {
 	if f.funcName == "" {
 		return PatchToolCall{}, false
@@ -1259,6 +1283,11 @@ func (p *step5ToolCallPatch) FlushStream(st PatchStreamState) ([]byte, []PatchTo
 		if f.mode == step5Think {
 			target = "reasoning_content"
 			f.mode = step5Text
+		} else if step5IsVocabFragment(text) {
+			// A partial vocabulary tag held at end-of-stream
+			// ("<function=get_wea", "<tool_ca"): the model ran out
+			// of tokens mid-tag. Debris, never prose -- dropped.
+			return
 		}
 		if cur, _ := delta[target].(string); cur != "" {
 			delta[target] = cur + text
@@ -1322,9 +1351,11 @@ func (s *step5StreamState) salvageCall(f *step5FieldState) (PatchToolCall, bool)
 // TransformCompletion rewrites a complete chat-completions body:
 // <think> blocks leave content for reasoning_content, and every
 // <tool_call> block (closed, or truncated at end of body with a named
-// function and a parameter) becomes a structured tool call. A block
-// naming no function is prose and is preserved verbatim, as is any
-// text this pass cannot turn into a call.
+// function and a parameter) becomes a structured tool call. Stray
+// vocabulary fragments outside any call (orphan closers, a truncated
+// opener at the token cap, a nameless block) are dropped for this
+// model -- its vocabulary is tool syntax, never prose. Ordinary text
+// is preserved verbatim.
 func (p *step5ToolCallPatch) TransformCompletion(body []byte) []byte {
 	if !step5PayloadPossible(body, false) {
 		return body
@@ -1448,9 +1479,10 @@ func step5ExtractText(text string, schemas *toolSchemaSet) (cleaned, diverted st
 				inner := body[:end]
 				if c, ok := parseStep5Block(inner, schemas); ok {
 					calls = append(calls, c)
-				} else {
-					out.WriteString(rest[:len(step5ToolCallOpen)+end+len(step5ToolCallClose)])
 				}
+				// A block naming no function parsed as nothing: for
+				// this model its vocabulary is debris, dropped
+				// (never restored into content).
 				s = body[end+len(step5ToolCallClose):]
 				continue
 			}
@@ -1470,8 +1502,6 @@ func step5ExtractText(text string, schemas *toolSchemaSet) (cleaned, diverted st
 				inner := rest[:end]
 				if c, ok := parseStep5Block(inner, schemas); ok {
 					calls = append(calls, c)
-				} else {
-					out.WriteString(rest[:end+len(step5ToolCallClose)])
 				}
 				s = rest[end+len(step5ToolCallClose):]
 				continue
@@ -1484,6 +1514,17 @@ func step5ExtractText(text string, schemas *toolSchemaSet) (cleaned, diverted st
 			s = ""
 			return out.String(), think.String(), calls
 		default:
+			// Ordinary '<' is prose. A stray vocabulary closer or a
+			// truncated vocabulary opener is debris for this model:
+			// dropped. A partial prefix ("<tool_ca" at end of text)
+			// is likewise debris; anything else is kept verbatim.
+			if _, n, kind := step5TagAt(rest); kind == step5TagOther {
+				s = rest[n:]
+				continue
+			}
+			if step5IsVocabFragment(rest) {
+				break
+			}
 			out.WriteString(s[:i+1])
 			s = rest[1:]
 			continue
