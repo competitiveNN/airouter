@@ -1774,7 +1774,63 @@ func parseSSEError(raw []byte) (code, message string, ok bool) {
 // parseSSEErrorScratch is parseSSEError with a caller-owned spans
 // scratch, so the gate scan reuses the stream's span capacity instead
 // of allocating a fresh spans slice per event.
+//
+// Round 51: a two-needle pre-filter skips the root scan entirely on the
+// ordinary chunk. Admission is a SUPERSET of the old scan+decode
+// triggers -- a `\u` anywhere (every escaped spelling of the "error" /
+// "message" keys carries one), an "error" key hit, or a "message" key
+// hit -- and decodeSSEError remains the final judge on admitted
+// payloads, so a superset admission can only cost a decode the old gate
+// also paid (the `{"erro\u0072":...}` shape already decodes; a `\u` in
+// content now decodes too and returns not-error). A miss proves no
+// trigger exists: a plain "error"/"message" key needs its needle hit,
+// an escaped key needs its `\u`.
+//
+// sseErrorNeedleHit is NOT scanKeyNeedles trimmed: that scan's early
+// exit needs all five families, and an ordinary chunk never sets
+// usage/tool_calls, so borrowing it walked every quote to end-of-input
+// (~19% cum measured) -- worse than the root scan it replaced. This
+// probe returns on the FIRST hit of either family and descends only on
+// the 'e'/'m' quote successors.
+var sseUnicodeEscape = []byte(`\u`)
+
+func sseErrorNeedleHit(raw []byte) bool {
+	for i := 0; i < len(raw); {
+		var j int
+		if len(raw)-i <= 256 {
+			j = indexQuoteSWAR(raw[i:])
+		} else {
+			j = bytes.IndexByte(raw[i:], '"')
+		}
+		if j < 0 {
+			return false
+		}
+		i += j
+		if i+1 < len(raw) {
+			switch raw[i+1] {
+			case 'e':
+				if bytes.HasPrefix(raw[i:], needleError) {
+					if needleIsJSONKey(raw[i+len(needleError):]) {
+						return true
+					}
+				} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleErrorEsc) {
+					return true
+				}
+			case 'm':
+				if bytes.HasPrefix(raw[i:], needleMessage) && needleIsJSONKey(raw[i+len(needleMessage):]) {
+					return true
+				}
+			}
+		}
+		i++
+	}
+	return false
+}
+
 func parseSSEErrorScratch(raw []byte, scratch *[]jsonSpan) (code, message string, ok bool) {
+	if !bytes.Contains(raw, sseUnicodeEscape) && !sseErrorNeedleHit(raw) {
+		return "", "", false
+	}
 	var root jsonObject
 	var scanOK bool
 	if scratch != nil {

@@ -210,12 +210,37 @@ func TestParseSSEErrorGateMatchesDecode(t *testing.T) {
 		`{"choices":[{"delta":{"content":"hi"}}]} trailing`,
 		``,
 		`{"erro\u0072":{"message":"escaped key"}}`,
+		// Round 51 needle admission: every shape below must reach the same
+		// verdict as the decode. Escaped "message" key (admitted by the
+		// `\u` superset), needle words as string VALUES, a `\u` in ordinary
+		// content (admitted, decodes to not-error), and case variants the
+		// decoder's field match does not fold.
+		`{"mess\u0061ge":"flat failure"}`,
+		`{"choices":[{"delta":{"content":"the word \"error\" appears here"}}]}`,
+		`{"choices":[{"delta":{"content":"unicode caf\u00e9 here"}}]}`,
+		`{"id":"message","choices":[{"delta":{"content":"hi"}}]}`,
+		// Case variants: the span membership is case-sensitive while the
+		// decoder folds field-name case, so `{"Error":...}` DIVERGES
+		// (gated=false, decode=true) -- pre-existing before Round 51,
+		// pinned below outside the gated==decode loop.
+		`{"choices":[{"delta":{"content":"hi"}}],"error":null}`,
 	}
 	for _, raw := range cases {
 		c1, m1, ok1 := parseSSEError([]byte(raw))
 		c2, m2, ok2 := decodeSSEError([]byte(raw))
 		if ok1 != ok2 || c1 != c2 || m1 != m2 {
 			t.Errorf("%q: gated=(%q,%q,%v) decode=(%q,%q,%v)", raw, c1, m1, ok1, c2, m2, ok2)
+		}
+	}
+	// Pinned old-gate verdicts for the case-folded shapes (see above):
+	// "Error" and "MESSAGE" keys never matched the case-sensitive span
+	// membership, gated or not; the needle admission changes nothing.
+	for _, raw := range []string{
+		`{"Error":{"message":"capital E"}}`,
+		`{"MESSAGE":"shouted flat failure"}`,
+	} {
+		if _, _, ok := parseSSEError([]byte(raw)); ok {
+			t.Errorf("%q: gated=true, want false (case-sensitive membership)", raw)
 		}
 	}
 }

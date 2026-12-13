@@ -597,8 +597,8 @@ func BenchmarkSSEEventScanNeedles(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				e, u, t, tok := scanKeyNeedles(raw)
-				sink = sink || e || u || t || tok
+				e, u, t, tok, m := scanKeyNeedles(raw)
+				sink = sink || e || u || t || tok || m
 			}
 			if !sink && !needleSinkHackUsed {
 				b.Fatal("scanKeyNeedles returned nothing for a content-bearing event")
