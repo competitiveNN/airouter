@@ -902,6 +902,60 @@ func TestResponsesSkeletonFramesByteParity(t *testing.T) {
 // delta/tool frames do not re-double it from the skeleton frames'
 // capacity. Removing the warm-up must fail here, not just slow the
 // benchmarks (66 -> 61 allocs on the tool-bearing fixture).
+// TestScanRespToolCallsCursorWalkParity pins scanRespToolCalls' cursor
+// walk (Round 56) to the jsonArrayElementSpans semantics it replaced:
+// the element scan IS the bound scan (scanJSONObjectAt's End), while
+// decline/accept boundaries stay identical -- a non-object element
+// declines the call, a declined member/index declines, a structural
+// break after a folded element keeps the fold (the old walk's false
+// was ignored here), and an empty/trailing-comma array accepts.
+func TestScanRespToolCallsCursorWalkParity(t *testing.T) {
+	cases := []struct {
+		raw  string
+		ok   bool
+		args string // acc[0].Arguments() when ok, for the fold-keeping cases
+	}{
+		// Empty array: accepts, no slots.
+		{raw: `{"choices":[{"delta":{"tool_calls":[]}}]}`, ok: true},
+		// Trailing comma: depth-valid; old walk's element scan failed
+		// past the comma and was ignored. Cursor walk: comma, then
+		// ']' ends the loop. Accepts both ways.
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}},]}}]}`, ok: true, args: "{}"},
+		// Non-object element: callback decline in both walks.
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}},7]}}]}`, ok: false},
+		// Missing comma between elements: old walk stopped (false
+		// ignored, first fold kept); cursor walk breaks after the
+		// first element the same way.
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}} {"index":1}]}}]}`, ok: true, args: "{}"},
+		// Malformed second object (depth-valid): object scan declines
+		// in both walks (old: callback's scanJSONObjectAt failed).
+		{raw: `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}},{1:2}]}}]}`, ok: false},
+	}
+	for _, tc := range cases {
+		var scratch []jsonSpan
+		var esc []byte
+		var acc []streamToolCall
+		accIndex := make(map[int]int)
+		_, _, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, accIndex, nil)
+		if ok != tc.ok {
+			t.Errorf("%q: ok=%v want %v (slots=%d)", tc.raw, ok, tc.ok, len(acc))
+			continue
+		}
+		if tc.ok && tc.args != "" {
+			if len(acc) != 1 || acc[0].Arguments() != tc.args {
+				t.Errorf("%q: slots=%d args=%q want 1/%q", tc.raw, len(acc), accArg(acc), tc.args)
+			}
+		}
+	}
+}
+
+func accArg(acc []streamToolCall) string {
+	if len(acc) == 0 {
+		return "<none>"
+	}
+	return acc[0].Arguments()
+}
+
 func TestResponsesStreamWriterFrameWarm(t *testing.T) {
 	var out bytes.Buffer
 	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
