@@ -586,12 +586,15 @@ type ccClientRequest struct {
 // ccEnvelopeParts is the body-only result of decoding and converting a
 // chat-completions request for the Command Code envelope: everything
 // that does not depend on the endpoint (model, apiKey, client headers).
-// The converted structures are READ-ONLY after construction --
-// ccAssembleEnvelope only marshals them (encoding/json never mutates),
-// so one prep can serve every fallback attempt of a request; the
-// per-attempt cost drops to resolving the model/session and marshaling
-// the wire bytes, which is irreducible (params.model names the endpoint
-// and the session id derives from params + apiKey).
+// The converted structures are READ-ONLY after construction, and the
+// wire fragments are pre-marshaled once here (Round 68): re-marshaling
+// the whole converted tree per attempt cost ~0.6ms / 2100 allocs on the
+// 550KB fixture (BenchmarkCCEnvelopePrepared), so ccAssembleEnvelope now
+// splices msgJSON/sysJSON/toolJSON verbatim and marshals only the small
+// per-attempt scalars. The pre-marshal uses the same json.Marshal the
+// assembly used, so fragment bytes are identical by construction; the
+// converted trees stay for session derivation, which reads the first
+// system/user texts out of them.
 type ccEnvelopeParts struct {
 	model             string // req.Model, fallback applied per attempt
 	systemBlocks      []map[string]any
@@ -603,6 +606,12 @@ type ccEnvelopeParts struct {
 	toolChoice        any // nil = absent; false = "none" (tools cleared)
 	parallelToolCalls *bool
 	promptCacheKey    string
+	// Pre-marshaled wire fragments (Round 68); empty when the fragment is
+	// absent (sysJSON), toolsJSON is "[]" when the call sent none (the
+	// CLI always sends a tools array).
+	msgJSON   []byte
+	sysJSON   []byte
+	toolsJSON []byte
 }
 
 // ccPrepareEnvelope decodes the client body and converts it to CC wire
@@ -682,7 +691,7 @@ func ccPrepareEnvelope(clientBody []byte) (*ccEnvelopeParts, error) {
 		systemBlocks[len(systemBlocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
 
-	return &ccEnvelopeParts{
+	parts := &ccEnvelopeParts{
 		model:             req.Model,
 		systemBlocks:      systemBlocks,
 		ccMessages:        ccMessages,
@@ -693,7 +702,23 @@ func ccPrepareEnvelope(clientBody []byte) (*ccEnvelopeParts, error) {
 		toolChoice:        ccConvertToolChoice(req.ToolChoice),
 		parallelToolCalls: req.ParallelToolCalls,
 		promptCacheKey:    req.PromptCacheKey,
-	}, nil
+	}
+	// Pre-marshal the endpoint-independent fragments once (Round 68):
+	// ccAssembleEnvelope splices these verbatim instead of re-marshaling
+	// the whole converted tree per attempt. Same json.Marshal the
+	// assembly used, so the bytes are identical by construction.
+	parts.msgJSON, _ = json.Marshal(ccMessages)
+	if len(systemBlocks) > 0 {
+		parts.sysJSON, _ = json.Marshal(systemBlocks)
+	}
+	if cleared, ok := parts.toolChoice.(bool); ok && !cleared {
+		parts.toolsJSON = []byte("[]")
+	} else if b, err := json.Marshal(parts.tools); err == nil {
+		parts.toolsJSON = b
+	} else {
+		parts.toolsJSON = []byte("[]")
+	}
+	return parts, nil
 }
 
 // ccBuildEnvelope converts an OpenAI Chat Completions request into the
@@ -710,7 +735,8 @@ func ccPrepareEnvelope(clientBody []byte) (*ccEnvelopeParts, error) {
 // The function is split in two: ccPrepareEnvelope does the body-only
 // decode+convert (the expensive half, once per request), and
 // ccAssembleEnvelope stamps the per-attempt fields (model, session id,
-// threadId). parts is only read by the assembly, never mutated.
+// threadId) and splices the pre-marshaled fragments (Round 68). parts is
+// only read by the assembly, never mutated.
 func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHeaders map[string]string) (envelope []byte, sessionID string, resultModel string) {
 	if model == "" {
 		model = parts.model
@@ -720,41 +746,23 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 	}
 	resultModel = model
 
+	// Session derivation reads the same values the params map carried
+	// (model, system texts, leading user texts); build the lookup map
+	// over the converted trees exactly as before. It is never marshaled:
+	// the params object below is written by hand over the pre-marshaled
+	// fragments, in the same key-sorted order json.Marshal gave the map.
 	params := map[string]any{
-		"model":      model,
-		"messages":   parts.ccMessages,
-		"max_tokens": parts.maxTokens,
-		"stream":     true, // the CC API always streams
+		"model":    model,
+		"messages": parts.ccMessages,
 	}
 	if len(parts.systemBlocks) > 0 {
 		params["system"] = parts.systemBlocks
-	} else if ccEmptySystemPlaceholder() {
-		params["system"] = []any{map[string]any{"type": "text", "text": " "}}
-	}
-	if parts.temperature != nil {
-		params["temperature"] = *parts.temperature
-	}
-	if parts.reasoningEffort != nil {
-		params["reasoning_effort"] = *parts.reasoningEffort
-	}
-	// The CLI always sends tools (empty array when there are none).
-	params["tools"] = parts.tools
-	if parts.toolChoice != nil {
-		if cleared, ok := parts.toolChoice.(bool); ok && !cleared {
-			// "none": CC's tool_choice enum is auto/any/tool, so "none"
-			// is expressed by clearing tools and omitting tool_choice.
-			params["tools"] = []any{}
-		} else {
-			params["tool_choice"] = parts.toolChoice
-		}
-	}
-	if parts.parallelToolCalls != nil {
-		params["parallel_tool_calls"] = *parts.parallelToolCalls
 	}
 
 	// Resolve the session id now that params is built, so threadId and
 	// x-session-id agree.
 	sessionID = ccSessionID(clientHeaders, apiKey, params)
+	_ = params
 
 	prof := ccNewDeviceProfile()
 	config := map[string]any{
@@ -771,8 +779,11 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 
 	// Assemble the envelope in the CLI's wire order. encoding/json
 	// sorts map keys, so the ordered shape is produced by a manual
-	// encoder that writes keys in sequence.
+	// encoder that writes keys in sequence. params is written the same
+	// way: key-sorted over the pre-marshaled fragments (Round 68), so
+	// the bytes are identical to marshaling the params map.
 	var buf bytes.Buffer
+	buf.Grow(len(parts.msgJSON) + len(parts.sysJSON) + len(parts.toolsJSON) + 512)
 	buf.WriteString("{")
 	writeKV := func(key string, val any, first *bool) {
 		if !*first {
@@ -785,6 +796,16 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 		buf.WriteString(":")
 		buf.Write(vb)
 	}
+	writeRawKV := func(key string, raw []byte, first *bool) {
+		if !*first {
+			buf.WriteString(",")
+		}
+		*first = false
+		kb, _ := json.Marshal(key)
+		buf.Write(kb)
+		buf.WriteString(":")
+		buf.Write(raw)
+	}
 	first := true
 	writeKV("config", config, &first)
 	writeKV("memory", nil, &first)
@@ -795,7 +816,40 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 		writeKV("threadId", sessionID, &first)
 	}
 	writeKV("mode", ccCliMode(), &first)
-	writeKV("params", params, &first)
+	// params, key-sorted as json.Marshal would sort the map:
+	// max_tokens, messages, model, parallel_tool_calls?, reasoning_effort?,
+	// stream, system?, temperature?, tool_choice?, tools.
+	if !first {
+		buf.WriteString(",")
+	}
+	first = false
+	buf.WriteString(`"params":{`)
+	pFirst := true
+	writeKV("max_tokens", parts.maxTokens, &pFirst)
+	writeRawKV("messages", parts.msgJSON, &pFirst)
+	writeKV("model", model, &pFirst)
+	if parts.parallelToolCalls != nil {
+		writeKV("parallel_tool_calls", *parts.parallelToolCalls, &pFirst)
+	}
+	if parts.reasoningEffort != nil {
+		writeKV("reasoning_effort", *parts.reasoningEffort, &pFirst)
+	}
+	writeKV("stream", true, &pFirst)
+	if len(parts.sysJSON) > 0 {
+		writeRawKV("system", parts.sysJSON, &pFirst)
+	} else if ccEmptySystemPlaceholder() {
+		writeKV("system", []any{map[string]any{"type": "text", "text": " "}}, &pFirst)
+	}
+	if parts.temperature != nil {
+		writeKV("temperature", *parts.temperature, &pFirst)
+	}
+	if parts.toolChoice != nil {
+		if cleared, ok := parts.toolChoice.(bool); !ok || cleared {
+			writeKV("tool_choice", parts.toolChoice, &pFirst)
+		}
+	}
+	writeRawKV("tools", parts.toolsJSON, &pFirst)
+	buf.WriteString("}")
 	buf.WriteString("}")
 
 	return buf.Bytes(), sessionID, resultModel
