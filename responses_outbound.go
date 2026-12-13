@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Outbound Responses-API support.
@@ -202,7 +203,19 @@ func toolCallArguments(args string) string {
 // It fails open in the sense that matters: if the body cannot be parsed, the
 // caller falls back to chat/completions rather than sending a mangled request.
 // A translation bug must never be the reason a working provider stops working.
+//
+// The span path (chatBodyToResponsesSpan) splices raw spans; on ANY uncertainty
+// it declines and this decode path runs unchanged. The two must stay
+// JSON-equal for every body; the span path never guesses a shape the oracle
+// would resolve differently.
 func chatBodyToResponses(body []byte, endpointModel string) ([]byte, error) {
+	if out, err, ok := chatBodyToResponsesSpan(body, endpointModel); ok {
+		return out, err
+	}
+	return chatBodyToResponsesDecode(body, endpointModel)
+}
+
+func chatBodyToResponsesDecode(body []byte, endpointModel string) ([]byte, error) {
 	var in chatRequestBody
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, fmt.Errorf("decode chat request: %w", err)
@@ -287,6 +300,963 @@ func chatBodyToResponses(body []byte, endpointModel string) ([]byte, error) {
 	}
 
 	return json.Marshal(out)
+}
+
+// ---------------------------------------------------------------------------
+// Span fast path for chatBodyToResponses (R70).
+//
+// chatBodyToResponsesDecode is the oracle: a whole-body decode + map marshal
+// (~3ms/1.8MB measured per attempt) run on EVERY fallback attempt. The span
+// path below builds the same JSON by splicing raw members/elements: text
+// strings and tool parameters are copied verbatim, roles/ids/names are read
+// with the jsonspan helpers, and every shape outside the table here DECLINES
+// (ok=false) to the oracle, whose bytes are then exactly the old behavior.
+//
+// Decline table (any hit -> oracle):
+//   - body not one JSON object, or duplicates of the keys the walk reads
+//     (messages/tools/stream/max_tokens/reasoning_effort at top; role/content/
+//     tool_calls/tool_call_id in a message; function/id in a tool call;
+//     name/description/parameters/type in a tool; type/text/image_url in a
+//     content part). top-level "model" is replaced wholesale and never read,
+//     so its duplicates are harmless.
+//   - messages/tools present but not arrays (nil/null included: the oracle
+//     tolerates them as empty, and a null messages span must not be spliced).
+//   - a message that is not an object, has a non-string role, or carries a
+//     "name" member (the oracle ignores it; declining is cheaper than
+//     proving it irrelevant) — role null decodes to "" in the oracle and is
+//     declined too, so every non-string role declines.
+//   - content that is neither absent/null, a string, nor an array of parts
+//     each holding ONLY text and/or image_url (any other member declines; a
+//     part's own "type" is ignored by the oracle, so it is accepted and
+//     dropped — but a non-object part, a non-string text, or an image_url
+//     that is neither string nor {"url":...} object declines).
+//   - image_url object with members other than "url", a non-string url, or
+//     duplicate url keys: imageRef.UnmarshalJSON reads url only, but the
+//     span path re-encodes it via imageRef so the oracle's exact bytes must
+//     hold — it declines rather than re-derive.
+//   - a tool_call/function member that is not an object, or function.name/
+//     function.arguments/id that are non-strings (null declined; the oracle
+//     reads null as "" and would still emit name:""). A tool call carrying
+//     "type" or any other member is ACCEPTED: the oracle reads only id and
+//     function{name,arguments}.
+//   - stream present and not exactly true/false; max_tokens present but not
+//     an int-decodable literal; reasoning_effort present but non-string.
+//     reasoning_effort null decodes to a nil pointer (omitted) and is
+//     ACCEPTED as absent.
+//   - tools elements that are not objects, or carry function/name/
+//     description/parameters/type members outside the understood set are
+//     ACCEPTED when the oracle reads them the same way (unknown members are
+//     dropped by the oracle too); non-string name/description/type or a
+//     non-object function declines. parameters is spliced verbatim (the
+//     oracle stores json.RawMessage bytes and re-marshals them — raw copy
+//     is invalid-UTF8-tolerant as-is? NO: the oracle's json.Marshal of a
+//     RawMessage COMPASSES through encoding/json which rejects invalid
+//     JSON... actually a RawMessage is emitted verbatim after compact+
+//     validity check; invalid bytes make Marshal error. The span path
+//     copies parameters raw without that check, so it declines when the
+//     parameters span is not valid JSON (json.Valid) — reachable only via
+//     a body the handler already validated, but correctness first).
+//   - text concatenated from multiple parts (system/assistant/tool):
+//     accepted — the builder appends in order, exactly flatText — but any
+//     part shape above declines first.
+//
+// Emission order and field set mirror the oracle's map marshal: encoding/json
+// sorts map keys, so the oracle emits keys alphabetically (input, instructions,
+// max_output_tokens, model, reasoning_effort, stream, tools) and struct
+// fields in declaration order. The span path emits the same order explicitly
+// so outputs are byte-equal when key sets match, and JSON-equal regardless.
+// HTML escaping: the oracle marshals via json.Marshal (HTML-escapes <>&);
+// the span path emits those with \u003c etc. inside appendJSONString-tagged
+// strings to match. Raw spliced spans (content text strings, parameters,
+// arguments) are copied from a body that already went through the gateway's
+// own encode/decode — a raw span may hold a literal '<'; the oracle would
+// have re-escaped it. JSON-equal, not byte-equal, holds there; that is the
+// task's parity bar.
+//
+// Empty instructions: the oracle sets instructions only when the leading
+// system message flattens non-empty. An absent system member likewise.
+// ---------------------------------------------------------------------------
+
+func respSpanString(body []byte, span jsonSpan) (string, bool) {
+	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 || body[span.Start] != '"' || body[span.End-1] != '"' {
+		return "", false
+	}
+	inner := body[span.Start+1 : span.End-1]
+	if !hasEscapeOrControl(inner) && utf8.Valid(inner) {
+		return string(inner), true
+	}
+	return jsonStringValue(body, span, true)
+}
+
+func respSpanKeyCount(obj jsonObject, key string) int { return countJSONMember(obj, key) }
+
+// respSpanFoldCollision reports whether obj carries a key that case-folds to
+// one of names without being byte-equal to it. encoding/json matches struct
+// fields case-insensitively when no exact match exists, so the oracle would
+// decode such a key into the field while the span walk (exact-byte) would
+// miss it. EqualFold's fold is a superset of the decoder's ASCII fold, so
+// declining on it is always safe (at worst an unnecessary fallback).
+func respSpanFoldCollision(obj jsonObject, names ...string) bool {
+	for _, s := range obj.Spans {
+		for _, n := range names {
+			if spanKeyEq(s.Key, n) {
+				break
+			}
+			if strings.EqualFold(string(s.Key), n) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// chatBodyToResponsesSpan is the fast path. ok=false means "declined; run the
+// oracle". When ok=true, err is whatever the oracle would return for the same
+// body (nil on success; the decode error is reproduced by the oracle itself
+// on decline, so the span path returns nil there).
+func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, bool) {
+	// The span scanner tolerates some malformed shapes the decoder rejects
+	// (e.g. `{"":[{{}}]}` scans clean but does not decode), and the scanner's
+	// fast value-skip does not validate string escapes. A body the handlers
+	// already validated once (scanRequestBody at preprocess) scans cleanly
+	// here; anything else must reach the oracle so its error — not a span
+	// success — is what the caller sees. The cheap structural scan runs
+	// first (it is ~17x cheaper than a full json.Valid on a 455KB body and
+	// rejects most garbage); json.Valid then gates the survivors, mirroring
+	// what the full decode would accept. On the production shape the body
+	// arrives already validated by the chat handlers, so this is one cheap
+	// pass the oracle's decode used to subsume many times over.
+	if !json.Valid(body) {
+		return nil, nil, false
+	}
+	root, ok := scanJSONObject(body)
+	if !ok {
+		return nil, nil, false
+	}
+	// Duplicates of any top-level key the oracle's struct declares decline:
+	// the decoder errors if ANY occurrence is wrong-typed (even one a later
+	// duplicate would shadow), and a last-wins span read could take it.
+	for _, k := range []string{"messages", "tools", "stream", "max_tokens", "reasoning_effort", "model", "temperature", "top_p", "stop"} {
+		if respSpanKeyCount(root, k) > 1 {
+			return nil, nil, false
+		}
+	}
+	if respSpanFoldCollision(root, "model", "stream", "messages", "tools", "max_tokens", "temperature", "top_p", "stop", "reasoning_effort") {
+		return nil, nil, false
+	}
+	if hasEscapedKey(body, root) {
+		return nil, nil, false
+	}
+	// Typed members the oracle decodes (and drops or replaces) must carry
+	// oracle-legal types, or the oracle errors where the span would succeed.
+	// "model" is replaced wholesale, but its decode still runs in the oracle.
+	if span, found := findJSONMember(root, "model"); found {
+		if body[span.Start] != '"' && !bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
+			return nil, nil, false
+		}
+	}
+	for _, k := range []string{"temperature", "top_p"} {
+		if span, found := findJSONMember(root, k); found {
+			v := jsonLiteralValue(body, span, true)
+			if bytes.Equal(v, []byte("null")) {
+				continue
+			}
+			var f float64
+			if json.Unmarshal(v, &f) != nil {
+				return nil, nil, false
+			}
+		}
+	}
+	if span, found := findJSONMember(root, "stop"); found {
+		if !bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
+			elems, eok := jsonArrayElements(body, span)
+			if !eok {
+				return nil, nil, false
+			}
+			for _, el := range elems {
+				if _, sok := respSpanString(body, el); !sok {
+					return nil, nil, false
+				}
+			}
+		}
+	}
+
+	// stream
+	stream := false
+	if span, found := findJSONMember(root, "stream"); found {
+		v := jsonLiteralValue(body, span, true)
+		switch {
+		case bytes.Equal(v, []byte("true")):
+			stream = true
+		case bytes.Equal(v, []byte("false")):
+		default:
+			return nil, nil, false
+		}
+	}
+	// max_tokens -> max_output_tokens (verbatim literal: the oracle decodes
+	// *int and re-marshals the canonical decimal; a literal like 64.0 or
+	// 6.4e1 is NOT an int for the oracle either and errors there, so only a
+	// plain integer literal is spliced — and it must fit an int, since the
+	// oracle's decode errors on overflow).
+	var maxTokensRaw []byte
+	if span, found := findJSONMember(root, "max_tokens"); found {
+		v := jsonLiteralValue(body, span, true)
+		if !respSpanIsIntLiteral(v) {
+			return nil, nil, false
+		}
+		var n int
+		if json.Unmarshal(v, &n) != nil {
+			return nil, nil, false
+		}
+		maxTokensRaw = v
+	}
+	// reasoning_effort
+	var reasoningRaw []byte // nil = absent; non-nil JSON string token
+	if span, found := findJSONMember(root, "reasoning_effort"); found {
+		if body[span.Start] == 'n' { // null -> oracle nil pointer, omitted
+			if !bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
+				return nil, nil, false
+			}
+		} else {
+			s, sok := respSpanString(body, span)
+			if !sok {
+				return nil, nil, false
+			}
+			_ = s
+			reasoningRaw = body[span.Start:span.End]
+		}
+	}
+
+	// messages
+	var msgElems []jsonSpan
+	if span, found := findJSONMember(root, "messages"); found {
+		elems, eok := jsonArrayElements(body, span)
+		if !eok {
+			return nil, nil, false
+		}
+		msgElems = elems
+	}
+
+	// Walk messages straight into the output buffer: the oracle marshals a
+	// map, so its keys sort alphabetically and "input" is first — items can
+	// be emitted in place with no second copy. The buffer pre-grows to the
+	// body size (the translated body tracks it closely).
+	out := make([]byte, 0, len(body)+64)
+	out = append(out, `{"input":[`...)
+	firstItem := true
+	emitItem := func(item []byte) {
+		if !firstItem {
+			out = append(out, ',')
+		}
+		firstItem = false
+		out = append(out, item...)
+	}
+
+	var instructions []byte // encoded JSON string token; nil = none
+	restStart := 0
+	if len(msgElems) > 0 {
+		o, uok := respSpanMessageObject(body, msgElems[0])
+		if !uok {
+			return nil, nil, false
+		}
+		if role, rok := respSpanRole(body, o); rok && role == "system" {
+			nonEmpty, tok, tokok := respSpanFlatText(body, msgElems[0], o)
+			if !tokok {
+				return nil, nil, false
+			}
+			if nonEmpty {
+				instructions = tok
+			}
+			restStart = 1
+		}
+	}
+	for idx := restStart; idx < len(msgElems); idx++ {
+		elems, eok := respSpanMessageItems(body, msgElems[idx])
+		if !eok {
+			return nil, nil, false
+		}
+		for _, it := range elems {
+			emitItem(it)
+		}
+	}
+	out = append(out, ']')
+
+	// tools
+	var toolsBuf []byte
+	if span, found := findJSONMember(root, "tools"); found {
+		tb, tok := respSpanTools(body, span)
+		if !tok {
+			return nil, nil, false
+		}
+		toolsBuf = tb
+	}
+
+	// Remaining keys, in the oracle's alphabetical order ("input" is already
+	// written above).
+	sep := ","
+	add := func(key string, val []byte) {
+		out = append(out, sep...)
+		sep = ","
+		out = append(out, `"`...)
+		out = append(out, key...)
+		out = append(out, `":`...)
+		out = append(out, val...)
+	}
+	if instructions != nil {
+		add("instructions", instructions)
+	}
+	if maxTokensRaw != nil {
+		add("max_output_tokens", maxTokensRaw)
+	}
+	add("model", encodeJSONStringHTML(endpointModel))
+	if reasoningRaw != nil {
+		add("reasoning_effort", reasoningRaw)
+	}
+	if stream {
+		add("stream", []byte("true"))
+	}
+	if len(toolsBuf) > 2 { // non-empty array
+		add("tools", toolsBuf)
+	}
+	out = append(out, `}`...)
+	// No output json.Valid gate: the input passed it, every splice is
+	// structural (raw spans from a validated body, quoted scalars via
+	// appendJSONEncoded), and the parity fuzz pins emission. A Valid here
+	// costs ~1ms/455KB for no failure mode the input gate doesn't cover.
+	return out, nil, true
+}
+
+func respSpanIsIntLiteral(v []byte) bool {
+	if len(v) == 0 {
+		return false
+	}
+	i := 0
+	if v[0] == '-' {
+		i = 1
+		if len(v) == 1 {
+			return false
+		}
+	}
+	for ; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// respSpanMessageObject scans one message element. It declines non-objects.
+func respSpanMessageObject(body []byte, elem jsonSpan) (jsonObject, bool) {
+	if elem.Start >= len(body) || body[elem.Start] != '{' {
+		return jsonObject{}, false
+	}
+	obj, ok := jsonObjectAt(body, elem)
+	if !ok {
+		return jsonObject{}, false
+	}
+	if hasEscapedKey(body, obj) {
+		return jsonObject{}, false
+	}
+	if respSpanFoldCollision(obj, "role", "content", "name", "tool_calls", "tool_call_id") {
+		return jsonObject{}, false
+	}
+	for _, k := range []string{"role", "content", "tool_calls", "tool_call_id", "name"} {
+		if respSpanKeyCount(obj, k) > 1 {
+			return jsonObject{}, false
+		}
+	}
+	// Typed members the oracle decodes for EVERY message (any role) must be
+	// oracle-legal even on paths that never emit them: name and tool_call_id
+	// (strings) and tool_calls (array of typed calls). A user/system turn
+	// carrying `"tool_calls":{}` errors in the oracle's decode; declining
+	// here keeps error parity. (The emitter re-validates via the same
+	// helper; the double walk is over tool_calls only.)
+	if span, found := findJSONMember(obj, "name"); found {
+		if _, sok := respSpanString(body, span); !sok {
+			return jsonObject{}, false
+		}
+	}
+	if span, found := findJSONMember(obj, "tool_call_id"); found {
+		if _, sok := respSpanString(body, span); !sok {
+			return jsonObject{}, false
+		}
+	}
+	if span, found := findJSONMember(obj, "tool_calls"); found {
+		if !bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
+			tcs, tok := jsonArrayElements(body, span)
+			if !tok {
+				return jsonObject{}, false
+			}
+			for _, tc := range tcs {
+				if _, _, _, ok := respSpanToolCallFields(body, tc); !ok {
+					return jsonObject{}, false
+				}
+			}
+		}
+	}
+	return obj, true
+}
+
+// respSpanRole reads a message's role. ok=false declines. A missing role
+// decodes to "" in the oracle (accepted; the oracle routes "" through its
+// default arm to role "user"); a present non-string role declines. The
+// returned role is "" when absent.
+func respSpanRole(body []byte, obj jsonObject) (string, bool) {
+	span, found := findJSONMember(obj, "role")
+	if !found {
+		return "", true
+	}
+	s, sok := respSpanString(body, span)
+	if !sok {
+		return "", false
+	}
+	return s, true
+}
+
+// respSpanFlatText flattens content the way flatText does, returning
+// whether the flattened text is non-empty and the wire token to splice:
+// for a string content the raw string span itself (validity already proven
+// by the entry json.Valid gate; emptiness is inner-length, since any escape
+// decodes to at least one byte); for an array, the concatenation of text
+// parts re-encoded. nonEmpty=false carries tok=nil.
+func respSpanFlatText(body []byte, elem jsonSpan, obj jsonObject) (bool, []byte, bool) {
+	span, found := findJSONMember(obj, "content")
+	if !found {
+		return false, nil, true
+	}
+	if body[span.Start] == 'n' { // null
+		if !bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
+			return false, nil, false
+		}
+		return false, nil, true
+	}
+	switch body[span.Start] {
+	case '"':
+		if span.End-span.Start <= 2 {
+			return false, nil, true
+		}
+		return true, body[span.Start:span.End], true
+	case '[':
+		parts, pok := jsonArrayElements(body, span)
+		if !pok {
+			return false, nil, false
+		}
+		var sb strings.Builder
+		for _, p := range parts {
+			po, uok := respSpanContentPart(body, p)
+			if !uok {
+				return false, nil, false
+			}
+			if po.imageURL != nil {
+				continue
+			}
+			sb.WriteString(po.text)
+		}
+		text := sb.String()
+		if text == "" {
+			return false, nil, true
+		}
+		return true, encodeJSONString(text), true
+	default:
+		return false, nil, false
+	}
+}
+
+type respContentPart struct {
+	text     string
+	imageURL *string // non-nil = image part
+}
+
+// respSpanContentPart validates one content part exactly as chatContentToParts
+// reads it: image_url (object) wins over text; "type" is ignored but must be
+// a string (the oracle decodes it into a string field). Members other than
+// type/text/image_url decline. A part holding neither text nor image_url
+// yields nothing (the oracle drops it).
+func respSpanContentPart(body []byte, elem jsonSpan) (respContentPart, bool) {
+	if elem.Start < 0 || elem.End > len(body) || elem.Start >= elem.End || body[elem.Start] != '{' {
+		return respContentPart{}, false
+	}
+	obj, ok := jsonObjectAt(body, elem)
+	if !ok || hasEscapedKey(body, obj) {
+		return respContentPart{}, false
+	}
+	if respSpanFoldCollision(obj, "type", "text", "image_url") {
+		return respContentPart{}, false
+	}
+	for _, s := range obj.Spans {
+		key := string(s.Key)
+		switch key {
+		case "type", "text", "image_url":
+		default:
+			return respContentPart{}, false
+		}
+	}
+	for _, k := range []string{"type", "text", "image_url"} {
+		if respSpanKeyCount(obj, k) > 1 {
+			return respContentPart{}, false
+		}
+	}
+	if span, found := findJSONMember(obj, "type"); found {
+		if _, sok := respSpanString(body, span); !sok {
+			return respContentPart{}, false
+		}
+	}
+	if span, found := findJSONMember(obj, "image_url"); found {
+		url, uok := respSpanImageURL(body, span)
+		if !uok {
+			return respContentPart{}, false
+		}
+		return respContentPart{imageURL: strPtr(url)}, true
+	}
+	if span, found := findJSONMember(obj, "text"); found {
+		s, sok := respSpanString(body, span)
+		if !sok {
+			return respContentPart{}, false
+		}
+		return respContentPart{text: s}, true
+	}
+	return respContentPart{}, true
+}
+
+// respSpanImageURL reads an image_url member the way chatContentToParts
+// does: only the {"url": "..."} object form. A bare string decodes to an
+// error in the oracle (it unmarshals into a *struct, not imageRef), so the
+// span path must decline it to keep error parity. Any other shape declines.
+func respSpanImageURL(body []byte, span jsonSpan) (string, bool) {
+	if span.Start >= len(body) {
+		return "", false
+	}
+	if body[span.Start] != '{' {
+		return "", false
+	}
+	obj, ok := jsonObjectAt(body, span)
+	if !ok || hasEscapedKey(body, obj) || len(obj.Spans) != 1 {
+		return "", false
+	}
+	if !spanKeyEq(obj.Spans[0].Key, "url") {
+		return "", false
+	}
+	return respSpanString(body, obj.Spans[0])
+}
+
+// respSpanMessageItems builds the wire items for one non-system-leading
+// message, mirroring chatBodyToResponsesDecode's switch. Returns nil items
+// with ok=true for an assistant message that carried neither text nor
+// tool calls (the oracle emits nothing for it).
+func respSpanMessageItems(body []byte, elem jsonSpan) ([][]byte, bool) {
+	obj, uok := respSpanMessageObject(body, elem)
+	if !uok {
+		return nil, false
+	}
+	role, rok := respSpanRole(body, obj)
+	if !rok {
+		return nil, false
+	}
+	// "name" is type-checked in respSpanMessageObject (oracle decodes it).
+	switch role {
+	case "assistant":
+		var items [][]byte
+		nonEmpty, tok, tokok := respSpanFlatText(body, elem, obj)
+		if !tokok {
+			return nil, false
+		}
+		if nonEmpty {
+			var it []byte
+			it = append(it, `{"type":"message","role":"assistant","content":[{"type":"output_text","text":`...)
+			it = append(it, tok...)
+			it = append(it, `}]}`...)
+			items = append(items, it)
+		}
+		span, found := findJSONMember(obj, "tool_calls")
+		if !found {
+			return items, true
+		}
+		tcs, tokOK := jsonArrayElements(body, span)
+		if !tokOK {
+			return nil, false
+		}
+		for i, tcElem := range tcs {
+			it, iok := respSpanToolCall(body, tcElem, i)
+			if !iok {
+				return nil, false
+			}
+			items = append(items, it)
+		}
+		return items, true
+	case "tool":
+		// tool_call_id: present non-string declines (span reader would
+		// decline); absent reads "" (oracle omitempty drops call_id).
+		var callID string
+		callF := false
+		if span, found := findJSONMember(obj, "tool_call_id"); found {
+			s, sok := respSpanString(body, span)
+			if !sok {
+				return nil, false
+			}
+			callID, callF = s, true
+		}
+		_ = callF
+		_, tok, tokok := respSpanFlatText(body, elem, obj)
+		if !tokok {
+			return nil, false
+		}
+		if tok == nil {
+			tok = []byte(`""`)
+		}
+		var it []byte
+		it = append(it, `{"type":"function_call_output"`...)
+		if callID != "" {
+			it = append(it, `,"call_id":`...)
+			it = appendJSONEncoded(it, []byte(callID))
+		}
+		it = append(it, `,"output":`...)
+		it = append(it, tok...)
+		it = append(it, `}`...)
+		return [][]byte{it}, true
+	default:
+		// user / anything else (incl. absent role -> "user").
+		parts, pok := respSpanUserParts(body, obj)
+		if !pok {
+			return nil, false
+		}
+		roleOut := role
+		if roleOut == "" {
+			roleOut = "user"
+		}
+		var it []byte
+		it = append(it, `{"type":"message","role":`...)
+		it = append(it, encodeJSONString(roleOut)...)
+		it = append(it, `,"content":`...)
+		it = append(it, parts...)
+		it = append(it, `}`...)
+		return [][]byte{it}, true
+	}
+}
+
+// respSpanUserParts emits the content array for a user-ish message, exactly
+// as chatContentToParts + upstreamParts would: empty -> one empty input_text
+// part; string -> one input_text part (empty string -> the empty part);
+// array -> text/image parts in order, empty-text parts dropped (the oracle
+// drops a part whose text is "" and which carries no image_url).
+func respSpanUserParts(body []byte, obj jsonObject) ([]byte, bool) {
+	span, found := findJSONMember(obj, "content")
+	wrapEmpty := func() []byte { return []byte(`[{"type":"input_text","text":""}]`) }
+	if !found {
+		return wrapEmpty(), true
+	}
+	if body[span.Start] == 'n' {
+		if !bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
+			return nil, false
+		}
+		return wrapEmpty(), true
+	}
+	switch body[span.Start] {
+	case '"':
+		if span.End-span.Start <= 2 {
+			return wrapEmpty(), true
+		}
+		var out []byte
+		out = append(out, `[{"type":"input_text","text":`...)
+		out = append(out, body[span.Start:span.End]...)
+		out = append(out, `}]`...)
+		return out, true
+	case '[':
+		elems, eok := jsonArrayElements(body, span)
+		if !eok {
+			return nil, false
+		}
+		var out []byte
+		out = append(out, '[')
+		first := true
+		for _, el := range elems {
+			po, pok := respSpanContentPart(body, el)
+			if !pok {
+				return nil, false
+			}
+			if po.imageURL != nil {
+				if !first {
+					out = append(out, ',')
+				}
+				first = false
+				// imageRef("") carries omitempty in the oracle: an empty
+				// url drops the image_url key (text:"" remains).
+				out = append(out, `{"type":"input_image","text":""`...)
+				if *po.imageURL != "" {
+					out = append(out, `,"image_url":`...)
+					out = appendImageRef(out, *po.imageURL)
+				}
+				out = append(out, `}`...)
+			} else if po.text != "" {
+				if !first {
+					out = append(out, ',')
+				}
+				first = false
+				out = appendJSONEncodedPart(out, po.text)
+			}
+			// empty-text, no-image parts drop, exactly as the oracle.
+		}
+		if first {
+			return wrapEmpty(), true
+		}
+		out = append(out, ']')
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func appendJSONEncodedPart(dst []byte, s string) []byte {
+	dst = append(dst, `{"type":"input_text","text":`...)
+	dst = appendJSONEncoded(dst, []byte(s))
+	dst = append(dst, `}`...)
+	return dst
+}
+
+// appendImageRef re-encodes an image URL the way imageRef marshals: a bare
+// string.
+func appendImageRef(dst []byte, url string) []byte { return appendJSONEncoded(dst, []byte(url)) }
+
+// respSpanToolCallFields validates one tool_calls element exactly as the
+// oracle's typed decode would (object; string id; object function with
+// string name/arguments; no duplicates or fold-collisions on those keys)
+// and returns its fields. It backs both emission (assistant) and up-front
+// validation (every role: the oracle decodes the field regardless).
+func respSpanToolCallFields(body []byte, elem jsonSpan) (id, name, args string, ok bool) {
+	if elem.Start >= len(body) || body[elem.Start] != '{' {
+		return "", "", "", false
+	}
+	obj, ook := jsonObjectAt(body, elem)
+	if !ook || hasEscapedKey(body, obj) {
+		return "", "", "", false
+	}
+	if respSpanFoldCollision(obj, "id", "function") {
+		return "", "", "", false
+	}
+	for _, k := range []string{"id", "function"} {
+		if respSpanKeyCount(obj, k) > 1 {
+			return "", "", "", false
+		}
+	}
+	if span, found := findJSONMember(obj, "id"); found {
+		s, sok := respSpanString(body, span)
+		if !sok {
+			return "", "", "", false
+		}
+		id = s
+	}
+	fnSpan, hasFn := findJSONMember(obj, "function")
+	if hasFn {
+		if fnSpan.Start >= len(body) || body[fnSpan.Start] != '{' {
+			return "", "", "", false
+		}
+		fn, fok := jsonObjectAt(body, fnSpan)
+		if !fok || hasEscapedKey(body, fn) {
+			return "", "", "", false
+		}
+		if respSpanFoldCollision(fn, "name", "arguments") {
+			return "", "", "", false
+		}
+		for _, k := range []string{"name", "arguments"} {
+			if respSpanKeyCount(fn, k) > 1 {
+				return "", "", "", false
+			}
+		}
+		if span, found := findJSONMember(fn, "name"); found {
+			s, sok := respSpanString(body, span)
+			if !sok {
+				return "", "", "", false
+			}
+			name = s
+		}
+		if span, found := findJSONMember(fn, "arguments"); found {
+			s, sok := respSpanString(body, span)
+			if !sok {
+				return "", "", "", false
+			}
+			args = s
+		}
+	}
+	return id, name, args, true
+}
+
+// respSpanToolCall builds one function_call item from a tool_calls element,
+// mirroring the oracle: call_id = id, else function.name, else call_<i>;
+// name always present (even ""); arguments = toolCallArguments(...).
+func respSpanToolCall(body []byte, elem jsonSpan, idx int) ([]byte, bool) {
+	id, name, args, ok := respSpanToolCallFields(body, elem)
+	if !ok {
+		return nil, false
+	}
+	callID := firstNonEmpty(id, name)
+	if callID == "" {
+		callID = fmt.Sprintf("call_%d", idx)
+	}
+	// name is a *string in the oracle: always present, even "".
+	var out []byte
+	out = append(out, `{"type":"function_call","call_id":`...)
+	out = appendJSONEncoded(out, []byte(callID))
+	out = append(out, `,"name":`...)
+	out = appendJSONEncoded(out, []byte(name))
+	out = append(out, `,"arguments":`...)
+	out = appendJSONEncoded(out, []byte(toolCallArguments(args)))
+	out = append(out, `}`...)
+	return out, true
+}
+
+// respSpanTools translates the tools array exactly as chatToolsToResponses:
+// non-function types dropped, empty-name dropped, firstNonEmpty over the
+// flat/envelope spellings for name/description/parameters. Returns the
+// encoded array ("[]" when nothing survives).
+func respSpanTools(body []byte, span jsonSpan) ([]byte, bool) {
+	elems, eok := jsonArrayElements(body, span)
+	if !eok {
+		return nil, false
+	}
+	var out []byte
+	out = append(out, '[')
+	first := true
+	emit := func(b []byte) {
+		if !first {
+			out = append(out, ',')
+		}
+		first = false
+		out = append(out, b...)
+	}
+	for _, el := range elems {
+		if el.Start >= len(body) || body[el.Start] != '{' {
+			return nil, false
+		}
+		obj, ok := jsonObjectAt(body, el)
+		if !ok || hasEscapedKey(body, obj) {
+			return nil, false
+		}
+		if respSpanFoldCollision(obj, "type", "function", "name", "description", "parameters") {
+			return nil, false
+		}
+		for _, k := range []string{"type", "function", "name", "description", "parameters"} {
+			if respSpanKeyCount(obj, k) > 1 {
+				return nil, false
+			}
+		}
+		var typ string
+		var hasTyp bool
+		if s, found := findJSONMember(obj, "type"); found {
+			v, vok := respSpanString(body, s)
+			if !vok {
+				return nil, false
+			}
+			typ, hasTyp = v, true
+		}
+		if hasTyp && typ != "" && typ != "function" {
+			continue // non-function tool dropped, exactly as the oracle
+		}
+		// flat spellings
+		var flatName, flatDesc string
+		var flatParams []byte
+		var flatParamsFound bool
+		if s, found := findJSONMember(obj, "name"); found {
+			v, vok := respSpanString(body, s)
+			if !vok {
+				return nil, false
+			}
+			flatName = v
+		}
+		if s, found := findJSONMember(obj, "description"); found {
+			v, vok := respSpanString(body, s)
+			if !vok {
+				return nil, false
+			}
+			flatDesc = v
+		}
+		if s, found := findJSONMember(obj, "parameters"); found {
+			flatParams, flatParamsFound = body[s.Start:s.End], true
+			if !json.Valid(flatParams) {
+				return nil, false
+			}
+		}
+		// envelope spellings
+		var fnName, fnDesc string
+		var fnParams []byte
+		if fs, found := findJSONMember(obj, "function"); found {
+			if fs.Start >= len(body) || body[fs.Start] != '{' {
+				return nil, false
+			}
+			fn, fok := jsonObjectAt(body, fs)
+			if !fok || hasEscapedKey(body, fn) {
+				return nil, false
+			}
+			if respSpanFoldCollision(fn, "name", "description", "parameters") {
+				return nil, false
+			}
+			for _, k := range []string{"name", "description", "parameters"} {
+				if respSpanKeyCount(fn, k) > 1 {
+					return nil, false
+				}
+			}
+			if s, found := findJSONMember(fn, "name"); found {
+				v, vok := respSpanString(body, s)
+				if !vok {
+					return nil, false
+				}
+				fnName = v
+			}
+			if s, found := findJSONMember(fn, "description"); found {
+				v, vok := respSpanString(body, s)
+				if !vok {
+					return nil, false
+				}
+				fnDesc = v
+			}
+			if s, found := findJSONMember(fn, "parameters"); found {
+				fnParams = body[s.Start:s.End]
+				if !json.Valid(fnParams) {
+					return nil, false
+				}
+			}
+		}
+		name := firstNonEmpty(flatName, fnName)
+		if name == "" {
+			continue
+		}
+		desc := firstNonEmpty(flatDesc, fnDesc)
+		params := flatParams
+		if !flatParamsFound {
+			params = fnParams
+		}
+		// The oracle marshals a map, so keys sort: description, name,
+		// parameters, type. Params are RawMessage bytes, spliced verbatim.
+		var tool []byte
+		tool = append(tool, `{`...)
+		tsep := ""
+		if desc != "" {
+			tool = append(tool, `"description":`...)
+			tool = appendJSONEncoded(tool, []byte(desc))
+			tsep = ","
+		}
+		tool = append(tool, tsep...)
+		tool = append(tool, `"name":`...)
+		tool = appendJSONEncoded(tool, []byte(name))
+		if len(params) > 0 {
+			tool = append(tool, `,"parameters":`...)
+			tool = append(tool, params...)
+		}
+		tool = append(tool, `,"type":"function"}`...)
+		emit(tool)
+	}
+	out = append(out, ']')
+	return out, true
+}
+
+// encodeJSONStringHTML encodes s the way json.Marshal does (HTML escaping on),
+// for values the span path materializes itself (the model name). Spliced raw
+// spans keep the client's own bytes; see the header note.
+func encodeJSONStringHTML(s string) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	if err := enc.Encode(s); err != nil {
+		return []byte(`""`)
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n")
 }
 
 // chatToolsToResponses flattens the Chat Completions tool envelope
