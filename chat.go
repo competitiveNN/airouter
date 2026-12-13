@@ -1730,11 +1730,19 @@ function benchLabel(depth) {
 // plain prose is about 4 characters per token, so
 // the target length is 4x the depth. The table
 // shows the real context size the upstream reports,
-// not this estimate.
-function benchPrompt(tokens) {
+// not this estimate. "nonce" varies the prompt per
+// concurrent request: identical prompts would share
+// one content-derived session and could be served
+// from an upstream prompt/cache artifact, so the
+// measured TTFT would describe the cache instead of
+// the model. The nonce grows the prompt by a few
+// characters only, keeping every request in the
+// batch at the same depth. A repeat run also gets a
+// fresh nonce, so no two runs share a prompt.
+function benchPrompt(tokens, nonce) {
   var target = Math.max(16, Math.round(tokens * 4));
   var sentence = 'The quick brown fox jumps over the lazy dog. ';
-  var s = '';
+  var s = 'bench-' + (nonce || '') + ' ';
   var n = 0;
   while (s.length < target) {
     s += n + ' ' + sentence;
@@ -1820,7 +1828,7 @@ function benchMax(list) {
   return best;
 }
 
-// runBenchmark sends benchConcurrency identical requests
+// runBenchmark sends benchConcurrency distinct requests
 // per context depth to the selected endpoint and model,
 // one depth at a time, and records the proxy's own
 // measurements (first-token latency, prefill and decode
@@ -1925,7 +1933,13 @@ function runBenchmark() {
     var row = entry.row;
     var cells = entry.cells;
 
-    var prompt = benchPrompt(depth);
+    // One nonce per depth, branched per concurrent request
+    // below: every request in the batch presents a distinct
+    // prompt (distinct session, no shared cache artifact),
+    // while the batch stays at one depth. The run nonce is
+    // bumped per depth so a repeat batch never re-presents
+    // a prompt an earlier batch already warmed.
+    var runNonce = Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
     var samples = [];
     var settled = 0;
     var firstError = null;
@@ -1989,6 +2003,7 @@ function runBenchmark() {
     }
 
     for (var i = 0; i < benchConcurrency; i++) {
+      var prompt = benchPrompt(depth, runNonce + '-' + depthIdx + '-' + i);
       var payload = {
         endpoint: { url: ep.url, api_key: ep.api_key },
         model: model,

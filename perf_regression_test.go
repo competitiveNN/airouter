@@ -3188,3 +3188,107 @@ func TestExtractStreamUsageSpanMatchesDecoder(t *testing.T) {
 		}
 	}
 }
+
+// TestBenchPromptsAreDistinctAcrossConcurrentRequests pins the
+// benchmark-integrity contract: bodies built by benchChatBody /
+// benchLargeBody (the helpers every request-path benchmark now uses)
+// must never collide under concurrency, because bodySessionID hashes
+// model + opening messages. A constant body pins every iteration to
+// one sticky session and one warmed upstream cache entry, so the
+// measured latency describes the cache/sticky path instead of fresh
+// concurrent sessions. The backend echoes the user prompt, so the
+// test observes the exact prompts the gateway forwarded.
+func TestBenchPromptsAreDistinctAcrossConcurrentRequests(t *testing.T) {
+	var mu sync.Mutex
+	seenPrompts := map[string]int{}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		bodyBytes, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(bodyBytes, &in)
+		prompt := ""
+		for _, m := range in.Messages {
+			if m.Role == "user" {
+				prompt = m.Content
+				break
+			}
+		}
+		mu.Lock()
+		seenPrompts[prompt]++
+		mu.Unlock()
+		// benchChatBody sets stream:true, so the gateway's stream
+		// surface is under test: answer with SSE deltas (a JSON
+		// object here is a failed attempt and the walk cycles).
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk, _ := json.Marshal(map[string]any{
+			"id": "ok", "object": "chat.completion.chunk", "created": 1, "model": "m1",
+			"choices": []any{map[string]any{
+				"index": 0,
+				"delta": map[string]any{"role": "assistant", "content": prompt},
+			}},
+		})
+		fmt.Fprintf(w, "data: %s\n\n", chunk)
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer backend.Close()
+
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers:   map[string]ProviderConfig{"a": {URL: backend.URL}},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "a", Model: "m1"}}},
+			"work":  {Chain: []ModelEndpoint{{Provider: "a", Model: "m1"}}},
+		},
+	}
+	router := NewRouter(cfg, "")
+	proxy := NewProxy(cfg)
+	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
+
+	const n = 32
+	var wg sync.WaitGroup
+	errs := make(chan string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body := benchChatBody("smart", benchNonce())
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			gateway.HandleChatCompletions(rec, req)
+			if rec.Code != 200 {
+				errs <- fmt.Sprintf("status %d: %s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+	mu.Lock()
+	distinct := len(seenPrompts)
+	mu.Unlock()
+	if distinct != n {
+		t.Errorf("concurrent bench prompts: %d distinct of %d requests, want all distinct", distinct, n)
+	}
+
+	// The large fixture must also vary per iteration (first user turn
+	// is the session anchor), or BenchmarkLargeChatStreamRequest
+	// would re-measure one sticky session.
+	if s1, s2 := bodySessionID(benchLargeBody(benchNonce())), bodySessionID(benchLargeBody(benchNonce())); s1 == s2 {
+		t.Errorf("large bench bodies collide on session %q", s1)
+	}
+	if s1, s2 := bodySessionID(benchLargeBody("1")), bodySessionID(benchLargeBody("2")); s1 == s2 {
+		t.Errorf("large bench bodies with nonces 1/2 collide on session %q", s1)
+	}
+	// And the small helper must vary too (guards a future edit that
+	// drops the nonce from the template).
+	if s1, s2 := bodySessionID([]byte(benchChatBody("smart", benchNonce()))), bodySessionID([]byte(benchChatBody("smart", benchNonce()))); s1 == s2 {
+		t.Errorf("small bench bodies collide on session %q", s1)
+	}
+}

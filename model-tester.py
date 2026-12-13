@@ -10,6 +10,8 @@ import time
 import json
 import os
 import math
+import uuid
+import threading
 import requests
 import argparse
 from typing import List, Dict, Tuple
@@ -38,10 +40,33 @@ MODELS = [
     "nvidia/nemotron-3.5-lightning-30b-a3b"
 ]
 
-# Test prompt - keep it short for consistent measurements
+# Test prompt - keep it short for consistent measurements. A unique
+# nonce is appended per test (see randomized_prompt): sending the same
+# prompt concurrently lets the provider serve repeats from a prompt
+# cache, so TTFT would measure the cache instead of the model.
 TEST_PROMPT = "Write a simple hello world function in Python."
 MAX_TOKENS = 100  # Limit response length for testing
 TIMEOUT = 20  # Request timeout in seconds
+
+_nonce_lock = threading.Lock()
+_nonce_seq = 0
+
+
+def randomized_prompt(base: str) -> str:
+    """Return `base` with a unique per-call nonce suffix.
+
+    The nonce is a monotonic counter plus a random run id, so no two
+    concurrent requests in a run share a prompt (distinct sessions /
+    no shared cache entry) and no repeat run re-presents a prompt an
+    earlier run already warmed. Thread-safe: the counter is drawn
+    under a lock, so parallel workers never collide.
+    """
+    global _nonce_seq
+    with _nonce_lock:
+        _nonce_seq += 1
+        seq = _nonce_seq
+    run_id = uuid.uuid4().hex[:8]
+    return f"{base} [bench-{run_id}-{seq}]"
 
 
 def safe_print(msg: str) -> None:
@@ -198,7 +223,10 @@ def test_model(model: str, api_key: str, endpoint: str) -> Dict[str, float]:
     """Test a single model and return results."""
     safe_print(f"\n🔍 [{model}] Starting test...")
 
-    ttft, tps, tokens = make_streaming_request(model, TEST_PROMPT, api_key, endpoint)
+    # Distinct prompt per test: concurrent workers must not share a
+    # cacheable prompt (see randomized_prompt).
+    prompt = randomized_prompt(TEST_PROMPT)
+    ttft, tps, tokens = make_streaming_request(model, prompt, api_key, endpoint)
 
     # Use math.isinf for reliable infinity check
     if math.isinf(ttft):

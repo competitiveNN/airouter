@@ -5119,7 +5119,7 @@ func BenchmarkFallbackLatency(b *testing.B) {
 	backend2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(ChatCompletionResponse{
-			ID: "ok", Object: "chat.completion", Created: 1,
+			ID: "ok", Object: "chat.completion", Created: 1, Model: "m2",
 			Choices: []ChatCompletionChoice{{Message: ChatCompletionMessage{Role: "assistant", Content: "ok"}}},
 		})
 	}))
@@ -5142,13 +5142,17 @@ func BenchmarkFallbackLatency(b *testing.B) {
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
 
-	body := `{"model":"smart","messages":[{"role":"user","content":"hi"}]}`
-
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		// httptest.NewRequest returns a fresh request with a fresh body
 		// reader each iteration, so we must recreate the request rather
 		// than reuse one (MaxBytesReader wraps r.Body and drains it).
+		// The prompt carries a unique nonce per iteration (and per
+		// retry below): a constant body would pin every iteration to
+		// one content-derived session, so the measured latency would
+		// describe the sticky/cached path, not a fresh fallback walk.
+		// Non-streaming on purpose: backend2 answers JSON.
+		body := `{"model":"smart","messages":[{"role":"user","content":"bench ` + benchNonce() + `"}]}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 		rec := httptest.NewRecorder()
 		gateway.HandleChatCompletions(rec, req)
@@ -5158,7 +5162,7 @@ func BenchmarkFallbackLatency(b *testing.B) {
 			// benchmark measures the fallback path, not an exhausted walk.
 			router.RecordSuccess(&ModelEndpoint{Provider: "a", Model: "m1"})
 			rec2 := httptest.NewRecorder()
-			req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"smart","messages":[{"role":"user","content":"bench `+benchNonce()+`"}]}`))
 			gateway.HandleChatCompletions(rec2, req2)
 			if rec2.Code != 200 {
 				b.Fatalf("expected 200 after reset, got %d", rec2.Code)
