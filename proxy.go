@@ -3596,8 +3596,12 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// "content":"". That chatty-but-empty traffic is exactly the stall
 		// the watchdog exists to catch, so the cheap hit is confirmed against
 		// the actual delta before it resets the window.
+		// Round 62: on a folded event the walk already proved whether a
+		// delta carried non-empty output, so the five-scan byte oracle is
+		// only paid on declined folds (unframed/malformed payloads).
+		carriesOutput := foldPayload && (evFold.outputNonEmpty || evFold.reasoningNonEmpty || evFold.outerTokens)
 		if markUpstreamActivity != nil && (hasTokens || hasToolCallsNeedle) &&
-			sseEventCarriesModelOutputPayload(finalPayload) {
+			(carriesOutput || (!foldPayload && sseEventCarriesModelOutputPayload(finalPayload))) {
 			// The upstream is producing output, so the model is working even
 			// though this event may be buffered (a pre-release reasoning
 			// block) or suppressed (a tool-call delta held until complete).
@@ -3649,7 +3653,17 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		// inverts SSE delta ordering and breaks clients that treat a late role
 		// marker as the start of a new message, so the output looked like two
 		// responses.
-		if !released && sseEventIsReleasePayload(finalPayload) {
+		// Round 62: a folded event's release verdict comes from the walk
+		// itself -- a non-empty delta content/tool_calls (or an
+		// outerTokens shape the oracle would also see) releases; anything
+		// else holds. Declined folds pay the byte oracle as before.
+		releaseEvent := false
+		if foldPayload {
+			releaseEvent = evFold.outputNonEmpty || evFold.outerTokens
+		} else {
+			releaseEvent = sseEventIsReleasePayload(finalPayload)
+		}
+		if !released && releaseEvent {
 			released = true
 			// The first token of this attempt is on its way to the client.
 			markFirstOutput()
@@ -4329,6 +4343,50 @@ func sseEventIsReleasePayload(payload []byte) bool {
 // its allocations entirely.
 func sseEventCarriesModelOutput(raw []byte) bool {
 	return sseEventCarriesModelOutputPayload(sseDataPayload(raw))
+}
+
+// sseValueSpanNonEmpty reports whether a validated JSON value span is
+// non-empty in sseValueNonEmptyForKeyBytes' semantics: a string with at
+// least one interior byte, an array with a non-space interior, or any
+// other non-null literal.
+func sseValueSpanNonEmpty(v []byte) bool {
+	for len(v) > 0 && (v[0] == ' ' || v[0] == '\t' || v[0] == '\n' || v[0] == '\r') {
+		v = v[1:]
+	}
+	if len(v) == 0 {
+		return false
+	}
+	switch v[0] {
+	case '"':
+		return len(v) > 2
+	case '[':
+		for _, c := range v[1:] {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				continue
+			}
+			return c != ']'
+		}
+		return false
+	default:
+		return !(len(v) == 4 && string(v) == "null")
+	}
+}
+
+// reasoningValueNonEmpty reports whether a reasoning member's raw value
+// span carries model output, in sseValueNonEmptyForKeyBytes' semantics: a
+// non-empty string, or any non-null non-string. The span was already
+// validated by scanJSONValue, so no whitespace handling beyond the value's
+// own first byte is needed.
+func reasoningValueNonEmpty(v []byte) bool {
+	if len(v) == 0 {
+		return false
+	}
+	switch v[0] {
+	case '"':
+		return len(v) > 2
+	default:
+		return !(len(v) == 4 && string(v) == "null")
+	}
 }
 
 func sseEventCarriesModelOutputPayload(payload []byte) bool {
@@ -5096,6 +5154,23 @@ type eventFold struct {
 	needleUsage     bool
 	needleToolCalls bool
 	needleTokens    bool
+	// Output facts (round 62): whether a delta the walk owns carried a
+	// non-empty content/reasoning/tool_calls value, in the exact semantics
+	// sseEventCarriesModelOutputPayload used to re-derive with up to five
+	// bytes.Index scans per event. Tracked for EVERY choice (not only the
+	// first) because the release/activity gates ask about the event, not the
+	// first choice; content emptiness for the tool-delta-only predicate
+	// stays first-choice-only above. Only meaningful when the scan
+	// succeeded, which is the only case the caller consults it.
+	outputNonEmpty    bool
+	reasoningNonEmpty bool
+	// outerTokens (round 62): a content/tool_calls key with a non-empty
+	// value appeared somewhere the walk does NOT own -- a choice-level
+	// member or a delta member in a non-string/non-null shape the delta
+	// cases decline without failing (content as an array). The byte-scan
+	// oracle sees those; the fold facts do not. When set, the release gate
+	// must consult the oracle instead of the fold facts alone.
+	outerTokens bool
 }
 
 func (f *eventFold) reset() {
@@ -5115,6 +5190,9 @@ func (f *eventFold) reset() {
 	f.needleUsage = false
 	f.needleToolCalls = false
 	f.needleTokens = false
+	f.outputNonEmpty = false
+	f.reasoningNonEmpty = false
+	f.outerTokens = false
 }
 
 // toolDeltaOnly is mergeToolDeltasFast's predicate over the collected facts.
@@ -5411,6 +5489,12 @@ func scanChoiceFold(payload []byte, i int, fold *eventFold, wantReasoning bool, 
 			if !vok {
 				return 0, false, false, false
 			}
+			if (len(key) == 7 && key[0] == 'c' && string(key) == "content") ||
+				(len(key) == 10 && key[0] == 't' && string(key) == "tool_calls") {
+				if sseValueSpanNonEmpty(payload[i:end]) {
+					fold.outerTokens = true
+				}
+			}
 			i = end
 		}
 		i = skipJSONSpace(payload, i)
@@ -5496,11 +5580,13 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool, w
 					fold.contentEsc = b
 					if len(b) > escStart {
 						contentEmpty = false
+						fold.outputNonEmpty = true
 					}
 				} else {
 					contentSpan = text
 					if len(text) > 0 {
 						contentEmpty = false
+						fold.outputNonEmpty = true
 					}
 				}
 				i = end
@@ -5510,6 +5596,20 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool, w
 				end, vok := scanJSONValue(payload, i)
 				if !vok {
 					return 0, false, false, false
+				}
+				i = end
+				break
+			}
+			if i < len(payload) && payload[i] == '[' {
+				// Content as a parts array: the fold does not accumulate
+				// it (the legacy delta reader declines the same shape),
+				// so record the oracle-visible fact and skip the value.
+				end, vok := scanJSONValue(payload, i)
+				if !vok {
+					return 0, false, false, false
+				}
+				if sseValueSpanNonEmpty(payload[i:end]) {
+					fold.outerTokens = true
 				}
 				i = end
 				break
@@ -5524,6 +5624,9 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool, w
 			if wantReasoning {
 				rc = payload[i:end]
 			}
+			if reasoningValueNonEmpty(payload[i:end]) {
+				fold.reasoningNonEmpty = true
+			}
 			i = end
 		case len(key) == 9 && key[0] == 'r' && string(key) == "reasoning":
 			fold.needleTokens = true
@@ -5534,6 +5637,9 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool, w
 			if wantReasoning {
 				rf = payload[i:end]
 			}
+			if reasoningValueNonEmpty(payload[i:end]) {
+				fold.reasoningNonEmpty = true
+			}
 			i = end
 		case len(key) == 14 && key[0] == 'r' && string(key) == "reasoning_text":
 			fold.needleTokens = true
@@ -5543,6 +5649,9 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool, w
 			}
 			if wantReasoning {
 				rt = payload[i:end]
+			}
+			if reasoningValueNonEmpty(payload[i:end]) {
+				fold.reasoningNonEmpty = true
 			}
 			i = end
 		case len(key) == 10 && key[0] == 't' && string(key) == "tool_calls":
@@ -5574,6 +5683,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool, w
 			}
 			if n := skipJSONSpace(payload, i+1); n < len(payload) && payload[n] != ']' {
 				hasTools = true
+				fold.outputNonEmpty = true
 			}
 			fold.strip = append(fold.strip, jsonEdit{Start: keyStart, End: te})
 			i = te

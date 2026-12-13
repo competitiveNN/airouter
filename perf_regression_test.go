@@ -867,6 +867,52 @@ var payloadHoistCorpus = []string{
 // from the framed event: the hoist must not change any decision. It also pins
 // accumulateDeltaPayload against accumulateDelta, whose framing walk it
 // replaces on the hot path.
+// TestEventFoldOutputFactsMatchNeedleOracle pins the round-62 fold facts
+// against the byte-scan oracle on the hoist corpus plus shapes where the two
+// readings can disagree: content/tool_calls outside a delta, a second
+// choice carrying the output, reasoning in a choice-level (non-delta)
+// member, and non-string reasoning values.
+func TestEventFoldOutputFactsMatchNeedleOracle(t *testing.T) {
+	cases := append([]string{}, payloadHoistCorpus...)
+	cases = append(cases,
+		`data: {"choices":[{"delta":{"content":"hi"},"text":"x"}]}`+"\n\n",
+		`data: {"choices":[{"delta":{}},{"delta":{"content":"second"}}]}`+"\n\n",
+		`data: {"choices":[{"delta":{"reasoning":[1,2]}}]}`+"\n\n",
+		`data: {"choices":[{"delta":{"reasoning":123}}]}`+"\n\n",
+		`data: {"choices":[{"delta":{"tool_calls":null}}]}`+"\n\n",
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}`+"\n\n",
+		`data: {"choices":[{"delta":{"content":[1]}}]}`+"\n\n",
+	)
+	for _, c := range cases {
+		raw := []byte(c)
+		payload := sseDataPayload(raw)
+		var fold eventFold
+		fold.reset()
+		ok := scanEventFold(payload, &fold, true, true)
+		wantOut := sseEventCarriesModelOutputPayload(payload)
+		gotOut := ok && (fold.outputNonEmpty || fold.reasoningNonEmpty || fold.outerTokens)
+		if ok && gotOut != wantOut {
+			t.Errorf("fold output=%v (out=%v reason=%v) want %v for %q", gotOut, fold.outputNonEmpty, fold.reasoningNonEmpty, wantOut, c)
+		}
+		// Release verdict: fold (output|outer) must equal the oracle's
+		// content/tool_calls-only reading on every folded shape.
+		if ok {
+			wantRel := sseValueNonEmptyForKeyBytes(payload, needleContent) ||
+				sseValueNonEmptyForKeyBytes(payload, needleToolCalls)
+			gotRel := fold.outputNonEmpty || fold.outerTokens
+			if gotRel != wantRel {
+				t.Errorf("fold release=%v want %v for %q", gotRel, wantRel, c)
+			}
+		}
+		if ok && fold.reasoningNonEmpty {
+			// Reasoning output must also register as model output.
+			if !wantOut {
+				t.Errorf("reasoningNonEmpty but oracle says no output for %q", c)
+			}
+		}
+	}
+}
+
 func TestPayloadHelpersMatchTheFramingWalk(t *testing.T) {
 	for _, c := range payloadHoistCorpus {
 		raw := []byte(c)
