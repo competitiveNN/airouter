@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -307,6 +309,41 @@ func appendItemJSON(dst []byte, it item) []byte {
 	return append(dst, '}')
 }
 
+// appendCallIDJSON encodes one function_call item's call_id field:
+// firstNonEmpty(tc.idB, fmt.Sprintf("call_%d", i)) without materializing
+// tc.idB as a string (or paying Sprintf when an id is present, which the
+// eager firstNonEmpty argument evaluation used to do for every call).
+func appendCallIDJSON(dst []byte, idB []byte, i int) []byte {
+	if len(idB) > 0 {
+		return appendJSONBytesString(dst, idB)
+	}
+	dst = append(dst, `"call_`...)
+	dst = strconv.AppendInt(dst, int64(i), 10)
+	return append(dst, '"')
+}
+
+// appendFunctionCallItemJSON encodes a function_call item exactly as
+// appendItemJSON does for a Type=="function_call" item, reading the
+// accumulator's byte fields directly. The field order and omission
+// rules are appendItemJSON's: type, id, call_id (firstNonEmpty
+// fallback included), name and arguments, the last two omitted when
+// empty; role/content/output never appear on a tool-call item.
+func appendFunctionCallItemJSON(dst []byte, tc streamToolCall, itemID []byte, n int) []byte {
+	dst = append(dst, `{"type":"function_call","id":`...)
+	dst = appendJSONBytesString(dst, itemID)
+	dst = append(dst, `,"call_id":`...)
+	dst = appendCallIDJSON(dst, tc.idB, n)
+	if len(tc.nameB) > 0 {
+		dst = append(dst, `,"name":`...)
+		dst = appendJSONBytesString(dst, tc.nameB)
+	}
+	if len(tc.argsB) > 0 {
+		dst = append(dst, `,"arguments":`...)
+		dst = appendJSONBytesString(dst, tc.argsB)
+	}
+	return append(dst, '}')
+}
+
 func appendRespSkeletonJSON(dst []byte, sk respSkeleton) []byte {
 	dst = append(dst, `{"id":`...)
 	dst = appendJSONString(dst, sk.ID)
@@ -407,6 +444,165 @@ func (e *respLifecycleEvent) appendEventJSON(dst []byte) []byte {
 	dst = append(dst, `,"response":`...)
 	dst = appendRespSkeletonJSON(dst, e.Response)
 	return append(dst, '}')
+}
+
+// appendJSONBytesString appends b as a JSON string (HTML escaping off),
+// exactly as appendJSONString does for string(b) -- but without
+// materializing b as a string first. finish's tool-call events encode the
+// accumulator's []byte fields directly through this, so no per-call
+// string copies are made just to re-encode them.
+func appendJSONBytesString(dst, b []byte) []byte {
+	if len(b) == 0 {
+		return append(dst, '"', '"')
+	}
+	return appendJSONEncoded(dst, b)
+}
+
+// newCorrelationIDBytes is newCorrelationID's byte-native twin: the
+// same "stem_" + 16-hex-bytes shape, minted straight into a []byte so
+// finish's tool-call events never materialize the id as a string just
+// to re-encode it (output's item keeps string(itemID) once, as before).
+// The RNG-failure fallback matches randomHex's: sixteen '0's.
+func newCorrelationIDBytes(stem string) []byte {
+	if stem == "" {
+		stem = "resp"
+	}
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		b := make([]byte, 0, len(stem)+1+16)
+		b = append(b, stem...)
+		b = append(b, '_')
+		for i := 0; i < 16; i++ {
+			b = append(b, '0')
+		}
+		return b
+	}
+	dst := make([]byte, 0, len(stem)+1+16)
+	dst = append(dst, stem...)
+	dst = append(dst, '_')
+	var hexbuf [16]byte
+	hex.Encode(hexbuf[:], raw[:])
+	return append(dst, hexbuf[:]...)
+}
+
+// callIDString is firstNonEmpty(string(idB), "call_<i>") without the
+// eager Sprintf: an absent id pays the format, a present id never
+// touches it. finish uses it once per call for output's CallID; the
+// streamed events spell the same value through appendCallIDJSON.
+func callIDString(idB []byte, i int) string {
+	if len(idB) > 0 {
+		return string(idB)
+	}
+	return fmt.Sprintf("call_%d", i)
+}
+
+// emitFunctionCallItem streams a response.output_item.added/.done
+// event for one tool call straight into the reused frame buffer.
+// It is finish's tool-call envelope: routing a fresh respItemEvent
+// through emit's any payload boxed it per event, for an item the
+// hand encoder already writes. The prefix and suffix frames are
+// byte-identical to emit's; the item body is
+// appendFunctionCallItemJSON's.
+func (s *responsesStreamWriter) emitFunctionCallItem(name string, outputIndex int, tc streamToolCall, itemID []byte, n int) {
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, name...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, `{"type":`...)
+	frame = appendJSONString(frame, name)
+	frame = append(frame, `,"sequence_number":`...)
+	frame = strconv.AppendInt(frame, int64(s.seq), 10)
+	s.seq++
+	frame = append(frame, `,"output_index":`...)
+	frame = strconv.AppendInt(frame, int64(outputIndex), 10)
+	frame = append(frame, `,"item":`...)
+	frame = appendFunctionCallItemJSON(frame, tc, itemID, n)
+	frame = append(frame, '}', '\n', '\n')
+	s.frame = frame
+	if _, err := s.w.Write(frame); err == nil {
+		s.flusher.Flush()
+	}
+}
+
+// emitArgsDone streams a response.function_call_arguments.done event
+// straight into the reused frame buffer, the twin of
+// emitFunctionCallItem for the respArgsDoneEvent shape. call_id is
+// firstNonEmpty(tc.idB, "call_<n>") -- the same fallback the item
+// carries, encoded without materializing either. name/arguments are
+// emitted even when empty, exactly as appendEventJSON does for
+// respArgsDoneEvent (its json tags carry no omitempty).
+func (s *responsesStreamWriter) emitArgsDone(tc streamToolCall, itemID []byte, n int) {
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, evFunctionCallArgsDone...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, `{"type":`...)
+	frame = appendJSONString(frame, evFunctionCallArgsDone)
+	frame = append(frame, `,"sequence_number":`...)
+	frame = strconv.AppendInt(frame, int64(s.seq), 10)
+	s.seq++
+	frame = append(frame, `,"item_id":`...)
+	frame = appendJSONBytesString(frame, itemID)
+	frame = append(frame, `,"call_id":`...)
+	frame = appendCallIDJSON(frame, tc.idB, n)
+	frame = append(frame, `,"name":`...)
+	frame = appendJSONBytesString(frame, tc.nameB)
+	frame = append(frame, `,"arguments":`...)
+	frame = appendJSONBytesString(frame, tc.argsB)
+	frame = append(frame, '}', '\n', '\n')
+	s.frame = frame
+	if _, err := s.w.Write(frame); err == nil {
+		s.flusher.Flush()
+	}
+}
+
+// appendTerminalSkeletonJSON encodes the response object of the
+// terminal lifecycle event exactly as appendRespSkeletonJSON does
+// for a skeleton built by skeleton(status) with Output set, but
+// reading the items through appendItemJSON off the caller's slice.
+// finish keeps that slice address-stable until the frame is written.
+func (s *responsesStreamWriter) appendTerminalSkeletonJSON(dst []byte, status string, output []item) []byte {
+	dst = append(dst, `{"id":`...)
+	dst = appendJSONString(dst, s.respID)
+	dst = append(dst, `,"object":"response","created_at":`...)
+	dst = strconv.AppendInt(dst, s.created, 10)
+	dst = append(dst, `,"status":`...)
+	dst = appendJSONString(dst, status)
+	dst = append(dst, `,"model":`...)
+	dst = appendJSONString(dst, s.model)
+	dst = append(dst, `,"output":[`...)
+	for i, it := range output {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendItemJSON(dst, it)
+	}
+	return append(dst, ']')
+}
+
+// emitTerminal streams the response.completed/.incomplete lifecycle
+// event straight into the reused frame buffer: emit's envelope
+// around appendTerminalSkeletonJSON, with the skeleton's usage and
+// error absent (skeleton() leaves both nil for finish's status). The
+// tail is the skeleton's closing brace plus the frame terminator,
+// matching emit's '}' + "\n\n".
+func (s *responsesStreamWriter) emitTerminal(name, status string, output []item) {
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, name...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, `{"type":`...)
+	frame = appendJSONString(frame, name)
+	frame = append(frame, `,"sequence_number":`...)
+	frame = strconv.AppendInt(frame, int64(s.seq), 10)
+	s.seq++
+	frame = append(frame, `,"response":`...)
+	frame = s.appendTerminalSkeletonJSON(frame, status, output)
+	frame = append(frame, '}', '}', '\n', '\n')
+	s.frame = frame
+	if _, err := s.w.Write(frame); err == nil {
+		s.flusher.Flush()
+	}
 }
 
 // openTextItem lazily opens the assistant message + its text part. It is
@@ -554,32 +750,42 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 	// lifecycle. The id and call_id are minted once and reused across the
 	// added/args-done/done events so a client can correlate them. Output
 	// indices start at 1 when a message item occupies index 0, else at 0.
+	//
+	// The three events per call stream their frames from the reused
+	// buffer (emitFunctionCallItem/emitArgsDone) and encode the
+	// accumulator's byte fields directly: the old path materialized
+	// ID/Name/Arguments as strings (twice for Arguments) and boxed a
+	// payload per event -- the MultiTool profile's finish owned
+	// fraction. appendFunctionCallItemJSON reproduces appendItemJSON's
+	// field order and omission rules for tool calls; the terminal
+	// lifecycle event likewise streams from output via emitTerminal,
+	// so no []item copy and no boxed respLifecycleEvent are made here.
+	// output's backing store is pre-grown once to its final size so the
+	// appends below never reallocate it out from under the streamed
+	// encodes.
 	base := 0
 	if s.sawText {
 		base = 1
 	}
+	want := base + len(toolCalls)
+	if cap(output) < want {
+		grown := make([]item, len(output), want)
+		copy(grown, output)
+		output = grown
+	}
 	for i, tc := range toolCalls {
-		itemID := newCorrelationID("fc")
-		callID := firstNonEmpty(tc.ID(), fmt.Sprintf("call_%d", i))
-		fc := item{
+		itemID := newCorrelationIDBytes("fc")
+		idx := base + i
+		s.emitFunctionCallItem(evOutputItemAdded, idx, tc, itemID, i)
+		s.emitArgsDone(tc, itemID, i)
+		s.emitFunctionCallItem(evOutputItemDone, idx, tc, itemID, i)
+		output = append(output, item{
 			Type:      "function_call",
-			ID:        itemID,
-			CallID:    callID,
-			Name:      tc.Name(),
-			Arguments: tc.Arguments(),
-		}
-		s.emit(evOutputItemAdded, &respItemEvent{
-			OutputIndex: base + i,
-			Item:        fc,
+			ID:        string(itemID),
+			CallID:    callIDString(tc.idB, i),
+			Name:      string(tc.nameB),
+			Arguments: string(tc.argsB),
 		})
-		s.emit(evFunctionCallArgsDone, &respArgsDoneEvent{
-			ItemID:    itemID,
-			CallID:    callID,
-			Name:      tc.Name(),
-			Arguments: tc.Arguments(),
-		})
-		s.emit(evOutputItemDone, &respItemEvent{OutputIndex: base + i, Item: fc})
-		output = append(output, fc)
 	}
 
 	status := "completed"
@@ -588,9 +794,7 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 		status = "incomplete"
 		event = evResponseIncomplete
 	}
-	final := s.skeleton(status)
-	final.Output = output
-	s.emit(event, &respLifecycleEvent{Response: final})
+	s.emitTerminal(event, status, output)
 }
 
 // fail emits a response.failed event. Used when the upstream errors after the
