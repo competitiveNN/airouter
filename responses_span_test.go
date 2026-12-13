@@ -896,3 +896,16 @@ func TestResponsesSkeletonFramesByteParity(t *testing.T) {
 		t.Errorf("streamed skeleton/message frames differ from boxed emit:\ngot  = %s\nwant = %s", got, ref.String())
 	}
 }
+
+// TestResponsesStreamWriterFrameWarm pins the constructor's frame-buffer
+// capacity: the reused emit scratch starts warm (512B) so the first
+// delta/tool frames do not re-double it from the skeleton frames'
+// capacity. Removing the warm-up must fail here, not just slow the
+// benchmarks (66 -> 61 allocs on the tool-bearing fixture).
+func TestResponsesStreamWriterFrameWarm(t *testing.T) {
+	var out bytes.Buffer
+	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+	if cap(sw.frame) < 512 {
+		t.Fatalf("frame cap = %d, want >= 512 (warmed in constructor)", cap(sw.frame))
+	}
+}
