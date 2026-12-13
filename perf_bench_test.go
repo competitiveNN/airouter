@@ -6,13 +6,52 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // benchFlusher is an io.Writer + http.Flusher that discards everything: the
 // benchmark measures the gateway's per-event work, not the client socket.
+// benchNonceSeq makes every benchmark request body distinct per
+// iteration AND per parallel worker: the session id is derived from
+// model + opening messages (api.go bodySessionID), so a constant body
+// pins every iteration to one sticky session and one warmed upstream
+// cache entry. The numbers then describe the sticky/cache path, not
+// the fresh-request path production traffic takes. A monotonic
+// atomic counter (not a random draw) keeps bodies reproducible in
+// shape while guaranteeing no two iterations in a run collide.
+var benchNonceSeq atomic.Uint64
+
+func benchNonce() string {
+	return strconv.FormatUint(benchNonceSeq.Add(1), 10)
+}
+
+// benchChatBody returns a one-turn chat body whose user prompt carries
+// a unique nonce, so each iteration derives a distinct session.
+func benchChatBody(model, nonce string) string {
+	return `{"model":"` + model + `","stream":true,"messages":[{"role":"user","content":"bench ` + nonce + `"}]}`
+}
+
+// benchLargeBody returns the large-chat fixture with a unique nonce in
+// the FIRST user turn (the session anchor), so iterations derive
+// distinct sessions while the body size stays at the production shape.
+func benchLargeBody(nonce string) []byte {
+	body := largeChatBody()
+	anchor := []byte(`{"role":"user","content":"`)
+	i := bytes.Index(body, anchor)
+	if i < 0 {
+		panic("largeChatBody: no user anchor for bench nonce")
+	}
+	out := make([]byte, 0, len(body)+len(nonce)+8)
+	out = append(out, body[:i+len(anchor)]...)
+	out = append(out, "bench-"+nonce+" "...)
+	out = append(out, body[i+len(anchor):]...)
+	return out
+}
+
 type benchFlusher struct{}
 
 func (benchFlusher) Write(p []byte) (int, error) { return len(p), nil }
@@ -117,10 +156,12 @@ func BenchmarkChatStreamRequest(b *testing.B) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	body := `{"model":"smart","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		// Distinct prompt per iteration: a constant body would pin
+		// every iteration to the same content-derived session.
+		body := benchChatBody("smart", benchNonce())
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 		rec := httptest.NewRecorder()
 		gateway.HandleChatCompletions(rec, req)
@@ -128,6 +169,44 @@ func BenchmarkChatStreamRequest(b *testing.B) {
 			b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 		}
 	}
+}
+
+// BenchmarkChatStreamRequestParallel is the concurrent twin: N workers
+// issue requests simultaneously, each with its own randomized prompt
+// (benchNonce is atomic, so parallel iterations never collide on a
+// session). Without the nonce every worker would present the same
+// opening turn, share one sticky session, and measure the cache/sticky
+// path instead of concurrent fresh sessions.
+func BenchmarkChatStreamRequestParallel(b *testing.B) {
+	stream := buildChunkStream(50)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, stream)
+	}))
+	defer backend.Close()
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers:   map[string]ProviderConfig{"a": {URL: backend.URL}},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "a", Model: "m1"}}},
+		},
+	}
+	router := NewRouter(cfg, "")
+	proxy := NewProxy(cfg)
+	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			body := benchChatBody("smart", benchNonce())
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			gateway.HandleChatCompletions(rec, req)
+			if rec.Code != 200 {
+				b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+			}
+		}
+	})
 }
 
 // BenchmarkLargeChatStreamRequest is BenchmarkChatStreamRequest with the body
@@ -150,11 +229,14 @@ func BenchmarkLargeChatStreamRequest(b *testing.B) {
 	router := NewRouter(cfg, "")
 	proxy := NewProxy(cfg)
 	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
-	body := string(largeChatBody())
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		// Distinct first-turn nonce per iteration: a constant 550 KB
+		// body would pin every iteration to one sticky session and
+		// hide the fresh-session selection cost entirely.
+		body := benchLargeBody(benchNonce())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
 		rec := httptest.NewRecorder()
 		gateway.HandleChatCompletions(rec, req)
 		if rec.Code != 200 {
@@ -269,10 +351,13 @@ func BenchmarkQuotaDeadFallbacks(b *testing.B) {
 		// the order the config declared, so every request re-pays the dead
 		// head until the walk reaches the live model.
 		router.ClearErrors("")
-		// A distinct conversation per iteration: the session id is derived
-		// from the body, so a constant body would pin the session to the live
-		// model after the first iteration and skip the dead head entirely.
-		body := `{"model":"smart","stream":true,"messages":[{"role":"user","content":"hi ` + fmt.Sprintf("%d", i) + `"}]}`
+		// A distinct conversation per iteration AND per parallel
+		// worker: the session id is derived from the body, so a
+		// constant body would pin the session to the live model
+		// after the first iteration and skip the dead head entirely.
+		// benchNonce is the shared atomic counter, so concurrent
+		// iterations never collide.
+		body := benchChatBody("smart", benchNonce())
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 		rec := httptest.NewRecorder()
 		gateway.HandleChatCompletions(rec, req)
@@ -280,6 +365,62 @@ func BenchmarkQuotaDeadFallbacks(b *testing.B) {
 			b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 		}
 	}
+}
+
+// BenchmarkQuotaDeadFallbacksParallel is the concurrent twin: workers
+// race through the dead head simultaneously. Each iteration draws its
+// own nonce (atomic counter), so no two workers share a session; the
+// ClearErrors reset per iteration is kept so every request re-pays the
+// dead head instead of measuring a chain already ranked around it.
+func BenchmarkQuotaDeadFallbacksParallel(b *testing.B) {
+	deadBody := strings.Repeat(`{"error":{"message":"quota exceeded for this key on model ","code":429}}`, 8000)
+	stream := buildChunkStream(20)
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, deadBody)
+	}))
+	defer dead.Close()
+	alive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, stream)
+	}))
+	defer alive.Close()
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers: map[string]ProviderConfig{
+			"dead1": {URL: dead.URL},
+			"dead2": {URL: dead.URL},
+			"alive": {URL: alive.URL},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "dead1", Model: "quota-dead-a", Intelligence: float64Ptr(90)},
+				{Provider: "dead2", Model: "quota-dead-b", Intelligence: float64Ptr(89)},
+				{Provider: "alive", Model: "healthy", Intelligence: float64Ptr(50)},
+			}},
+		},
+	}
+	router := NewRouter(cfg, "")
+	defer router.Close()
+	proxy := NewProxy(cfg)
+	gateway := NewGatewayContext(router, proxy, cfg, "", "", true)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			router.ClearErrors("")
+			body := benchChatBody("smart", benchNonce())
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			gateway.HandleChatCompletions(rec, req)
+			if rec.Code != 200 {
+				b.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+			}
+		}
+	})
 }
 
 // largeChatBody builds a ~550 KB conversation: the body size the live daemon

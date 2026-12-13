@@ -1175,6 +1175,11 @@ func TestChatPageBenchmarkUI(t *testing.T) {
 		"var BENCH_DEPTHS = [512, 4096, 16384, 65536];",
 		"var BENCH_MAX_TOKENS = 256;",
 		"function benchPrompt",
+		// Distinct prompt per concurrent request: identical
+		// prompts would share one content-derived session and
+		// could be served from an upstream cache artifact, so
+		// the numbers would describe the cache, not the model.
+		"benchPrompt(depth, runNonce + '-' + depthIdx + '-' + i)",
 		"function runBenchmark",
 		"function benchWindowLabel",
 		"$('bench-window-val').textContent = benchWindowLabel();",
