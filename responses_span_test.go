@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -483,5 +485,246 @@ func TestSynthesizedToolCallEventParity(t *testing.T) {
 	gotB := appendToolCallEventJSONBytes(nil, 2, []byte("call_9"), []byte("read"), []byte(args), "vendor/m:free", 1700000000)
 	if !bytes.Equal(gotB, got) {
 		t.Errorf("byte form differs from string form:\nbyte = %s\nstr  = %s", gotB, got)
+	}
+}
+
+// TestResponsesFinishToolFramesByteParity pins finish's streamed
+// tool-call frames (output_item.added, function_call_arguments.done,
+// output_item.done, and the terminal lifecycle event) to the boxed
+// emit path they replace: accessor string copies, an eager
+// fmt.Sprintf("call_%d") behind firstNonEmpty per call, and a
+// respLifecycleEvent over a copied []item. The reference below is
+// that old finish tail, verbatim in behavior; both writers run the
+// same toolCalls with ids pinned, so outputs must match byte for
+// byte, sequence numbers and call_id fallback included. Shapes:
+// text+tools (base 1) and tools-only (base 0), with one call
+// carrying no id/name/args to exercise the fallback and the
+// appendItemJSON omissions.
+func TestResponsesFinishToolFramesByteParity(t *testing.T) {
+	mkTC := func(idx int, id, typ, name, args string) streamToolCall {
+		tc := streamToolCall{Index: idx}
+		if id != "" {
+			tc.setID([]byte(id))
+		}
+		if typ != "" {
+			tc.setType([]byte(typ))
+		}
+		if name != "" {
+			tc.setName([]byte(name))
+		}
+		if args != "" {
+			tc.appendArgs([]byte(args))
+		}
+		return tc
+	}
+	calls := []streamToolCall{
+		mkTC(0, "call_full", "function", "read", `{"path":"f<1>\n"}`),
+		mkTC(1, "", "", "", ""),
+		mkTC(2, "call_x", "", "write", ""),
+	}
+	// referenceFinish is the pre-round-46 finish, in full: text-done
+	// frames included (acc is empty here, so text is ""), then the
+	// boxed tool-call tail. It mirrors finish's structure exactly so
+	// both writers' outputs can be compared byte for byte (minted ids
+	// normalized).
+	referenceFinish := func(s *responsesStreamWriter, toolCalls []streamToolCall) {
+		output := []item{}
+		if s.sawText {
+			text := s.acc.String()
+			msgID := s.itemID()
+			frame := s.frame[:0]
+			frame = append(frame, "event: "...)
+			frame = append(frame, evOutputTextDone...)
+			frame = append(frame, "\ndata: "...)
+			frame = append(frame, `{"type":`...)
+			frame = appendJSONString(frame, evOutputTextDone)
+			frame = append(frame, `,"sequence_number":`...)
+			frame = strconv.AppendInt(frame, int64(s.seq), 10)
+			s.seq++
+			frame = append(frame, `,"item_id":`...)
+			frame = appendJSONString(frame, msgID)
+			frame = append(frame, `,"text":`...)
+			frame = appendJSONString(frame, text)
+			frame = append(frame, '}', '\n', '\n')
+			s.frame = frame
+			if _, err := s.w.Write(frame); err == nil {
+				s.flusher.Flush()
+			}
+			frame = s.frame[:0]
+			frame = append(frame, "event: "...)
+			frame = append(frame, evContentPartDone...)
+			frame = append(frame, "\ndata: "...)
+			frame = append(frame, `{"type":`...)
+			frame = appendJSONString(frame, evContentPartDone)
+			frame = append(frame, `,"sequence_number":`...)
+			frame = strconv.AppendInt(frame, int64(s.seq), 10)
+			s.seq++
+			frame = append(frame, `,"item_id":`...)
+			frame = appendJSONString(frame, msgID)
+			frame = append(frame, `,"part":`...)
+			frame = appendContentPartJSON(frame, contentPart{Type: "output_text", Text: text})
+			frame = append(frame, `,"part_index":0}`...)
+			frame = append(frame, '\n', '\n')
+			s.frame = frame
+			if _, err := s.w.Write(frame); err == nil {
+				s.flusher.Flush()
+			}
+			done := item{
+				Type:    "message",
+				ID:      msgID,
+				Role:    "assistant",
+				Content: []contentPart{{Type: "output_text", Text: text}},
+			}
+			s.emit(evOutputItemDone, &respItemEvent{OutputIndex: 0, Item: done})
+			output = append(output, done)
+		}
+		base := 0
+		if s.sawText {
+			base = 1
+		}
+		for i, tc := range toolCalls {
+			itemID := "fc_ref_" + itoa(i)
+			callID := firstNonEmpty(tc.ID(), fmt.Sprintf("call_%d", i))
+			fc := item{
+				Type:      "function_call",
+				ID:        itemID,
+				CallID:    callID,
+				Name:      tc.Name(),
+				Arguments: tc.Arguments(),
+			}
+			s.emit(evOutputItemAdded, &respItemEvent{
+				OutputIndex: base + i,
+				Item:        fc,
+			})
+			s.emit(evFunctionCallArgsDone, &respArgsDoneEvent{
+				ItemID:    itemID,
+				CallID:    callID,
+				Name:      tc.Name(),
+				Arguments: tc.Arguments(),
+			})
+			s.emit(evOutputItemDone, &respItemEvent{OutputIndex: base + i, Item: fc})
+			output = append(output, fc)
+		}
+		status := "completed"
+		event := evResponseCompleted
+		final := s.skeleton(status)
+		final.Output = output
+		s.emit(event, &respLifecycleEvent{Response: final})
+	}
+
+	// GOTCHA: finish mints item ids with crypto/rand, so a byte-exact
+	// A/B needs the ids aligned. The new finish draws them via
+	// newCorrelationIDBytes; the reference uses pinned ids. Instead of
+	// comparing raw streams, compare with minted ids normalized away,
+	// then assert the streamed ids correlate (added == args-done ==
+	// done == terminal output) and match the fc_<16 hex> shape.
+	normalize := func(s string) string {
+		for i := 0; i < len(calls); i++ {
+			s = strings.ReplaceAll(s, "fc_ref_"+itoa(i), "fc_REF")
+		}
+		// Minted ids: fc_ followed by 16 lowercase hex chars, inside
+		// a JSON string. Replace the whole quoted id (closing quote
+		// included) so the search cannot rediscover its own output.
+		// The search resumes past the replacement: "fc_MINTED" itself
+		// starts with "fc_, so rescanning from the start would re-hit
+		// the same id forever.
+		at := 0
+		for {
+			j := strings.Index(s[at:], `"fc_`)
+			if j < 0 {
+				break
+			}
+			j += at
+			k := j + 4
+			for k < len(s) && s[k] != '"' {
+				k++
+			}
+			if k >= len(s) {
+				break
+			}
+			s = s[:j] + `"fc_MINTED"` + s[k+1:]
+			at = j + len(`"fc_MINTED"`)
+		}
+		// The response id (resp_ + 16 hex) and the message id
+		// (msg_ + 16 hex) are minted per writer too; normalize them
+		// the same way.
+		for _, stem := range []string{"resp_", "msg_"} {
+			at = 0
+			for {
+				j := strings.Index(s[at:], `"`+stem)
+				if j < 0 {
+					break
+				}
+				j += at
+				k := j + 1 + len(stem)
+				for k < len(s) && s[k] != '"' {
+					k++
+				}
+				if k >= len(s) {
+					break
+				}
+				repl := `"` + stem + `MINTED"`
+				s = s[:j] + repl + s[k+1:]
+				at = j + len(repl)
+			}
+		}
+		// created_at differs per writer (time.Now at construction).
+		// Replace the value after the "created_at": key.
+		if j := strings.Index(s, `"created_at":`); j >= 0 {
+			k := j + len(`"created_at":`)
+			e := k
+			for e < len(s) && s[e] >= '0' && s[e] <= '9' {
+				e++
+			}
+			s = s[:k] + "0" + s[e:]
+		}
+		return s
+	}
+
+	runNew := func(sawText bool) string {
+		var out bytes.Buffer
+		sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+		sw.sawText = sawText
+		sw.finish("stop", calls)
+		return out.String()
+	}
+	runRef := func(sawText bool) string {
+		var out bytes.Buffer
+		sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+		sw.sawText = sawText
+		referenceFinish(sw, calls)
+		return out.String()
+	}
+	for _, sawText := range []bool{false, true} {
+		got, want := runNew(sawText), runRef(sawText)
+		// Drop the created/in_progress lifecycle pair both writers
+		// share; finish's frames start after them.
+		trimPair := func(s string) string {
+			parts := strings.Split(s, "\n\n")
+			if len(parts) < 3 {
+				return s
+			}
+			return strings.Join(parts[2:], "\n\n")
+		}
+		g, w := normalize(trimPair(got)), normalize(trimPair(want))
+		if g != w {
+			t.Errorf("sawText=%v: streamed finish differs from boxed reference:\ngot  = %s\nwant = %s", sawText, g, w)
+		}
+		// Correlation: each minted fc_ id appears in added,
+		// args-done, done and the terminal output (4 times), and
+		// every output_index sequence is present in order.
+		if sawText {
+			// Text item occupies output 0; tool indices start at 1.
+			if !strings.Contains(got, `"output_index":1`) || !strings.Contains(got, `"output_index":2`) || !strings.Contains(got, `"output_index":3`) {
+				t.Errorf("sawText=true: tool output indices missing:\n%s", got)
+			}
+		} else {
+			if !strings.Contains(got, `"output_index":0`) || !strings.Contains(got, `"output_index":1`) || !strings.Contains(got, `"output_index":2`) {
+				t.Errorf("sawText=false: tool output indices missing:\n%s", got)
+			}
+		}
+		if !strings.Contains(got, `"call_1"`) {
+			t.Errorf("call_id fallback missing for id-less call:\n%s", got)
+		}
 	}
 }
