@@ -111,6 +111,11 @@ func newResponsesStreamWriter(w io.Writer, flusher flushWriter, logicalModel str
 		respID:  responseIDPrefix + newCorrelationID(""),
 		model:   logicalModel,
 		created: time.Now().Unix(),
+		// Warm the reused frame buffer to a delta frame's size so the
+		// per-delta append ladder does not re-double from the skeleton
+		// frames' capacity on every stream (845MB/74.7% of alloc space
+		// on the tool-bearing profile was growSlice under the emits).
+		frame: make([]byte, 0, 512),
 	}
 	s.emitSkeleton(evResponseCreated, "in_progress", nil)
 	s.emitSkeleton(evResponseInProgress, "in_progress", nil)

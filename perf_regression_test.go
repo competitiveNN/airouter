@@ -1466,6 +1466,96 @@ func TestScanJSONStringFactWindowBoundaries(t *testing.T) {
 	}
 }
 
+// scanJSONValueOracle is the pre-SWAR byte walk, kept as the test oracle
+// for scanJSONContainer: identical verdicts are the contract.
+func scanJSONValueOracle(body []byte, i int) (int, bool) {
+	if i >= len(body) {
+		return 0, false
+	}
+	switch body[i] {
+	case '"':
+		return scanJSONString(body, i)
+	case '{', '[':
+		depth := 0
+		for j := i; j < len(body); {
+			switch body[j] {
+			case '"':
+				end, ok := scanJSONString(body, j)
+				if !ok {
+					return 0, false
+				}
+				j = end
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return j + 1, true
+				}
+			}
+			j++
+		}
+		return 0, false
+	default:
+		if c := body[i]; c != '-' && (c < '0' || c > '9') && c != 't' && c != 'f' && c != 'n' {
+			return 0, false
+		}
+		j := i
+		for j < len(body) {
+			switch body[j] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return j, true
+			}
+			j++
+		}
+		return j, true
+	}
+}
+
+// TestScanJSONContainerMatchesOracle pins the SWAR container walk to the
+// byte walk it replaced: well-formed nesting of every shape, strings
+// carrying structural bytes and escapes, mismatched brackets the old
+// walk accepted via depth counting, and every failing shape (unterminated
+// container, bad string, control byte) on both sides.
+func TestScanJSONContainerMatchesOracle(t *testing.T) {
+	cases := []string{
+		`{}`, `[]`, `{"a":1}`, `[1,2,3]`, `{"a":{"b":[{}]},"c":[]}`,
+		`{"s":"{}[]\"x","n":-1.5e3,"t":true,"f":false,"z":null}`,
+		`[[[[[[[[[[1]]]]]]]]]]`,
+		`{"deep":` + strings.Repeat("[", 40) + `"]}]"{}"}` + strings.Repeat("]", 40) + `}`,
+		`{"pad":"` + strings.Repeat("p", 100) + `","k":"v"}`,
+		`{"a":1`, `[`, `{"a":"unterminated}`, `{"a":}`, `]`, `{]`, `[}`,
+		`{"a":"bad` + "\x01" + `ctrl"}`,
+		`{"a":"esc\\","b":2}`,
+		``,
+	}
+	for _, s := range cases {
+		body := []byte(s)
+		for i := 0; i <= len(body); i++ {
+			gotEnd, gotOK := scanJSONValue(body, i)
+			wantEnd, wantOK := scanJSONValueOracle(body, i)
+			if gotEnd != wantEnd || gotOK != wantOK {
+				t.Fatalf("scanJSONValue(%q, %d) = (%d,%v), oracle (%d,%v)", s, i, gotEnd, gotOK, wantEnd, wantOK)
+			}
+		}
+	}
+	// Deterministic sweep: structural bytes at every offset of a padded
+	// container, so the word path and the scalar tail both decide.
+	pad := strings.Repeat("abcdefgh", 10)
+	for pos := 0; pos < 72; pos++ {
+		for _, bad := range []byte{'{', '}', '[', ']', '"', '\\', 0x01} {
+			s := []byte(`{"k":"` + pad + `"}`)
+			s[7+pos] = bad
+			gotEnd, gotOK := scanJSONValue(s, 0)
+			wantEnd, wantOK := scanJSONValueOracle(s, 0)
+			if gotEnd != wantEnd || gotOK != wantOK {
+				t.Fatalf("pos %d byte %#x: got (%d,%v), oracle (%d,%v)", pos, bad, gotEnd, gotOK, wantEnd, wantOK)
+			}
+		}
+	}
+}
+
 // jsonStringValue's plain fast path must decode exactly what
 // json.Unmarshal decoded: plain ASCII and valid UTF-8 pass through raw;
 // escapes, raw control bytes, invalid UTF-8, and over-length values take
