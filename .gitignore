@@ -107,3 +107,5 @@ audit-notes*.md
 *_audit_report.*
 airouter-proxy
 opencode-serve
+
+/.scratch/

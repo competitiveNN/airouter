@@ -2140,6 +2140,90 @@ func TestParseToolSchemasScannedBodyVersion(t *testing.T) {
 	}
 }
 
+// TestToolSchemaSetFromSpanParity pins the span resolution against the
+// decoder oracle (parseToolSchemas) over the shapes the decoder accepted:
+// bare-string and array types, uppercase/whitespace normalization,
+// anyOf/oneOf/allOf nesting, $ref, null-only declarations, duplicate
+// members at every level, escaped member names, and the decline shapes
+// that must fall back to the decoder and still agree.
+func TestToolSchemaSetFromSpanParity(t *testing.T) {
+	wrap := func(tools string) []byte {
+		return []byte(`{"model":"work","messages":[{"role":"user","content":"hi"}],"tools":` + tools + `}`)
+	}
+	tool := func(fn string) string {
+		return `[{"type":"function","function":` + fn + `}]`
+	}
+	fn := func(name, props string) string {
+		return `{"name":"` + name + `","parameters":{"type":"object","properties":{` + props + `}}}`
+	}
+	cases := map[string][]byte{
+		"bare string type":     wrap(tool(fn("f", `"a":"integer"`))),
+		"type object":          wrap(tool(fn("f", `"a":{"type":"integer"}`))),
+		"uppercase type":       wrap(tool(fn("f", `"a":{"type":"INTEGER"}`))),
+		"padded type":          wrap(tool(fn("f", `"a":{"type":" Integer "}`))),
+		"type array first":     wrap(tool(fn("f", `"a":{"type":["integer","null"]}`))),
+		"type array nulls":     wrap(tool(fn("f", `"a":{"type":["null","number"]}`))),
+		"type array only null": wrap(tool(fn("f", `"a":{"type":["null"]}`))),
+		"null type":            wrap(tool(fn("f", `"a":{"type":"null"}`))),
+		"empty type":           wrap(tool(fn("f", `"a":{"type":""}`))),
+		"anyof null first":     wrap(tool(fn("f", `"a":{"anyOf":[{"type":"null"},{"type":"integer"}]}`))),
+		"oneof":                wrap(tool(fn("f", `"a":{"oneOf":[{"type":"boolean"}]}`))),
+		"allof":                wrap(tool(fn("f", `"a":{"allOf":[{"anyOf":[{"type":"number"}]}]}`))),
+		"anyof empty":          wrap(tool(fn("f", `"a":{"anyOf":[]}`))),
+		"ref":                  wrap(tool(fn("f", `"a":{"$ref":"#/defs/Thing"}`))),
+		"ref empty":            wrap(tool(fn("f", `"a":{"$ref":""}`))),
+		"no type no ref":       wrap(tool(fn("f", `"a":{"description":"x"}`))),
+		"numeric schema":       wrap(tool(fn("f", `"a":42`))),
+		"bool schema":          wrap(tool(fn("f", `"a":true`))),
+		"null schema":          wrap(tool(fn("f", `"a":null`))),
+		"array schema strings": wrap(tool(fn("f", `"a":["integer","null"]`))),
+		"dup type last":        wrap(tool(fn("f", `"a":{"type":"string","type":"integer"}`))),
+		"dup prop last":        wrap(tool(fn("f", `"a":{"type":"string"},"a":{"type":"integer"}`))),
+		"dup tool name": wrap(`[{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"string"}}}}},` +
+			`{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"integer"}}}}}]`),
+		"escaped keys":               []byte(`{"model":"work","messages":[],"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"ty\u0070e":"integer"}}}}}]}`),
+		"escaped name":               wrap(`[{"type":"function","function":{"name":"get\u005fweather","parameters":{"properties":{"a":{"type":"integer"}}}}}]`),
+		"no function":                wrap(`[{"type":"function"}]`),
+		"empty name":                 wrap(`[{"type":"function","function":{"name":"","parameters":{"properties":{"a":{"type":"integer"}}}}}]`),
+		"params not object":          wrap(`[{"type":"function","function":{"name":"f","parameters":[]}}]`),
+		"props not object":           wrap(`[{"type":"function","function":{"name":"f","parameters":{"properties":[]}}}]`),
+		"decline non-array tools":    wrap(`{"name":"f"}`),
+		"decline string tools":       wrap(`"tools"`),
+		"decline numeric tools":      wrap(`42`),
+		"decline non-object element": wrap(`[42,{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"integer"}}}}}]`),
+		"decline non-string name":    wrap(`[{"type":"function","function":{"name":42,"parameters":{"properties":{"a":{"type":"integer"}}}}}]`),
+		"decline dup function":       wrap(`[{"type":"function","function":{"name":"g","parameters":{"properties":{"a":{"type":"string"}}}}},{"type":"function","function":{"name":"f","parameters":{"properties":{"a":{"type":"integer"}}}}}]`),
+		"decline array non-string":   wrap(tool(fn("f", `"a":{"type":[42,"integer"]}`))),
+		"decline ref non-string":     wrap(tool(fn("f", `"a":{"$ref":42}`))),
+		"decline anyof non-array":    wrap(tool(fn("f", `"a":{"anyOf":{"type":"integer"}}`))),
+		"decline anyof bad member":   wrap(tool(fn("f", `"a":{"anyOf":[{"type":42}]}`))),
+		"decline escaped bad key":    []byte("{\"model\":\"work\",\"messages\":[],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":{\"a\":{\"type\":\"integer\",\"\\z\":1}}}}}]"),
+	}
+	for name, body := range cases {
+		bs := scanRequestBody(body)
+		var want *toolSchemaSet
+		if bs != nil && bs.ok {
+			if span, found := findJSONMember(bs.obj, "tools"); found {
+				if set, ok := toolSchemaSetFromSpan(body, span); ok {
+					want = set
+				}
+			}
+		}
+		if want == nil && bs != nil && bs.ok {
+			// Span resolution declined or found no types: the scanned
+			// entry point must agree with the whole-body oracle either way.
+			want = parseToolSchemas(body)
+		}
+		got := parseToolSchemasScanned(body, bs)
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s: scanned %v != oracle %v (body %s)", name, got, want, body)
+		}
+		if got2 := parseToolSchemasScanned(body, scanRequestBody(body)); fmt.Sprint(got2) != fmt.Sprint(got) {
+			t.Errorf("%s: rescanned %v != scanned %v", name, got2, got)
+		}
+	}
+}
+
 // TestPayloadMarkupPossibleGate pins the scrubber fast-gate: ordinary HTML/
 // generics code must not force a decode, while complete vocabulary markers
 // and cross-chunk fragments must.
