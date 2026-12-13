@@ -627,14 +627,19 @@ def parse_terminators(config_text: str) -> dict[str, tuple[str, str, str]]:
     """
     out: dict[str, tuple[str, str, str]] = {}
     for profile in ('smart', 'work', 'fast', 'large'):
+        # Indent-agnostic: config.yaml is written both by this generator
+        # (2-space) and by the daemon's SaveConfig, so a fixed-width anchor
+        # silently returns {} on a daemon-written file and every preserved
+        # terminator comment is lost on the next sync.
         m = re.search(
-            rf'(?ms)^  {profile}:\n    chain:\n(.*?)(?=^  \w+:|\Z)', config_text
+            rf'(?ms)^ +{profile}:[ \t]*\n +chain:[ \t]*\n(.*?)(?=^ +\w+:[ \t]*$|\Z)',
+            config_text,
         )
         if not m:
             continue
         entry = None
         for line in m.group(1).splitlines():
-            prov = re.match(r'^      - provider: (\S+)\s*$', line)
+            prov = re.match(r'^\s*- provider: (\S+)\s*$', line)
             if prov:
                 entry = [prov.group(1), '', '']
             # Capture the comment INCLUDING its hash, exactly as written, so
@@ -642,7 +647,7 @@ def parse_terminators(config_text: str) -> dict[str, tuple[str, str, str]]:
             # '#' around stripped text is how the bare-comment case turned into
             # a YAML syntax error, and requiring '# ' (hash AND space) meant a
             # bare '#' was not recognised as a comment at all.
-            mod = re.match(r'^        model: (\S+)(?:\s+(#.*))?$', line)
+            mod = re.match(r'^\s+model: (\S+)(?:\s+(#.*))?$', line)
             if mod and entry is not None:
                 entry[1] = mod.group(1)
                 entry[2] = mod.group(2) or ''
@@ -898,7 +903,11 @@ def merge_models_section(config: str, new_models: str) -> str:
     if '#' not in header or 'max_context_tokens' not in header:
         header = HEADER_COMMENT.strip() + '\n' + header
     tail = config[end:].strip('\n')
-    merged = header + '\n\n' + new_models.strip('\n') + '\n'
+    # The blank line between the header and the models block is part of the
+    # file's shape: re-splicing the existing block must be byte-identical, and
+    # the shipped file separates the two with exactly one empty line.
+    sep = '\n\n' if header.endswith('\n') else '\n'
+    merged = header + sep + new_models.strip('\n') + '\n'
     if tail:
         merged += '\n' + tail + '\n'
     return merged

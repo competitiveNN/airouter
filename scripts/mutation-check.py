@@ -199,8 +199,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "bare-hash comment no longer parsed",
         "regenerate_config.py",
-        "            mod = re.match(r'^        model: (\\S+)(?:\\s+(#.*))?$', line)",
-        "            mod = re.match(r'^        model: (\\S+)(?:\\s+# (.*))?$', line)",
+        "            mod = re.match(r'^\\s+model: (\\S+)(?:\\s+(#.*))?$', line)",
+        "            mod = re.match(r'^\\s+model: (\\S+)(?:\\s+# (.*))?$', line)",
         "Requiring '# ' means a comment that is a bare '#' is not recognised, so "
         "the profile loses its previous terminator and the comment is replaced.",
     ),
@@ -608,7 +608,9 @@ SUITE_TEST_FLOORS = {
     # opencode -free-suffix candidate rules (a8a7bac). At 105 the
     # remove-one-test check removed one, counted 108, and found nothing
     # missing -- the same defect 9f4f701 fixed. Floor EQUALS count.
-    "scripts/test_fetch_free_models.py": 109,
+    # 111 -- two more tests landed without moving the floor (count verified
+    # 2026-12-13), reopening the same hole: remove-one counted 110 >= 109.
+    "scripts/test_fetch_free_models.py": 111,
     "scripts/test_mutation_check.py": 19,
     # 4 -- the four ways scripts/ask-opencode.py's `service` target can behave
     # wrongly: the descriptor is found and used, a dead pid is refused, a

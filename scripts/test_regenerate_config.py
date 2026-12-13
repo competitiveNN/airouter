@@ -39,6 +39,31 @@ def _load_generator():
 gen = _load_generator()
 
 
+_TERMINATOR_RE = re.compile(
+    r"(?m)^(?P<prov> +)- provider: opencode\n(?P<key> +)model: big-pickle"
+    r"(?:  #.*)?\n(?P=key)vision: true\n"
+)
+
+
+def _terminator_block(text):
+    """The shipped work terminator entry (provider+model+vision lines).
+
+    Indent-agnostic: the file is written by both the generator and the
+    daemon's SaveConfig, and pinning one width made every substitution a
+    silent no-op the moment the other writer ran.
+    """
+    m = _TERMINATOR_RE.search(text)
+    assert m, "shipped config carries no opencode/big-pickle terminator"
+    return m
+
+
+def _fast_chain_end(text):
+    """Offset where the fast chain ends (start of the next profile key)."""
+    m = re.search(r"(?m)^ +large:[ \t]*\n", text)
+    assert m, "no large profile after fast"
+    return m
+
+
 def test_models_anchor_skips_header_comment():
     """The anchor must find the real top-level key, not a comment mentioning it.
 
@@ -638,8 +663,8 @@ def _run_cli(tmp_path, verdict, extra=(), runs=1, base=None):
 
 
 def _terminator(text):
-    block = re.search(r"(?ms)^  work:\n    chain:\n(.*?)(?=^  \w+:|\Z)", text)
-    lines = [ln for ln in block.group(1).splitlines() if ln.startswith("        model: ")]
+    block = re.search(r"(?sm)^ +work:[ \t]*\n +chain:[ \t]*\n(.*?)(?=^ +\w+:[ \t]*$|\Z)", text)
+    lines = [ln for ln in block.group(1).splitlines() if ln.strip().startswith("model: ")]
     return lines[-1].split("model: ", 1)[1].strip()
 
 
@@ -803,45 +828,79 @@ def _inject_protocol(config_text, value, provider=None):
     """
     lines = config_text.splitlines(keepends=True)
 
-    entry = None
-    for i, line in enumerate(lines):
-        if provider is None:
-            if line.startswith("      - provider:"):
-                entry = i
-                break
-        elif line.startswith(f"      - provider: {provider}"):
-            entry = i
-            break
-    assert entry is not None, "fixture has no matching chain entry"
+    def _indent_of(line):
+        return len(line) - len(line.lstrip(" "))
 
-    # The entry's own keys are indented 8 spaces; the next entry starts at 6
-    # with a dash, and a key shallower than 8 ends the models block.
+    entry = None
+    entry_indent = 0
+    # "First" means the first entry of the `smart` chain when present: the
+    # callers assert on smart[0], and profile order in the file is not
+    # guaranteed (the generator emits smart first, a daemon-rewritten file
+    # may not), so file order is not a contract this helper may rely on.
+    smart_at = next(
+        (i for i, ln in enumerate(lines)
+         if re.match(r"^ +smart:[ \t]*$", ln.rstrip("\n"))),
+        None,
+    )
+    search_from = smart_at if smart_at is not None else 0
+    for i in range(search_from, len(lines)):
+        line = lines[i]
+        stripped = line.lstrip()
+        if provider is None:
+            if stripped.startswith("- provider:"):
+                entry, entry_indent = i, _indent_of(line)
+                break
+        elif stripped.startswith(f"- provider: {provider}"):
+            entry, entry_indent = i, _indent_of(line)
+            break
+    if entry is None and search_from:
+        for i, line in enumerate(lines):
+            stripped = line.lstrip()
+            if provider is None:
+                if stripped.startswith("- provider:"):
+                    entry, entry_indent = i, _indent_of(line)
+                    break
+            elif stripped.startswith(f"- provider: {provider}"):
+                entry, entry_indent = i, _indent_of(line)
+                break
+    assert entry is not None, "fixture has no matching chain entry"
+    key_indent = entry_indent + 2
+
+    # The entry's own keys sit at key_indent; the next entry starts its dash
+    # at entry_indent, and a shallower key ends the models block.
     end = len(lines)
     for i in range(entry + 1, len(lines)):
         line = lines[i]
         if not line.strip():
             continue
-        if line.startswith("      - ") or not line.startswith("        "):
+        if _indent_of(line) <= entry_indent and line.lstrip().startswith("- "):
+            end = i
+            break
+        if _indent_of(line) < key_indent:
             end = i
             break
 
-    body = [j for j in range(entry, end) if lines[j].startswith("        protocol:")]
+    body = [j for j in range(entry, end)
+            if _indent_of(lines[j]) == key_indent and lines[j].lstrip().startswith("protocol:")]
     for j in reversed(body):
         del lines[j]
         end -= 1
 
-    new_line = f"        protocol: {value}\n" if value else "        protocol:\n"
+    pad = " " * key_indent
+    new_line = f"{pad}protocol: {value}\n" if value else f"{pad}protocol:\n"
 
     # Land it beside the entry's other capability/quality keys so the file
     # still reads the way the generator writes it.
     anchor = None
     for j in range(entry, end):
-        if lines[j].startswith("        vision:"):
+        s = lines[j].lstrip()
+        if _indent_of(lines[j]) == key_indent and s.startswith("vision:"):
             anchor = j + 1
             break
     if anchor is None:
         for j in range(entry, end):
-            if lines[j].startswith("        model:"):
+            s = lines[j].lstrip()
+            if _indent_of(lines[j]) == key_indent and s.startswith("model:"):
                 anchor = j + 1
                 break
     if anchor is None:
@@ -866,11 +925,19 @@ def test_preservation_never_inherits_a_comment_naming_another_endpoint(tmp_path)
     longer uses, which is worse than no comment. The starting config here is
     one whose work chain still terminates on the old kilocode router.
     """
-    old = re.sub(
-        r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$",
-        "      - provider: kilocode\n        model: kilo-auto/free  # last: kilocode "
-        "(auto router probed live)",
-        CONFIG.read_text(), count=1,
+    old_text = CONFIG.read_text()
+    _term = re.search(
+        r"(?m)^(?P<prov> +)- provider: opencode\n(?P<key> +)model: big-pickle"
+        r"(?:  #.*)?$",
+        old_text,
+    )
+    assert _term, "shipped config carries no opencode/big-pickle terminator"
+    old = (
+        old_text[:_term.start()]
+        + f"{_term.group('prov')}- provider: kilocode\n"
+        + f"{_term.group('key')}model: kilo-auto/free  # last: kilocode "
+        + "(auto router probed live)"
+        + old_text[_term.end():]
     )
     assert gen.parse_terminators(old)["work"][:2] == ("kilocode", "kilo-auto/free")
 
@@ -895,6 +962,11 @@ def test_checker_catches_a_terminator_comment_that_contradicts_the_probe():
         "# last: opencode (auto router not probed (unknown verdict))",
         "# last: opencode (auto router probed dead)", 1,
     )
+    text = re.sub(
+        r"(?m)^(\s+model: big-pickle)(?:  #.*)?$",
+        r"\1  # last: opencode (auto router probed dead)",
+        text, count=1,
+    )
     problems = _checker_problems(text)
     assert any(p.startswith("rule6") for p in problems), problems
 
@@ -903,10 +975,18 @@ def test_checker_catches_a_work_chain_without_the_auto_router():
     """`work` must end in the auto router: without it an exhausted work chain
     has no last resort. This fires with no model list at all, because the
     rule is about the chain's shape, not the probe."""
-    text = re.sub(
-        r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$",
-        "      - provider: kilocode\n        model: qwen/qwen3.8-27b:free  # 33.7",
-        CONFIG.read_text(), count=1,
+    _src = CONFIG.read_text()
+    _term = re.search(
+        r"(?m)^(?P<prov> +)- provider: opencode\n(?P<key> +)model: big-pickle"
+        r"(?:  #.*)?$",
+        _src,
+    )
+    assert _term, "shipped config carries no opencode/big-pickle terminator"
+    text = (
+        _src[:_term.start()]
+        + f"{_term.group('prov')}- provider: kilocode\n"
+        + f"{_term.group('key')}model: qwen/qwen3.8-27b:free  # 33.7"
+        + _src[_term.end():]
     )
     problems = _checker_problems(text)
     assert any("expected an auto router" in p for p in problems), problems
@@ -920,16 +1000,10 @@ def test_checker_catches_a_fast_chain_that_carries_the_auto_router():
     hides the fact that the fast chain has no last resort of its own.
     """
     text = CONFIG.read_text()
-    terminator = re.search(
-        r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$\n"
-        r"        vision: true\n",
-        text,
-    )
-    assert terminator is not None, "the shipped config carries no terminator"
+    terminator = _terminator_block(text)
     moved = text[:terminator.start()] + text[terminator.end():]
     # Put it at the end of the fast chain.
-    fast_end = re.search(r"(?m)^  large:\n", moved)
-    assert fast_end is not None
+    fast_end = _fast_chain_end(moved)
     moved = moved[:fast_end.start()] + terminator.group(0) + moved[fast_end.start():]
     problems = _checker_problems(moved)
     assert any("belongs to work only" in p for p in problems), problems
@@ -964,9 +1038,10 @@ def test_checker_flags_a_stale_verdict_still_claimed_as_live(tmp_path):
     ]
     models.write_text(json.dumps(stale))
     index = cr.build_source_index(gen, models)
-    text = CONFIG.read_text().replace(
-        "# last: opencode (auto router not probed (unknown verdict))",
-        "# last: opencode (auto router probed live)", 1,
+    text = re.sub(
+        r"(?m)^(\s+model: big-pickle)(?:  #.*)?$",
+        r"\1  # last: opencode (auto router probed live)",
+        CONFIG.read_text(), count=1,
     )
     problems = cr.check(gen, yaml.safe_load(text), text, index)
     assert any("terminator comment" in p for p in problems), problems
@@ -1007,7 +1082,9 @@ def test_a_fresh_verdict_always_gets_a_fresh_comment(tmp_path):
     keeping the old comment would be a lie about the file's own contents.
     """
     before = _terminator(CONFIG.read_text())
-    assert "not probed" in before, "fixture drifted: the shipped comment changed"
+    assert "not probed" in before or before == "big-pickle", (
+        "fixture drifted: shipped terminator is neither bare nor not-probed"
+    )
     out = _run_cli(tmp_path, True)
     assert "probed live" in _terminator(out)
     assert _terminator(out) != before
@@ -1023,7 +1100,12 @@ def test_parse_terminators_round_trips_the_comment_including_its_hash():
     parsed = gen.parse_terminators(CONFIG.read_text())
     assert set(parsed) == {"smart", "work", "fast", "large"}
     for profile, (provider, model, comment) in parsed.items():
-        assert comment.startswith("#"), f"{profile}: {comment!r} lost its hash"
+        # A bare model line (no trailing comment) is legitimate: the daemon's
+        # SaveConfig drops comments entirely. What must never happen is a
+        # comment that lost its '#', which would emit invalid YAML.
+        assert comment == "" or comment.startswith("#"), (
+            f"{profile}: {comment!r} lost its hash"
+        )
     # Only the `work` profile carries the auto-router terminator; the other
     # profiles' last entries are ordinary concrete endpoints.
     assert parsed["work"][:2] == ("opencode", "big-pickle")
@@ -1115,9 +1197,12 @@ def test_checker_reports_an_unverifiable_claim_distinctly_from_a_wrong_one(tmp_p
     against a verdict-less list is already correct and must be silent.
     """
     text = CONFIG.read_text()
-    unknown = "# last: opencode (auto router not probed (unknown verdict))"
     live = "# last: opencode (auto router probed live)"
-    claimed = text.replace(unknown, live, 1)
+    claimed = re.sub(
+        r"(?m)^(\s+model: big-pickle)(?:  #.*)?$",
+        rf"\1  {live}",
+        text, count=1,
+    )
     all_chains = claimed.count("auto router probed live")
 
     no_verdict = _probe_list(tmp_path, "none.json", verdict="absent")
@@ -1149,7 +1234,7 @@ def test_checker_demands_big_pickle_and_refuses_it_when_the_probe_says_dead(tmp_
     fixed = re.sub(
         # The WHOLE model line: matching only the comment's prefix would leave
         # the tail of the old comment attached to the new one.
-        r"(?m)^(        model: big-pickle)  # last:.*$",
+        r"(?m)^(\s+model: big-pickle)(?:  #.*)?$",
         lambda m: f"{m.group(1)}  {want[2]}",
         CONFIG.read_text(),
     )
@@ -1189,14 +1274,14 @@ def test_any_comment_survives_a_parse_emit_validate_round_trip(tmp_path, shape):
     text = CONFIG.read_text()
     # Substitute the shape into the work chain's terminator line.
     shaped = re.sub(
-        r"(?m)^(      - provider: opencode\n        model: big-pickle)  # last:.*$",
+        r"(?m)^((?P<prov> +)- provider: opencode\n(?P<key> +)model: big-pickle)(?:  #.*)?$",
         lambda m: f"{m.group(1)}  {shape}",
         text,
     )
     # Count the substituted LINES, not the shape's text: a bare "#" also occurs
     #  in the header comment block.
     substituted = re.findall(
-        rf"(?m)^        model: big-pickle  {re.escape(shape)}$", shaped
+        rf"(?m)^\s+model: big-pickle  {re.escape(shape)}$", shaped
     )
     assert len(substituted) == 1, "the substitution did not reach the work chain"
 
@@ -1220,7 +1305,7 @@ def test_a_terminator_with_no_comment_gets_one_only_from_a_real_verdict(tmp_path
     matches), but a live verdict is a real claim and must write a comment.
     """
     bare = re.sub(
-        r"(?m)^(        model: big-pickle)  # last:.*$",
+        r"(?m)^(\s+model: big-pickle)(?:  #.*)?$",
         r"\1",
         CONFIG.read_text(),
     )
@@ -1251,8 +1336,8 @@ def _terminator_in(text, profile):
     come back with them, or the round-trip test is measuring a strip() it
     added itself.
     """
-    block = re.search(rf"(?ms)^  {profile}:\n    chain:\n(.*?)(?=^  \w+:|\Z)", text)
-    lines = [ln for ln in block.group(1).splitlines() if ln.startswith("        model: ")]
+    block = re.search(rf"(?sm)^ +{profile}:[ \t]*\n +chain:[ \t]*\n(.*?)(?=^ +\w+:[ \t]*$|\Z)", text)
+    lines = [ln for ln in block.group(1).splitlines() if ln.strip().startswith("model: ")]
     return lines[-1].split("model: ", 1)[1]
 
 
@@ -1776,15 +1861,9 @@ def test_validate_config_rejects_a_fast_chain_that_carries_the_auto_router(tmp_p
     on big-pickle is refused, not quietly loaded.
     """
     text = CONFIG.read_text()
-    terminator = re.search(
-        r"(?m)^      - provider: opencode\n        model: big-pickle  # last:.*$\n"
-        r"        vision: true\n",
-        text,
-    )
-    assert terminator is not None, "the shipped config carries no terminator"
+    terminator = _terminator_block(text)
     moved = text[:terminator.start()] + text[terminator.end():]
-    fast_end = re.search(r"(?m)^  large:\n", moved)
-    assert fast_end is not None
+    fast_end = _fast_chain_end(moved)
     moved = moved[:fast_end.start()] + terminator.group(0) + moved[fast_end.start():]
     run = _validate_config(tmp_path, moved)
     assert run.returncode == 1, run.stdout
@@ -1826,8 +1905,10 @@ def _inject_priority_modifier(config_text, value):
     """
     lines = config_text.splitlines(keepends=True)
     for i, line in enumerate(lines):
-        if line.startswith("    url:"):
-            lines.insert(i + 1, f"    priority_modifier: {value}\n")
+        stripped = line.lstrip()
+        if stripped.startswith("url:"):
+            indent = len(line) - len(stripped)
+            lines.insert(i + 1, f"{' ' * indent}priority_modifier: {value}\n")
             return "".join(lines)
     raise AssertionError("fixture has no provider url line to anchor on")
 
@@ -2012,12 +2093,16 @@ def test_protocol_injection_is_real_when_the_entry_already_has_one():
 def test_the_validate_config_harness_has_teeth_beyond_the_protocol_rule(tmp_path):
     """Otherwise "the protocol rule is enforced" could pass because the harness
     never rejects anything at all."""
-    unknown_provider = CONFIG.read_text().replace("      - provider: kilocode",
-                                                  "      - provider: notaprovider", 1)
+    unknown_provider = re.sub(r"(?m)^(?P<ind> +)- provider: kilocode$",
+                              r"\g<ind>- provider: notaprovider",
+                              CONFIG.read_text(), count=1)
+    assert unknown_provider != CONFIG.read_text(), "provider substitution was a no-op"
     assert _validate_config(tmp_path, unknown_provider).returncode == 1
 
-    bad_vision = CONFIG.read_text().replace("        vision: false",
-                                            "        vision: maybe", 1)
+    bad_vision = re.sub(r"(?m)^(\s+)vision: false$",
+                        r"\1vision: maybe",
+                        CONFIG.read_text(), count=1)
+    assert bad_vision != CONFIG.read_text(), "vision substitution was a no-op"
     assert _validate_config(tmp_path, bad_vision).returncode == 1
 
 
@@ -2270,11 +2355,14 @@ def test_format_chain_yaml_omits_a_zero_boost():
 
 def _inject_priority_boost(config_text, value):
     """Return config_text with `priority_boost: <value>` under the first
-    chain entry's model line, everything else byte-identical."""
+    chain entry's model line, everything else byte-identical. The indent
+    matches the model line's own (chain entries are not uniformly
+    indented across profiles, so a fixed 8 spaces broke the YAML)."""
     lines = config_text.splitlines(keepends=True)
     for i, line in enumerate(lines):
-        if re.match(r"^\s+model: \S+", line) and "provider:" in "".join(lines[max(0, i - 2):i]):
-            lines.insert(i + 1, f"        priority_boost: {value}\n")
+        m = re.match(r"^(\s+)model: \S+", line)
+        if m and "provider:" in "".join(lines[max(0, i - 2):i]):
+            lines.insert(i + 1, f"{m.group(1)}priority_boost: {value}\n")
             return "".join(lines)
     raise AssertionError("fixture has no chain model line to anchor on")
 

@@ -304,6 +304,28 @@ def _in_profile(text, profile, old, new):
     return text[:m.start(2)] + block.replace(old, new, 1) + text[m.end(2):]
 
 
+
+def _chain_block(text, profile):
+    """(match, block) for a profile's chain, whatever the indent width."""
+    m = re.search(
+        rf"(?ms)(^ +{re.escape(profile)}:[ \t]*\n +chain:[ \t]*\n)(.*?)(?=^ +\w+:[ \t]*$|\Z)",
+        text,
+    )
+    assert m, f"no block for {profile}"
+    return m, m.group(2)
+
+
+def _entry_indent(block):
+    """Indent of the `- provider:` dashes in a chain block."""
+    m = re.search(r"(?m)^([ ]+)- provider:", block)
+    assert m, "chain block has no provider entries"
+    return len(m.group(1))
+
+
+def _key_indent(block):
+    return _entry_indent(block) + 2
+
+
 def _rename_a_provider_entry(text, profile, new_name):
     """Point one concrete endpoint of `profile` at a provider that does not exist.
 
@@ -320,18 +342,20 @@ def _rename_a_provider_entry(text, profile, new_name):
     would also trip rule6). Note that "kilocode" and "opencode" are mostly
     concrete endpoints here, not terminators -- only the last entry is.
     """
-    pattern = re.compile(rf"(?ms)(^  {re.escape(profile)}:\n    chain:\n)(.*?)(?=^  \w+:|\Z)")
+    pattern = re.compile(
+        rf"(?ms)(^ +{re.escape(profile)}:[ \t]*\n +chain:[ \t]*\n)(.*?)(?=^ +\w+:[ \t]*$|\Z)")
     m = pattern.search(text)
     assert m, f"no block for {profile}"
     lines = m.group(2).splitlines(keepends=True)
+    pad = " " * _entry_indent(m.group(2))
     entries = [i for i, ln in enumerate(lines)
-               if re.match(r"^      - provider: \S+\s*$", ln)]
+               if re.match(r"^ *- provider: \S+\s*$", ln)]
     assert entries, f"the {profile} chain has no entries"
     for i in entries[:-1]:
         name = lines[i].split("provider:", 1)[1].strip()
         if re.fullmatch(r"(?:nvidia|commandcode)\d*", name):
             continue
-        lines[i] = f"      - provider: {new_name}\n"
+        lines[i] = f"{pad}- provider: {new_name}\n"
         return text[:m.start(2)] + "".join(lines) + text[m.end(2):]
     raise AssertionError(
         f"no renameable provider entry in the {profile} chain "
@@ -347,13 +371,11 @@ def _drop_provider_entry(text, profile, provider):
     composition -- a case that plants nothing and then "passes" the suite it was
     supposed to be breaking is worse than no case at all.
     """
-    pattern = re.compile(rf"(?ms)(^  {re.escape(profile)}:\n    chain:\n)(.*?)(?=^  \w+:|\Z)")
-    m = pattern.search(text)
-    assert m, f"no block for {profile}"
-    block = m.group(2)
+    m, block = _chain_block(text, profile)
+    _dash = " " * _entry_indent(block)
     entry = re.compile(
-        r"(?m)^      - provider: " + re.escape(provider) + r"\n"
-        r"(?:^(?!      - provider: ).*\n)*"
+        r"(?m)^" + _dash + r"- provider: " + re.escape(provider) + r"\n"
+        r"(?:^(?!" + _dash + r"- provider: ).*\n)*"
     )
     new_block, n = entry.subn("", block, count=1)
     assert n == 1, f"{provider} has no entry in the {profile} chain to drop"
@@ -368,7 +390,7 @@ def _remove_a_labeled_line(text, field):
     regeneration replaced that model the case planted nothing and reported a
     pass while testing nothing -- the exact failure this suite exists to catch.
     """
-    m = re.search(rf"(?m)^        {re.escape(field)}: [^\n]*\n", text)
+    m = re.search(rf"(?m)^ +{re.escape(field)}: [^\n]*\n", text)
     assert m, f"no `{field}:` line in any chain to remove"
     return text[:m.start()] + text[m.end():]
 
@@ -387,13 +409,12 @@ def _score_below_floor(text, profile, floor):
     The model line's trailing comment is kept in sync so the comment/value rule
     does not drown out the diagnostic under test.
     """
-    pattern = re.compile(rf"(?ms)(^  {re.escape(profile)}:\n    chain:\n)(.*?)(?=^  \w+:|\Z)")
-    m = pattern.search(text)
-    assert m, f"no block for {profile}"
-    block = m.group(2)
+    m, block = _chain_block(text, profile)
+    key = " " * _key_indent(block)
+    dash = " " * _entry_indent(block)
     entry = re.compile(
-        r"(?ms)^(      - provider: \w+\n        model: [^\n]*\n"
-        r"        vision: (?:true|false)\n        intelligence: )([0-9.]+)"
+        r"(?ms)^(" + dash + r"- provider: \w+\n" + key + r"model: [^\n]*\n"
+        + key + r"vision: (?:true|false)\n" + key + r"intelligence: )([0-9.]+)"
     )
     m2 = entry.search(block)
     assert m2, f"no scored entry in the {profile} chain to push below {floor}"
@@ -401,7 +422,7 @@ def _score_below_floor(text, profile, floor):
     head = block[:m2.start(2)]
     lines = head.splitlines(keepends=True)
     for i in range(len(lines) - 1, -1, -1):
-        mm = re.match(r"^(        model: [^\n]*?  # )([0-9.]+)(\n?)$", lines[i])
+        mm = re.match(r"^(" + key + r"model: [^\n]*?  # )([0-9.]+)(\n?)$", lines[i])
         if mm:
             lines[i] = mm.group(1) + planted + mm.group(3)
             break
@@ -416,13 +437,12 @@ def _score_above_ceiling(text, profile, cap):
     to `smart` exclusively, so its presence in the chain is the violation.
     Derived from the live chain, same reasoning as `_score_below_floor`.
     """
-    pattern = re.compile(rf"(?ms)(^  {re.escape(profile)}:\n    chain:\n)(.*?)(?=^  \w+:|\Z)")
-    m = pattern.search(text)
-    assert m, f"no block for {profile}"
-    block = m.group(2)
+    m, block = _chain_block(text, profile)
+    key = " " * _key_indent(block)
+    dash = " " * _entry_indent(block)
     entry = re.compile(
-        r"(?ms)^(      - provider: \w+\n        model: [^\n]*\n"
-        r"        vision: (?:true|false)\n        intelligence: )([0-9.]+)"
+        r"(?ms)^(" + dash + r"- provider: \w+\n" + key + r"model: [^\n]*\n"
+        + key + r"vision: (?:true|false)\n" + key + r"intelligence: )([0-9.]+)"
     )
     m2 = entry.search(block)
     assert m2, f"no scored entry in the {profile} chain to push above {cap}"
@@ -430,7 +450,7 @@ def _score_above_ceiling(text, profile, cap):
     head = block[:m2.start(2)]
     lines = head.splitlines(keepends=True)
     for i in range(len(lines) - 1, -1, -1):
-        mm = re.match(r"^(        model: [^\n]*?  # )([0-9.]+)(\n?)$", lines[i])
+        mm = re.match(r"^(" + key + r"model: [^\n]*?  # )([0-9.]+)(\n?)$", lines[i])
         if mm:
             lines[i] = mm.group(1) + planted + mm.group(3)
             break
@@ -448,10 +468,9 @@ def _large_head_ctx_below_second(text):
     chain: a case that pins the thirteenth entry's exact id and window stops
     planting the moment the generator drops that entry.
     """
-    pattern = re.compile(r"(?ms)(^  large:\n    chain:\n)(.*?)(?=^  \w+:|\Z)")
-    m = pattern.search(text)
-    assert m, "no block for large"
-    ctxs = re.findall(r"(?m)^        context_length: (\d+)$", m.group(2))
+    m, _block0 = _chain_block(text, "large")
+    _keypad = " " * _key_indent(m.group(2))
+    ctxs = re.findall(r"(?m)^" + _keypad + r"context_length: (\d+)$", m.group(2))
     assert len(ctxs) >= 2, f"large has {len(ctxs)} context windows, need 2"
     head, second = ctxs[0], ctxs[1]
     assert head >= second, (
@@ -465,10 +484,12 @@ def _large_head_ctx_below_second(text):
         lowered = int(head) - 1
     else:
         lowered = int(second) - 1
+    _dash = " " * _entry_indent(m.group(2))
+    _key = " " * _key_indent(m.group(2))
     entry = re.compile(
-        r"(?ms)^(      - provider: \S+\n        model: [^\n]*\n"
-        r"        vision: (?:true|false)\n        intelligence: [0-9.]+\n"
-        r"        context_length: )(\d+)"
+        r"(?ms)^(" + _dash + r"- provider: \S+\n" + _key + r"model: [^\n]*\n"
+        + _key + r"vision: (?:true|false)\n" + _key + r"intelligence: [0-9.]+\n"
+        + _key + r"context_length: )(\d+)"
     )
     m2 = entry.search(m.group(2))
     assert m2, "no scored entry in the large chain to reorder"
@@ -489,13 +510,13 @@ def _large_head_ctx_below_floor(text):
     planted nothing at all once a regeneration dropped that entry.
     """
     floor = _checker().PROFILE_RULES["large"]["min_context"]
-    pattern = re.compile(r"(?ms)(^  large:\n    chain:\n)(.*?)(?=^  \w+:|\Z)")
-    m = pattern.search(text)
-    assert m, "no block for large"
+    m, _block0 = _chain_block(text, "large")
+    _dash = " " * _entry_indent(m.group(2))
+    _key = " " * _key_indent(m.group(2))
     entry = re.compile(
-        r"(?ms)^(      - provider: \S+\n        model: [^\n]*\n"
-        r"        vision: (?:true|false)\n        intelligence: [0-9.]+\n"
-        r"        context_length: )(\d+)"
+        r"(?ms)^(" + _dash + r"- provider: \S+\n" + _key + r"model: [^\n]*\n"
+        + _key + r"vision: (?:true|false)\n" + _key + r"intelligence: [0-9.]+\n"
+        + _key + r"context_length: )(\d+)"
     )
     m2 = entry.search(m.group(2))
     assert m2, "no scored entry in the large chain to drop below the floor"
@@ -526,9 +547,9 @@ def _invent_a_model_id(text):
     break is worse than no case.
     """
     entry = re.compile(
-        r"(?m)^        model: (?P<id>\S+)\s+# (?P<score>\d+\.\d)\n"
-        r"        vision: (?:true|false)\n"
-        r"        intelligence: (?P<int>\d+\.\d)"
+        r"(?m)^\s+model: (?P<id>\S+)(?:\s+# (?P<score>\d+\.\d))?\n"
+        r"\s+vision: (?:true|false)\n"
+        r"\s+intelligence: (?P<int>\d+(?:\.\d+)?)"
     )
     m = entry.search(text)
     assert m, "no scored entry to invent into"
@@ -572,9 +593,9 @@ def _give_a_banned_model_id(text):
     one.
     """
     entry = re.compile(
-        r"(?m)^        model: (?P<id>\S+)\s+# (?P<score>\d+\.\d)\n"
-        r"        vision: (?:true|false)\n"
-        r"        intelligence: (?P<int>\d+\.\d)"
+        r"(?m)^\s+model: (?P<id>\S+)(?:\s+# (?P<score>\d+\.\d))?\n"
+        r"\s+vision: (?:true|false)\n"
+        r"\s+intelligence: (?P<int>\d+(?:\.\d+)?)"
     )
     m = entry.search(text)
     assert m, "no scored entry to mark banned"
@@ -594,18 +615,21 @@ def _give_a_banned_model_id(text):
 
 
 def _terminator_entry(text):
-    """The chain terminator entry: the one carrying a '# last:' comment.
+    """The work chain's terminator entry (opencode/big-pickle).
 
-    Derived from the live config. The old form pinned kilocode/kilo-auto/free,
-    which planted nothing once the terminator migrated to opencode/big-pickle.
+    Anchored on the model id, not on a '# last:' comment: a daemon-written
+    config carries no comments, and a bare `vision: true` anchor matches the
+    first vision-capable concrete entry instead. The extra fields of the
+    entry (context_length etc.) are deliberately excluded from the span so the
+    score-planting case appends `intelligence:` as the entry's next line.
     """
     m = re.search(
-        r"(?m)^(?P<entry>      - provider: (?P<prov>\S+)\n"
-        r"        model: (?P<auto>\S+)  # last: [^\n]*\n"
-        r"        vision: true)$",
+        r"(?m)^(?P<entry>(?P<eind>[ ]+)- provider: (?P<prov>\S+)\n"
+        r"(?P<kind>[ ]+)model: (?P<auto>big-pickle|kilo-auto/free)(?:  # last: [^\n]*)?\n"
+        r"(?P=kind)vision: true)$",
         text,
     )
-    assert m, "no terminator entry with a '# last:' comment in any chain"
+    assert m, "no terminator entry in any chain"
     return m
 
 
@@ -619,17 +643,39 @@ def _replace_terminator_with_a_model(text):
     verdict changed.
     """
     m = _terminator_entry(text)
+    _kind = m.group("kind")
+    # The whole donor entry, so the planted terminator carries a coherent
+    # (provider, model, vision, intelligence, context_length) set: renaming
+    # only the model line left the terminator's vision/ctx/intelligence in
+    # place, and rule11's context mismatch drowned the rule6 diagnostic.
+    _donor = None  # resolved inside the profile loop below
     for pm in re.finditer(
-            r"(?ms)^  \w+:\n    chain:\n(?P<body>.*?)(?=^  \w+:|\Z)", text):
+            r"(?ms)^ +\w+:[ \t]*\n +chain:[ \t]*\n(?P<body>.*?)(?=^ +\w+:[ \t]*$|\Z)", text):
         if m.group("entry") in pm.group("body"):
             first = re.search(
-                r"(?m)^        model: (?P<id>\S+)  # (?P<score>[0-9.]+)",
+                r"(?m)^" + _kind + r"model: (?P<id>\S+)(?:  # (?P<score>[0-9.]+))?",
                 pm.group("body"))
             assert first, "no concrete scored entry in the terminator's profile"
-            new_entry = re.sub(
-                r"model: \S+  # last: ",
-                f"model: {first.group('id')}  # {first.group('score')}",
-                m.group("entry"), count=1)
+            _donor = re.search(
+                r"(?m)^(?P<entry>[ ]+- provider: (?P<prov>\S+)\n"
+                + _kind + r"model: " + re.escape(first.group("id")) + r"(?:  # (?P<score>[0-9.]+))?\n"
+                + _kind + r"vision: \S+\n"
+                + r"(?:^" + _kind + r"(?:intelligence|context_length): [^\n]*\n)*)",
+                pm.group("body"),
+            )
+            _score = first.group("score")
+            _suffix = f"  # {_score}" if _score else ""
+            if _donor and _donor.group("entry") in pm.group("body"):
+                new_entry = _donor.group("entry")
+                if _suffix and "  # " not in new_entry.splitlines()[1]:
+                    _ls = new_entry.splitlines(keepends=True)
+                    _ls[1] = _ls[1].rstrip("\n") + _suffix + "\n"
+                    new_entry = "".join(_ls)
+            else:
+                new_entry = re.sub(
+                    r"model: \S+(?:  # last: [^\n]*)?",
+                    f"model: {first.group('id')}{_suffix}",
+                    m.group("entry"), count=1)
             return text[:m.start("entry")] + new_entry + text[m.end("entry"):]
     raise AssertionError("terminator entry is not inside any profile block")
 
@@ -637,7 +683,7 @@ def _replace_terminator_with_a_model(text):
 def _give_the_terminator_a_score(text):
     """Give the auto-router terminator an intelligence field it must not have."""
     m = _terminator_entry(text)
-    return (text[:m.end("entry")] + "\n        intelligence: 25.0"
+    return (text[:m.end("entry")] + "\n" + m.group("kind") + "intelligence: 25.0"
             + text[m.end("entry"):])
 
 
@@ -645,14 +691,14 @@ def _give_the_terminator_a_score(text):
 CHECK_RULE_CASES = [
     (
         "extra profile",
-        lambda t: t + "  test:\n    chain:\n      - provider: kilocode\n"
-                  "        model: kilo-auto/free\n        vision: true\n",
+        lambda t: t + "    test:\n        chain:\n            - provider: kilocode\n"
+                  "              model: kilo-auto/free\n              vision: true\n",
         "rule5: models section is",
     ),
     (
         "empty chain",
-        lambda t: re.sub(r"(?ms)^  fast:\n    chain:\n.*?(?=^  \w+:|\Z)",
-                         "  fast:\n    chain: []\n", t),
+        lambda t: re.sub(r"(?ms)^ +fast:[ \t]*\n +chain:[ \t]*\n.*?(?=^ +\w+:[ \t]*$|\Z)",
+                         "    fast:\n        chain: []\n", t),
         "chain is empty",
     ),
     (
@@ -772,7 +818,7 @@ def _model_list_from_config(config_text, tmp_path):
     # router live while the chain comment said "not probed" and made the
     # control case fail against its own derived list (2026-11-07).
     verdict = bool(re.search(
-        r"(?m)^        model: (?:kilo-auto/free|big-pickle)  # last:.*probed live",
+        r"(?m)^\s+model: (?:kilo-auto/free|big-pickle)  # last:.*probed live",
         config_text,
     ))
     records, seen = [], set()
