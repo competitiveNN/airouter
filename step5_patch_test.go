@@ -31,6 +31,29 @@ func step5PatchWithSchemas() *step5ToolCallPatch {
 	return p
 }
 
+// step5StreamText drives pieces through one stream and returns the
+// client-visible content/reasoning plus minted calls.
+func step5StreamText(t *testing.T, pieces ...string) (string, string, []PatchToolCall) {
+	t.Helper()
+	p := step5PatchWithSchemas()
+	st := p.BeginStream()
+	var content, reasoning string
+	var calls []PatchToolCall
+	for _, piece := range pieces {
+		cleaned, got := p.TransformStreamChunk(st, step5StreamChunk("content", piece))
+		calls = append(calls, got...)
+		content += step5DeltaField(t, cleaned, "content")
+		reasoning += step5DeltaField(t, cleaned, "reasoning_content")
+	}
+	final, flushed := p.FlushStream(st)
+	if final != nil {
+		content += step5DeltaField(t, final, "content")
+		reasoning += step5DeltaField(t, final, "reasoning_content")
+	}
+	calls = append(calls, flushed...)
+	return content, reasoning, calls
+}
+
 func step5StreamChunk(field, text string) []byte {
 	return []byte(`{"choices":[{"delta":{` + strconv.Quote(field) + `:` + strconv.Quote(text) + `}}]}`)
 }
