@@ -570,6 +570,15 @@ var (
 // hasMessage is the flat-error family's key (the Responses gate's second
 // needle); the chat path ignores it.
 func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens, hasMessage bool) {
+	return scanKeyNeedlesWant(raw, true)
+}
+
+// scanKeyNeedlesWant is scanKeyNeedles with a caller-chosen early-exit set.
+// wantMessage=false drops "message" from the exit condition (the 'm' arm
+// still records hits): every chat caller discards hasMessage, and requiring
+// it made the walk run to EOF on any event naming no "message" key — the
+// common chunk. The four consumed flags are identical either way.
+func scanKeyNeedlesWant(raw []byte, wantMessage bool) (hasError, hasUsage, hasToolCalls, hasTokens, hasMessage bool) {
 	// A single memchr pass over every '"' in the event. The common case is a
 	// content chunk whose keys are all benign; the walk below only ever
 	// descends into the needle check when the byte after a quote names a
@@ -672,7 +681,7 @@ func scanKeyNeedles(raw []byte) (hasError, hasUsage, hasToolCalls, hasTokens, ha
 				}
 			}
 		}
-		if hasError && hasUsage && hasToolCalls && hasTokens && hasMessage {
+		if hasError && hasUsage && hasToolCalls && hasTokens && (hasMessage || !wantMessage) {
 			return
 		}
 		i++
@@ -3545,9 +3554,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		if foldPayload {
 			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = evFold.needleError, evFold.needleUsage, evFold.needleToolCalls, evFold.needleTokens
 		} else if spanOK {
-			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedles(raw[spanStart:spanEnd])
+			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedlesWant(raw[spanStart:spanEnd], false)
 		} else {
-			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedles(raw)
+			hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedlesWant(raw, false)
 		}
 		// Leaked Hermes-style tool markup in the content field is garbage
 		// to the client and never executes: drop it, and re-emit the call.
@@ -3586,9 +3595,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					if foldPayload {
 						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = evFold.needleError, evFold.needleUsage, evFold.needleToolCalls, evFold.needleTokens
 					} else if spanOK {
-						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedles(raw[spanStart:spanEnd])
+						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedlesWant(raw[spanStart:spanEnd], false)
 					} else {
-						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedles(raw)
+						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens, _ = scanKeyNeedlesWant(raw, false)
 					}
 				}
 			}
@@ -4093,7 +4102,7 @@ func rawReasoningText(raw json.RawMessage) string {
 // index 0. Chunks that already carry an index are returned untouched, so this
 // costs one needle check + one Unmarshal only on the offending shape.
 func normalizeToolCallIndices(raw []byte) []byte {
-	_, _, hasToolCalls, _, _ := scanKeyNeedles(raw)
+	_, _, hasToolCalls, _, _ := scanKeyNeedlesWant(raw, false)
 	return normalizeToolCallIndicesNeedle(raw, hasToolCalls)
 }
 
