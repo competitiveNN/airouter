@@ -751,3 +751,73 @@ func TestResponsesFinishToolFramesByteParity(t *testing.T) {
 		}
 	}
 }
+
+// TestResponsesSkeletonFramesByteParity pins emitSkeleton and the
+// message item frames to emit's boxed encoders: the created /
+// in_progress pair, the failed event, and openTextItem's
+// output_item.added + content_part.added must be byte-identical to
+// the respLifecycleEvent/respItemEvent/respItemIDEvent shapes emit
+// used to box, sequence numbers included (pinned writer).
+func TestResponsesSkeletonFramesByteParity(t *testing.T) {
+	run := func() string {
+		var out bytes.Buffer
+		// Construct pinned fields directly (no constructor emits):
+		// the created/in_progress pair under test is emitted
+		// explicitly below, so a constructor regression (wrong
+		// status) is caught by the constructor's own frames too.
+		sw := &responsesStreamWriter{w: &out, flusher: benchFlusher{}, respID: "resp_pin", model: "smart", created: 42, msgID: "msg_pin"}
+		sw.emitSkeleton(evResponseCreated, "in_progress", nil)
+		sw.emitSkeleton(evResponseInProgress, "in_progress", nil)
+		sw.openTextItem()
+		sw.fail("boom_code", "boom msg", "boom_type")
+		return out.String()
+	}
+	// The real constructor must emit the same pair (status
+	// in_progress, seq 0/1) before any pinning.
+	ctor := func() string {
+		var out bytes.Buffer
+		sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+		sw.respID = "resp_pin"
+		sw.created = 42
+		_ = sw
+		return out.String()
+	}
+	ctorOut := ctor()
+	// First frame must be response.created seq 0 in_progress; second
+	// response.in_progress seq 1 in_progress. Split so a status flip
+	// on either line alone is caught (a whole-output Contains on
+	// "in_progress" would pass on the sibling frame).
+	frames := strings.Split(strings.TrimSpace(ctorOut), "\n\n")
+	if len(frames) != 2 {
+		t.Fatalf("constructor frames = %d, want 2:\n%s", len(frames), ctorOut)
+	}
+	for i, f := range frames {
+		if !strings.Contains(f, `"status":"in_progress"`) {
+			t.Errorf("constructor frame %d missing in_progress:\n%s", i, f)
+		}
+		if !strings.Contains(f, `"sequence_number":`+itoa(i)) {
+			t.Errorf("constructor frame %d wrong sequence:\n%s", i, f)
+		}
+	}
+	if !strings.Contains(frames[0], "response.created") || !strings.Contains(frames[1], "response.in_progress") {
+		t.Errorf("constructor order wrong:\n%s", ctorOut)
+	}
+	got := run()
+	// Reference: emit's framing of the boxed payloads at the same
+	// sequence numbers.
+	var ref bytes.Buffer
+	rs := &responsesStreamWriter{w: &ref, flusher: benchFlusher{}, respID: "resp_pin", model: "smart", created: 42, msgID: "msg_pin", itemOpen: true}
+	skel := func(status string) respSkeleton {
+		return respSkeleton{ID: "resp_pin", Object: "response", CreatedAt: 42, Status: status, Model: "smart", Output: []item{}}
+	}
+	rs.emit(evResponseCreated, &respLifecycleEvent{Response: skel("in_progress")})
+	rs.emit(evResponseInProgress, &respLifecycleEvent{Response: skel("in_progress")})
+	rs.emit(evOutputItemAdded, &respItemEvent{OutputIndex: 0, Item: item{Type: "message", ID: "msg_pin", Role: "assistant", Content: []contentPart{}}})
+	rs.emit(evContentPartAdded, &respItemIDEvent{ItemID: "msg_pin", Part: contentPart{Type: "output_text"}, PartIndex: 0})
+	failed := skel("failed")
+	failed.Error = &respError{Code: "boom_code", Message: "boom msg", Type: "boom_type"}
+	rs.emit(evResponseFailed, &respLifecycleEvent{Response: failed})
+	if got != ref.String() {
+		t.Errorf("streamed skeleton/message frames differ from boxed emit:\ngot  = %s\nwant = %s", got, ref.String())
+	}
+}

@@ -112,8 +112,8 @@ func newResponsesStreamWriter(w io.Writer, flusher flushWriter, logicalModel str
 		model:   logicalModel,
 		created: time.Now().Unix(),
 	}
-	s.emit(evResponseCreated, &respLifecycleEvent{Response: s.skeleton("in_progress")})
-	s.emit(evResponseInProgress, &respLifecycleEvent{Response: s.skeleton("in_progress")})
+	s.emitSkeleton(evResponseCreated, "in_progress", nil)
+	s.emitSkeleton(evResponseInProgress, "in_progress", nil)
 	return s
 }
 
@@ -655,6 +655,48 @@ func (s *responsesStreamWriter) emitTerminal(name, status string, output []item)
 	}
 }
 
+// emitSkeleton streams a lifecycle event (created / in_progress /
+// failed) straight into the reused frame buffer, the skeleton-only
+// twin of emitTerminalBytes: no respLifecycleEvent boxes through
+// emit's any payload, and no []item{} is built just to encode an
+// empty output. err carries the failure detail for response.failed;
+// nil encodes no error field, exactly as a nil respSkeleton.Error.
+func (s *responsesStreamWriter) emitSkeleton(name, status string, err *respError) {
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, name...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, `{"type":`...)
+	frame = appendJSONString(frame, name)
+	frame = append(frame, `,"sequence_number":`...)
+	frame = strconv.AppendInt(frame, int64(s.seq), 10)
+	s.seq++
+	frame = append(frame, `,"response":`...)
+	frame = append(frame, `{"id":`...)
+	frame = appendJSONString(frame, s.respID)
+	frame = append(frame, `,"object":"response","created_at":`...)
+	frame = strconv.AppendInt(frame, s.created, 10)
+	frame = append(frame, `,"status":`...)
+	frame = appendJSONString(frame, status)
+	frame = append(frame, `,"model":`...)
+	frame = appendJSONString(frame, s.model)
+	frame = append(frame, `,"output":[]`...)
+	if err != nil {
+		frame = append(frame, `,"error":{"code":`...)
+		frame = appendJSONString(frame, err.Code)
+		frame = append(frame, `,"message":`...)
+		frame = appendJSONString(frame, err.Message)
+		frame = append(frame, `,"type":`...)
+		frame = appendJSONString(frame, err.Type)
+		frame = append(frame, '}')
+	}
+	frame = append(frame, '}', '}', '\n', '\n')
+	s.frame = frame
+	if _, err := s.w.Write(frame); err == nil {
+		s.flusher.Flush()
+	}
+}
+
 // emitTerminalBytes is emitTerminal for finish's mixed output: the
 // envelope streams from the reused frame buffer and the skeleton
 // through appendTerminalSkeletonJSONBytes, so no []item of
@@ -687,20 +729,79 @@ func (s *responsesStreamWriter) openTextItem() {
 	}
 	s.itemOpen = true
 	msgID := s.itemID()
-	s.emit(evOutputItemAdded, &respItemEvent{
-		OutputIndex: 0,
-		Item: item{
-			Type:    "message",
-			ID:      msgID,
-			Role:    "assistant",
-			Content: []contentPart{},
-		},
-	})
-	s.emit(evContentPartAdded, &respItemIDEvent{
-		ItemID:    msgID,
-		Part:      contentPart{Type: "output_text"},
-		PartIndex: 0,
-	})
+	s.emitMessageItemAdded(msgID)
+	s.emitContentPartAdded(msgID)
+}
+
+// emitMessageItemAdded streams the output_item.added frame for the
+// (empty) assistant message item: byte-identical to emit's
+// respItemEvent{OutputIndex:0, Item:{message, empty content}} --
+// the encoder omits content when empty, so none is written here.
+func (s *responsesStreamWriter) emitMessageItemAdded(msgID string) {
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, evOutputItemAdded...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, `{"type":`...)
+	frame = appendJSONString(frame, evOutputItemAdded)
+	frame = append(frame, `,"sequence_number":`...)
+	frame = strconv.AppendInt(frame, int64(s.seq), 10)
+	s.seq++
+	frame = append(frame, `,"output_index":0,"item":`...)
+	frame = appendItemJSON(frame, item{Type: "message", ID: msgID, Role: "assistant"})
+	frame = append(frame, '}', '\n', '\n')
+	s.frame = frame
+	if _, err := s.w.Write(frame); err == nil {
+		s.flusher.Flush()
+	}
+}
+
+// emitContentPartAdded streams the content_part.added frame for the
+// initial output_text part (empty text): byte-identical to emit's
+// respItemIDEvent framing, with the part encoded by
+// appendContentPartJSON exactly as emit's payload does.
+func (s *responsesStreamWriter) emitContentPartAdded(msgID string) {
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, evContentPartAdded...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, `{"type":`...)
+	frame = appendJSONString(frame, evContentPartAdded)
+	frame = append(frame, `,"sequence_number":`...)
+	frame = strconv.AppendInt(frame, int64(s.seq), 10)
+	s.seq++
+	frame = append(frame, `,"item_id":`...)
+	frame = appendJSONString(frame, msgID)
+	frame = append(frame, `,"part":`...)
+	frame = appendContentPartJSON(frame, contentPart{Type: "output_text"})
+	frame = append(frame, `,"part_index":0}`...)
+	frame = append(frame, '\n', '\n')
+	s.frame = frame
+	if _, err := s.w.Write(frame); err == nil {
+		s.flusher.Flush()
+	}
+}
+
+// emitMessageItemDone streams the output_item.done frame for the
+// completed message item at index 0: byte-identical to emit's
+// respItemEvent framing, with the item encoded by appendItemJSON.
+func (s *responsesStreamWriter) emitMessageItemDone(done item) {
+	frame := s.frame[:0]
+	frame = append(frame, "event: "...)
+	frame = append(frame, evOutputItemDone...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, `{"type":`...)
+	frame = appendJSONString(frame, evOutputItemDone)
+	frame = append(frame, `,"sequence_number":`...)
+	frame = strconv.AppendInt(frame, int64(s.seq), 10)
+	s.seq++
+	frame = append(frame, `,"output_index":0,"item":`...)
+	frame = appendItemJSON(frame, done)
+	frame = append(frame, '}', '\n', '\n')
+	s.frame = frame
+	if _, err := s.w.Write(frame); err == nil {
+		s.flusher.Flush()
+	}
 }
 
 // SetProgressCallback sets a function to be called once when the first
@@ -816,7 +917,7 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 			Role:    "assistant",
 			Content: []contentPart{{Type: "output_text", Text: text}},
 		}
-		s.emit(evOutputItemDone, &respItemEvent{OutputIndex: 0, Item: done})
+		s.emitMessageItemDone(done)
 		textItem = &done
 	}
 	// Tool calls are announced then completed, mirroring the message item
@@ -881,9 +982,7 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 // stream opened, where a bare SSE error would leave the client unable to
 // correlate the failure with a response.
 func (s *responsesStreamWriter) fail(code, message, errType string) {
-	failed := s.skeleton("failed")
-	failed.Error = &respError{Code: code, Message: message, Type: errType}
-	s.emit(evResponseFailed, &respLifecycleEvent{Response: failed})
+	s.emitSkeleton(evResponseFailed, "failed", &respError{Code: code, Message: message, Type: errType})
 }
 
 // translateChatSSE reads a Chat Completions SSE stream and re-emits it as
