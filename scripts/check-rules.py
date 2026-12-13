@@ -193,8 +193,17 @@ def build_source_index(rc, models_path: Path) -> dict[tuple[str, str], object]:
 
 
 def comment_lines(config_text: str, profile: str) -> list[str]:
-    """The chain's raw YAML lines, used to check the trailing comments."""
-    m = re.search(rf"(?ms)^  {profile}:\n    chain:\n(.*?)(?=^  \w+:|\Z)", config_text)
+    """The chain's raw YAML lines, used to check the trailing comments.
+
+    Indent-agnostic: config.yaml is written both by regenerate_config.py
+    (2-space) and by the daemon's SaveConfig (also 2-space now), but a
+    hand-edited or older file may use a different width, and a fixed-width
+    anchor makes the comment rules go silently quiet.
+    """
+    m = re.search(
+        rf"(?ms)^ +{profile}:[ \t]*\n +chain:[ \t]*\n(.*?)(?=^ +\w+:[ \t]*$|\Z)",
+        config_text,
+    )
     return m.group(1).splitlines() if m else []
 
 
@@ -202,7 +211,7 @@ def _terminator_line(config_text: str, profile: str) -> str | None:
     """`model: <id>  # <comment>` for a profile's last chain entry, or None."""
     lines = comment_lines(config_text, profile)
     for line in reversed(lines):
-        m = re.match(r"^        model: (?P<rest>\S.*)$", line)
+        m = re.match(r"^\s+model: (?P<rest>\S.*)$", line)
         if m:
             return m.group("rest").strip()
     return None
@@ -358,7 +367,7 @@ def check(
         contexts: list[int] = []
         ctx_mismatches: list[tuple[str, int, int]] = []
         lines = comment_lines(config_text, profile)
-        model_line_re = re.compile(r"^        model: (?P<id>\S+)\s+# (?P<score>\d+\.\d)")
+        model_line_re = re.compile(r"^\s+model: (?P<id>\S+)\s+# (?P<score>\d+\.\d)")
 
         for i, ep in enumerate(chain):
             provider, mid = ep.get("provider"), ep.get("model")
@@ -411,7 +420,8 @@ def check(
                 problems.append(f"rule7/11: {tag} field order {list(ep)} != {want_keys}")
 
             # rule 9: the score in the trailing comment must agree with the field.
-            hit = [ln for ln in lines if ln.startswith(f"        model: {mid}  # ")]
+            hit = [ln for ln in lines
+                   if re.match(rf"^\s+model: {re.escape(mid)}  # ", ln)]
             for ln in hit:
                 m = model_line_re.match(ln)
                 if not m:

@@ -264,20 +264,33 @@ def main() -> int:
     # quickly"), it ends ONE attempt, and that attempt's deadline is never
     # shown to the client. Values are Go durations ("10s", "5m", ...).
     _DUR = re.compile(r"^(\d+)(\.\d+)?(ns|us|µs|ms|s|m|h)$")
+    _DUR_COMPOUND = re.compile(
+        r"^(?:(\d+)(\.\d+)?(ns|us|µs|ms|s|m|h))+$")
     MAX_INTER_SECONDS = 60.0
+    _UNIT_MULT = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1.0,
+                  "m": 60.0, "h": 3600.0}
 
 
     def _dur_seconds(v):
         if not isinstance(v, str):
             return None, "must be a string duration (e.g. \"10s\")"
-        m = _DUR.match(v.strip())
-        if not m:
-            return None, f"invalid Go duration {v!r}"
-        num = float(m.group(1)) + (float(m.group(2)) if m.group(2) else 0.0)
-        unit = m.group(3)
-        mult = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1.0,
-                "m": 60.0, "h": 3600.0}[unit]
-        return num * mult, None
+        s = v.strip()
+        if s == "0":
+            return 0.0, None
+        m = _DUR.match(s)
+        if m:
+            num = float(m.group(1)) + (float(m.group(2)) if m.group(2) else 0.0)
+            return num * _UNIT_MULT[m.group(3)], None
+        # Go durations compound ("1m30s", "1h0m0s"): the daemon's
+        # time.ParseDuration accepts them and the generated config emits
+        # them (1m0s), so the mirror must too.
+        if _DUR_COMPOUND.match(s):
+            total = 0.0
+            for mm in re.finditer(r"(\d+)(\.\d+)?(ns|us|µs|ms|s|m|h)", s):
+                num = float(mm.group(1)) + (float(mm.group(2)) if mm.group(2) else 0.0)
+                total += num * _UNIT_MULT[mm.group(3)]
+            return total, None
+        return None, f"invalid Go duration {v!r}"
 
 
     for pname, p in providers.items():

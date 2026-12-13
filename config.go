@@ -1465,10 +1465,17 @@ func SaveConfig(path string, cfg *Config) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
-	data, err := yaml.Marshal(cfg)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		enc.Close()
 		return fmt.Errorf("marshal config: %w", err)
 	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	data := buf.Bytes()
 	// Atomic write: temp file then rename so a crash / concurrent reader never
 	// sees a half-written config.yaml.
 	dir := filepath.Dir(path)
