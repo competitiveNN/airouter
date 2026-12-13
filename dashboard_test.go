@@ -1364,12 +1364,13 @@ func TestDashboardPageReadsTheFieldsThePayloadEmits(t *testing.T) {
 }
 
 // TestDashboardChainTagCountsTheSelectorNotTheErrorTable pins which number the
-// "err N" tag prints. The chain card publishes error_count inside the score
-// breakdown, and that is the number the selector divides the score by — so the
-// tag must read it. The error table (d.errors) reports the router's retained
-// count, which for a row loaded without its event history was a display-only
-// number the ranking ignored: the tag printed "err 100" beside a score whose
-// divisor was 1, describing a demotion that did not exist.
+// errcount span prints on the error line. The chain card publishes
+// error_count inside the score breakdown, and that is the number the
+// selector divides the score by -- so the span must read it. The error table
+// (d.errors) reports the router's retained count, which for a row loaded
+// without its event history was a display-only number the ranking ignored:
+// the span would print "err 100" beside a score whose divisor was 1,
+// describing a demotion that did not exist.
 //
 // AGENTS.md: the card's numbers are the selector's arithmetic, never a second
 // opinion about it. The error table stays as the fallback for an older payload.
@@ -1396,10 +1397,18 @@ func TestDashboardChainTagCountsTheSelectorNotTheErrorTable(t *testing.T) {
 	// The breakdown's count leads. Reading the error table first is what put
 	// a second opinion on the card.
 	if !strings.Contains(render, "const p=e.priority") {
-		t.Error("renderChains does not read the card's own breakdown count first -- the err tag can disagree with the score")
+		t.Error("renderChains does not read the card's own breakdown count first -- the errcount span can disagree with the score")
 	}
 	if strings.Contains(render, "(errs[e.endpoint]||{}).error_count||e.error_count") {
-		t.Error("renderChains still takes the tag count from the error table before the card's own count")
+		t.Error("renderChains still takes the count from the error table before the card's own count")
+	}
+	// The count prints on the error line's span, not on the pill: the pill
+	// only carries the demoted colour now.
+	if strings.Contains(render, "txt='err '+count") {
+		t.Error("the err pill still prints the count -- it belongs on the error line")
+	}
+	if !strings.Contains(render, "'errcount','err '+count") {
+		t.Error("renderChains does not print the count on the error line's span")
 	}
 }
 

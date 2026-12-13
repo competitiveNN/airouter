@@ -216,3 +216,42 @@ func TestDashboardHasNoRoutingPrioritiesPage(t *testing.T) {
 		}
 	}
 }
+
+// TestDashboardChainRowTopLineAndErrorToggle pins the chain-row layout: the
+// boost control rides on the .top line right-aligned beside the score (in
+// .top's child order it follows .score, and its CSS carries margin-left:auto
+// against the flex row), its old full-width row of its own is gone, the error
+// count prints as a span on the same line as the last-error message, and the
+// error text starts hidden behind the Chains section's toggle.
+func TestDashboardChainRowTopLineAndErrorToggle(t *testing.T) {
+	g := dashboardTestGateway(t, boostCfg())
+	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	g.HandleAdminDashboard(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	body := w.Body.String()
+	// The boost control is built into the top row, after the score.
+	if !strings.Contains(body, "top.appendChild(buildBoostControl(ch.model, ep))") {
+		t.Error("the boost control is not built into the .top row")
+	}
+	if strings.Contains(body, "entry.appendChild(buildBoostControl(ch.model, ep))") {
+		t.Error("the boost control still renders as its own row under the breakdown")
+	}
+	if !strings.Contains(body, ".chainrow .boostctl{margin-left:auto") {
+		t.Error("the boost control is not right-aligned on the top line")
+	}
+	// One error line: count span leads, message follows.
+	if !strings.Contains(body, "el('span','errcount','err '+count)") ||
+		!strings.Contains(body, "el('span','msg',ep.last_error)") {
+		t.Error("the error line does not carry the count span beside the message")
+	}
+	// Hidden by default behind the section toggle, re-applied each render.
+	for _, want := range []string{"id=\"errToggle\"", "aria-pressed=\"false\"", "Hide errors", "Show errors", "function toggleChainErrors()", "showChainErrors?'':'hide-err'", "#chains.hide-err .errmsg{display:none}"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard missing %q — the error toggle is gone", want)
+		}
+	}
+}

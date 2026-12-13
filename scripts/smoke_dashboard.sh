@@ -1166,6 +1166,43 @@ global.fetch = async () => resp;
           + ', want ' + want);
         process.exit(1);
       }
+      // The boost control rides on the top line right after the score, not
+      // on a row of its own under the breakdown.
+      const topClasses = top.children.map(c => c.className);
+      if (!topClasses.includes('boostctl')
+        || topClasses.indexOf('boostctl') !== topClasses.indexOf('score') + 1) {
+        console.error('row ' + i + ' top line ' + JSON.stringify(topClasses)
+          + ' -- the boost control must follow the score on the same line');
+        process.exit(1);
+      }
+      if (entry.children.some(c => c.className === 'boostctl')) {
+        console.error('row ' + i + ' still renders the boost control as its own row');
+        process.exit(1);
+      }
+      // The error messages are hidden by default: the #chains container
+      // carries hide-err, and the error line (count span leading, then the
+      // message) is present in the tree -- hidden, not omitted.
+      if ((store['chains'].className || '').split(/\s+/).indexOf('hide-err') === -1) {
+        console.error('#chains is not hidden-err by default -- error messages must start hidden');
+        process.exit(1);
+      }
+      if (ep.last_error) {
+        const line = entry.children.find(c => c.className === 'errmsg');
+        if (!line) { console.error('row ' + i + ' has no error line'); process.exit(1); }
+        const ec = line.children.find(c => c.className === 'errcount');
+        const msg = line.children.find(c => c.className === 'msg');
+        const cnt = ep.priority ? ep.priority.error_count : null;
+        if (!ec || ec.tagName !== 'SPAN' || ec.textContent !== 'err ' + cnt) {
+          console.error('row ' + i + ' error line count = ' + (ec && ec.textContent)
+            + ', want err ' + cnt);
+          process.exit(1);
+        }
+        if (!msg || msg.textContent !== ep.last_error
+          || line.children.indexOf(ec) !== 0) {
+          console.error('row ' + i + ' error line does not lead with the count beside the message');
+          process.exit(1);
+        }
+      }
       if (ep.priority && ep.priority.score > prev) {
         console.error('chain rows are not ranked by descending score');
         process.exit(1);
@@ -1264,6 +1301,48 @@ global.fetch = async () => resp;
           process.exit(1);
         }
       }
+    }
+  }
+  // The Chains section's error toggle: error messages start hidden, one
+  // click reveals every chain's error lines at once (button pressed, label
+  // flips), a second click hides them again. The 30s refresh re-render must
+  // keep the operator's choice -- renderChains re-applies the class from
+  // the flag, so assert a re-render after the flip keeps it.
+  {
+    if (typeof toggleChainErrors !== 'function') {
+      console.error('toggleChainErrors is not defined');
+      process.exit(1);
+    }
+    toggleChainErrors();
+    // The mocked DOM materialises the button on first use, so presence and
+    // tag name mean nothing here; the static HTML (id, aria-pressed) is
+    // pinned by the Go test. What the harness CAN prove is the state the
+    // toggle writes.
+    const btn = store['errToggle'];
+    if (!btn) {
+      console.error('no errToggle button -- the show/hide errors control is gone');
+      process.exit(1);
+    }
+    if ((store['chains'].className || '') !== '') {
+      console.error('toggle revealed errors but #chains className = '
+        + JSON.stringify(store['chains'].className));
+      process.exit(1);
+    }
+    if (btn['aria-pressed'] !== 'true' || btn.textContent !== 'Hide errors') {
+      console.error('toggle button state = pressed ' + btn['aria-pressed']
+        + ', label ' + JSON.stringify(btn.textContent));
+      process.exit(1);
+    }
+    renderChains(payload.chains || [], {});
+    if ((store['chains'].className || '') !== '') {
+      console.error('a refresh re-hid the errors the operator asked to see');
+      process.exit(1);
+    }
+    toggleChainErrors();
+    if ((store['chains'].className || '') !== 'hide-err'
+      || btn['aria-pressed'] !== 'false' || btn.textContent !== 'Show errors') {
+      console.error('second toggle did not hide the errors again');
+      process.exit(1);
     }
   }
   // The inflight card answers the chains card's question at a single
