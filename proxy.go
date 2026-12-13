@@ -4373,7 +4373,12 @@ func growAppend(dst, b []byte) []byte {
 
 // growSet replaces dst's contents with b, keeping dst's capacity: the
 // per-delta id/name sets below re-append the same short values every event.
+// An equal-bytes repeat (the common delta shape: id/type/name restated
+// verbatim on every chunk) is a no-op -- no copy, no reallocation.
 func growSet(dst, b []byte) []byte {
+	if bytes.Equal(dst, b) {
+		return dst
+	}
 	if cap(dst) < len(b) {
 		grown := make([]byte, len(b))
 		copy(grown, b)
