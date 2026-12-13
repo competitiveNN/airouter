@@ -687,7 +687,10 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	// unescape scratch follows the same rule (see spanStringValueScratch).
 	var spanScratch []jsonSpan
 	var escScratch []byte
-	var tcScratch []respToolCallDelta
+	// tcIndex maps a tool-call index to its slot in tcs, so the span
+	// path's byte-native fold is O(1) per delta (accumulateResponsesToolCall
+	// linear-scans for the decoder path, which has no index map).
+	tcIndex := make(map[int]int)
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -762,11 +765,11 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// One structural read replaces the whole-payload decode the
 		// decoder used to pay per event. The shape is the decoder's own:
 		// first choice only, one string content, one string
-		// reasoning_content, that choice's tool_calls, and
-		// usage.completion_tokens -- all read from spans, with the
-		// decoder below judging every shape the span walk cannot prove
-		// identical. scanRespChunk is that reader; it declines (and the
-		// decode runs) on: a missing/duplicate/escaped key at any level
+		// reasoning_content, that choice's tool_calls (folded byte-native
+		// into tcs by scanRespToolCalls), and usage.completion_tokens --
+		// all read from spans, with the decoder below judging every shape
+		// the span walk cannot prove identical. scanRespChunk is that
+		// reader; it declines (and the decode runs) on: a missing/duplicate/escaped key at any level
 		// it reads, a non-string content or reasoning_content (null
 		// counts as absent for content, as the decoder's zero value
 		// does, but a non-string reasoning_content keeps the decode),
@@ -774,7 +777,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// with a non-object element or a non-integer index, a
 		// completion_tokens that is not a plain non-negative integer,
 		// or trailing bytes after the top-level object.
-		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch, &escScratch, &tcScratch)
+		choice, usage, spanOK := scanRespChunkScratch(raw, &spanScratch, &escScratch, &tcs, tcIndex)
 		if !spanOK {
 			decoded, derr := decodeRespChunk(raw)
 			if derr != nil {
@@ -786,7 +789,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		if usage > 0 {
 			sw.setUsage(usage)
 		}
-		if choice.Delta.Content != "" || choice.Delta.ReasoningContent != "" || len(choice.Delta.ToolCalls) > 0 {
+		if choice.Delta.Content != "" || choice.Delta.ReasoningContent != "" || len(choice.Delta.ToolCalls) > 0 || len(tcs) > 0 {
 			if markUpstreamActivity != nil {
 				markUpstreamActivity()
 			}
@@ -811,6 +814,9 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			acc.WriteString(d)
 			sw.textDelta(d)
 		}
+		// The span path folded tool_calls into tcs already (byte-native,
+		// see scanRespToolCalls); only the decoder fallback populates
+		// choice.Delta.ToolCalls, folded here through the string form.
 		for _, tc := range choice.Delta.ToolCalls {
 			accumulateResponsesToolCall(&tcs, tc.Index, tc.ID, tc.Type, tc.FunctionName, tc.FunctionArgs)
 		}
@@ -845,10 +851,12 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 }
 
 // respChunkChoice is the first choice's delta as translateChatSSETools
-// reads it: content, reasoning_content, and the tool-call deltas. The
-// span reader fills it from byte spans; the decoder fallback fills it
-// from the same anonymous shape the old per-event Unmarshal used, so
-// both paths feed the loop below identical values.
+// reads it: content and reasoning_content (tool calls fold into the
+// accumulator, see scanRespToolCalls). The span reader fills it from
+// byte spans; the decoder fallback fills it from the same anonymous
+// shape the old per-event Unmarshal used. ToolCalls is populated only
+// by the decoder fallback, which the translate loop folds through
+// accumulateResponsesToolCall exactly as before.
 type respChunkChoice struct {
 	Delta struct {
 		Content          string
@@ -895,17 +903,17 @@ type respChunk struct {
 func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
 	var scratch []jsonSpan
 	var esc []byte
-	return scanRespChunkScratch(raw, &scratch, &esc, nil)
+	var acc []streamToolCall
+	accIndex := make(map[int]int)
+	return scanRespChunkScratch(raw, &scratch, &esc, &acc, accIndex)
 }
 
 // scanRespChunkScratch is scanRespChunk with caller-owned spans,
-// unescape and tool-call-delta scratches. The tool-call slice is reset
-// to zero length on return via the caller's scratch (its backing array
-// is reused next event); the returned choice's ToolCalls therefore
-// aliases it and must be consumed before the next call -- the loop in
-// translateChatSSETools folds it into its accumulator within the same
-// event, like the span/esc scratches.
-func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, outScratch *[]respToolCallDelta) (respChunkChoice, int, bool) {
+// unescape and tool-call-accumulator scratches. Tool calls are folded
+// straight into acc (see scanRespToolCalls), so the returned choice
+// carries no tool_calls: out.Delta.ToolCalls is always empty on this
+// path and the caller must read tool calls from acc.
+func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int) (respChunkChoice, int, bool) {
 	var out respChunkChoice
 	root, ok := scanJSONObjectScratch(raw, *scratch)
 	if !ok {
@@ -993,25 +1001,23 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, outScrat
 	// above walked an earlier delta the decoder also applied then
 	// overwrote -- same end state. Keep the walk: it is the decoder's.
 	if span, found := findJSONMember(deltaObj, "content"); found {
-		s, sok := spanStringValueScratch(raw, span, esc)
+		s, sok := spanStringValueEvent(raw, span, esc)
 		if !sok {
 			return out, 0, false
 		}
 		out.Delta.Content = s
 	}
 	if span, found := findJSONMember(deltaObj, "reasoning_content"); found {
-		s, sok := spanStringValueScratch(raw, span, esc)
+		s, sok := spanStringValueEvent(raw, span, esc)
 		if !sok {
 			return out, 0, false
 		}
 		out.Delta.ReasoningContent = s
 	}
 	if span, found := findJSONMember(deltaObj, "tool_calls"); found {
-		calls, cok := scanRespToolCalls(raw, span, scratch, esc, outScratch)
-		if !cok {
+		if !scanRespToolCalls(raw, span, scratch, esc, acc, accIndex) {
 			return out, 0, false
 		}
-		out.Delta.ToolCalls = calls
 	}
 	return out, usage, true
 }
@@ -1019,23 +1025,15 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, outScrat
 // scanRespToolCalls reads a tool_calls array's deltas structurally,
 // mirroring the decoder's int/string fields and declining everything
 // else (float or string index, non-string id/type/name/arguments,
-// non-object element or function).
-func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, outScratch *[]respToolCallDelta) ([]respToolCallDelta, bool) {
+// non-object element or function). Field values are folded straight
+// into acc (byte-native) so the escaped-scratch views from
+// spanBytesValueScratch are copied out before the next field read
+// clobbers them -- no string materializes on the span path at all.
+// accIndex tracks each entry's position in acc so the fold can find
+// its target in O(1) by tool-call index.
+func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int) bool {
 	if span.Start >= len(raw) || raw[span.Start] != '[' {
-		return nil, false
-	}
-	// The caller-owned scratch is reused across the stream (the
-	// caller folds the result into its accumulator within the same
-	// event and never retains it), so its backing array grows once
-	// and then costs nothing; no element count is needed here. The
-	// no-scratch path pre-grows to the element count (capped) instead
-	// of paying the append growth series per call.
-	var out []respToolCallDelta
-	if outScratch != nil {
-		out = (*outScratch)[:0]
-		defer func() { *outScratch = out[:0] }()
-	} else if n := countArrayElementsCapped(raw, span, 8); n > 0 {
-		out = make([]respToolCallDelta, 0, n)
+		return false
 	}
 	declined := false
 	jsonArrayElementSpans(raw, span, func(start, end int) bool {
@@ -1049,30 +1047,41 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			return false
 		}
 		*scratch = obj.Spans
-		var d respToolCallDelta
+		idx := 0
 		if sp, found := findJSONMember(obj, "index"); found {
 			n, nok := spanIndexValue(raw, sp)
 			if !nok {
 				declined = true
 				return false
 			}
-			d.Index = n
+			idx = n
 		}
+		pos, exists := accIndex[idx]
+		if !exists {
+			*acc = append(*acc, streamToolCall{Index: idx})
+			pos = len(*acc) - 1
+			accIndex[idx] = pos
+		}
+		target := &(*acc)[pos]
 		if sp, found := findJSONMember(obj, "id"); found {
-			s, sok := spanStringValueScratch(raw, sp, esc)
-			if !sok {
+			b, bok := spanBytesValueScratch(raw, sp, esc)
+			if !bok {
 				declined = true
 				return false
 			}
-			d.ID = s
+			if len(b) > 0 {
+				target.setID(b)
+			}
 		}
 		if sp, found := findJSONMember(obj, "type"); found {
-			s, sok := spanStringValueScratch(raw, sp, esc)
-			if !sok {
+			b, bok := spanBytesValueScratch(raw, sp, esc)
+			if !bok {
 				declined = true
 				return false
 			}
-			d.Type = s
+			if len(b) > 0 {
+				target.setType(b)
+			}
 		}
 		if sp, found := findJSONMember(obj, "function"); found {
 			if sp.Start >= len(raw) || raw[sp.Start] != '{' {
@@ -1088,29 +1097,32 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			}
 			*scratch = fobj.Spans
 			if nsp, found := findJSONMember(fobj, "name"); found {
-				s, sok := spanStringValueScratch(raw, nsp, esc)
-				if !sok {
+				b, bok := spanBytesValueScratch(raw, nsp, esc)
+				if !bok {
 					declined = true
 					return false
 				}
-				d.FunctionName = s
+				if len(b) > 0 {
+					target.setName(b)
+				}
 			}
 			if asp, found := findJSONMember(fobj, "arguments"); found {
-				s, sok := spanStringValueScratch(raw, asp, esc)
-				if !sok {
+				b, bok := spanBytesValueScratch(raw, asp, esc)
+				if !bok {
 					declined = true
 					return false
 				}
-				d.FunctionArgs = s
+				if len(b) > 0 {
+					target.appendArgs(b)
+				}
 			}
 		}
-		out = append(out, d)
 		return true
 	})
 	if declined {
-		return nil, false
+		return false
 	}
-	return out, true
+	return true
 }
 
 // spanStringValue reads the JSON string at span. null reads as "" --
@@ -1120,13 +1132,62 @@ func spanStringValue(raw []byte, span jsonSpan) (string, bool) {
 	return spanStringValueScratch(raw, span, nil)
 }
 
+// spanBytesValueScratch is spanStringValueScratch's byte-native twin:
+// the same span validation and verdicts, returning the decoded value
+// as bytes instead of a string. On the scratch path BOTH shapes are
+// zero-copy: an unescaped value views raw, an escaped value decodes
+// into *esc (capacity reused) and views it. The view is valid only
+// until the next spanBytesValueScratch call on the same scratch, so
+// the caller must copy it out (into a builder or accumulator field)
+// before reading the next field -- scanRespToolCalls folds each field
+// into the accumulator immediately for exactly this reason. With a
+// nil scratch the result is an owned copy, safe to retain.
+// spanStringValueScratch's string form is built on this, so the two
+// readers can never disagree on a verdict.
+func spanBytesValueScratch(raw []byte, span jsonSpan, esc *[]byte) ([]byte, bool) {
+	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End {
+		return nil, false
+	}
+	if raw[span.Start] == 'n' {
+		if span.End-span.Start == 4 && string(raw[span.Start:span.End]) == "null" {
+			return nil, true
+		}
+		return nil, false
+	}
+	if raw[span.Start] != '"' {
+		return nil, false
+	}
+	text, escaped, end, ok := fastJSONString(raw, span.Start)
+	if !ok || end != span.End {
+		return nil, false
+	}
+	if !escaped {
+		return text, true
+	}
+	if esc == nil {
+		b, uok := unescapeJSONStringBytes(raw, span.Start, end)
+		if !uok {
+			return nil, false
+		}
+		return b, true
+	}
+	*esc = (*esc)[:0]
+	b, uok := unescapeJSONStringInto(*esc, raw, span.Start, end)
+	if !uok {
+		return nil, false
+	}
+	*esc = b
+	return b, true
+}
+
 // spanStringValueScratch is spanStringValue with a caller-owned unescape
 // scratch: an escaped value decodes into it (capacity reused across
 // members) and is copied to the returned string before the next call, so
 // the scratch never aliases a result. nil scratch allocates per call.
 //
-// Zero-copy contract: with a non-nil scratch the UNESCAPED path returns a
-// view into raw (no allocation). Every caller with a scratch copies the
+// Zero-copy contract: with a non-nil scratch BOTH paths return a view
+// (into raw, or into the unescape scratch) that is valid only until the
+// next call on the same scratch. Every caller with a scratch copies the
 // value out within the same event -- translateChatSSETools folds fields
 // into builders and accumulator []byte fields before the next read -- so
 // the view never outlives the scanner buffer it aliases. The no-scratch
@@ -1134,42 +1195,42 @@ func spanStringValue(raw []byte, span jsonSpan) (string, bool) {
 // because those readers retain substrings across events (the scrubber's
 // held fragment) and must not alias the line buffer.
 func spanStringValueScratch(raw []byte, span jsonSpan, esc *[]byte) (string, bool) {
-	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End {
+	b, ok := spanBytesValueScratch(raw, span, esc)
+	if !ok {
 		return "", false
 	}
-	if raw[span.Start] == 'n' {
-		if span.End-span.Start == 4 && string(raw[span.Start:span.End]) == "null" {
-			return "", true
-		}
+	if len(b) == 0 {
+		return "", true
+	}
+	if esc != nil {
+		// spanBytesValueScratch's scratch view: valid until the next
+		// call on this scratch, exactly like the unescaped view.
+		return unsafe.String(unsafe.SliceData(b), len(b)), true
+	}
+	return string(b), true
+}
+
+// spanStringValueEvent reads a string field whose value is retained
+// past the next scratch use (content/reasoning_content: the translate
+// loop consumes them after the tool-call fold). An unescaped value
+// views raw -- safe, raw outlives the event -- but an escaped value
+// must materialize: *esc is clobbered by scanRespToolCalls' field
+// reads within the same event, and an aliased view would silently
+// become the last tool field read. The copy is the ownership price
+// for a value that crosses the fold; tool-call fields themselves
+// fold immediately and never pay it (spanBytesValueScratch).
+func spanStringValueEvent(raw []byte, span jsonSpan, esc *[]byte) (string, bool) {
+	b, ok := spanBytesValueScratch(raw, span, esc)
+	if !ok {
 		return "", false
 	}
-	if raw[span.Start] != '"' {
-		return "", false
-	}
-	text, escaped, end, ok := fastJSONString(raw, span.Start)
-	if !ok || end != span.End {
-		return "", false
-	}
-	if !escaped {
-		if esc != nil {
-			return unsafe.String(unsafe.SliceData(text), len(text)), true
-		}
-		return string(text), true
-	}
-	if esc == nil {
-		b, uok := unescapeJSONStringBytes(raw, span.Start, end)
-		if !uok {
-			return "", false
-		}
+	if esc != nil && len(b) > 0 && len(*esc) > 0 && &b[0] == &(*esc)[0] {
 		return string(b), true
 	}
-	*esc = (*esc)[:0]
-	b, uok := unescapeJSONStringInto(*esc, raw, span.Start, end)
-	if !uok {
-		return "", false
+	if len(b) == 0 {
+		return "", true
 	}
-	*esc = b
-	return string(b), true
+	return unsafe.String(unsafe.SliceData(b), len(b)), true
 }
 
 // spanIndexValue reads a tool-call index: a plain decimal integer, the

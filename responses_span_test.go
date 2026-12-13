@@ -57,7 +57,16 @@ func TestScanRespChunkMatchesDecoder(t *testing.T) {
 	}
 	declined := 0
 	for _, raw := range cases {
-		span, usage, ok := scanRespChunk([]byte(raw))
+		// The span path folds tool_calls byte-native into an
+		// accumulator (scanRespToolCalls); compare that folded result
+		// field-for-field against the decoder's deltas folded through
+		// accumulateResponsesToolCall, so the two paths must produce
+		// identical accumulated calls, not just identical deltas.
+		var scratch []jsonSpan
+		var esc []byte
+		var acc []streamToolCall
+		accIndex := make(map[int]int)
+		span, usage, ok := scanRespChunkScratch([]byte(raw), &scratch, &esc, &acc, accIndex)
 		decoded, derr := decodeRespChunk([]byte(raw))
 		if !ok {
 			declined++
@@ -72,13 +81,21 @@ func TestScanRespChunkMatchesDecoder(t *testing.T) {
 			usage != decoded.usage {
 			t.Errorf("%q: span=%+v/%d decoder=%+v/%d", raw, span, usage, decoded.first, decoded.usage)
 		}
-		if len(span.Delta.ToolCalls) != len(decoded.first.Delta.ToolCalls) {
-			t.Errorf("%q: toolcalls span=%d decoder=%d", raw, len(span.Delta.ToolCalls), len(decoded.first.Delta.ToolCalls))
+		var want []streamToolCall
+		for _, tc := range decoded.first.Delta.ToolCalls {
+			accumulateResponsesToolCall(&want, tc.Index, tc.ID, tc.Type, tc.FunctionName, tc.FunctionArgs)
+		}
+		if len(acc) != len(want) {
+			t.Errorf("%q: accumulated span=%d decoder=%d", raw, len(acc), len(want))
 			continue
 		}
-		for i := range span.Delta.ToolCalls {
-			if span.Delta.ToolCalls[i] != decoded.first.Delta.ToolCalls[i] {
-				t.Errorf("%q: tc[%d] span=%+v decoder=%+v", raw, i, span.Delta.ToolCalls[i], decoded.first.Delta.ToolCalls[i])
+		for i := range acc {
+			if acc[i].Index != want[i].Index || acc[i].ID() != want[i].ID() ||
+				acc[i].Type() != want[i].Type() || acc[i].Name() != want[i].Name() ||
+				acc[i].Arguments() != want[i].Arguments() {
+				t.Errorf("%q: tc[%d] span idx=%d id=%q type=%q name=%q args=%q decoder idx=%d id=%q type=%q name=%q args=%q",
+					raw, i, acc[i].Index, acc[i].ID(), acc[i].Type(), acc[i].Name(), acc[i].Arguments(),
+					want[i].Index, want[i].ID(), want[i].Type(), want[i].Name(), want[i].Arguments())
 			}
 		}
 	}
