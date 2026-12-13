@@ -3292,8 +3292,10 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// The accumulator holds the whole streamed reply for a possible
 	// mid-stream replay; most replies fit in a few KiB, so pre-growing it
 	// saves the early doublings (each copies everything accumulated so
-	// far) on the common path.
-	acc.Grow(4096)
+	// far) on the common path. 16 KiB (round 63, measured): the 4 KiB
+	// seed paid two growth copies on a 10 KiB reply (38184 B/op, 6 allocs)
+	// while 64 KiB bought nothing over 16 KiB but tripled the bytes.
+	acc.Grow(16384)
 	// One decode target for the whole stream: the events it is fed arrive
 	// one at a time, and reusing it keeps the decoder's slice capacity.
 	// The working state lives in a pooled chatStreamScratch: escape
