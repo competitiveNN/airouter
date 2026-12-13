@@ -67,7 +67,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
    the breakdown of the sub-values behind it on the row itself. */
 .chainlist{display:flex;flex-direction:column;gap:.35rem}
 .chainrow{display:flex;flex-direction:column;gap:.3rem;padding:.5rem .7rem;border:1px solid #e2e8f0;border-radius:8px;background:#fff}
-.chainrow .top{display:flex;align-items:baseline;gap:.5rem}
+.chainrow .top{display:flex;align-items:baseline;gap:.5rem;flex-wrap:wrap}
 .chainrow .rank{font-family:ui-monospace,monospace;font-size:.72rem;color:#94a3b8;min-width:1.4rem;text-align:right;flex:none}
 .chainrow .pnm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,monospace;font-size:.8rem;color:#1e293b}
 .chainrow .score{font-variant-numeric:tabular-nums;font-weight:700;font-size:.95rem;color:#0f172a;white-space:nowrap}
@@ -76,8 +76,14 @@ details.tree[open]>summary{margin-bottom:.3rem}
 .chainrow .metric .mk{color:#94a3b8;margin-right:.25rem}
 .chainrow .metric .mv{color:#334155;font-weight:600}
 .chainrow .formula{font-family:ui-monospace,monospace;font-size:.72rem;color:#475569}
-.chainrow .errmsg{font-size:.72rem;color:#b45309;word-break:break-word}
-.chainrow .boostctl{display:flex;align-items:center;gap:.3rem;font-size:.72rem;color:#64748b}
+.chainrow .errmsg{font-size:.72rem;color:#b45309;word-break:break-word;display:flex;gap:.5rem;align-items:baseline}
+.chainrow .errmsg .msg{flex:1;min-width:0}
+.chainrow .errmsg .errcount{color:#b45309;font-weight:700;white-space:nowrap}
+#chains.hide-err .errmsg{display:none}
+#errToggle{background:#fff;color:#334155;border:1px solid #cbd5e1;padding:.25rem .6rem;border-radius:6px;cursor:pointer;font-size:.78rem;margin-left:.6rem}
+#errToggle:hover{background:#f1f5f9}
+#errToggle[aria-pressed="true"]{background:#334155;color:#fff;border-color:#334155}
+.chainrow .boostctl{margin-left:auto;display:flex;align-items:center;gap:.3rem;font-size:.72rem;color:#64748b}
 .chainrow .boostctl input{width:5.5rem;padding:.25rem .4rem;font-family:ui-monospace,monospace;font-size:.8rem;border:1px solid #cbd5e1;border-radius:6px;text-align:right}
 .chainrow .boostctl button{background:#fff;color:#2563eb;border:1px solid #cbd5e1;padding:.25rem .55rem;border-radius:6px;cursor:pointer;font-size:.72rem;font-weight:600}
 .chainrow .boostctl button:hover{background:#eff6ff}
@@ -131,7 +137,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
     <div id="inflight"></div>
   </div>
   <div class="card">
-    <h2>Chains</h2>
+    <h2>Chains <button id="errToggle" type="button" aria-pressed="false" onclick="toggleChainErrors()">Show errors</button></h2>
     <p>Each profile's fallback chain as one vertical list, ranked by live priority score (intelligence &times; tps &times; success rate, host-penalized, on top of the provider's static <code>priority_modifier</code>). Every entry carries its score and the breakdown of the sub-values behind it. A recorded error only lowers an endpoint's success rate; it never takes the endpoint out of the chain, so the last error is shown for diagnosis, not as a gate.</p>
     <p>Each row's <b>boost</b> is a fixed number added to that endpoint's score, on top of the dynamic factors, always. Positive promotes, negative demotes, 0 (or Reset) clears it. The value is persisted to <code>config.yaml</code> as the endpoint's <code>priority_boost</code> and hot-reloaded, so it survives restarts.</p>
     <div id="chains"></div>
@@ -393,7 +399,7 @@ function buildBreakdown(ep, scale){
   }
   if(boost!==0){
     metric('boost '+(boost>0?'+':'−')+fmtScore(Math.abs(boost)),(boost>0?'+':'−')+fmtScore(Math.abs(boost)),
-      'The fixed priority_boost this operator pinned on the endpoint: added to the score on top of every dynamic factor, always. Edit it in the boost control below; Reset clears it.',
+      'The fixed priority_boost this operator pinned on the endpoint: added to the score on top of every dynamic factor, always. Edit it in the boost control on the top line; Reset clears it.',
       boost>0?1:0);
   }
   if(base!==null){
@@ -405,9 +411,23 @@ function buildBreakdown(ep, scale){
   return wrap;
 }
 
+// Error lines start hidden: the Chains card is a ranking at a glance, and
+// the last-error text is diagnosis the operator opts into. The toggle flips
+// one class on the #chains container; every render re-applies it from this
+// flag, so the 30s refresh never silently re-reveals or re-hides them.
+let showChainErrors=false;
+function toggleChainErrors(){
+  showChainErrors=!showChainErrors;
+  const c=document.getElementById('chains');
+  c.className=showChainErrors?'':'hide-err';
+  const b=document.getElementById('errToggle');
+  if(b){ b.setAttribute('aria-pressed', String(showChainErrors)); b.textContent=showChainErrors?'Hide errors':'Show errors'; }
+}
+
 function renderChains(chains, errMap){
   const c=document.getElementById('chains');
   c.innerHTML='';
+  c.className=showChainErrors?'':'hide-err';
   if(!chains || !chains.length){ c.textContent='No chains configured.'; return; }
   const errs=errMap||{};
   for(const ch of chains){
@@ -455,7 +475,10 @@ function renderChains(chains, errMap){
       const count=ecnt(ep);
       let cls='ok', txt='eligible';
       if(!ep.eligible){ cls='no'; txt='down'; }
-      else if(ep.last_error){ cls='demoted'; txt='err '+count; }
+      else if(ep.last_error){ cls='demoted'; txt='err'; }
+      // The err pill and the error line are hidden until the operator asks
+      // for them (hide-err); the count rides on the error line when it is
+      // shown -- see the errline build below.
       const entry=el('div','chainrow');
       const top=el('div','top');
       top.appendChild(el('span','rank',ep.rank||i+1));
@@ -468,11 +491,20 @@ function renderChains(chains, errMap){
       const score=el('span','score',fmtScore(scoreOf(ep)));
       score.title=formulaText(ep.priority)||ep.endpoint;
       top.appendChild(score);
+      // The boost control sits on the top line, right-aligned beside the
+      // score it adjusts (margin-left:auto in .boostctl). Building it here
+      // puts it inline instead of on its own full-width row below the
+      // breakdown.
+      top.appendChild(buildBoostControl(ch.model, ep));
       entry.appendChild(top);
       entry.appendChild(buildBreakdown(ep,scale));
-      entry.appendChild(buildBoostControl(ch.model, ep));
       if(ep.last_error){
-        entry.appendChild(el('div','errmsg',ep.last_error));
+        // One error line: the count span leads on the left, the message
+        // follows. The line is display:none until the toggle reveals it.
+        const line=el('div','errmsg');
+        line.appendChild(el('span','errcount','err '+count));
+        line.appendChild(el('span','msg',ep.last_error));
+        entry.appendChild(line);
       }
       list.appendChild(entry);
     }
