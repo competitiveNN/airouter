@@ -789,11 +789,11 @@ func init() {
 }
 
 // step5IsVocabFragment reports whether text is a fragment of Step-5
-// vocabulary: a prefix of a tag, a tag prefix with its '=' arrived
-// ("<function=get_wea"), or a stray closer. Ordinary prose -- a
-// trailing "<", "2 < 3", a code sample -- is not.
+// vocabulary: a prefix of a tag (beyond a bare "<", which is ordinary
+// prose -- "2 < 3", a trailing "answer: 2 <"), a tag prefix with its
+// '=' arrived ("<function=get_wea"), or a stray closer.
 func step5IsVocabFragment(s string) bool {
-	if s == "" || s[0] != '<' {
+	if len(s) < 2 || s[0] != '<' {
 		return false
 	}
 	for _, p := range step5TagPrefixes {
@@ -1486,11 +1486,11 @@ func step5ExtractText(text string, schemas *toolSchemaSet) (cleaned, diverted st
 				s = body[end+len(step5ToolCallClose):]
 				continue
 			}
-			// Truncated at end of text: salvage or keep verbatim.
+			// Truncated at end of text: salvage a named call with a
+			// parameter; anything else is this model's debris
+			// (dropped, never restored -- see file header).
 			if c, ok := parseStep5Block(body, schemas); ok && len(c.params) > 0 {
 				calls = append(calls, c)
-			} else {
-				out.WriteString(rest)
 			}
 			s = ""
 			return out.String(), think.String(), calls
@@ -1508,21 +1508,25 @@ func step5ExtractText(text string, schemas *toolSchemaSet) (cleaned, diverted st
 			}
 			if c, ok := parseStep5Block(rest, schemas); ok && len(c.params) > 0 {
 				calls = append(calls, c)
-			} else {
-				out.WriteString(rest)
 			}
 			s = ""
 			return out.String(), think.String(), calls
 		default:
 			// Ordinary '<' is prose. A stray vocabulary closer or a
 			// truncated vocabulary opener is debris for this model:
-			// dropped. A partial prefix ("<tool_ca" at end of text)
-			// is likewise debris; anything else is kept verbatim.
+			// dropped (prose before it survives). A partial prefix
+			// ("<tool_ca" at end of text) is likewise debris; anything
+			// else is kept verbatim. Note: break here exits only the
+			// switch, so the fragment case advances s to end and
+			// falls out of the loop.
 			if _, n, kind := step5TagAt(rest); kind == step5TagOther {
+				out.WriteString(s[:i])
 				s = rest[n:]
 				continue
 			}
 			if step5IsVocabFragment(rest) {
+				out.WriteString(s[:i])
+				s = ""
 				break
 			}
 			out.WriteString(s[:i+1])

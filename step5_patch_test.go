@@ -515,7 +515,8 @@ func TestStep5StreamDropsStrayClosersAndTruncatedOpeners(t *testing.T) {
 		{"truncated function opener", []string{"answer so far <function=get_wea"}, "answer so far ", ""},
 		{"truncated parameter opener", []string{"prose <parameter=ci"}, "prose ", ""},
 		{"partial tool_call open", []string{"nearly <tool_ca"}, "nearly ", ""},
-		{"stray after a rescued call", []string{step5CallText("get_weather", step5Param("city", "Berlin")) + " </function> trailing"}, " trailing", ""},
+		{"partial prefix after prose", []string{"nearly <tool_ca", "ll> ignored"}, "nearly ", ""},
+		{"stray after a rescued call", []string{step5CallText("get_weather", step5Param("city", "Berlin")) + "  </function> trailing"}, "   trailing", ""},
 		{"ordinary trailing angle kept", []string{"answer: 2 <"}, "answer: 2 <", ""},
 		{"ordinary prose kept", []string{"compare a<b<c and x < y"}, "compare a<b<c and x < y", ""},
 	}
@@ -545,7 +546,11 @@ func TestStep5CompletionDropsVocabularyDebris(t *testing.T) {
 		{"nearly <tool_ca", "nearly "},
 	}
 	for _, tc := range cases {
-		t.Run(tc.leak[:24], func(t *testing.T) {
+		name := tc.leak
+		if len(name) > 24 {
+			name = name[:24]
+		}
+		t.Run(name, func(t *testing.T) {
 			body := []byte(`{"choices":[{"message":{"role":"assistant","content":` + strconv.Quote(tc.leak) + `}}]}`)
 			out := p.TransformCompletion(body)
 			content, tcs := messageOf(out)
