@@ -2964,11 +2964,12 @@ type chatStreamScratch struct {
 	// largest arguments length any tool call on this stream has
 	// presented. It starts at zero (reset) and doubles as the stream's
 	// own peak tracker: commitPending/commitAccumulate grow a new
-	// slot's argsB straight to it so the append ladder stops
-	// re-doubling from zero on every fold (200 events x ~13B pieces =
-	// 200 reallocations and ~1300B of copies per stream on the fixture
-	// shape). reset zeroes it: the peak is a stream property, never
-	// carried across streams.
+	// slot's argsB straight to it (floored by argsInitCap, Round 59, so
+	// the first slot on a stream skips the append ladder too) so the
+	// append ladder stops re-doubling from zero on every fold (200 events
+	// x ~13B pieces = 200 reallocations and ~1300B of copies per stream
+	// on the fixture shape). reset zeroes it: the peak is a stream
+	// property, never carried across streams.
 	argsGrow int
 }
 
@@ -4401,6 +4402,25 @@ func growSet(dst, b []byte) []byte {
 
 func (t *streamToolCall) appendArgs(b []byte) { t.argsB = append(t.argsB, b...) }
 
+// minArgsInitCap is the floor for a fresh tool-call accumulator's first
+// allocation (Round 59): the stream-peak pre-grow sizes later slots, but
+// the FIRST slot on a stream starts at peak 0 and paid the full append
+// ladder (64B floor doubling: ~6 reallocations and prefix copies for a
+// typical 200B-2KB arguments string). 256B covers the common small-call
+// arguments in one allocation; larger calls still ladder from there, and
+// a stream spending 256B of capacity on a call that turns out empty
+// pays one small, short-lived buffer.
+const minArgsInitCap = 256
+
+// argsInitCap sizes a fresh accumulator: the stream peak when known,
+// never below minArgsInitCap. peak is nil on paths without a tracker.
+func argsInitCap(peak *int) int {
+	if peak != nil && *peak > minArgsInitCap {
+		return *peak
+	}
+	return minArgsInitCap
+}
+
 func (t *streamToolCall) setID(b []byte)   { t.idB = growSet(t.idB, b) }
 func (t *streamToolCall) setType(b []byte) { t.typB = growSet(t.typB, b) }
 func (t *streamToolCall) setName(b []byte) { t.nameB = growSet(t.nameB, b) }
@@ -4574,8 +4594,8 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 			// commitAccumulate (Round 39): an existing target's
 			// length IS the peak, so a length-guarded grow would
 			// copy the prefix on every delta.
-			if fresh && argsGrow != nil && *argsGrow > 0 {
-				target.argsB = make([]byte, 0, *argsGrow)
+			if fresh && argsGrow != nil {
+				target.argsB = make([]byte, 0, argsInitCap(argsGrow))
 			}
 			target.appendArgs(f.argsB)
 			if argsGrow != nil && len(target.argsB) > *argsGrow {
@@ -4608,6 +4628,9 @@ func accumulateChunkPayload(acc *strings.Builder, tcs *[]streamToolCall, payload
 			if target == nil {
 				*tcs = append(*tcs, streamToolCall{Index: tc.Index})
 				target = &(*tcs)[len(*tcs)-1]
+				if argsGrow != nil {
+					target.argsB = make([]byte, 0, argsInitCap(argsGrow))
+				}
 			}
 			if tc.ID != "" {
 				target.setID([]byte(tc.ID))
@@ -5015,8 +5038,8 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC, argsGrow *int) {
 		if len(fd.nameB) > 0 || fd.argsPresent {
 			ptc.argsReceived = true
 		}
-		if argsGrow != nil && !ok && *argsGrow > 0 {
-			ptc.argsB = make([]byte, 0, *argsGrow)
+		if argsGrow != nil && !ok {
+			ptc.argsB = make([]byte, 0, argsInitCap(argsGrow))
 		}
 		ptc.argsB = growAppend(ptc.argsB, fd.argsB)
 		if argsGrow != nil && len(ptc.argsB) > *argsGrow {
@@ -5061,10 +5084,11 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 		if len(fd.nameB) > 0 {
 			target.setName(fd.nameB)
 		}
-		if fresh && argsGrow != nil && *argsGrow > 0 {
+		if fresh && argsGrow != nil {
 			// Pre-grow a NEW accumulator to the stream peak (the
-			// largest arguments length seen so far) so its append
-			// ladder does not re-double from zero event by event.
+			// largest arguments length seen so far, floored by
+			// argsInitCap so the first slot skips the ladder) so its
+			// append ladder does not re-double from zero event by event.
 			// An EXISTING target keeps plain append: its length is
 			// already the peak by construction, so a length-guarded
 			// pre-grow would fire -- and copy the whole prefix --
@@ -5072,7 +5096,7 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 			// the tool-bearing OFF bench). Geometric append growth
 			// is the right answer once the buffer exists, and the
 			// peak only sizes first allocations.
-			target.argsB = make([]byte, 0, *argsGrow)
+			target.argsB = make([]byte, 0, argsInitCap(argsGrow))
 		}
 		target.appendArgs(fd.argsB)
 		if argsGrow != nil && len(target.argsB) > *argsGrow {

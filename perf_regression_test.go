@@ -2582,6 +2582,54 @@ func TestStreamSSEContentBeforeToolCallsNotDuplicated(t *testing.T) {
 
 // TestAccumulateChunkPayloadSpanEquivalence pins the Round 21 span fold
 // against the json.Unmarshal fallback it replaces: for every chunk
+// TestArgsInitCapFloor pins the fresh-slot capacity floor (Round 59):
+// the first tool call on a stream (peak still 0) starts with a
+// minArgsInitCap buffer instead of paying the append ladder from
+// empty, the accumulated arguments are byte-identical, and the peak
+// tracker still records the final length for later slots.
+func TestArgsInitCapFloor(t *testing.T) {
+	if got := argsInitCap(nil); got != minArgsInitCap {
+		t.Fatalf("argsInitCap(nil) = %d, want %d", got, minArgsInitCap)
+	}
+	zero := 0
+	if got := argsInitCap(&zero); got != minArgsInitCap {
+		t.Fatalf("argsInitCap(0) = %d, want floor %d", got, minArgsInitCap)
+	}
+	big := 4096
+	if got := argsInitCap(&big); got != 4096 {
+		t.Fatalf("argsInitCap(4096) = %d, want peak", got)
+	}
+	// First slot on a stream: capacity floored, contents exact.
+	var acc strings.Builder
+	var tcs []streamToolCall
+	var fold fastChunkFold
+	peak := 0
+	payload := []byte(`{"id":"x","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`)
+	accumulateChunkPayload(&acc, &tcs, payload, nil, &chunkDecode{}, &fold, &peak)
+	if len(tcs) != 1 {
+		t.Fatalf("slots = %d, want 1", len(tcs))
+	}
+	if cap(tcs[0].argsB) < minArgsInitCap {
+		t.Errorf("first slot cap = %d, want >= floor %d", cap(tcs[0].argsB), minArgsInitCap)
+	}
+	if tcs[0].Arguments() != "{}" {
+		t.Errorf("args = %q, want {}", tcs[0].Arguments())
+	}
+	if peak != 2 {
+		t.Errorf("peak = %d, want final length 2", peak)
+	}
+	// Pending fold path: fresh slot floored the same way.
+	f := &eventFold{}
+	pending := map[int]*pendingTC{}
+	f.tools = []toolDeltaFold{{index: 0, nameB: []byte("f"), argsB: []byte("{}")}}
+	p0 := 0
+	f.commitPending(pending, &p0)
+	ptc := pending[0]
+	if ptc == nil || cap(ptc.argsB) < minArgsInitCap || ptc.args() != "{}" {
+		t.Errorf("pending slot = %+v, want floored cap and args {}", ptc)
+	}
+}
+
 // shape, folding through accumulateChunkPayload (which now walks
 // tool-bearing deltas structurally) must produce the same accumulator
 // content, reasoning, and tool calls as decoding the chunk and folding
