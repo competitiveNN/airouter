@@ -206,8 +206,12 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	// One vision scan per request, not per attempt (see handleCompletion).
 	needsVision := requestHasVisionScanned(body, bs)
 	// Tool schemas for the Step-5 patch: the WS turn body never grows, so
-	// one span-scoped parse covers every attempt of this turn.
-	toolsSchemas := parseToolSchemasScanned(body, bs)
+	// one span-scoped parse covers every attempt of this turn. Gated on
+	// the flag (Round 61): with -tool-calls off no patch consumes schemas.
+	var toolsSchemas *toolSchemaSet
+	if g.proxy.ToolCallsEnabled() {
+		toolsSchemas = parseToolSchemasScanned(body, bs)
+	}
 	// Command Code envelope parts for this turn's body, prepared once
 	// (the turn body never grows, like toolsSchemas above).
 	var ccParts *ccEnvelopeParts

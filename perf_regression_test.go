@@ -2915,7 +2915,7 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 		}
 		var f eventFold
 		f.reset()
-		if !scanEventFold(raw[ds:de], &f, true) {
+		if !scanEventFold(raw[ds:de], &f, true, true) {
 			continue
 		}
 		fusedOK++
@@ -2981,13 +2981,11 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 		case len(f.inserts) == 0:
 			offF = raw
 		default:
-			if edits, okEdits := f.indexInserts(); okEdits {
-				var buf bytes.Buffer
-				spliceStrippedEvent(&buf, raw, at, lead, stop, ds, de, edits)
-				offF = buf.Bytes()
-			} else {
-				offF = normalizeToolCallIndicesDecode(raw, payload)
-			}
+			// fold.inserts is single-sourced by the scan (Round 61):
+			// consume it directly, exactly as production does.
+			var buf bytes.Buffer
+			spliceStrippedEvent(&buf, raw, at, lead, stop, ds, de, f.inserts)
+			offF = buf.Bytes()
 		}
 		if want := normalizeToolCallIndicesPayload(raw, payload); !bytes.Equal(offF, want) {
 			t.Errorf("%q: OFF forwarded fused=%q legacy=%q", c.raw, offF, want)

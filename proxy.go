@@ -3537,7 +3537,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		foldPayload := false
 		if spanOK {
 			evFold.reset()
-			foldPayload = scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil)
+			foldPayload = scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil, !toolCalls)
 		}
 		var hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens bool
 		if foldPayload {
@@ -3579,7 +3579,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					foldPayload = false
 					if spanOK {
 						evFold.reset()
-						foldPayload = scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil)
+						foldPayload = scanEventFold(raw[spanStart:spanEnd], evFold, reasoning != nil, !toolCalls)
 					}
 					if foldPayload {
 						hasErrNeedle, hasUsageNeedle, hasToolCallsNeedle, hasTokens = evFold.needleError, evFold.needleUsage, evFold.needleToolCalls, evFold.needleTokens
@@ -3664,7 +3664,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		}
 		// Capture the model name from the first chunk that carries it, so
 		// synthesized tool call events can mirror it back to the client.
-		if streamModel == "" {
+		// Gated on the flag (Round 61): OFF never synthesizes, and the
+		// scrubber tail that also reads it is always empty OFF.
+		if toolCalls && streamModel == "" {
 			// Span read first: the top-level "model" member as a plain JSON
 			// string. Any shape the span walk declines (escaped key,
 			// duplicate member, non-string value, malformed payload) runs
@@ -3812,11 +3814,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						// original payload identically.
 						out.Write(normalizeToolCallIndicesDecode(raw, finalPayload))
 					default:
-						if edits, okEdits := evFold.indexInserts(); okEdits {
-							spliceStrippedEvent(out, raw, spanAt, spanLead, spanStop, spanStart, spanEnd, edits)
-						} else {
-							out.Write(normalizeToolCallIndicesDecode(raw, finalPayload))
-						}
+						// fold.inserts was built during the scan (Round 61);
+						// splice it directly -- no re-derivation.
+						spliceStrippedEvent(out, raw, spanAt, spanLead, spanStop, spanStart, spanEnd, evFold.inserts)
 					}
 					out.WriteByte('\n')
 					if _, err := w.Write(out.Bytes()); err != nil {
@@ -5117,29 +5117,6 @@ func (f *eventFold) reset() {
 	f.needleTokens = false
 }
 
-// indexInserts derives the OFF-path index insert edits from the folds the
-// fused walk collected: one `"index":<pos>` insert (plus comma, unless the
-// object is empty) after the opening brace of every tool call without an
-// index member, in document order. It reports false when any tool call
-// carried an escaped key — the decode sees an index there that the raw
-// key missed, so the span splice would double-index.
-func (f *eventFold) indexInserts() (edits []jsonEdit, ok bool) {
-	for _, fd := range f.tools {
-		if fd.anyEscapedKey {
-			return nil, false
-		}
-		if fd.present {
-			continue
-		}
-		member := []byte(`"index":` + strconv.Itoa(fd.pos))
-		if fd.haveFirstKey {
-			member = append(member, ',')
-		}
-		edits = append(edits, jsonEdit{Start: fd.start + 1, End: fd.start + 1, Replacement: member})
-	}
-	return edits, true
-}
-
 // toolDeltaOnly is mergeToolDeltasFast's predicate over the collected facts.
 func (f *eventFold) toolDeltaOnly() bool {
 	return f.sawChoices && f.firstHasTools && f.firstContentEmpty && !f.hasUsage
@@ -5261,7 +5238,7 @@ func (f *eventFold) removalEdits(payload []byte) ([]jsonEdit, bool) {
 // accumulate read), every tool-call delta (both folds) and the
 // tool-delta-only facts. It returns false for any shape either legacy
 // walker declines -- see eventFold.
-func scanEventFold(payload []byte, fold *eventFold, wantReasoning bool) bool {
+func scanEventFold(payload []byte, fold *eventFold, wantReasoning bool, wantInserts bool) bool {
 	i := skipJSONSpace(payload, 0)
 	if i >= len(payload) || payload[i] != '{' {
 		return false
@@ -5293,7 +5270,7 @@ scan:
 		switch {
 		case len(key) == 7 && key[0] == 'c' && string(key) == "choices":
 			fold.sawChoices = true
-			ce, tools, contentEmpty, cok := scanChoicesFold(payload, i, fold, wantReasoning)
+			ce, tools, contentEmpty, cok := scanChoicesFold(payload, i, fold, wantReasoning, wantInserts)
 			if !cok {
 				return false
 			}
@@ -5348,7 +5325,7 @@ scan:
 // scanChoicesFold walks the choices array into fold, reporting the first
 // choice's tool-call presence and content emptiness (the tool-delta-only
 // facts), exactly as scanChoicesForMerge does.
-func scanChoicesFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (int, bool, bool, bool) {
+func scanChoicesFold(payload []byte, i int, fold *eventFold, wantReasoning bool, wantInserts bool) (int, bool, bool, bool) {
 	if i >= len(payload) || payload[i] != '[' {
 		return 0, false, false, false
 	}
@@ -5364,7 +5341,7 @@ func scanChoicesFold(payload []byte, i int, fold *eventFold, wantReasoning bool)
 		if payload[i] == ']' {
 			return i + 1, firstHasTools, firstContentEmpty || first, true
 		}
-		ce, hasTools, contentEmpty, cok := scanChoiceFold(payload, i, fold, wantReasoning)
+		ce, hasTools, contentEmpty, cok := scanChoiceFold(payload, i, fold, wantReasoning, wantInserts)
 		if !cok {
 			return 0, false, false, false
 		}
@@ -5390,7 +5367,7 @@ func scanChoicesFold(payload []byte, i int, fold *eventFold, wantReasoning bool)
 
 // scanChoiceFold walks one choice object: its delta folds into fold; the
 // choice's own tool-call presence and content emptiness are reported.
-func scanChoiceFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (int, bool, bool, bool) {
+func scanChoiceFold(payload []byte, i int, fold *eventFold, wantReasoning bool, wantInserts bool) (int, bool, bool, bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false, false, false
 	}
@@ -5420,7 +5397,7 @@ func scanChoiceFold(payload []byte, i int, fold *eventFold, wantReasoning bool) 
 		}
 		i = skipJSONSpace(payload, i+1)
 		if len(key) == 5 && key[0] == 'd' && string(key) == "delta" {
-			de, ht, ce, dok := scanDeltaFold(payload, i, fold, wantReasoning)
+			de, ht, ce, dok := scanDeltaFold(payload, i, fold, wantReasoning, wantInserts)
 			if !dok {
 				return 0, false, false, false
 			}
@@ -5458,7 +5435,7 @@ func scanChoiceFold(payload []byte, i int, fold *eventFold, wantReasoning bool) 
 // emptiness (every content member absent, "" or null) for the
 // tool-delta-only predicate. Any shape either legacy delta reader
 // declines declines the whole event.
-func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (int, bool, bool, bool) {
+func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool, wantInserts bool) (int, bool, bool, bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false, false, false
 	}
@@ -5582,15 +5559,17 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 			// fd.pos is the slot index into fold.tools (base+array
 			// position from scanToolCallsForMerge), so recover the
 			// array position by subtracting the member's base.
-			for _, fd := range fold.tools[before:] {
-				if fd.anyEscapedKey {
-					fold.declines = true
-				} else if !fd.present {
-					member := []byte(`"index":` + strconv.Itoa(fd.pos-before))
-					if fd.haveFirstKey {
-						member = append(member, ',')
+			if wantInserts {
+				for _, fd := range fold.tools[before:] {
+					if fd.anyEscapedKey {
+						fold.declines = true
+					} else if !fd.present {
+						member := []byte(`"index":` + strconv.Itoa(fd.pos-before))
+						if fd.haveFirstKey {
+							member = append(member, ',')
+						}
+						fold.inserts = append(fold.inserts, jsonEdit{Start: fd.start + 1, End: fd.start + 1, Replacement: member})
 					}
-					fold.inserts = append(fold.inserts, jsonEdit{Start: fd.start + 1, End: fd.start + 1, Replacement: member})
 				}
 			}
 			if n := skipJSONSpace(payload, i+1); n < len(payload) && payload[n] != ']' {
