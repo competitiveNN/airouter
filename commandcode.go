@@ -39,6 +39,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ── protocol version & fixed salts ─────────────────────────────────
@@ -619,6 +620,9 @@ type ccEnvelopeParts struct {
 // decode of every message) and must run at most once per request; the
 // cheap, endpoint-dependent assembly is ccAssembleEnvelope.
 func ccPrepareEnvelope(clientBody []byte) (*ccEnvelopeParts, error) {
+	if parts, ok := ccPrepareEnvelopeFast(clientBody); ok {
+		return parts, nil
+	}
 	var req ccClientRequest
 	if err := json.Unmarshal(clientBody, &req); err != nil {
 		return nil, fmt.Errorf("decode chat request: %w", err)
@@ -882,7 +886,15 @@ func ccSystemBlocks(m ccClientMessage) []map[string]any {
 	if len(m.Content) == 0 {
 		return blocks
 	}
-	// A string content is one block.
+	// A string content is one block (R71 fast path).
+	if len(m.Content) > 0 && m.Content[0] == '"' {
+		if s, ok := ccDecodePlainString(m.Content); ok {
+			if s != "" {
+				addBlock(s, nil)
+			}
+			return blocks
+		}
+	}
 	var s string
 	if err := json.Unmarshal(m.Content, &s); err == nil {
 		if s != "" {
@@ -916,6 +928,9 @@ func ccSystemBlocks(m ccClientMessage) []map[string]any {
 // a part instead of the reasoning_content field; that text is the turn's real
 // reasoning and must be preferred over the placeholder.
 func ccReasoningFromContent(content json.RawMessage) string {
+	if len(content) > 0 && content[0] == '"' {
+		return ""
+	}
 	var parts []map[string]any
 	if err := json.Unmarshal(content, &parts); err != nil {
 		return ""
@@ -1010,6 +1025,11 @@ func ccUserContent(content json.RawMessage) []any {
 	if len(content) == 0 {
 		return []any{map[string]any{"type": "text", "text": ""}}
 	}
+	if content[0] == '"' {
+		if s, ok := ccDecodePlainString(content); ok {
+			return []any{map[string]any{"type": "text", "text": s}}
+		}
+	}
 	var s string
 	if err := json.Unmarshal(content, &s); err == nil {
 		return []any{map[string]any{"type": "text", "text": s}}
@@ -1048,6 +1068,14 @@ func ccUserContent(content json.RawMessage) []any {
 func ccAssistantContent(content json.RawMessage, hasReasoning bool) ([]any, bool) {
 	if len(content) == 0 {
 		return nil, false
+	}
+	if content[0] == '"' {
+		if s, ok := ccDecodePlainString(content); ok {
+			if s == "" {
+				return nil, false
+			}
+			return []any{map[string]any{"type": "text", "text": s}}, true
+		}
 	}
 	var s string
 	if err := json.Unmarshal(content, &s); err == nil {
@@ -1165,6 +1193,11 @@ func ccToolOutputValue(content json.RawMessage) string {
 	if len(content) == 0 {
 		return ""
 	}
+	if content[0] == '"' {
+		if s, ok := ccDecodePlainString(content); ok {
+			return s
+		}
+	}
 	var s string
 	if err := json.Unmarshal(content, &s); err == nil {
 		return s
@@ -1192,11 +1225,453 @@ func ccStringContent(content json.RawMessage) string {
 	if len(content) == 0 {
 		return ""
 	}
+	if content[0] == '"' {
+		if s, ok := ccDecodePlainString(content); ok {
+			return s
+		}
+	}
 	var s string
 	if err := json.Unmarshal(content, &s); err == nil {
 		return s
 	}
 	return string(content)
+}
+
+// ccDecodePlainString decodes a JSON string raw value without
+// encoding/json when it is provably plain (R71): the raw must be exactly
+// one string token covering the whole value, with no escape and no
+// control byte, valid UTF-8, and no leading/trailing whitespace.
+// Anything else declines (ok=false) and the caller falls back to
+// json.Unmarshal, whose semantics (escape decoding, U+FFFD rewriting)
+// are preserved byte-for-byte. Length is unbounded: the no-escape
+// precondition makes the raw inner bytes the decoded string.
+func ccDecodePlainString(raw json.RawMessage) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') >= 0 || bytes.IndexByte(inner, '"') >= 0 {
+		return "", false
+	}
+	if hasControlByte(inner) || !utf8.Valid(inner) {
+		return "", false
+	}
+	return string(inner), true
+}
+
+// ccIsPlainStringSpan reports whether body[span] is a plain JSON string
+// owned entirely by the span: quoted, no escape, no control byte, valid
+// UTF-8. It is the span twin of ccDecodePlainString.
+func ccIsPlainStringSpan(body []byte, span jsonSpan) bool {
+	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 {
+		return false
+	}
+	if body[span.Start] != '"' || body[span.End-1] != '"' {
+		return false
+	}
+	inner := body[span.Start+1 : span.End-1]
+	if bytes.IndexByte(inner, '\\') >= 0 || bytes.IndexByte(inner, '"') >= 0 {
+		return false
+	}
+	return utf8.Valid(inner)
+}
+
+// ccSpanDecodeString decodes the plain string at span (see
+// ccIsPlainStringSpan) without encoding/json.
+func ccSpanDecodeString(body []byte, span jsonSpan) string {
+	return string(body[span.Start+1 : span.End-1])
+}
+
+// ccPrepareEnvelopeFast is the R71 span fast path for ccPrepareEnvelope:
+// it locates the messages array with the jsonspan scanner, decodes only
+// the scalar/role/tool fields per message, and converts plain-string
+// content without the []map re-decode. Any uncertainty (duplicate keys,
+// escaped keys, non-object elements, array/non-string content needing a
+// fallback conversion, malformed top-level scalars) returns ok=false and
+// the caller runs the original whole-body decode, byte-identical by
+// construction. Only bodies whose every message takes the fast path (or
+// the cheap tool-call conversion) are assembled here.
+func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
+	obj, ok := scanJSONObject(clientBody)
+	if !ok {
+		return nil, false
+	}
+	// Duplicate top-level keys resolve differently across decoders for
+	// nested members; decline rather than guess.
+	if countJSONMember(obj, "messages") != 1 || countJSONMember(obj, "model") > 1 ||
+		countJSONMember(obj, "max_tokens") > 1 || countJSONMember(obj, "temperature") > 1 ||
+		countJSONMember(obj, "tools") > 1 || countJSONMember(obj, "tool_choice") > 1 ||
+		countJSONMember(obj, "parallel_tool_calls") > 1 || countJSONMember(obj, "reasoning_effort") > 1 ||
+		countJSONMember(obj, "prompt_cache_key") > 1 {
+		return nil, false
+	}
+	modelSpan, modelFound := findJSONMember(obj, "model")
+	msgsSpan, msgsFound := findJSONMember(obj, "messages")
+	if !msgsFound || msgsSpan.Start < 0 || msgsSpan.Start >= len(clientBody) || clientBody[msgsSpan.Start] != '[' {
+		return nil, false
+	}
+	var model string
+	if modelFound {
+		if !ccIsPlainStringSpan(clientBody, modelSpan) {
+			return nil, false
+		}
+		model = ccSpanDecodeString(clientBody, modelSpan)
+	}
+	pckSpan, pckFound := findJSONMember(obj, "prompt_cache_key")
+	var promptCacheKey string
+	if pckFound {
+		if !ccIsPlainStringSpan(clientBody, pckSpan) {
+			return nil, false
+		}
+		promptCacheKey = ccSpanDecodeString(clientBody, pckSpan)
+	}
+	reSpan, reFound := findJSONMember(obj, "reasoning_effort")
+	var reasoningEffort *string
+	if reFound {
+		if !ccIsPlainStringSpan(clientBody, reSpan) {
+			if string(clientBody[reSpan.Start:reSpan.End]) == "null" {
+				reasoningEffort = nil
+			} else {
+				return nil, false
+			}
+		} else {
+			v := ccSpanDecodeString(clientBody, reSpan)
+			reasoningEffort = &v
+		}
+	}
+	ptcSpan, ptcFound := findJSONMember(obj, "parallel_tool_calls")
+	var parallel *bool
+	if ptcFound {
+		switch string(clientBody[ptcSpan.Start:ptcSpan.End]) {
+		case "null":
+		case "true":
+			v := true
+			parallel = &v
+		case "false":
+			v := false
+			parallel = &v
+		default:
+			return nil, false
+		}
+	}
+	mtSpan, mtFound := findJSONMember(obj, "max_tokens")
+	var maxTok *int
+	if mtFound {
+		tok := string(clientBody[mtSpan.Start:mtSpan.End])
+		if tok == "null" {
+			maxTok = nil
+		} else {
+			var n int
+			if err := json.Unmarshal(clientBody[mtSpan.Start:mtSpan.End], &n); err != nil {
+				return nil, false
+			}
+			maxTok = &n
+		}
+	}
+	tmpSpan, tmpFound := findJSONMember(obj, "temperature")
+	var temperature *float64
+	if tmpFound {
+		tok := string(clientBody[tmpSpan.Start:tmpSpan.End])
+		if tok == "null" {
+			temperature = nil
+		} else {
+			var f float64
+			if err := json.Unmarshal(clientBody[tmpSpan.Start:tmpSpan.End], &f); err != nil {
+				return nil, false
+			}
+			temperature = &f
+		}
+	}
+	// tools / tool_choice are converted by the shared helpers over a
+	// one-shot decode of just those members; absent members keep the
+	// original semantics (nil tools -> empty slice, absent choice -> nil).
+	var tools []ccClientTool
+	if s, f := findJSONMember(obj, "tools"); f {
+		if err := json.Unmarshal(clientBody[s.Start:s.End], &tools); err != nil {
+			return nil, false
+		}
+	}
+	var toolChoiceRaw json.RawMessage
+	if s, f := findJSONMember(obj, "tool_choice"); f {
+		toolChoiceRaw = append(json.RawMessage(nil), clientBody[s.Start:s.End]...)
+	}
+	// Walk the messages array once, collecting spans.
+	elems, ok := jsonArrayElements(clientBody, msgsSpan)
+	if !ok {
+		return nil, false
+	}
+	type spanMsg struct {
+		role            string
+		content         jsonSpan
+		hasContent      bool
+		reasoning       string
+		toolCalls       []ccClientMessageToolCall
+		rawToolCalls    json.RawMessage
+		toolCallID      string
+		name            string
+		plainText       string
+		isPlain         bool
+		isNull          bool
+		isEmpty         bool
+		isArrayFallback bool
+	}
+	var msgs []spanMsg
+	var systemBlocks []map[string]any
+	// toolNameMap needs every assistant tool call before conversion.
+	toolNameMap := map[string]string{}
+	for _, el := range elems {
+		if el.Start < 0 || el.Start >= len(clientBody) || clientBody[el.Start] != '{' {
+			return nil, false
+		}
+		mObj, ok := jsonObjectAt(clientBody, el)
+		if !ok {
+			return nil, false
+		}
+		if countJSONMember(mObj, "role") != 1 || countJSONMember(mObj, "content") > 1 ||
+			countJSONMember(mObj, "reasoning_content") > 1 || countJSONMember(mObj, "reasoning") > 1 ||
+			countJSONMember(mObj, "reasoning_text") > 1 || countJSONMember(mObj, "tool_calls") > 1 ||
+			countJSONMember(mObj, "tool_call_id") > 1 || countJSONMember(mObj, "name") > 1 {
+			return nil, false
+		}
+		roleSpan, roleFound := findJSONMember(mObj, "role")
+		var role string
+		if roleFound {
+			if !ccIsPlainStringSpan(clientBody, roleSpan) {
+				return nil, false
+			}
+			role = ccSpanDecodeString(clientBody, roleSpan)
+		}
+		var sm spanMsg
+		sm.role = role
+		// reasoning spellings: first non-empty wins, in struct order.
+		for _, key := range []string{"reasoning_content", "reasoning", "reasoning_text"} {
+			if sp, f := findJSONMember(mObj, key); f {
+				if !ccIsPlainStringSpan(clientBody, sp) {
+					return nil, false
+				}
+				if sm.reasoning == "" {
+					sm.reasoning = ccSpanDecodeString(clientBody, sp)
+				}
+			}
+		}
+		if sp, f := findJSONMember(mObj, "tool_call_id"); f {
+			if !ccIsPlainStringSpan(clientBody, sp) {
+				return nil, false
+			}
+			sm.toolCallID = ccSpanDecodeString(clientBody, sp)
+		}
+		if sp, f := findJSONMember(mObj, "name"); f {
+			if !ccIsPlainStringSpan(clientBody, sp) {
+				return nil, false
+			}
+			sm.name = ccSpanDecodeString(clientBody, sp)
+		}
+		if sp, f := findJSONMember(mObj, "content"); f {
+			sm.content, sm.hasContent = sp, true
+			tok := clientBody[sp.Start:sp.End]
+			switch {
+			case len(tok) == 0:
+				sm.isEmpty = true
+			case tok[0] == '"':
+				if !ccIsPlainStringSpan(clientBody, sp) {
+					return nil, false
+				}
+				sm.plainText, sm.isPlain = ccSpanDecodeString(clientBody, sp), true
+			case string(tok) == "null":
+				sm.isNull = true
+			default:
+				sm.isArrayFallback = true
+			}
+		} else {
+			sm.isEmpty = true
+		}
+		if role == "assistant" {
+			if sp, f := findJSONMember(mObj, "tool_calls"); f {
+				tok := string(clientBody[sp.Start:sp.End])
+				if tok != "null" {
+					var tcs []ccClientMessageToolCall
+					if err := json.Unmarshal(clientBody[sp.Start:sp.End], &tcs); err != nil {
+						// A malformed tool_calls shape: the original
+						// decode would fail the whole request; decline
+						// so the original error surfaces unchanged.
+						return nil, false
+					}
+					sm.toolCalls = tcs
+					for _, tc := range tcs {
+						if tc.ID != "" {
+							toolNameMap[tc.ID] = tc.Function.Name
+						}
+					}
+				}
+			}
+		} else {
+			if _, f := findJSONMember(mObj, "tool_calls"); f {
+				// Non-assistant tool_calls are ignored by conversion;
+				// decline only if malformed under the original decode.
+				// The original struct decode validates the shape too.
+				var probe []ccClientMessageToolCall
+				if sp, _ := findJSONMember(mObj, "tool_calls"); sp.Start >= 0 {
+					if string(clientBody[sp.Start:sp.End]) != "null" {
+						if err := json.Unmarshal(clientBody[sp.Start:sp.End], &probe); err != nil {
+							return nil, false
+						}
+					}
+				}
+			}
+		}
+		if role == "system" || role == "developer" {
+			if sm.isArrayFallback {
+				return nil, false
+			}
+			// System blocks from the plain/null/empty content already
+			// decoded above; mirrors ccSystemBlocks string/null/absent.
+			if sm.isPlain && sm.plainText != "" {
+				systemBlocks = append(systemBlocks, map[string]any{"type": "text", "text": sm.plainText})
+			}
+			continue
+		}
+		msgs = append(msgs, sm)
+	}
+	for i := 0; i < len(systemBlocks)-1; i++ {
+		if text, _ := systemBlocks[i]["text"].(string); text != "" {
+			systemBlocks[i]["text"] = text + "\n"
+		}
+	}
+	ccMessages := make([]any, 0, len(msgs))
+	for _, sm := range msgs {
+		if sm.isArrayFallback {
+			return nil, false
+		}
+		var rawContent json.RawMessage
+		if sm.hasContent {
+			rawContent = json.RawMessage(clientBody[sm.content.Start:sm.content.End])
+		}
+		switch sm.role {
+		case "user":
+			if sm.isPlain {
+				ccMessages = append(ccMessages, map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": sm.plainText}}})
+			} else if sm.isNull {
+				ccMessages = append(ccMessages, map[string]any{"role": "user", "content": ccUserContent(json.RawMessage("null"))})
+			} else {
+				ccMessages = append(ccMessages, map[string]any{"role": "user", "content": ccUserContent(rawContent)})
+			}
+		case "assistant":
+			reasoning := sm.reasoning
+			if reasoning == "" {
+				reasoning = ccMissingReasoning
+			}
+			parts := []any{map[string]any{"type": "reasoning", "text": reasoning}}
+			if sm.isPlain {
+				if sm.plainText != "" {
+					parts = append(parts, map[string]any{"type": "text", "text": sm.plainText})
+				}
+			} else if sm.isNull || sm.isEmpty {
+				// ccAssistantContent returns (nil,false) for null/absent.
+			} else {
+				return nil, false
+			}
+			for _, tc := range sm.toolCalls {
+				parts = append(parts, map[string]any{
+					"type":       "tool-call",
+					"toolCallId": tc.ID,
+					"toolName":   tc.Function.Name,
+					"input":      ccParseToolInput(tc.Function.Arguments),
+				})
+			}
+			ccMessages = append(ccMessages, map[string]any{"role": "assistant", "content": parts})
+		case "tool":
+			name := toolNameMap[sm.toolCallID]
+			if name == "" {
+				name = sm.name
+			}
+			var outVal string
+			if sm.isPlain {
+				outVal = sm.plainText
+			} else {
+				outVal = ccToolOutputValue(rawContent)
+			}
+			ccMessages = append(ccMessages, map[string]any{
+				"role": "tool",
+				"content": []any{map[string]any{
+					"type":       "tool-result",
+					"toolCallId": sm.toolCallID,
+					"toolName":   name,
+					"output":     map[string]any{"type": "text", "value": outVal},
+				}},
+			})
+		default:
+			var txt string
+			if sm.isPlain {
+				txt = sm.plainText
+			} else {
+				txt = ccStringContent(rawContent)
+			}
+			ccMessages = append(ccMessages, map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": txt}}})
+		}
+	}
+	// Cache breakpoint probe mirrors the original walk exactly.
+	hasCacheMarker := false
+	for _, b := range systemBlocks {
+		if _, ok := b["cache_control"]; ok {
+			hasCacheMarker = true
+			break
+		}
+	}
+	if !hasCacheMarker {
+		for _, m := range ccMessages {
+			if msg, ok := m.(map[string]any); ok {
+				if content, ok := msg["content"].([]any); ok {
+					for _, p := range content {
+						if part, ok := p.(map[string]any); ok {
+							if _, ok := part["cache_control"]; ok {
+								hasCacheMarker = true
+							}
+						}
+					}
+				}
+			}
+			if hasCacheMarker {
+				break
+			}
+		}
+	}
+	if promptCacheKey != "" && !hasCacheMarker && len(systemBlocks) > 0 {
+		systemBlocks[len(systemBlocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
+	}
+	parts := &ccEnvelopeParts{
+		model:             model,
+		systemBlocks:      systemBlocks,
+		ccMessages:        ccMessages,
+		maxTokens:         ccMaxTokens(maxTok),
+		temperature:       temperature,
+		reasoningEffort:   reasoningEffort,
+		tools:             ccConvertTools(tools),
+		toolChoice:        ccConvertToolChoice(toolChoiceRaw),
+		parallelToolCalls: parallel,
+		promptCacheKey:    promptCacheKey,
+	}
+	parts.msgJSON, _ = json.Marshal(ccMessages)
+	if len(systemBlocks) > 0 {
+		parts.sysJSON, _ = json.Marshal(systemBlocks)
+	}
+	if cleared, ok := parts.toolChoice.(bool); ok && !cleared {
+		parts.toolsJSON = []byte("[]")
+	} else if b, err := json.Marshal(parts.tools); err == nil {
+		parts.toolsJSON = b
+	} else {
+		parts.toolsJSON = []byte("[]")
+	}
+	return parts, true
+}
+
+// ccClientMessageToolCall mirrors one element of ccClientMessage.ToolCalls
+// for the span fast path's isolated decode.
+type ccClientMessageToolCall struct {
+	ID       string `json:"id"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }
 
 // ccDataURLMediaType extracts the media type from a data: URL.
