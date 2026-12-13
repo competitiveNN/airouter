@@ -1808,21 +1808,80 @@ func sseErrorNeedleHit(raw []byte) bool {
 		i += j
 		if i+1 < len(raw) {
 			switch raw[i+1] {
-			case 'e':
+			case 'e', 'E':
 				if bytes.HasPrefix(raw[i:], needleError) {
 					if needleIsJSONKey(raw[i+len(needleError):]) {
+						return true
+					}
+				} else if k := foldedNeedleKey(raw[i+1:], "error"); k > 0 {
+					if needleIsJSONKey(raw[i+1+k:]) {
 						return true
 					}
 				} else if escapedNeedle(raw, i) && bytes.HasPrefix(raw[i+1:], needleErrorEsc) {
 					return true
 				}
-			case 'm':
-				if bytes.HasPrefix(raw[i:], needleMessage) && needleIsJSONKey(raw[i+len(needleMessage):]) {
-					return true
+			case 'm', 'M':
+				if k := foldedNeedleKey(raw[i+1:], "message"); k > 0 {
+					if needleIsJSONKey(raw[i+1+k:]) {
+						return true
+					}
 				}
 			}
 		}
 		i++
+	}
+	return false
+}
+
+// foldedNeedleKey reports whether b starts with a quoted ASCII key whose
+// letters case-fold to name: the closing quote sits at len(name), both
+// quotes bound the span, and every letter matches ignoring case. It
+// returns the key's quoted length (len(name)+2) on a hit, 0 otherwise.
+// encoding/json matches struct field tags case-insensitively, so a
+// {"Error":...} payload IS an error event to decodeSSEError; the gate
+// must admit every folded spelling to the decode. Escaped spellings
+// carry no plain letters to fold -- the `\u` superset admits those.
+func foldedNeedleKey(b []byte, name string) int {
+	if len(b) < len(name)+1 || b[len(name)] != '"' {
+		return 0
+	}
+	for i := 0; i < len(name); i++ {
+		c := b[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != name[i] {
+			return 0
+		}
+	}
+	return len(name) + 1
+}
+
+// spanKeyFoldEq is spanKeyEq under ASCII case folding: the decoder's
+// field matching folds, so the gate's membership must too. Span keys
+// are escape-decoded at scan time, so folded escaped spellings
+// (`\u0045rror`) fold here as well.
+func spanKeyFoldEq(key []byte, name string) bool {
+	if len(key) != len(name) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := key[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != name[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasFoldedMember(obj jsonObject, name string) bool {
+	for _, sp := range obj.Spans {
+		if spanKeyFoldEq(sp.Key, name) {
+			return true
+		}
 	}
 	return false
 }
@@ -1843,6 +1902,12 @@ func parseSSEErrorScratch(raw []byte, scratch *[]jsonSpan) (code, message string
 	}
 	if scanOK {
 		if _, hasError := findJSONMember(root, "error"); hasError {
+			return decodeSSEError(raw)
+		}
+		// encoding/json folds field-name case: a folded "error" member
+		// (plain or escape-decoded) is an error event to the decoder, so
+		// the gate admits it too -- gated must equal decode.
+		if hasFoldedMember(root, "error") {
 			return decodeSSEError(raw)
 		}
 		if _, hasChoices := findJSONMember(root, "choices"); !hasChoices {
