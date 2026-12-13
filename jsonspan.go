@@ -504,44 +504,12 @@ fused:
 
 // hasEscapeOrControl reports whether b holds a backslash or a control byte
 // (< 0x20): the two conditions that disqualify a JSON string from the plain
-// fast path. One word-at-a-time pass tests both: backslash is a zero-byte
-// match on (w ^ broadcast('\\')) via the (x-ones)&^x&highs trick, control
-// bytes borrow into the high bit under (w-0x20*ones)&^w&highs. Four words
-// per iteration on long spans (the single-word loop is latency-bound on the
-// subtract-and-mask chain, and independent words overlap).
+// fast path. The backslash test is a SIMD memchr and the control test the
+// word-at-a-time hasControlByte pass; either short-circuits the other.
+// (A fused SWAR pass over both measured ~1.9x slower on clean spans: the
+// memchr runs at vector width and the control pass only borrows.)
 func hasEscapeOrControl(b []byte) bool {
-	const ones = 0x0101010101010101
-	const highs = 0x8080808080808080
-	const bs = 0x5c5c5c5c5c5c5c5c // '\\' broadcast
-	for len(b) >= 32 {
-		v0 := binary.LittleEndian.Uint64(b)
-		v1 := binary.LittleEndian.Uint64(b[8:])
-		v2 := binary.LittleEndian.Uint64(b[16:])
-		v3 := binary.LittleEndian.Uint64(b[24:])
-		x0 := v0 ^ bs
-		x1 := v1 ^ bs
-		x2 := v2 ^ bs
-		x3 := v3 ^ bs
-		if ((x0-ones)&^x0|(x1-ones)&^x1|(x2-ones)&^x2|(x3-ones)&^x3|
-			(v0-0x20*ones)&^v0|(v1-0x20*ones)&^v1|(v2-0x20*ones)&^v2|(v3-0x20*ones)&^v3)&highs != 0 {
-			return true
-		}
-		b = b[32:]
-	}
-	for len(b) >= 8 {
-		v := binary.LittleEndian.Uint64(b)
-		x := v ^ bs
-		if (x-ones)&^x&highs != 0 || (v-0x20*ones)&^v&highs != 0 {
-			return true
-		}
-		b = b[8:]
-	}
-	for _, c := range b {
-		if c == '\\' || c < 0x20 {
-			return true
-		}
-	}
-	return false
+	return bytes.IndexByte(b, '\\') >= 0 || hasControlByte(b)
 }
 
 // hasControlByte reports whether b holds a byte below 0x20, which JSON does
@@ -702,13 +670,19 @@ func collectPreviewWordsInMessage(body []byte, elem jsonSpan, dst [][]byte, scra
 		return dst, scr
 	}
 	const keepAll = 30
-	// push appends w keeping only the last keepAll words (dst is trimmed
-	// in place; callers pass a reused buffer).
+	// push keeps only the last keepAll words in dst (chronological). The
+	// caller passes a reused buffer and the loop below stops once it holds
+	// keepAll words, so dst grows towards keepAll at most; the trim stays
+	// for the general contract (a message alone can hand over keepAll).
+	// The backing may be exactly keepAll long: append past it allocates a
+	// fresh ladder per word, so trim by copy within the same array instead.
 	push := func(w []byte) {
-		dst = append(dst, w)
-		if len(dst) > keepAll {
-			dst = dst[len(dst)-keepAll:]
+		if len(dst) < keepAll {
+			dst = append(dst, w)
+			return
 		}
+		copy(dst, dst[1:])
+		dst[len(dst)-1] = w
 	}
 	switch body[contentSpan.Start] {
 	case '"':
@@ -1106,7 +1080,9 @@ func jsonArrayTailSpans(body []byte, span jsonSpan, maxWalk int, fn func(start, 
 	// the closing bracket for the first step.
 	pos := end
 	left := span.Start + 1
-	var rev []jsonSpan
+	// Pre-grow to the walk bound: the append-growth series was the top
+	// allocation site of the tail walk (a fresh ladder per call).
+	rev := make([]jsonSpan, 0, maxWalk)
 	for len(rev) < maxWalk {
 		for pos > left && (body[pos-1] == ' ' || body[pos-1] == '\t' || body[pos-1] == '\n' || body[pos-1] == '\r') {
 			pos--
