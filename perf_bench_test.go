@@ -748,6 +748,32 @@ func BenchmarkSSEEventScanNeedles(b *testing.B) {
 	}
 }
 
+// BenchmarkStreamSSELongReply measures the stream path at reply sizes
+// where the replay accumulator's growth ladder dominates: 200 events
+// (~10KiB, the round-63 seed territory), 2000 (~100KiB) and 20000
+// (~1MiB). Round 66: growAccumulator's doubling ladder replaced the
+// Builder's smooth growslice ladder (5.2MB/op -> 2.0MB/op at 1MiB).
+func BenchmarkStreamSSELongReply(b *testing.B) {
+	for _, events := range []int{200, 2000, 20000} {
+		input := buildChunkStream(events)
+		if len(input) == 0 {
+			b.Fatalf("empty stream fixture for %d events", events)
+		}
+		p := &Proxy{}
+		fl := benchFlusher{}
+		b.Run("events="+strconv.Itoa(events), func(b *testing.B) {
+			b.SetBytes(int64(len(input)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, _, _, err := p.streamSSE(fl, fl, strings.NewReader(input), "m", nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // needleSinkHackUsed keeps the sink assignment above live: without a read of
 // the accumulated value the loop has no observable effect.
 var needleSinkHackUsed = true
