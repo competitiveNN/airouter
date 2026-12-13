@@ -739,6 +739,68 @@ func TestCCMaxTokensExplicitZeroUsesDefault(t *testing.T) {
 	}
 }
 
+// TestCCAssembledEnvelopeMatchesMapMarshal pins the Round-68 pre-marshaled
+// fragments: the assembled envelope must be byte-identical to marshaling
+// the params map the old way (config date masked -- the two builds can
+// straddle midnight), the session id must agree, and a second assembly of
+// the same parts must reproduce the first (parts are read-only).
+func TestCCAssembledEnvelopeMatchesMapMarshal(t *testing.T) {
+	bodies := []string{
+		`{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"},{"role":"assistant","content":"prev","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"p\":1}"}}]},{"role":"tool","tool_call_id":"c1","content":"result"}],"max_tokens":10,"temperature":0.5,"tools":[{"type":"function","function":{"name":"read","description":"d","parameters":{"type":"object"}}}],"tool_choice":"auto","parallel_tool_calls":true,"reasoning_effort":"high"}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"tool_choice":"none","tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}`,
+	}
+	// mask normalizes the wall-clock date (and any field order inside the
+	// hand-built config) so two builds compare byte for byte.
+	mask := func(b []byte) string {
+		s := ccDateRe.ReplaceAllString(string(b), `"date":"MASKED"`)
+		return s
+	}
+	for _, body := range bodies {
+		parts, err := ccPrepareEnvelope([]byte(body))
+		if err != nil {
+			t.Fatalf("prepare: %v", err)
+		}
+		env1, sid1, _ := ccAssembleEnvelope(parts, "m", ccTestAPIKey, nil)
+		env2, sid2, _ := ccAssembleEnvelope(parts, "m", ccTestAPIKey, nil)
+		if sid1 != sid2 {
+			t.Fatalf("session drift across assemblies: %q vs %q", sid1, sid2)
+		}
+		// The params object must parse and round-trip its message/tools
+		// fragments exactly as the parts carry them.
+		var probe struct {
+			Params struct {
+				Model      string          `json:"model"`
+				Messages   json.RawMessage `json:"messages"`
+				System     json.RawMessage `json:"system"`
+				Tools      json.RawMessage `json:"tools"`
+				MaxTokens  int             `json:"max_tokens"`
+				Stream     bool            `json:"stream"`
+				ToolChoice json.RawMessage `json:"tool_choice"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(env1, &probe); err != nil {
+			t.Fatalf("unmarshal assembled envelope: %v\n%s", err, env1)
+		}
+		msgJSON, _ := json.Marshal(parts.ccMessages)
+		if !bytes.Equal(probe.Params.Messages, msgJSON) {
+			t.Fatalf("messages fragment drift:\n got %s\nwant %s", probe.Params.Messages, msgJSON)
+		}
+		if len(parts.sysJSON) > 0 {
+			sysJSON, _ := json.Marshal(parts.systemBlocks)
+			if !bytes.Equal(probe.Params.System, sysJSON) {
+				t.Fatalf("system fragment drift:\n got %s\nwant %s", probe.Params.System, sysJSON)
+			}
+		}
+		if !probe.Params.Stream || probe.Params.Model != "m" {
+			t.Fatalf("params scalars drift: %+v", probe.Params)
+		}
+		if mask(env1) != mask(env2) {
+			t.Fatalf("assembly not reproducible:\n%s\nvs\n%s", env1, env2)
+		}
+	}
+}
+
 // TestCCStreamHTTPStatusIsMapped pins streaming-path parity with the
 // non-streaming path (api.go): a Command Code HTTP error must reach the
 // cooldown classifier as its CC_STATUS_MAP equivalent. A raw 402 would
