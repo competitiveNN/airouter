@@ -178,21 +178,39 @@ func parseToolSchemas(body []byte) *toolSchemaSet {
 // and any shape the span walk declines -- malformed, a non-array tools,
 // a non-string function name, or a schema the walk cannot judge --
 // falls back to the whole-body parse, whose verdict is the oracle.
+//
+// The verdict is memoized on the scan (schemas/schemasDone): the fallback
+// loops re-ask per attempt on the same original body, and the set never
+// changes for a given scan. The memo is only consulted when the scan
+// still describes body (ok, and the tools span in bounds); a scan built
+// from other bytes answers through the fresh parse and never overwrites
+// the memo, exactly like the span guard this replaces.
 func parseToolSchemasScanned(body []byte, s *bodyScan) *toolSchemaSet {
 	if s == nil || !s.ok {
 		return parseToolSchemas(body)
 	}
 	span, found := findJSONMember(s.obj, "tools")
 	if !found {
+		if s.schemasDone {
+			return s.schemas
+		}
+		s.schemasDone = true
 		return nil
 	}
 	if span.Start < 0 || span.End > len(body) || span.Start >= span.End {
 		return parseToolSchemas(body)
 	}
-	if set, ok := toolSchemaSetFromSpan(body, span); ok {
-		return set
+	if s.schemasDone {
+		return s.schemas
 	}
-	return parseToolSchemas(body)
+	var set *toolSchemaSet
+	if v, ok := toolSchemaSetFromSpan(body, span); ok {
+		set = v
+	} else {
+		set = parseToolSchemas(body)
+	}
+	s.schemas, s.schemasDone = set, true
+	return set
 }
 
 // toolSchemaSetFromSpan resolves a tools array span into the schema set

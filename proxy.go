@@ -1547,7 +1547,7 @@ func ccPartsForBody(body []byte, bs *bodyScan) (*ccEnvelopeParts, error) {
 }
 
 func (p *Proxy) buildRequestOpts(ctx context.Context, body []byte, endpoint ModelEndpoint, providerCfg *ProviderConfig, stream bool, sessionID string, bs *bodyScan, ccParts *ccEnvelopeParts) (*http.Request, error) {
-	backendBody, err := ReplaceModelName(body, endpoint.Model)
+	backendBody, err := ReplaceModelNameScanned(body, endpoint.Model, bs)
 	if err != nil {
 		return nil, fmt.Errorf("replace model name: %w", err)
 	}

@@ -77,16 +77,37 @@ type bodyScan struct {
 	// read/written from the one request goroutine that owns this scan, so
 	// no locking.
 	ccParts *ccEnvelopeParts
+	// model is the top-level "model" member span (last duplicate, as
+	// findJSONMember resolves) and bodyLen the length of the bytes this
+	// scan was built from. ReplaceModelNameScanned splices through model
+	// per attempt instead of re-walking the object; the span is only
+	// trusted after a local check against the current body (see
+	// bodyScanModelSpanOK), and any doubt falls back to ReplaceModelName.
+	// injectMaxTokens inserts before obj.End, so a threaded scan's model
+	// span (and obj.End's '}') keeps its meaning while bodyLen grows.
+	model    jsonSpan
+	hasModel bool
+	bodyLen  int
+	// schemas memoizes parseToolSchemasScanned for these exact bytes so
+	// the per-attempt schema parse is paid once per request, not once
+	// per fallback attempt. schemasDone distinguishes "computed, nil"
+	// from "not computed". Same goroutine discipline as ccParts: a body
+	// rebuild drops the whole scan.
+	schemas     *toolSchemaSet
+	schemasDone bool
 }
 
 func scanRequestBody(body []byte) *bodyScan {
 	obj, ok := scanJSONObject(body)
 	if !ok {
-		return &bodyScan{}
+		return &bodyScan{bodyLen: len(body)}
 	}
-	s := &bodyScan{obj: obj, ok: true}
+	s := &bodyScan{obj: obj, ok: true, bodyLen: len(body)}
 	if span, found := findJSONMember(obj, "messages"); found {
 		s.messages, s.hasMsgs = span, true
+	}
+	if span, found := findJSONMember(obj, "model"); found {
+		s.model, s.hasModel = span, true
 	}
 	return s
 }
@@ -1215,6 +1236,69 @@ func scanTopLevelMember(body []byte, key string) (span jsonSpan, objEnd int, fou
 		}
 		return jsonSpan{}, 0, false, false
 	}
+}
+
+// bodyScanModelSpanOK reports whether bs's cached "model" span still names
+// the model member of body. The check is purely local to the span: bounds,
+// a value start that could begin a JSON value, a backwards walk to the
+// member's key -- its opening quote preceded by an even backslash run, the
+// raw key decoding to "model", and only JSON space then ':' between key
+// and value -- and the value at span.Start scanning (fast skipper, so the
+// work is sized by the value, not the conversation) to exactly span.End.
+// The end check is what keeps a stale span from splicing a body whose
+// model value is shorter or longer than the scanned one. A body rebuilt
+// by another splice (a previously replaced model name of the same length)
+// may satisfy it too; that is harmless because splicing through the same
+// span on those bytes yields exactly what ReplaceModelName yields on
+// them, and the call sites pass the original client body anyway.
+func bodyScanModelSpanOK(body []byte, bs *bodyScan) bool {
+	if bs == nil || !bs.ok || !bs.hasModel {
+		return false
+	}
+	sp := bs.model
+	if sp.Start < 0 || sp.End < sp.Start || sp.End > len(body) {
+		return false
+	}
+	if sp.Start >= sp.End {
+		return false
+	}
+	switch body[sp.Start] {
+	case ',', ':', '}', ']', ' ', '\t', '\n', '\r':
+		return false
+	}
+	if end, ok := skipJSONValueFast(body, sp.Start); !ok || end != sp.End {
+		return false
+	}
+	// Between the key's closing quote and the value: spaces, one colon,
+	// spaces. Walk back from the value start.
+	i := sp.Start
+	for i > 0 && isJSONSpaceByte(body[i-1]) {
+		i--
+	}
+	if i == 0 || body[i-1] != ':' {
+		return false
+	}
+	i--
+	for i > 0 && isJSONSpaceByte(body[i-1]) {
+		i--
+	}
+	if i == 0 || body[i-1] != '"' {
+		return false
+	}
+	keyStart, good := jsonJSONStringStartBack(body, i-1)
+	if !good {
+		return false
+	}
+	rawKey := body[keyStart+1 : i-1]
+	if bytes.IndexByte(rawKey, '\\') >= 0 {
+		name, good := jsonKeyName(rawKey)
+		return good && name == "model"
+	}
+	return string(rawKey) == "model"
+}
+
+func isJSONSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // chatHead is the routing head of a chat-completions body: the only members
