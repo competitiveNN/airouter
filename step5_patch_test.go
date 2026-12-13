@@ -384,15 +384,14 @@ func TestStep5CompletionSalvagesTruncatedWrapperless(t *testing.T) {
 	}
 }
 
-// TestStep5CompletionLeavesCleanAndNamelessAlone: ordinary prose,
-// code samples and a nameless block are byte-identical after the
-// transform.
-func TestStep5CompletionLeavesCleanAndNamelessAlone(t *testing.T) {
+// TestStep5CompletionLeavesOrdinaryProseAlone: ordinary prose and
+// code samples are byte-identical after the transform. Vocabulary
+// debris (a nameless block) is dropped -- asserted separately below.
+func TestStep5CompletionLeavesOrdinaryProseAlone(t *testing.T) {
 	p := step5PatchWithSchemas()
 	for _, leak := range []string{
 		"plain answer, 2 < 3 and <div>html</div>",
-		"<tool_call><parameter=q>value</parameter></tool_call> prose",
-		"see <function=weird> in a code sample? no: a<b<c",
+		"compare a<b<c and x < y > z",
 	} {
 		body := []byte(`{"choices":[{"message":{"role":"assistant","content":` + strconv.Quote(leak) + `}}]}`)
 		if out := p.TransformCompletion(body); !bytes.Equal(out, body) {
@@ -486,5 +485,95 @@ func TestStep5StringValueIsNotDoubleEncoded(t *testing.T) {
 	}
 	if args["content"] != `{"a":1}` {
 		t.Errorf("content = %v, want the literal JSON text as a string", args["content"])
+	}
+}
+
+// step5NoVocab reports whether s carries any Step-5 vocabulary tag --
+// the client-visible leak invariant for debris cases.
+func step5NoVocab(s string) bool {
+	for _, v := range []string{"<tool_call>", "</tool_call>", "<function=", "</function>", "<parameter=", "</parameter>"} {
+		if strings.Contains(s, v) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestStep5StreamDropsStrayClosersAndTruncatedOpeners: orphan
+// vocab fragments outside any call are debris for this model (and
+// unclosed/stub blocks) -- dropped, while surrounding prose and
+// genuine trailing text survive verbatim.
+func TestStep5StreamDropsStrayClosersAndTruncatedOpeners(t *testing.T) {
+	cases := []struct {
+		name    string
+		pieces  []string
+		want    string
+		wantPro string // substring that must survive in content
+	}{
+		{"stray closers mid-text", []string{"Let me check. </parameter> done </function> ok </tool_call> end"}, "Let me check.  done  ok  end", ""},
+		{"stray closers split", []string{"text </para", "meter> more"}, "text  more", ""},
+		{"truncated function opener", []string{"answer so far <function=get_wea"}, "answer so far ", ""},
+		{"truncated parameter opener", []string{"prose <parameter=ci"}, "prose ", ""},
+		{"partial tool_call open", []string{"nearly <tool_ca"}, "nearly ", ""},
+		{"stray after a rescued call", []string{step5CallText("get_weather", step5Param("city", "Berlin")) + " </function> trailing"}, " trailing", ""},
+		{"ordinary trailing angle kept", []string{"answer: 2 <"}, "answer: 2 <", ""},
+		{"ordinary prose kept", []string{"compare a<b<c and x < y"}, "compare a<b<c and x < y", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content, _, _ := step5StreamText(t, tc.pieces...)
+			if !step5NoVocab(content) {
+				t.Errorf("content leaked vocabulary: %q", content)
+			}
+			if content != tc.want {
+				t.Errorf("content = %q, want %q", content, tc.want)
+			}
+		})
+	}
+}
+
+// TestStep5CompletionDropsVocabularyDebris: the non-streaming twin --
+// orphan closers, a truncated opener, and a nameless block are
+// dropped; ordinary prose is untouched (separate test above).
+func TestStep5CompletionDropsVocabularyDebris(t *testing.T) {
+	p := step5PatchWithSchemas()
+	cases := []struct{ leak, want string }{
+		{"Let me check. </parameter> done </function> ok", "Let me check.  done  ok"},
+		{"answer so far <function=get_wea", "answer so far "},
+		{"<tool_call><parameter=q>value</parameter></tool_call> prose", " prose"},
+		{"<tool_call>\n<function=>\n<parameter=q>\nv\n</parameter>\n</function>\n</tool_call> tail", " tail"},
+		{"nearly <tool_ca", "nearly "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.leak[:24], func(t *testing.T) {
+			body := []byte(`{"choices":[{"message":{"role":"assistant","content":` + strconv.Quote(tc.leak) + `}}]}`)
+			out := p.TransformCompletion(body)
+			content, tcs := messageOf(out)
+			if !step5NoVocab(content) {
+				t.Errorf("content leaked vocabulary: %q", content)
+			}
+			if content != tc.want {
+				t.Errorf("content = %q, want %q", content, tc.want)
+			}
+			if len(tcs) != 0 {
+				t.Errorf("tool_calls = %d, want none (debris mints nothing)", len(tcs))
+			}
+		})
+	}
+}
+
+// TestStep5StreamProseMentionStillRescues is a documented limitation,
+// pinned so a future heuristic change is deliberate: prose ABOUT the
+// format ("the format is <function=name>...") is indistinguishable
+// from a wrapperless call and is rescued as one. The model rarely
+// narrates its own syntax; when it does, executing the described
+// call is the failure mode chosen over leaking raw markup.
+func TestStep5StreamProseMentionStillRescues(t *testing.T) {
+	content, _, calls := step5StreamText(t, "The format is <function=name> with <parameter=x>value</parameter> tags.")
+	if len(calls) != 1 || calls[0].Name != "name" {
+		t.Fatalf("calls = %+v, want the described call rescued", calls)
+	}
+	if !step5NoVocab(content) {
+		t.Errorf("content leaked vocabulary: %q", content)
 	}
 }
