@@ -1836,6 +1836,13 @@ func TestScanKeyNeedlesMatchesPerQuoteOracle(t *testing.T) {
 			t.Errorf("scanKeyNeedles(%q) = (%v,%v,%v,%v,%v), oracle (%v,%v,%v,%v,%v)",
 				raw, gotE, gotU, gotT, gotTok, gotM, wantE, wantU, wantT, wantTok, wantM)
 		}
+		// The lite walk (wantMessage=false) drops "message" from the early
+		// exit only: the four flags the chat callers consume are identical.
+		lE, lU, lT, lTok, _ := scanKeyNeedlesWant([]byte(raw), false)
+		if lE != wantE || lU != wantU || lT != wantT || lTok != wantTok {
+			t.Errorf("scanKeyNeedlesWant(%q,false) = (%v,%v,%v,%v), oracle (%v,%v,%v,%v)",
+				raw, lE, lU, lT, lTok, wantE, wantU, wantT, wantTok)
+		}
 	}
 }
 
