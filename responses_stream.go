@@ -1347,50 +1347,80 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 	if !haveChoices {
 		return out, usage, true
 	}
-	// Walk the choices without materializing their spans: the first
-	// element is read and every later element must be scanned only to
-	// prove it carries no delta. jsonArrayElementSpans streams the
-	// elements with no slice allocation.
-	var firstSpan jsonSpan
-	haveFirst := false
-	declined := false
-	jsonArrayElementSpans(raw, choicesSpan, func(start, end int) bool {
-		if !haveFirst {
-			haveFirst = true
-			firstSpan = jsonSpan{Start: start, End: end}
-			return true
-		}
-		if start < len(raw) && raw[start] == '{' {
-			obj, ok := scanJSONObjectAt(raw, start, *scratch)
-			if !ok {
-				declined = true
-				return false
-			}
-			*scratch = obj.Spans
-			if _, has := findJSONMember(obj, "delta"); has {
-				declined = true
-				return false
-			}
-		}
-		return true
-	})
-	if declined {
-		return out, 0, false
-	}
-	if !haveFirst {
+	// Cursor-walk the choices (Round 58, mirroring scanRespToolCalls'
+	// Round 56 walk): the first element is read with one object scan
+	// whose End is the exact element bound, and every later element is
+	// scanned only to prove it carries no delta. The old walk ran
+	// scanJSONValue over every element (jsonArrayElementSpans) and then
+	// re-scanned the first element with scanJSONObjectAt -- a full
+	// extra pass over the choice subtree per event. Decline/accept
+	// boundaries are identical: a non-object first element declines, a
+	// later "delta" declines, a failed later object scan declines, and
+	// a structural break (trailing comma, missing comma, malformed
+	// tail) stops the walk with the first verdict kept, exactly as the
+	// old walk's ignored false did.
+	if choicesSpan.Start >= len(raw) || raw[choicesSpan.Start] != '[' {
+		// The old walk's element scan refused non-arrays and its false
+		// was ignored: no first element, empty delta accepted.
 		return out, usage, true
 	}
-	first := firstSpan
-	if first.Start >= len(raw) || raw[first.Start] != '{' {
+	arrayEnd := choicesSpan.End - 1
+	if arrayEnd < choicesSpan.Start || raw[arrayEnd] != ']' {
+		return out, usage, true
+	}
+	j := skipJSONSpace(raw, choicesSpan.Start+1)
+	if j == arrayEnd {
+		return out, usage, true
+	}
+	if j >= len(raw) || raw[j] != '{' {
 		return out, 0, false
 	}
-	choiceObj, ok := scanJSONObjectAt(raw, first.Start, *scratch)
+	choiceObj, ok := scanJSONObjectAt(raw, j, *scratch)
 	if !ok {
 		return out, 0, false
 	}
 	*scratch = choiceObj.Spans
-	deltaSpan, found := findJSONMember(choiceObj, "delta")
-	if !found {
+	// Resolve the delta span now, while choiceObj's spans are live:
+	// the later-element walk below reuses the same scratch and would
+	// clobber them (the old walk re-scanned the first element after
+	// the element scan for exactly this reason; the span offsets are
+	// absolute, so extracting first is safe and scan-free).
+	deltaSpan, haveDelta := findJSONMember(choiceObj, "delta")
+	// Later elements: prove no delta, cursor driven by each scan's End.
+	elemEnd := choiceObj.End
+	for {
+		j = skipJSONSpace(raw, elemEnd+1)
+		if j >= arrayEnd {
+			break
+		}
+		if j >= len(raw) || raw[j] != ',' {
+			break
+		}
+		j = skipJSONSpace(raw, j+1)
+		if j >= arrayEnd {
+			break
+		}
+		if j >= len(raw) || raw[j] != '{' {
+			// Non-object later element: consume its value to advance,
+			// or stop the walk on the same break the old scan made.
+			end, vok := scanJSONValue(raw, j)
+			if !vok || end > arrayEnd {
+				break
+			}
+			elemEnd = end - 1
+			continue
+		}
+		nextObj, nok := scanJSONObjectAt(raw, j, *scratch)
+		if !nok {
+			return out, 0, false
+		}
+		*scratch = nextObj.Spans
+		if _, has := findJSONMember(nextObj, "delta"); has {
+			return out, 0, false
+		}
+		elemEnd = nextObj.End
+	}
+	if !haveDelta {
 		return out, usage, true
 	}
 	if deltaSpan.Start >= len(raw) || raw[deltaSpan.Start] != '{' {

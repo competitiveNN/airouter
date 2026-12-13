@@ -4794,7 +4794,7 @@ scan:
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
-		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("choices")):
+		case len(key) == 7 && key[0] == 'c' && string(key) == "choices":
 			sawChoices = true
 			ce, tools, contentEmpty, cok := scanChoicesForMerge(payload, i, &scratch, &esc)
 			if !cok {
@@ -4803,7 +4803,7 @@ scan:
 			firstHasTools = tools
 			firstContentEmpty = contentEmpty
 			i = ce
-		case len(key) == 5 && key[0] == 'u' && bytes.Equal(key, []byte("usage")):
+		case len(key) == 5 && key[0] == 'u' && string(key) == "usage":
 			if !(i+4 <= len(payload) && string(payload[i:i+4]) == "null") {
 				hasUsage = true
 			}
@@ -5149,7 +5149,7 @@ scan:
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
-		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("choices")):
+		case len(key) == 7 && key[0] == 'c' && string(key) == "choices":
 			fold.sawChoices = true
 			ce, tools, contentEmpty, cok := scanChoicesFold(payload, i, fold, wantReasoning)
 			if !cok {
@@ -5158,7 +5158,7 @@ scan:
 			fold.firstHasTools = tools
 			fold.firstContentEmpty = contentEmpty
 			i = ce
-		case len(key) == 5 && key[0] == 'u' && bytes.Equal(key, []byte("usage")):
+		case len(key) == 5 && key[0] == 'u' && string(key) == "usage":
 			fold.needleUsage = true
 			if !(i+4 <= len(payload) && string(payload[i:i+4]) == "null") {
 				fold.hasUsage = true
@@ -5168,12 +5168,12 @@ scan:
 				return false
 			}
 			i = end
-		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+		case len(key) == 10 && key[0] == 't' && string(key) == "tool_calls":
 			// A tool_calls member outside a delta: the legacy strip
 			// removes it wherever it sits; the fused walk owns only
 			// delta positions, so it declines.
 			return false
-		case len(key) == 5 && key[0] == 'e' && bytes.Equal(key, []byte("error")):
+		case len(key) == 5 && key[0] == 'e' && string(key) == "error":
 			fold.needleError = true
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
@@ -5277,7 +5277,7 @@ func scanChoiceFold(payload []byte, i int, fold *eventFold, wantReasoning bool) 
 			return 0, false, false, false
 		}
 		i = skipJSONSpace(payload, i+1)
-		if len(key) == 5 && key[0] == 'd' && bytes.Equal(key, []byte("delta")) {
+		if len(key) == 5 && key[0] == 'd' && string(key) == "delta" {
 			de, ht, ce, dok := scanDeltaFold(payload, i, fold, wantReasoning)
 			if !dok {
 				return 0, false, false, false
@@ -5285,7 +5285,7 @@ func scanChoiceFold(payload []byte, i int, fold *eventFold, wantReasoning bool) 
 			hasTools = ht
 			contentEmpty = ce
 			i = de
-		} else if len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")) {
+		} else if len(key) == 10 && key[0] == 't' && string(key) == "tool_calls" {
 			return 0, false, false, false
 		} else {
 			end, vok := scanJSONValue(payload, i)
@@ -5362,7 +5362,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
-		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("content")):
+		case len(key) == 7 && key[0] == 'c' && string(key) == "content":
 			fold.needleTokens = true
 			if i < len(payload) && payload[i] == '"' {
 				text, escaped, end, sok := fastJSONString(payload, i)
@@ -5396,7 +5396,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 				break
 			}
 			return 0, false, false, false
-		case len(key) == 17 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_content")):
+		case len(key) == 17 && key[0] == 'r' && string(key) == "reasoning_content":
 			fold.needleTokens = true
 			end, vok := scanJSONValue(payload, i)
 			if !vok {
@@ -5406,7 +5406,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 				rc = payload[i:end]
 			}
 			i = end
-		case len(key) == 9 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning")):
+		case len(key) == 9 && key[0] == 'r' && string(key) == "reasoning":
 			fold.needleTokens = true
 			end, vok := scanJSONValue(payload, i)
 			if !vok {
@@ -5416,7 +5416,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 				rf = payload[i:end]
 			}
 			i = end
-		case len(key) == 14 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_text")):
+		case len(key) == 14 && key[0] == 'r' && string(key) == "reasoning_text":
 			fold.needleTokens = true
 			end, vok := scanJSONValue(payload, i)
 			if !vok {
@@ -5426,7 +5426,7 @@ func scanDeltaFold(payload []byte, i int, fold *eventFold, wantReasoning bool) (
 				rt = payload[i:end]
 			}
 			i = end
-		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+		case len(key) == 10 && key[0] == 't' && string(key) == "tool_calls":
 			fold.needleToolCalls = true
 			before := len(fold.tools)
 			te, tok := scanToolCallsForMerge(payload, i, &fold.tools, &fold.esc)
@@ -5661,7 +5661,7 @@ func scanChoiceForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFi
 			return 0, false, false, false
 		}
 		i = skipJSONSpace(payload, i+1)
-		if len(key) == 5 && key[0] == 'd' && bytes.Equal(key, []byte("delta")) {
+		if len(key) == 5 && key[0] == 'd' && string(key) == "delta" {
 			de, ht, ce, dok := scanDeltaForMerge(payload, i, scratch, trackFirst, esc)
 			if !dok {
 				return 0, false, false, false
@@ -5726,7 +5726,7 @@ func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFir
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
-		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+		case len(key) == 10 && key[0] == 't' && string(key) == "tool_calls":
 			te, dok := scanToolCallsForMerge(payload, i, scratch, esc)
 			if !dok {
 				return 0, false, false, false
@@ -5735,7 +5735,7 @@ func scanDeltaForMerge(payload []byte, i int, scratch *[]toolDeltaFold, trackFir
 				hasTools = true
 			}
 			i = te
-		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("content")):
+		case len(key) == 7 && key[0] == 'c' && string(key) == "content":
 			if i < len(payload) && payload[i] == '"' {
 				text, escaped, end, sok := fastJSONString(payload, i)
 				if !sok {
@@ -5888,7 +5888,7 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
-		case len(key) == 5 && key[0] == 'i' && bytes.Equal(key, []byte("index")):
+		case len(key) == 5 && key[0] == 'i' && string(key) == "index":
 			var n int
 			// The index is a small integer in every real stream; read it
 			// structurally and decline anything else (float, string) --
@@ -5909,7 +5909,7 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 			f.index = n
 			f.present = true
 			i = end
-		case len(key) == 2 && key[0] == 'i' && bytes.Equal(key, []byte("id")):
+		case len(key) == 2 && key[0] == 'i' && string(key) == "id":
 			// Copy out: the escaped form lives in the shared scratch,
 			// which the next member overwrites.
 			b, endv, sok := mergeBytesValueScratch(payload, i, esc)
@@ -5918,14 +5918,14 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 			}
 			f.idB = append(f.idB[:0], b...)
 			i = endv
-		case len(key) == 4 && key[0] == 't' && bytes.Equal(key, []byte("type")):
+		case len(key) == 4 && key[0] == 't' && string(key) == "type":
 			b, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
 				return 0, false
 			}
 			f.typB = append(f.typB[:0], b...)
 			i = endv
-		case len(key) == 8 && key[0] == 'f' && bytes.Equal(key, []byte("function")):
+		case len(key) == 8 && key[0] == 'f' && string(key) == "function":
 			// The function scan writes name/args straight into this
 			// slot's buffers (reusing their capacity); a declined
 			// scan declines the event, so partial writes never commit.
@@ -5995,14 +5995,14 @@ func scanFunctionForMerge(payload []byte, i int, esc *[]byte, nameB, args *[]byt
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
-		case len(key) == 4 && key[0] == 'n' && bytes.Equal(key, []byte("name")):
+		case len(key) == 4 && key[0] == 'n' && string(key) == "name":
 			b, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
 				return 0, false, false
 			}
 			*nameB = append((*nameB)[:0], b...)
 			i = endv
-		case len(key) == 9 && key[0] == 'a' && bytes.Equal(key, []byte("arguments")):
+		case len(key) == 9 && key[0] == 'a' && string(key) == "arguments":
 			a, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
 				return 0, false, false
@@ -6713,7 +6713,7 @@ func fastChunkContent(payload []byte, fold *fastChunkFold, reasoning *strings.Bu
 			return false
 		}
 		i = skipJSONSpace(payload, i+1)
-		if len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("choices")) {
+		if len(key) == 7 && key[0] == 'c' && string(key) == "choices" {
 			end, ok := fastChunkChoices(payload, i, fold, reasoning)
 			if !ok {
 				return false
@@ -6802,7 +6802,7 @@ func fastChunkChoice(payload []byte, i int, fold *fastChunkFold, reasoning *stri
 			return 0, false
 		}
 		i = skipJSONSpace(payload, i+1)
-		if len(key) == 5 && key[0] == 'd' && bytes.Equal(key, []byte("delta")) {
+		if len(key) == 5 && key[0] == 'd' && string(key) == "delta" {
 			end, ok := fastChunkDelta(payload, i, fold, reasoning)
 			if !ok {
 				return 0, false
@@ -6879,7 +6879,7 @@ func fastChunkDelta(payload []byte, i int, fold *fastChunkFold, reasoning *strin
 		}
 		i = skipJSONSpace(payload, i+1)
 		switch {
-		case len(key) == 7 && key[0] == 'c' && bytes.Equal(key, []byte("content")):
+		case len(key) == 7 && key[0] == 'c' && string(key) == "content":
 			if i < len(payload) && payload[i] == '"' {
 				text, escaped, end, ok := fastJSONString(payload, i)
 				if !ok {
@@ -6906,28 +6906,28 @@ func fastChunkDelta(payload []byte, i int, fold *fastChunkFold, reasoning *strin
 				break
 			}
 			return 0, false
-		case len(key) == 17 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_content")):
+		case len(key) == 17 && key[0] == 'r' && string(key) == "reasoning_content":
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
 				return 0, false
 			}
 			reasoningContent = payload[i:end]
 			i = end
-		case len(key) == 9 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning")):
+		case len(key) == 9 && key[0] == 'r' && string(key) == "reasoning":
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
 				return 0, false
 			}
 			reasoningField = payload[i:end]
 			i = end
-		case len(key) == 14 && key[0] == 'r' && bytes.Equal(key, []byte("reasoning_text")):
+		case len(key) == 14 && key[0] == 'r' && string(key) == "reasoning_text":
 			end, ok := scanJSONValue(payload, i)
 			if !ok {
 				return 0, false
 			}
 			reasoningText = payload[i:end]
 			i = end
-		case len(key) == 10 && key[0] == 't' && bytes.Equal(key, []byte("tool_calls")):
+		case len(key) == 10 && key[0] == 't' && string(key) == "tool_calls":
 			// Fold the deltas structurally instead of bailing: the
 			// Round 20 merge readers already prove this shape, and
 			// folding here means the accumulator never full-decodes a

@@ -956,6 +956,45 @@ func accArg(acc []streamToolCall) string {
 	return acc[0].Arguments()
 }
 
+// TestScanRespChunkChoicesCursorWalkParity pins the choices cursor walk
+// (Round 58) to the jsonArrayElementSpans semantics it replaced: one
+// object scan for the first element (its End is the bound), decline on
+// a later delta or a failed later object scan, and structural breaks
+// (trailing comma, missing comma, malformed tail) stopping the walk
+// with the first verdict kept.
+func TestScanRespChunkChoicesCursorWalkParity(t *testing.T) {
+	cases := []struct {
+		raw     string
+		ok      bool
+		content string
+	}{
+		{raw: `{"choices":[{"delta":{"content":"a"}},{"index":1,"finish_reason":"stop"}]}`, ok: true, content: "a"},
+		{raw: `{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}}]}`, ok: false},
+		{raw: `{"choices":[{"delta":{"content":"a"}},7]}`, ok: true, content: "a"},
+		{raw: `{"choices":[{"delta":{"content":"a"}},]}`, ok: true, content: "a"},
+		{raw: `{"choices":[{"delta":{"content":"a"}} {"index":1}]}`, ok: true, content: "a"},
+		{raw: `{"choices":[{"delta":{"content":"a"}},{1:2}]}`, ok: false},
+		{raw: `{"choices":[7]}`, ok: false},
+		{raw: `{"choices":null}`, ok: true},
+		{raw: `{"choices":[]}`, ok: true},
+		{raw: `{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}},]}`, ok: false},
+	}
+	for _, tc := range cases {
+		var scratch []jsonSpan
+		var esc []byte
+		var acc []streamToolCall
+		accIndex := make(map[int]int)
+		got, _, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, accIndex, nil)
+		if ok != tc.ok {
+			t.Errorf("%q: ok=%v want %v", tc.raw, ok, tc.ok)
+			continue
+		}
+		if ok && got.Delta.Content != tc.content {
+			t.Errorf("%q: content=%q want %q", tc.raw, got.Delta.Content, tc.content)
+		}
+	}
+}
+
 func TestResponsesStreamWriterFrameWarm(t *testing.T) {
 	var out bytes.Buffer
 	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
