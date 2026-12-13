@@ -1613,13 +1613,15 @@ func previewSnippetsScanned(body []byte, s *bodyScan) (string, string, []string)
 	// walk reached the array start (older kept messages are counted, not
 	// fed); on a long conversation the caller replaces it with a sentinel
 	// and only the ring matters, so older messages are not even counted.
-	var kept []jsonSpan
+	kept := make([]jsonSpan, 0, n)
 	tailWalkedAll := jsonArrayTailSpans(body, msgsSpan, 30, func(start, end int) bool {
 		kept = append(kept, jsonSpan{Start: start, End: end})
 		return true
 	})
 	{
-		var rev [][]byte // newest word first, capped at n
+		// rev collects the window newest-first. It is pre-grown because
+		// the append-growth ladder was ~40% of this walk's allocations.
+		rev := make([][]byte, 0, n)
 		var msgWords [][]byte
 		fedWords := 0
 		var csc []jsonSpan

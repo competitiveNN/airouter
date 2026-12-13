@@ -1040,6 +1040,62 @@ func min(a, b int) int {
 	return b
 }
 
+// TestPreviewLongContentWindow pins the last-30 window of a single message
+// whose content alone exceeds the ring: collectPreviewWordsInMessage's
+// trim must keep the message's last 30 words (chronological), exactly the
+// forward feed's ring contents, including when earlier messages already
+// filled the caller buffer.
+func TestPreviewLongContentWindow(t *testing.T) {
+	last := func(n int) string {
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&sb, "word%02d ", i)
+		}
+		return sb.String()
+	}
+	cases := map[string][]byte{
+		"one long":  []byte(`{"messages":[{"role":"user","content":"` + last(120) + `"}]}`),
+		"two long":  []byte(`{"messages":[{"role":"user","content":"` + last(35) + `"},{"role":"assistant","content":"` + last(120) + `"}]}`),
+		"parts":     []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"` + last(80) + `"},{"type":"text","text":"` + last(80) + `"}]}]}`),
+		"under cap": []byte(`{"messages":[{"role":"user","content":"` + last(20) + `"}]}`),
+	}
+	for name, body := range cases {
+		bs := scanRequestBody(body)
+		if !bs.ok || !bs.hasMsgs {
+			t.Fatalf("%s: scan failed", name)
+		}
+		_, last30, _ := previewSnippetsScanned(body, bs)
+		// Oracle: feed every message forward into a previewAcc, then read
+		// its last ring in chronological order.
+		var acc previewAcc
+		var scratch []jsonSpan
+		jsonArrayElementSpans(body, bs.messages, func(start, end int) bool {
+			acc.scratch = scratch
+			feedPreviewMessage(body, jsonSpan{Start: start, End: end}, &acc)
+			scratch = acc.scratch
+			return true
+		})
+		wantN := acc.total
+		if wantN > 30 {
+			wantN = 30
+		}
+		start := 0
+		if acc.total > 30 {
+			start = acc.lastPos
+		}
+		var sb []byte
+		for i := 0; i < wantN; i++ {
+			if i > 0 {
+				sb = append(sb, ' ')
+			}
+			sb = append(sb, acc.last[(start+i)%30]...)
+		}
+		if last30 != string(sb) {
+			t.Errorf("%s: last window = %q, want %q", name, last30, string(sb))
+		}
+	}
+}
+
 // TestPreviewTailWindowEquivalence pins the newest-first tail collection
 // (collectPreviewWordsInMessage / lastPreviewWords / countPreviewWordsIn-
 // Message) against the forward-feed semantics it replaced: the last-30
