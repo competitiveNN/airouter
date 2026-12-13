@@ -959,14 +959,23 @@ func anyFieldMatches(body []byte, keyStart, keyEnd int, fields map[string]bool) 
 func findJSONMember(obj jsonObject, key string) (jsonSpan, bool) {
 	var found jsonSpan
 	ok := false
-	keyB := []byte(key)
 	for _, s := range obj.Spans {
-		if bytes.Equal(s.Key, keyB) {
+		if spanKeyEq(s.Key, key) {
 			found = s
 			ok = true
 		}
 	}
 	return found, ok
+}
+
+// spanKeyEq reports whether a raw (escape-decoded) member key equals the
+// plain ASCII name key. Length-first so the common miss (a different member
+// entirely) is one integer compare; no []byte(key) conversion alloc.
+func spanKeyEq(key []byte, name string) bool {
+	if len(key) != len(name) {
+		return false
+	}
+	return bytes.Equal(key, unsafe.Slice(unsafe.StringData(name), len(name)))
 }
 
 // skipJSONStringFast finds the end of the string at body[i] without the
@@ -1730,9 +1739,8 @@ func deltaFields(payload []byte) (jsonObject, map[string]jsonSpan, bool) {
 // countJSONMember counts the members of obj named key.
 func countJSONMember(obj jsonObject, key string) int {
 	n := 0
-	keyB := []byte(key)
 	for _, s := range obj.Spans {
-		if bytes.Equal(s.Key, keyB) {
+		if spanKeyEq(s.Key, key) {
 			n++
 		}
 	}
