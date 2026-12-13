@@ -160,10 +160,13 @@ func parseToolSchemas(body []byte) *toolSchemaSet {
 }
 
 // parseToolSchemasScanned is parseToolSchemas against a cached top-level
-// scan: the tools member is located by span and only its own bytes are
-// unmarshaled, instead of decoding every message in the body. A request
+// scan: the tools member is located by span and resolved structurally
+// without a decoder pass (schemaTypeNameSpan), instead of unmarshaling
+// the tools bytes and re-unmarshaling every property raw. A request
 // without a tools member answers nil without touching the conversation,
-// and a missing/unusable scan falls back to the whole-body parse.
+// and any shape the span walk declines -- malformed, a non-array tools,
+// a non-string function name, or a schema the walk cannot judge --
+// falls back to the whole-body parse, whose verdict is the oracle.
 func parseToolSchemasScanned(body []byte, s *bodyScan) *toolSchemaSet {
 	if s == nil || !s.ok {
 		return parseToolSchemas(body)
@@ -175,11 +178,234 @@ func parseToolSchemasScanned(body []byte, s *bodyScan) *toolSchemaSet {
 	if span.Start < 0 || span.End > len(body) || span.Start >= span.End {
 		return parseToolSchemas(body)
 	}
-	var tools []toolDoc
-	if err := json.Unmarshal(body[span.Start:span.End], &tools); err != nil {
-		return nil
+	if set, ok := toolSchemaSetFromSpan(body, span); ok {
+		return set
 	}
-	return toolSchemaSetFrom(tools)
+	return parseToolSchemas(body)
+}
+
+// toolSchemaSetFromSpan resolves a tools array span into the schema set
+// structurally, mirroring toolSchemaSetFrom's verdicts over the decoded
+// toolDoc slice: last duplicate wins at every member level, empty names
+// are skipped, a tool with no typed property still appears (with an
+// empty map), and the set is nil when no parameter carries a type. ok
+// false means "decline": a non-array tools value, a non-object element,
+// a non-string name, or a duplicate "function" member whose value the
+// walk cannot look through -- the caller falls back to the decoder.
+func toolSchemaSetFromSpan(body []byte, span jsonSpan) (*toolSchemaSet, bool) {
+	if body[span.Start] != '[' {
+		return nil, false
+	}
+	out := make(toolSchemaSet)
+	any := false
+	declined := false
+	jsonArrayElementSpans(body, span, func(start, end int) bool {
+		if start >= len(body) || body[start] != '{' {
+			declined = true
+			return false
+		}
+		var fnSpan jsonSpan
+		var haveFn bool
+		toolObj, tok := scanJSONObjectAt(body, start, nil)
+		if !tok || toolObj.End+1 != end {
+			declined = true
+			return false
+		}
+		for _, sp := range toolObj.Spans {
+			if spanKeyEq(sp.Key, "function") {
+				fnSpan, haveFn = sp, true
+			}
+		}
+		if !haveFn || fnSpan.Start >= len(body) || body[fnSpan.Start] != '{' {
+			return true // no usable function object: skipped, as a nameless toolDoc
+		}
+		fnObj, fok := scanJSONObjectAt(body, fnSpan.Start, nil)
+		if !fok || fnObj.End+1 != fnSpan.End {
+			declined = true
+			return false
+		}
+		var nameSpan, paramsSpan jsonSpan
+		var haveName, haveParams bool
+		for _, sp := range fnObj.Spans {
+			switch {
+			case spanKeyEq(sp.Key, "name"):
+				nameSpan, haveName = sp, true
+			case spanKeyEq(sp.Key, "parameters"):
+				paramsSpan, haveParams = sp, true
+			}
+		}
+		if !haveName {
+			return true
+		}
+		name, nok := spanStringValue(body, nameSpan)
+		if !nok {
+			declined = true
+			return false
+		}
+		if name == "" {
+			return true
+		}
+		props := make(map[string]string)
+		if haveParams && paramsSpan.Start < len(body) && body[paramsSpan.Start] == '{' {
+			paramsObj, pok := scanJSONObjectAt(body, paramsSpan.Start, nil)
+			if !pok || paramsObj.End+1 != paramsSpan.End {
+				declined = true
+				return false
+			}
+			var propsSpan jsonSpan
+			var haveProps bool
+			for _, sp := range paramsObj.Spans {
+				if spanKeyEq(sp.Key, "properties") {
+					propsSpan, haveProps = sp, true
+				}
+			}
+			if haveProps && propsSpan.Start < len(body) && body[propsSpan.Start] == '{' {
+				propsObj, ppok := scanJSONObjectAt(body, propsSpan.Start, nil)
+				if !ppok || propsObj.End+1 != propsSpan.End {
+					declined = true
+					return false
+				}
+				for _, sp := range propsObj.Spans {
+					if typ, tok := schemaTypeNameSpan(body, sp); tok && typ != "" {
+						props[string(sp.Key)] = typ
+						any = true
+					} else if !tok {
+						declined = true
+						return false
+					}
+				}
+			}
+		}
+		out[name] = props
+		return true
+	})
+	if declined {
+		return nil, false
+	}
+	if !any {
+		return nil, true
+	}
+	return &out, true
+}
+
+// schemaTypeNameSpan is schemaTypeName against an already-scanned span:
+// no decoder pass, no per-property re-unmarshal. ok false declines the
+// whole resolution (the caller falls back to the decoder), which happens
+// only on shapes the structural walk cannot judge: a nested member the
+// object scan rejects, or a duplicated anyOf/oneOf/allOf/type member.
+func schemaTypeNameSpan(body []byte, span jsonSpan) (string, bool) {
+	if span.Start < 0 || span.Start >= len(body) {
+		return "", false
+	}
+	return schemaTypeNameAt(body, span.Start, span.End)
+}
+
+func schemaTypeNameAt(body []byte, start, end int) (string, bool) {
+	if start < 0 || end > len(body) || start >= end {
+		return "", false
+	}
+	switch body[start] {
+	case '"':
+		s, ok := spanStringValue(body, jsonSpan{Start: start, End: end})
+		if !ok {
+			return "", false
+		}
+		return strings.ToLower(strings.TrimSpace(s)), true
+	case '[':
+		// Type array: first non-empty, non-"null" entry, string entries
+		// only -- a non-string entry declines, as the decoder's []string
+		// unmarshal would fail the whole property.
+		var got string
+		ok := true
+		jsonArrayElementSpans(body, jsonSpan{Start: start, End: end}, func(es, ee int) bool {
+			if got != "" {
+				return false
+			}
+			s, sok := spanStringValue(body, jsonSpan{Start: es, End: ee})
+			if !sok {
+				ok = false
+				return false
+			}
+			if t := strings.ToLower(strings.TrimSpace(s)); t != "" && t != "null" {
+				got = t
+			}
+			return true
+		})
+		if !ok {
+			return "", false
+		}
+		return got, true
+	case '{':
+		obj, ok := scanJSONObjectAt(body, start, nil)
+		if !ok || obj.End+1 != end {
+			return "", false
+		}
+		// Member precedence mirrors schemaTypeName: anyOf, oneOf, allOf,
+		// then type, then $ref. A duplicated combinator or type member
+		// declines (the decoder would have taken the last value's
+		// elements; []RawMessage vs []string shape mismatches inside
+		// those members are judged by the recursion's own declines).
+		var typeSpan jsonSpan
+		haveType := false
+		for _, sp := range obj.Spans {
+			switch {
+			case spanKeyEq(sp.Key, "anyOf"), spanKeyEq(sp.Key, "oneOf"), spanKeyEq(sp.Key, "allOf"):
+				if body[sp.Start] != '[' {
+					return "", false
+				}
+				// Resolve in document order below; note the member.
+			case spanKeyEq(sp.Key, "type"):
+				typeSpan, haveType = sp, true
+			}
+		}
+		for _, sp := range obj.Spans {
+			if spanKeyEq(sp.Key, "anyOf") || spanKeyEq(sp.Key, "oneOf") || spanKeyEq(sp.Key, "allOf") {
+				var got string
+				inner := true
+				jsonArrayElementSpans(body, sp, func(es, ee int) bool {
+					if got != "" {
+						return false
+					}
+					t, tok := schemaTypeNameAt(body, es, ee)
+					if !tok {
+						inner = false
+						return false
+					}
+					got = t
+					return true
+				})
+				if !inner {
+					return "", false
+				}
+				if got != "" {
+					return got, true
+				}
+			}
+		}
+		if haveType {
+			if t, tok := schemaTypeNameAt(body, typeSpan.Start, typeSpan.End); tok && t != "null" && t != "" {
+				return t, true
+			} else if !tok {
+				return "", false
+			}
+		}
+		// $ref: any non-empty string ref resolves to "object", exactly as
+		// the decoder's string field did; a non-string $ref made the
+		// decoder fail the property, so it declines here too.
+		for _, sp := range obj.Spans {
+			if spanKeyEq(sp.Key, "$ref") {
+				s, sok := spanStringValue(body, sp)
+				if !sok {
+					return "", false
+				}
+				if s != "" {
+					return "object", true
+				}
+			}
+		}
+		return "", true
+	}
+	return "", true
 }
 
 // schemaTypeName resolves a whole property schema to its first
