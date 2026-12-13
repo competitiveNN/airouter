@@ -1737,6 +1737,27 @@ func TestScanKeyNeedlesMatchesPerQuoteOracle(t *testing.T) {
 	}
 }
 
+// TestIndexQuoteSWARMatchesIndexByte pins the word finder (and its
+// TrailingZeros lane resolution) to bytes.IndexByte at every quote
+// offset, including multi-hit words and quote-free inputs.
+func TestIndexQuoteSWARMatchesIndexByte(t *testing.T) {
+	for n := 0; n < 40; n++ {
+		for pos := -1; pos < n; pos++ {
+			b := []byte(strings.Repeat("abcdefgh", 5))
+			if pos >= 0 {
+				b[pos] = '"'
+			}
+			if got, want := indexQuoteSWAR(b), bytes.IndexByte(b, '"'); got != want {
+				t.Fatalf("len=%d pos=%d: got %d, want %d", len(b), pos, got, want)
+			}
+		}
+	}
+	b := []byte(`abcdefgh"ijk"lmnop"`)
+	if got, want := indexQuoteSWAR(b), bytes.IndexByte(b, '"'); got != want {
+		t.Fatalf("multi-hit: got %d, want %d", got, want)
+	}
+}
+
 // dribbleReader returns (0, nil) a fixed number of times before delivering
 // its byte, then EOF. firstByteReader must neither release early nor spawn
 // a goroutine per attempt.

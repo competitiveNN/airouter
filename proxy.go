@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/bits"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -630,24 +631,24 @@ func escapedNeedle(raw []byte, i int) bool {
 // indexQuoteSWAR returns the offset of the next '"' in b, or -1. It scans
 // eight bytes at a time with the classic zero-byte test on b XOR the
 // broadcast quote byte. Only called on short slices (see scanKeyNeedles).
+// The hit word resolves the lane with TrailingZeros instead of the
+// scalar rescan: identical verdict, one instruction less per hit.
 func indexQuoteSWAR(b []byte) int {
 	const ones = 0x0101010101010101
 	const highs = 0x8080808080808080
 	const quote = uint64('"') * ones
+	base := 0
 	for len(b) >= 8 {
 		z := binary.LittleEndian.Uint64(b) ^ quote
-		if (z-ones)&^z&highs != 0 {
-			for k := 0; k < 8; k++ {
-				if b[k] == '"' {
-					return k
-				}
-			}
+		if hit := (z - ones) &^ z & highs; hit != 0 {
+			return base + (bits.TrailingZeros64(hit) >> 3)
 		}
 		b = b[8:]
+		base += 8
 	}
 	for k, c := range b {
 		if c == '"' {
-			return k
+			return base + k
 		}
 	}
 	return -1
