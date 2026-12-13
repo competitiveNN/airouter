@@ -1419,6 +1419,53 @@ func TestScanJSONStringSWAR(t *testing.T) {
 	}
 }
 
+// TestScanJSONStringFactWindowBoundaries pins the fused pass's verdicts at
+// the window edges the general oracle does not reach: a backslash at every
+// offset past the fused window (defer -> long path), a quote exactly at
+// the window's last interior byte (closes in-window), control bytes
+// straddling the window, and plain strings long enough to exhaust it
+// (escaped must stay false on the window-exhaustion arm).
+func TestScanJSONStringFactWindowBoundaries(t *testing.T) {
+	base := strings.Repeat("abcdefgh", 16) // 128 interior bytes
+	for pos := 0; pos < 64; pos++ {
+		s := []byte(`"` + base + `"`)
+		s[1+pos] = '\\'
+		end, esc, ok := scanJSONStringFact(s, 0)
+		if !ok || end != len(s) || !esc {
+			t.Fatalf("backslash pos %d: got (%d,%v,%v), want (%d,true,true)", pos, end, esc, ok, len(s))
+		}
+	}
+	for pos := 0; pos < 64; pos++ {
+		s := []byte(`"` + base[:pos] + "\x01" + base[pos:] + `"`)
+		if end, esc, ok := scanJSONStringFact(s, 0); ok {
+			t.Fatalf("control pos %d: got (%d,%v,true), want failure", pos, end, esc)
+		}
+	}
+	// Quote closing exactly at the window edge (48 interior bytes) and
+	// one past it (49, closed by the long path) both scan plain.
+	for _, n := range []int{47, 48, 49, 50} {
+		s := []byte(`"` + strings.Repeat("x", n) + `"`)
+		end, esc, ok := scanJSONStringFact(s, 0)
+		if !ok || end != len(s) || esc {
+			t.Fatalf("window edge len %d: got (%d,%v,%v), want (%d,false,true)", n, end, esc, ok, len(s))
+		}
+	}
+	// Object walks read the same verdicts: a key whose escape sits past
+	// the first word still decodes to its member name.
+	obj, ok := scanJSONObject([]byte(`{"abcdefgh\u0069jk":1,"b":2}`))
+	if !ok || len(obj.Spans) != 2 {
+		t.Fatalf("escaped-key object: ok=%v spans=%d", ok, len(obj.Spans))
+	}
+	if _, found := findJSONMember(obj, "abcdefghijk"); !found {
+		t.Fatal("escaped key past first word did not decode to member name")
+	}
+	// And the object helper's other callers must not see a phantom decode
+	// gate: a plain long string value scans escaped=false.
+	if _, esc, ok := scanJSONStringFact([]byte(`"`+strings.Repeat("y", 80)+`"`), 0); !ok || esc {
+		t.Fatalf("long plain string: esc=%v ok=%v, want (false,true)", esc, ok)
+	}
+}
+
 // jsonStringValue's plain fast path must decode exactly what
 // json.Unmarshal decoded: plain ASCII and valid UTF-8 pass through raw;
 // escapes, raw control bytes, invalid UTF-8, and over-length values take
