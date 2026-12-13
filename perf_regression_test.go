@@ -899,8 +899,8 @@ func TestPayloadHelpersMatchTheFramingWalk(t *testing.T) {
 		var tcsF, tcsP []streamToolCall
 		var scratchF, scratchP chunkDecode
 		var foldF, foldP fastChunkFold
-		accumulateDelta(&accF, &tcsF, raw, nil, &scratchF, &foldF, nil)
-		accumulateDeltaPayload(&accP, &tcsP, payload, nil, &scratchP, &foldP, nil)
+		accumulateDelta(&accF, &tcsF, raw, nil, &scratchF, &foldF, nil, nil)
+		accumulateDeltaPayload(&accP, &tcsP, payload, nil, &scratchP, &foldP, nil, nil)
 		if accF.String() != accP.String() {
 			t.Errorf("accumulate mismatch for %q: %q vs %q", c, accF.String(), accP.String())
 		}
@@ -2580,6 +2580,92 @@ func TestStreamSSEContentBeforeToolCallsNotDuplicated(t *testing.T) {
 	}
 }
 
+// TestStreamTCIndexSlotEquivalence pins the Round 60 slot map:
+// with a map and with nil (the linear scan), the fold must land
+// every delta in the same slot, in the same insertion order, with
+// the same field sets -- including the rescue path for a slot
+// appended directly (the patch/scrub tails) that the map never
+// observed. The scan stays authoritative; the map only answers
+// faster.
+func TestStreamTCIndexSlotEquivalence(t *testing.T) {
+	payloadFor := func(idx int, args string) []byte {
+		return []byte(`{"id":"x","choices":[{"delta":{"tool_calls":[{"index":` +
+			itob(idx) + `,"id":"c` + itob(idx) + `","type":"function","function":{"name":"f` +
+			itob(idx) + `","arguments":"` + args + `"}}]}}]}`)
+	}
+	foldOne := func(m streamTCIndex) []streamToolCall {
+		var acc strings.Builder
+		var tcs []streamToolCall
+		var fold fastChunkFold
+		for c := 0; c < 8; c++ {
+			for d := 0; d < 3; d++ {
+				accumulateChunkPayloadIdx(&acc, &tcs, payloadFor(c, itob(d)), nil, &chunkDecode{}, &fold, nil, m)
+			}
+		}
+		return tcs
+	}
+	withMap := foldOne(make(streamTCIndex, 8))
+	without := foldOne(nil)
+	if len(withMap) != len(without) || len(withMap) != 8 {
+		t.Fatalf("slots with map=%d without=%d, want 8/8", len(withMap), len(without))
+	}
+	for i := range withMap {
+		if !sameStreamToolCall(withMap[i], without[i]) {
+			t.Errorf("slot[%d] with map=%+v without=%+v", i, withMap[i], without[i])
+		}
+		if withMap[i].Index != i {
+			t.Errorf("slot[%d].Index = %d, want insertion order %d", i, withMap[i].Index, i)
+		}
+	}
+	// Rescue: a slot appended directly (no observe) must still be
+	// found by slotFor through the scan, and recorded.
+	var tcs []streamToolCall
+	m := make(streamTCIndex, 4)
+	tcs = append(tcs, streamToolCall{Index: 7})
+	tcs[len(tcs)-1].appendArgs([]byte("x"))
+	pos, fresh := m.slotFor(&tcs, 7)
+	if fresh || pos != 0 {
+		t.Fatalf("slotFor(rescue) = (%d,%v), want (0,false)", pos, fresh)
+	}
+	if got, ok := m.lookup(7); !ok || got != 0 {
+		t.Fatalf("lookup(7) after rescue = (%d,%v), want (0,true)", got, ok)
+	}
+	pos, fresh = m.slotFor(&tcs, 9)
+	if !fresh || pos != 1 || tcs[1].Index != 9 {
+		t.Fatalf("slotFor(new) = (%d,%v) slot=%+v, want (1,true) index 9", pos, fresh, tcs[1])
+	}
+	// observe registers a direct append; a second observe must not
+	// move the recorded slot.
+	m2 := make(streamTCIndex, 4)
+	m2.observe(3, 5)
+	m2.observe(3, 6)
+	if got, ok := m2.lookup(3); !ok || got != 5 {
+		t.Fatalf("observe twice = (%d,%v), want (5,true)", got, ok)
+	}
+}
+
+func itob(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [12]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
 // TestAccumulateChunkPayloadSpanEquivalence pins the Round 21 span fold
 // against the json.Unmarshal fallback it replaces: for every chunk
 // TestArgsInitCapFloor pins the fresh-slot capacity floor (Round 59):
@@ -2816,7 +2902,7 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 		var reasonL strings.Builder
 		var decL chunkDecode
 		var foldL fastChunkFold
-		accumulateDeltaPayload(&accL, &tcsL, payload, &reasonL, &decL, &foldL, nil)
+		accumulateDeltaPayload(&accL, &tcsL, payload, &reasonL, &decL, &foldL, nil, nil)
 		forwardedL := raw
 		if hasTC && !onlyL {
 			forwardedL = stripToolCallDeltas(raw)
@@ -2838,7 +2924,7 @@ func TestFusedEventFoldMatchesLegacySequence(t *testing.T) {
 		var accF strings.Builder
 		var tcsF []streamToolCall
 		var reasonF strings.Builder
-		f.commitAccumulate(&accF, &tcsF, &reasonF, nil)
+		f.commitAccumulate(&accF, &tcsF, &reasonF, nil, nil)
 		onlyF := f.toolDeltaOnly()
 		var forwardedF []byte
 		switch {
