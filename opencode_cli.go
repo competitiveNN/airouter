@@ -55,7 +55,10 @@ func opencodeCLIToolset() []json.RawMessage {
 	return opencodeCLITools
 }
 
-// opencodeCLINames is the set of tool names the official CLI sends.
+// opencodeCLINames is the set of tool names the official CLI sends. The set
+// is derived ONLY from the const opencodeCLIToolsJSON (no files, env, or
+// clock), so it is computed once via sync.Once and the same map is returned
+// to every caller. Callers must not mutate the returned map.
 func opencodeCLINames() map[string]bool {
 	opencodeCLINamesOnce.Do(func() {
 		opencodeCLINamesCache = make(map[string]bool, 12)

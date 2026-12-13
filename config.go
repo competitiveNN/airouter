@@ -638,6 +638,24 @@ func opencodeGateBody(body []byte) []byte {
 		return body
 	}
 
+	// Satisfied-body fast path, two tiers. Tier 1 (byte equality): every
+	// condition holds byte for byte -- stream is the literal true,
+	// stream_options carries include_usage:true, the tools value is the
+	// official array verbatim, and the first message is the CURRENT
+	// official system message verbatim. Tier 2 (semantic): last-wins
+	// members satisfy the gate by name-set (the historical inner check).
+	// Either tier returns body untouched; any doubt falls through to the
+	// rewrite below, which recomputes the same verdicts. Tier 1 subsumes
+	// tier 2's tool walk and the official-system rebuild, so the common
+	// CLI-shaped body pays one scan and a handful of memcmps. Note the
+	// first-message byte check is stricter than opencodeMessageIsOfficial
+	// (which accepts a marker-carrying body of any date): a stale-dated
+	// official prompt declines tier 1 and is decided by tier 2, exactly
+	// as before.
+	if opencodeGateSatisfiedTier1(body, obj) {
+		return body
+	}
+
 	streamSpan, hasStream := findJSONMember(obj, "stream")
 	streamOn := hasStream && bytes.Equal(jsonLiteralValue(body, streamSpan, hasStream), []byte("true"))
 
@@ -648,9 +666,6 @@ func opencodeGateBody(body []byte) []byte {
 	streamOptsSpan, hasStreamOpts := findJSONMember(obj, "stream_options")
 	streamOptsOn := hasStreamOpts && bytes.Contains(jsonLiteralValue(body, streamOptsSpan, hasStreamOpts), []byte(`"include_usage":true`))
 
-	officialNames := opencodeCLINames()
-	official := opencodeCLIToolsBytes
-
 	toolsSpan, hasTools := findJSONMember(obj, "tools")
 	var elems []jsonSpan
 	toolsIsArray := false
@@ -659,7 +674,6 @@ func opencodeGateBody(body []byte) []byte {
 	}
 
 	messagesSpan, hasMessages := findJSONMember(obj, "messages")
-	officialSystem := opencodeCLISystemMessage()
 	// Only the first message decides needSystem, so the walk stops there:
 	// materializing every message span of a long conversation was a second
 	// full pass over the body on each attempt. The walk reports a non-array
@@ -673,9 +687,16 @@ func opencodeGateBody(body []byte) []byte {
 		})
 	}
 
+	// Tier 2 (semantic): the historical check, kept verbatim.
+	officialNames := opencodeCLINames()
 	if streamOn && streamOptsOn && !needSystem && hasTools && toolsIsArray && len(elems) == 12 && !hasClientTools(body, elems, officialNames) {
 		return body
 	}
+
+	// Tier 1 already declined, so the official bytes are only paid for on
+	// the rewrite path.
+	official := opencodeCLIToolsBytes
+	officialSystem := opencodeCLISystemMessage()
 
 	var edits []jsonEdit
 	// The gate is a hard upstream requirement, not a preference: a
@@ -757,6 +778,44 @@ func opencodeGateBody(body []byte) []byte {
 	}
 
 	return applyJSONEdits(body, edits)
+}
+
+// opencodeGateSatisfiedTier1 reports whether body byte-satisfies the gate
+// on the members findJSONMember resolves (last occurrence wins, matching
+// the decoder and tier 2): stream is the literal "true", stream_options
+// contains `"include_usage":true`, the tools value EQUALS the official
+// toolset bytes, and the first messages element EQUALS the current
+// official system message. Any doubt (missing member, non-array, empty
+// messages, toolset unavailable) reports false and the caller runs the
+// full path. It subsumes tier 2's verdict for every shape it accepts: the
+// official array's 12 names are exactly the official set, and the current
+// official message carries the role+marker tier 2's check reads.
+func opencodeGateSatisfiedTier1(body []byte, obj jsonObject) bool {
+	streamSpan, hasStream := findJSONMember(obj, "stream")
+	if !hasStream || !bytes.Equal(jsonLiteralValue(body, streamSpan, true), []byte("true")) {
+		return false
+	}
+	optsSpan, hasOpts := findJSONMember(obj, "stream_options")
+	if !hasOpts || !bytes.Contains(jsonLiteralValue(body, optsSpan, true), []byte(`"include_usage":true`)) {
+		return false
+	}
+	if len(opencodeCLIToolsBytes) == 0 {
+		return false
+	}
+	toolsSpan, hasTools := findJSONMember(obj, "tools")
+	if !hasTools || !bytes.Equal(body[toolsSpan.Start:toolsSpan.End], opencodeCLIToolsBytes) {
+		return false
+	}
+	messagesSpan, hasMessages := findJSONMember(obj, "messages")
+	if !hasMessages {
+		return false
+	}
+	firstOfficial := false
+	jsonArrayElementSpans(body, messagesSpan, func(start, end int) bool {
+		firstOfficial = bytes.Equal(body[start:end], opencodeCLISystemMessage())
+		return false
+	})
+	return firstOfficial
 }
 
 // opencodeMessagesArray reports whether the messages member is an array the
