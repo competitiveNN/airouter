@@ -172,7 +172,7 @@ func ccNewDeviceProfile() ccDeviceProfile {
 // (R81). Everything but the wall-clock date is static, so the fragment is
 // rebuilt only when the date or the env-driven project dir moves.
 type ccConfigEntry struct {
-	date string
+	date [10]byte
 	dir  string
 	json []byte
 }
@@ -184,13 +184,14 @@ var ccConfigCache atomic.Pointer[ccConfigEntry]
 // would produce (same map, same encoder), just built at most once per
 // day instead of once per attempt.
 func ccConfigJSON(prof ccDeviceProfile) []byte {
-	date := ccUTCDate(time.Now().UTC())
+	var date [10]byte
+	ccUTCDateInto(time.Now().UTC(), &date)
 	if e := ccConfigCache.Load(); e != nil && e.date == date && e.dir == prof.ProjectDir {
 		return e.json
 	}
 	config := map[string]any{
 		"workingDir":    prof.ProjectDir,
-		"date":          date,
+		"date":          string(date[:]),
 		"environment":   prof.Platform,
 		"structure":     []any{},
 		"isGitRepo":     false,
@@ -211,24 +212,31 @@ func ccConfigJSON(prof ccDeviceProfile) []byte {
 // ccUTCDate formats t as the CLI's date string ("2006-01-02" in the
 // time's own location, which every caller sets to UTC).
 func ccUTCDate(t time.Time) string {
-	y, m, d := t.Date()
 	var out [10]byte
+	ccUTCDateInto(t, &out)
+	return string(out[:])
+}
+
+// ccUTCDateInto writes ccUTCDate(t) into dst without allocating: the
+// config cache compares the two rows as arrays, so the per-attempt date
+// lookup on a cache hit costs nothing (R84).
+func ccUTCDateInto(t time.Time, dst *[10]byte) {
+	y, m, d := t.Date()
 	n := y
 	pos := 4
 	if n < 0 {
 		n = 0
 	}
 	for i := pos - 1; i >= 0; i-- {
-		out[i] = byte('0' + n%10)
+		dst[i] = byte('0' + n%10)
 		n /= 10
 	}
-	out[4] = '-'
-	out[5] = byte('0' + m/10)
-	out[6] = byte('0' + m%10)
-	out[7] = '-'
-	out[8] = byte('0' + d/10)
-	out[9] = byte('0' + d%10)
-	return string(out[:])
+	dst[4] = '-'
+	dst[5] = byte('0' + m/10)
+	dst[6] = byte('0' + m%10)
+	dst[7] = '-'
+	dst[8] = byte('0' + d/10)
+	dst[9] = byte('0' + d%10)
 }
 
 // ── fingerprint derivation ───────────────────────────────────────
@@ -870,6 +878,26 @@ func ccPrepareEnvelope(clientBody []byte) (*ccEnvelopeParts, error) {
 // ccAssembleEnvelope stamps the per-attempt fields (model, session id,
 // threadId) and splices the pre-marshaled fragments (Round 68). parts is
 // only read by the assembly, never mutated.
+// ccEnvelopeBuf returns an empty slice with room for want bytes, taken
+// from the request-body pool when it already holds a buffer that size.
+// The envelope IS the upstream request body (see the CC branch of the
+// proxy's request builder): newPooledRequestBody recycles the array once
+// the transport is done, so the hot per-attempt envelope stops allocating
+// 300 KB and zeroing it. A caller that never routes the result through
+// newPooledRequestBody simply loses the reuse, exactly as it lost the
+// bytes.Buffer allocation before.
+func ccEnvelopeBuf(want int) []byte {
+	bp := requestBodyBufPool.Get().(*[]byte)
+	buf := *bp
+	if cap(buf) < want {
+		// Keep the pooled array for a smaller body; the oversized
+		// envelope is a plain allocation the caller recycles the same way.
+		requestBodyBufPool.Put(bp)
+		return make([]byte, 0, want)
+	}
+	return buf[:0]
+}
+
 func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHeaders map[string]string) (envelope []byte, sessionID string, resultModel string) {
 	if model == "" {
 		model = parts.model
@@ -914,103 +942,108 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 	// encoder that writes keys in sequence. params is written the same
 	// way: key-sorted over the pre-marshaled fragments (Round 68), so
 	// the bytes are identical to marshaling the params map.
-	var buf bytes.Buffer
-	buf.Grow(len(parts.msgJSON) + len(parts.sysJSON) + len(parts.toolsJSON) + 512)
-	buf.WriteString("{")
+	// R84: the envelope is the upstream request body, so it is built in a buffer
+	// from requestBodyBufPool and recycled by newPooledRequestBody once the
+	// transport is done with it. The bytes.Buffer this replaced cost a 300 KB
+	// allocation plus its memclr on every attempt -- 27% of the assembly's
+	// CPU -- and its Grow did not count the config fragment, so it grew once
+	// more on the way out. Sizing by every fragment up front removes both.
+	env := ccEnvelopeBuf(len(parts.msgJSON) + len(parts.sysJSON) + len(parts.toolsJSON) + len(cfgJSON) + 512)
+	env = append(env, '{')
 	// R80: static keys are written quoted verbatim (every key below is
 	// ASCII whose json.Marshal form is the quoted literal) and scalar
 	// values go through strconv/escaper instead of json.Marshal, which
 	// allocated a reflect encoder per write. The bytes are identical by
-	// construction; writeKV survives only for the config map and the
-	// tool_choice value, whose shapes are dynamic.
-	writeKV := func(key string, val any, first *bool) {
-		if !*first {
-			buf.WriteString(",")
-		}
-		*first = false
-		kb, _ := json.Marshal(key)
-		vb, _ := json.Marshal(val)
-		buf.Write(kb)
-		buf.WriteString(":")
-		buf.Write(vb)
-	}
+	// construction; only the tool_choice object form (a dynamic shape)
+	// still marshals.
 	writeKey := func(key string, first *bool) {
 		if !*first {
-			buf.WriteByte(',')
+			env = append(env, ',')
 		}
 		*first = false
-		buf.WriteByte('"')
-		buf.WriteString(key)
-		buf.WriteString(`":`)
+		env = append(env, '"')
+		env = append(env, key...)
+		env = append(env, '"', ':')
 	}
 	writeRawKV := func(key string, raw []byte, first *bool) {
 		writeKey(key, first)
-		buf.Write(raw)
+		env = append(env, raw...)
 	}
 	first := true
 	writeRawKV("config", cfgJSON, &first)
 	writeKey("memory", &first)
-	buf.WriteString("null")
+	env = append(env, "null"...)
 	writeKey("taste", &first)
-	buf.WriteString("null")
+	env = append(env, "null"...)
 	writeKey("skills", &first)
-	buf.WriteString("null")
+	env = append(env, "null"...)
 	writeKey("permissionMode", &first)
-	buf.WriteString(`"standard"`)
+	env = append(env, `"standard"`...)
 	if ccIsWireUUID(sessionID) {
 		writeKey("threadId", &first)
-		buf.Write(ccAppendJSONStringHTML(nil, sessionID))
+		env = ccAppendJSONStringHTML(env, sessionID)
 	}
 	writeKey("mode", &first)
-	buf.Write(ccAppendJSONStringHTML(nil, ccCliMode()))
+	env = ccAppendJSONStringHTML(env, ccCliMode())
 	// params, key-sorted as json.Marshal would sort the map:
 	// max_tokens, messages, model, parallel_tool_calls?, reasoning_effort?,
 	// stream, system?, temperature?, tool_choice?, tools.
 	if !first {
-		buf.WriteString(",")
+		env = append(env, ',')
 	}
 	first = false
-	buf.WriteString(`"params":{`)
+	env = append(env, `"params":{`...)
 	pFirst := true
 	writeKey("max_tokens", &pFirst)
-	buf.WriteString(strconv.Itoa(parts.maxTokens))
+	env = strconv.AppendInt(env, int64(parts.maxTokens), 10)
 	writeRawKV("messages", parts.msgJSON, &pFirst)
 	writeKey("model", &pFirst)
-	buf.Write(ccAppendJSONStringHTML(nil, model))
+	env = ccAppendJSONStringHTML(env, model)
 	if parts.parallelToolCalls != nil {
 		writeKey("parallel_tool_calls", &pFirst)
 		if *parts.parallelToolCalls {
-			buf.WriteString("true")
+			env = append(env, "true"...)
 		} else {
-			buf.WriteString("false")
+			env = append(env, "false"...)
 		}
 	}
 	if parts.reasoningEffort != nil {
 		writeKey("reasoning_effort", &pFirst)
-		buf.Write(ccAppendJSONStringHTML(nil, *parts.reasoningEffort))
+		env = ccAppendJSONStringHTML(env, *parts.reasoningEffort)
 	}
 	writeKey("stream", &pFirst)
-	buf.WriteString("true")
+	env = append(env, "true"...)
 	if len(parts.sysJSON) > 0 {
 		writeRawKV("system", parts.sysJSON, &pFirst)
 	} else if ccEmptySystemPlaceholder() {
 		writeKey("system", &pFirst)
-		buf.WriteString(`[{"text":" ","type":"text"}]`)
+		env = append(env, `[{"text":" ","type":"text"}]`...)
 	}
 	if parts.temperature != nil {
 		writeKey("temperature", &pFirst)
-		buf.WriteString(strconv.FormatFloat(*parts.temperature, 'g', -1, 64))
+		env = strconv.AppendFloat(env, *parts.temperature, 'g', -1, 64)
 	}
 	if parts.toolChoice != nil {
 		if cleared, ok := parts.toolChoice.(bool); !ok || cleared {
-			writeKV("tool_choice", parts.toolChoice, &pFirst)
+			writeKey("tool_choice", &pFirst)
+			// The bool is the only non-marshaled shape ("none"), so the
+			// string/object forms go straight through the escaper instead
+			// of a reflect encoder per attempt (R84).
+			switch v := parts.toolChoice.(type) {
+			case bool:
+				env = append(env, "false"...)
+			case string:
+				env = ccAppendJSONStringHTML(env, v)
+			default:
+				vb, _ := json.Marshal(v)
+				env = append(env, vb...)
+			}
 		}
 	}
 	writeRawKV("tools", parts.toolsJSON, &pFirst)
-	buf.WriteString("}")
-	buf.WriteString("}")
+	env = append(env, '}', '}')
 
-	return buf.Bytes(), sessionID, resultModel
+	return env, sessionID, resultModel
 }
 
 func ccBuildEnvelope(clientBody []byte, model, apiKey string, clientHeaders map[string]string) (envelope []byte, sessionID string, err error) {
@@ -1436,6 +1469,40 @@ func ccSpanDecodeString(body []byte, span jsonSpan) string {
 	return string(body[span.Start+1 : span.End-1])
 }
 
+// A message role. Copying the role string out of the body was the single
+// largest allocation source in the fast path (one copy per message) and
+// the value is only ever compared, so the walk classifies it in place
+// (R83). ccRoleUnknown covers an absent role and any unrecognized value:
+// both render through the user branch exactly like the old default case.
+type ccRole uint8
+
+const (
+	ccRoleUnknown ccRole = iota
+	ccRoleUser
+	ccRoleAssistant
+	ccRoleTool
+	ccRoleSystem
+	ccRoleDeveloper
+)
+
+// ccClassifyRoleSpan reads the quoted, escape-free role string at span
+// without copying it out of the body.
+func ccClassifyRoleSpan(body []byte, span jsonSpan) ccRole {
+	switch string(body[span.Start+1 : span.End-1]) {
+	case "user":
+		return ccRoleUser
+	case "assistant":
+		return ccRoleAssistant
+	case "tool":
+		return ccRoleTool
+	case "system":
+		return ccRoleSystem
+	case "developer":
+		return ccRoleDeveloper
+	}
+	return ccRoleUnknown
+}
+
 // ccPlainEmpty reports whether the plain string at span is the empty
 // string: the span is exactly the two quotes. Equivalent to
 // ccSpanDecodeString(...) == "" without the copy, so a caller that only
@@ -1459,6 +1526,14 @@ func ccPlainEmpty(span jsonSpan) bool { return span.End-span.Start == 2 }
 // and marshals it -- producing the same bytes as the old call sequence.
 // dst is left partially written on a decline; callers discard it.
 func ccAppendSpanStringHTML(dst, body []byte, span jsonSpan) ([]byte, bool) {
+	return ccAppendSpanStringHTMLJoin(dst, body, span, false)
+}
+
+// ccAppendSpanStringHTMLJoin is ccAppendSpanStringHTML plus an optional
+// "\n" escape appended INSIDE the string, before the closing quote. The
+// system-block join of the map route literally does text + "\n" before
+// marshaling, so the spliced sysJSON must place the escape there.
+func ccAppendSpanStringHTMLJoin(dst, body []byte, span jsonSpan, joinNewline bool) ([]byte, bool) {
 	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 {
 		return dst, false
 	}
@@ -1469,6 +1544,10 @@ func ccAppendSpanStringHTML(dst, body []byte, span jsonSpan) ([]byte, bool) {
 	dst = append(dst, '"')
 	start, i := 0, 0
 	for i < len(s) {
+		if i+32 <= len(s) && ccWordsClean32(s[i:i+32]) {
+			i += 32
+			continue
+		}
 		if i+8 <= len(s) && !ccWordNeedsEscape(binary.LittleEndian.Uint64(s[i:i+8])) {
 			i += 8
 			continue
@@ -1509,6 +1588,9 @@ func ccAppendSpanStringHTML(dst, body []byte, span jsonSpan) ([]byte, bool) {
 		start = i
 	}
 	dst = append(dst, s[start:]...)
+	if joinNewline {
+		dst = append(dst, '\\', 'n')
+	}
 	return append(dst, '"'), true
 }
 
@@ -1546,6 +1628,70 @@ func ccJSONByteEscapeB(s []byte, i int, c byte) (string, int) {
 	return "", 1
 }
 
+// ccSpanMsg is one message of the span fast path: the classified role,
+// the raw spans the spliced bytes are written from, and the decoded
+// strings that have no zero-copy home.
+type ccSpanMsg struct {
+	role            ccRole
+	content         jsonSpan
+	reasoning       string
+	toolCalls       []ccClientMessageToolCall
+	toolCallID      string
+	name            string
+	isPlain         bool
+	plainEmpty      bool
+	isArrayFallback bool
+}
+
+// ccPrepScratch backs ccPrepareEnvelopeFast's message walk: the element
+// spans, the per-message member spans and the message structs. Nothing
+// derived from any of them outlives the call -- msgJSON is spliced during
+// it and fastSession only keeps decoded strings -- so all three are
+// recycled through the pool. A buffer over the caps is dropped instead of
+// pooled, so one huge request cannot pin memory per P.
+type ccPrepScratch struct {
+	elems   []jsonSpan
+	members []jsonSpan
+	msgs    []ccSpanMsg
+}
+
+const (
+	ccPrepScratchMaxElems   = 1 << 16
+	ccPrepScratchMaxMembers = 1 << 16
+	ccPrepScratchMaxMsgs    = 1 << 16
+)
+
+// Each concurrent prepare owns its scratch for the duration of the call;
+// Nothing here is shared, so no lock is taken.
+var ccPrepPool = sync.Pool{New: func() any { return &ccPrepScratch{} }}
+
+// ccPrepAcquire takes a scratch and clears the lengths, keeping the
+// capacity. The caller must return it with ccPrepRelease exactly once
+// (including on every decline path) via defer.
+func ccPrepAcquire() *ccPrepScratch {
+	s := ccPrepPool.Get().(*ccPrepScratch)
+	s.clear()
+	return s
+}
+
+func ccPrepRelease(s *ccPrepScratch) {
+	if cap(s.elems) > ccPrepScratchMaxElems || cap(s.members) > ccPrepScratchMaxMembers || cap(s.msgs) > ccPrepScratchMaxMsgs {
+		*s = ccPrepScratch{}
+	}
+	ccPrepPool.Put(s)
+}
+
+// clear drops the lengths and the string references a previous request
+// left behind, so a recycled scratch pins no request's bytes.
+func (s *ccPrepScratch) clear() {
+	s.elems = s.elems[:0]
+	s.members = s.members[:0]
+	for i := range s.msgs {
+		s.msgs[i] = ccSpanMsg{}
+	}
+	s.msgs = s.msgs[:0]
+}
+
 // ccPrepareEnvelopeFast is the R71 span fast path for ccPrepareEnvelope:
 // it locates the messages array with the jsonspan scanner, decodes only
 // the scalar/role/tool fields per message, and converts plain-string
@@ -1560,6 +1706,13 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 	if !ok {
 		return nil, false
 	}
+	// The three walk buffers are function-local (the spans feed the
+	// spliced msgJSON, nothing derived from them outlives the call), so
+	// they are recycled through pools instead of being reallocated per
+	// request (R84): the element chain alone cost 9 growths, and the
+	// message structs another 17 KB of memclr.
+	sc := ccPrepAcquire()
+	defer ccPrepRelease(sc)
 	// Duplicate top-level keys resolve differently across decoders for
 	// nested members; decline rather than guess.
 	if countJSONMember(obj, "messages") != 1 || countJSONMember(obj, "model") > 1 ||
@@ -1659,27 +1812,30 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 	if s, f := findJSONMember(obj, "tool_choice"); f {
 		toolChoiceRaw = append(json.RawMessage(nil), clientBody[s.Start:s.End]...)
 	}
-	// Walk the messages array once, collecting spans.
-	elems, ok := jsonArrayElements(clientBody, msgsSpan)
-	if !ok {
+	// Walk the messages array once, collecting spans. All three walk buffers
+	// come from the pooled scratch (R84): nothing derived from them outlives
+	// the call, so they are recycled instead of reallocated per request.
+	elems := sc.elems[:0]
+	var elemsOK bool
+	if elems, elemsOK = jsonArrayElementsScratch(clientBody, msgsSpan, elems); !elemsOK {
 		return nil, false
 	}
-	type spanMsg struct {
-		role            string
-		content         jsonSpan
-		reasoning       string
-		toolCalls       []ccClientMessageToolCall
-		toolCallID      string
-		name            string
-		isPlain         bool
-		plainEmpty      bool
-		isArrayFallback bool
+	sc.elems = elems
+	// One allocation for the whole walk instead of the append-doubling
+	// chain that grew it (R83); the pooled backing array absorbs it.
+	if cap(sc.msgs) < len(elems) {
+		sc.msgs = make([]ccSpanMsg, len(elems))
 	}
-	var msgs []spanMsg
-	var systemBlocks []map[string]any
+	msgs := sc.msgs[:0]
+	// System message content spans, in order. sysJSON is spliced from
+	// them after the walk instead of building a []map[string]any and
+	// marshaling it, which cost one map plus a reflect encoder per block
+	// (R83).
+	var sysSpans []jsonSpan
+	var sysWidth int
 	// toolNameMap needs every assistant tool call before conversion.
 	toolNameMap := map[string]string{}
-	var mScratch []jsonSpan
+	mScratch := sc.members[:0]
 	// The session-id leading run and the content copies it needs are
 	// collected during this walk, in msgs order, so the spliced assembly
 	// pass below reads content straight out of clientBody.
@@ -1703,14 +1859,14 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 			return nil, false
 		}
 		roleSpan, roleFound := findJSONMember(mObj, "role")
-		var role string
+		var role ccRole
 		if roleFound {
 			if !ccIsPlainStringSpan(clientBody, roleSpan) {
 				return nil, false
 			}
-			role = ccSpanDecodeString(clientBody, roleSpan)
+			role = ccClassifyRoleSpan(clientBody, roleSpan)
 		}
-		var sm spanMsg
+		var sm ccSpanMsg
 		sm.role = role
 		// reasoning spellings: first non-empty wins, in struct order.
 		for _, key := range []string{"reasoning_content", "reasoning", "reasoning_text"} {
@@ -1753,7 +1909,7 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 				sm.isArrayFallback = true
 			}
 		}
-		if role == "assistant" {
+		if role == ccRoleAssistant {
 			if sp, f := findJSONMember(mObj, "tool_calls"); f {
 				tok := string(clientBody[sp.Start:sp.End])
 				if tok != "null" {
@@ -1787,21 +1943,23 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 				}
 			}
 		}
-		if role == "system" || role == "developer" {
+		if role == ccRoleSystem || role == ccRoleDeveloper {
 			if sm.isArrayFallback {
 				return nil, false
 			}
-			// System blocks from the plain/null/empty content already
-			// decoded above; mirrors ccSystemBlocks string/null/absent.
+			// One block per non-empty plain string content, mirroring
+			// ccSystemBlocks string/null/absent (empty text yields no
+			// block).
 			if sm.isPlain && !sm.plainEmpty {
-				systemBlocks = append(systemBlocks, map[string]any{"type": "text", "text": ccSpanDecodeString(clientBody, sm.content)})
+				sysSpans = append(sysSpans, sm.content)
+				sysWidth += sm.content.End - sm.content.Start
 			}
 			continue
 		}
 		// Session-id leading run is collected here, in msgs order, so the
 		// assembly pass below never needs the decoded content copy.
 		if lead {
-			if sm.role == "assistant" || sm.role == "tool" {
+			if sm.role == ccRoleAssistant || sm.role == ccRoleTool {
 				lead = false
 			} else if sm.isPlain && !sm.plainEmpty {
 				sessUsers = append(sessUsers, ccSpanDecodeString(clientBody, sm.content))
@@ -1809,10 +1967,34 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 		}
 		msgs = append(msgs, sm)
 	}
-	for i := 0; i < len(systemBlocks)-1; i++ {
-		if text, _ := systemBlocks[i]["text"].(string); text != "" {
-			systemBlocks[i]["text"] = text + "\n"
+	sc.members = mScratch
+	// R83: splice sysJSON straight from the system content spans. The
+	// emitted block is json.Marshal's []map[string]any shape with its key
+	// order (cache_control, text, type), so the bytes match the map route
+	// exactly: the "\n" join is inside the escaped string, only blocks
+	// before the last carry it, and the prompt_cache_key marker lands on
+	// the last block (the map route can never carry a marker here, because
+	// spliced content parts never set cache_control).
+	var sysJSON []byte
+	if len(sysSpans) > 0 {
+		sysJSON = make([]byte, 0, sysWidth+48*len(sysSpans)+64)
+		sysJSON = append(sysJSON, '[')
+		for i, sp := range sysSpans {
+			if i > 0 {
+				sysJSON = append(sysJSON, ',')
+			}
+			if i == len(sysSpans)-1 && promptCacheKey != "" {
+				sysJSON = append(sysJSON, `{"cache_control":{"type":"ephemeral"},"text":`...)
+			} else {
+				sysJSON = append(sysJSON, `{"text":`...)
+			}
+			var sok bool
+			if sysJSON, sok = ccAppendSpanStringHTMLJoin(sysJSON, clientBody, sp, i < len(sysSpans)-1 && sp.End-sp.Start > 2); !sok {
+				return nil, false
+			}
+			sysJSON = append(sysJSON, `,"type":"text"}`...)
 		}
+		sysJSON = append(sysJSON, ']')
 	}
 	// R74: splice msgJSON from the decoded spans instead of building a
 	// converted []any tree and marshaling it. The emitted key order is
@@ -1822,11 +2004,14 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 	// No converted tree exists, so ccDeriveSessionID's inputs are
 	// collected here (model is resolved at assembly time).
 	// Capacity: the messages array span is the source of every emitted
-	// byte, plus ~48 bytes of scaffolding per message. Sizing it at that
-	// (not len(clientBody)/2) avoids the one doubling append on a
-	// message-heavy body and still costs nothing on a tools-heavy one,
-	// whose message span is a small slice of the request.
-	msgJSON := make([]byte, 0, (msgsSpan.End-msgsSpan.Start)+64+48*len(elems))
+	// byte, plus scaffolding per message. 48 bytes per message measured
+	// SHORT by 503 bytes on the 161-message fixture, so append paid a
+	// full doubling (a 300 KB memcpy plus a 377 KB block) per attempt;
+	// 64 holds it with room for the role-key drift between the source
+	// and emitted shapes. Sizing it at the span (not len(clientBody)/2)
+	// still costs nothing on a tools-heavy one, whose message span is a
+	// small slice of the request.
+	msgJSON := make([]byte, 0, (msgsSpan.End-msgsSpan.Start)+64+64*len(elems))
 	msgJSON = append(msgJSON, '[')
 	for i := range msgs {
 		sm := &msgs[i]
@@ -1837,7 +2022,7 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 			msgJSON = append(msgJSON, ',')
 		}
 		switch sm.role {
-		case "assistant":
+		case ccRoleAssistant:
 			reasoning := sm.reasoning
 			if reasoning == "" {
 				reasoning = ccMissingReasoning
@@ -1867,7 +2052,7 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 				msgJSON = append(msgJSON, `,"type":"tool-call"}`...)
 			}
 			msgJSON = append(msgJSON, `],"role":"assistant"}`...)
-		case "tool":
+		case ccRoleTool:
 			name := toolNameMap[sm.toolCallID]
 			if name == "" {
 				name = sm.name
@@ -1906,31 +2091,14 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 	}
 	msgJSON = append(msgJSON, ']')
 
-	// Cache breakpoint: mirror HEAD. Spliced content parts never carry
-	// cache_control, so only the system blocks can hold a marker; the
-	// fast path's system blocks are plain-string only, so no marker
-	// exists and prompt_cache_key marks the last block when present.
-	if promptCacheKey != "" && len(systemBlocks) > 0 {
-		has := false
-		for _, b := range systemBlocks {
-			if _, ok := b["cache_control"]; ok {
-				has = true
-				break
-			}
-		}
-		if !has {
-			systemBlocks[len(systemBlocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
-		}
-	}
-
 	// ccDeriveSessionID's system branch asserts params["system"] to
 	// []any while every caller passes []map[string]any, so it never
 	// hashes system texts (see the derive comment above
 	// ccDeriveSessionIDFast). Leave the fast session's system nil to
-	// match; the populated field is retained only for the parity pin.
+	// match; sysJSON (spliced above) is the only system representation.
 	parts := &ccEnvelopeParts{
 		model:             model,
-		systemBlocks:      systemBlocks,
+		systemBlocks:      nil,
 		maxTokens:         ccMaxTokens(maxTok),
 		temperature:       temperature,
 		reasoningEffort:   reasoningEffort,
@@ -1941,9 +2109,7 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 		fastSession:       &ccFastSession{users: sessUsers},
 	}
 	parts.msgJSON = msgJSON
-	if len(systemBlocks) > 0 {
-		parts.sysJSON, _ = json.Marshal(systemBlocks)
-	}
+	parts.sysJSON = sysJSON
 	if cleared, ok := parts.toolChoice.(bool); ok && !cleared {
 		parts.toolsJSON = []byte("[]")
 	} else if b, err := json.Marshal(parts.tools); err == nil {
@@ -1969,6 +2135,10 @@ func ccAppendJSONStringHTML(dst []byte, s string) []byte {
 	start := 0
 	i := 0
 	for i < len(s) {
+		if i+32 <= len(s) && ccWordsClean32(unsafe.Slice(unsafe.StringData(s[i:]), 32)) {
+			i += 32
+			continue
+		}
 		if i+8 <= len(s) && !ccWordNeedsEscape(binary.LittleEndian.Uint64(unsafe.Slice(unsafe.StringData(s[i:]), 8))) {
 			i += 8
 			continue
@@ -1998,11 +2168,20 @@ const (
 // class; false positives would only cost a byte loop, so the tests stay
 // tight.
 func ccWordNeedsEscape(w uint64) bool {
+	return ccWordEscapeMask(w) != 0
+}
+
+// ccWordEscapeMask is the SWAR mask behind ccWordNeedsEscape: the high bit
+// of every byte lane that needs escaping, zero when the whole word is
+// plain. Splitting the mask out lets four independent words share one
+// branch (ccWordsClean32), which the clean-skip loop of every string
+// escaper walks mostly clean.
+func ccWordEscapeMask(w uint64) uint64 {
 	if w&ccSWARHighs != 0 {
-		return true // >= 0x80
+		return 1 // >= 0x80
 	}
 	if ((w - 0x2020202020202020) &^ w & ccSWARHighs) != 0 {
-		return true // < 0x20
+		return 1 // < 0x20
 	}
 	// One fused mask over the six singleton sets (R80), the shape
 	// scanJSONStringFact uses for its quote/backslash/control union.
@@ -2015,7 +2194,19 @@ func ccWordNeedsEscape(w uint64) bool {
 	hits := (((xq - ccSWAROnes) &^ xq) | ((xb - ccSWAROnes) &^ xb) |
 		((xl - ccSWAROnes) &^ xl) | ((xg - ccSWAROnes) &^ xg) |
 		((xa - ccSWAROnes) &^ xa) | ((xd - ccSWAROnes) &^ xd)) & ccSWARHighs
-	return hits != 0
+	return hits
+}
+
+// ccWordsClean32 reports whether the first 32 bytes of s need no escape.
+// The single-word test is latency-bound on the subtract-and-mask chain;
+// four words overlap here, and the loop that calls it pays one branch per
+// 32 bytes instead of per 8.
+func ccWordsClean32(s []byte) bool {
+	m := ccWordEscapeMask(binary.LittleEndian.Uint64(s)) |
+		ccWordEscapeMask(binary.LittleEndian.Uint64(s[8:])) |
+		ccWordEscapeMask(binary.LittleEndian.Uint64(s[16:])) |
+		ccWordEscapeMask(binary.LittleEndian.Uint64(s[24:]))
+	return m == 0
 }
 
 // ccCtrlEscapes is the \u00XX escape for each control byte (\b/\f included,
