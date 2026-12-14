@@ -1352,3 +1352,37 @@ func BenchmarkCCAggregateStream(b *testing.B) {
 		}
 	}
 }
+
+// TestCCInputAppendMatchesBytes pins ccInputAppend (R99) to ccInputBytes
+// byte-for-byte: the reader's tool-chall arguments path now folds
+// arguments into a reused scratch, and any divergence from the
+// allocating form would change the wire bytes of a tool call.
+func TestCCInputAppendMatchesBytes(t *testing.T) {
+	inputs := []string{
+		`{}`,
+		`{"path":"src/main.go","offset":1234,"limit":50}`,
+		`  {"a":1,"b":[true,null,1.5],"c":{"d":"e"}}  `,
+		`"raw"`,
+		`"esc \"quoted\" \n and \\ slash"`,
+		`null`,
+		`[1,2,3]`,
+		`{"k":"\u00e9\u2028\u2029"}`,
+		`not json`,
+		`{"a":1,`,
+		``,
+	}
+	for _, in := range inputs {
+		want := ccInputBytes(json.RawMessage(in))
+		got := ccInputAppend([]byte{}, json.RawMessage(in))
+		if !bytes.Equal(got, want) {
+			t.Errorf("ccInputAppend(%q) = %q, want %q", in, got, want)
+		}
+		// The scratch reuse must not poison the next call: an empty
+		// append through used scratch must still match.
+		scratch := append([]byte("garbage"), make([]byte, 3)...)
+		got2 := ccInputAppend(scratch[:0], json.RawMessage(in))
+		if !bytes.Equal(got2, want) {
+			t.Errorf("ccInputAppend through scratch(%q) = %q, want %q", in, got2, want)
+		}
+	}
+}
