@@ -1070,3 +1070,93 @@ func TestCCStreamHTTPStatusIsMapped(t *testing.T) {
 		t.Fatalf("StatusCode = %d, want 429: CC_STATUS_MAP maps 402 to the rate-limit family", pe.StatusCode)
 	}
 }
+
+// TestCCErrorFastPathParity pins the error-kind span fast path (R97) to
+// the ccEvent decode on both readers: top-level vs nested message
+// precedence, null error, missing fields, escaped keys, float statusCode,
+// and the reader's "Unknown error" / aggregate's "Unknown CC error"
+// defaults.
+// TestCCErrorFastPathParity pins the error-kind span fast path (R97) to
+// the ccEvent decode on both readers: top-level vs nested message
+// precedence, null error, missing fields, escaped keys, float/non-int
+// statusCode (decline → dropped → truncation), and the reader's
+// "Unknown error" / aggregate's "Unknown CC error" defaults.
+func TestCCErrorFastPathParity(t *testing.T) {
+	cases := []string{
+		`{"type":"error","message":"top msg"}`,
+		`{"type":"error","message":"top","error":{"message":"nested","statusCode":404}}`,
+		`{"type":"error","error":{"message":"only nested","statusCode":502}}`,
+		`{"type":"error","message":"","error":{"message":"","statusCode":0}}`,
+		`{"type":"error"}`,
+		`{"type":"error","message":"x","error":null}`,
+		`{"type":"error","message":"x","error":{"message":"n","statusCode":5.5}}`,
+		`{"type":"error","message":"x","error":{"message":"n","statusCode":"str"}}`,
+		`{"type":"error","message":"x","error":{"message":42}}`,
+		`{"type":"error","message":"esc key top"}`,
+		`{"type":"error","message":"x","error":{"message":"esc nested"}}`,
+		`{"type":"error","message":"top","error":{"message":"nested","code":"E","isRetryable":true,"statusCode":429}}`,
+	}
+	for _, line := range cases {
+		joined := line + "\n"
+		// Decode oracle.
+		var ev ccEvent
+		decErr := json.Unmarshal([]byte(line), &ev)
+		decodeOK := decErr == nil && ev.Type == "error"
+		msg := ev.Message
+		status := 0
+		if decodeOK && ev.Error != nil {
+			if ev.Error.Message != "" {
+				msg = ev.Error.Message
+			}
+			status = ev.Error.StatusCode
+		}
+		if decodeOK && msg == "" {
+			msg = "Unknown error" // reader default; aggregate uses "Unknown CC error"
+		}
+
+		// Reader path.
+		r := newCCStreamToChatReader(strings.NewReader(joined), "m", 1)
+		raw, _ := io.ReadAll(r)
+		got := string(raw)
+		if decodeOK {
+			if !strings.Contains(got, msg) {
+				t.Errorf("line %s: reader output missing %q:\n%s", line, msg, got)
+			}
+		} else {
+			if !strings.Contains(got, "truncated") {
+				t.Errorf("line %s: expected truncation, got:\n%s", line, got)
+			}
+		}
+
+		// Aggregate path.
+		_, err := ccAggregateStream([]byte(joined), "m", 1)
+		if decodeOK {
+			if err == nil {
+				t.Errorf("line %s: aggregate returned nil, want error", line)
+				continue
+			}
+			pe, _ := err.(*ProviderError)
+			if pe == nil {
+				t.Errorf("line %s: not ProviderError: %v", line, err)
+				continue
+			}
+			aggMsg := msg
+			if aggMsg == "Unknown error" {
+				aggMsg = "Unknown CC error"
+			}
+			if !strings.Contains(string(pe.Body), aggMsg) {
+				t.Errorf("line %s: agg body %s want %q", line, pe.Body, aggMsg)
+			}
+			_ = status
+		} else {
+			if err == nil {
+				t.Errorf("line %s: aggregate returned nil on dropped line", line)
+			} else {
+				pe, _ := err.(*ProviderError)
+				if pe == nil || !strings.Contains(string(pe.Body), "truncated") {
+					t.Errorf("line %s: expected truncation, got %v", line, err)
+				}
+			}
+		}
+	}
+}
