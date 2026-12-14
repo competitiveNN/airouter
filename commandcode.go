@@ -2999,7 +2999,83 @@ func (r *ccStreamToChatReader) translateLineFast(line []byte) ([]byte, bool) {
 		withRole := r.chunkIndex == 0
 		r.chunkIndex++
 		return r.chunkReasoning(text, withRole), true
-	case "tool-call", "finish-step", "finish", "error":
+	case "tool-call":
+		id, ok := ccSpanString(line, root, "toolCallId")
+		if !ok {
+			return nil, false
+		}
+		name, ok := ccSpanString(line, root, "toolName")
+		if !ok {
+			return nil, false
+		}
+		if id == "" {
+			id = "call_" + strconv.FormatInt(time.Now().UnixMilli(), 10) + "_" + strconv.Itoa(r.toolCallIndex)
+		}
+		// The index counts tool calls, not chunks: OpenAI clients
+		// group deltas by it, so a call issued after text deltas
+		// must still start at 0. The reference proxy keeps a
+		// dedicated toolCallIndex counter for exactly this reason;
+		// reusing the chunk counter would mis-index every call
+		// that follows content.
+		inputSpan, hasInput := findJSONMember(root, "input")
+		var input json.RawMessage
+		if hasInput {
+			input = json.RawMessage(line[inputSpan.Start:inputSpan.End])
+		}
+		first := r.chunkIndex == 0
+		idx := r.toolCallIndex
+		r.chunkIndex++
+		r.toolCallIndex++
+		return r.chunkToolCall(id, name, ccInputString(input), idx, first), true
+	case "finish-step":
+		fr, ok := ccSpanString(line, root, "finishReason")
+		if !ok {
+			return nil, false
+		}
+		usage, present, ok := ccSpanUsage(line, root, "usage")
+		if !ok {
+			return nil, false
+		}
+		r.sawFinish = true
+		if fr != "" {
+			r.finishReason = ccMapFinishReason(fr)
+		}
+		if present {
+			u := usage
+			r.usage = &u
+			r.outputTokens = u.OutputTokens
+		}
+		return nil, true
+	case "finish":
+		fr, ok := ccSpanString(line, root, "finishReason")
+		if !ok {
+			return nil, false
+		}
+		usage, present, ok := ccSpanUsage(line, root, "totalUsage")
+		if !ok {
+			return nil, false
+		}
+		r.sawFinish = true
+		reason := ccToOpenAIFinishReason(ccMapFinishReason(ccFirstNonEmpty(fr, r.finishReason, "stop")))
+		var u *ccUsage
+		if present {
+			uu := usage
+			u = &uu
+		} else {
+			u = r.usage
+		}
+		if u != nil {
+			r.outputTokens = u.OutputTokens
+		}
+		ccNormalizeUsage(u)
+		if reason == "upstream_error" {
+			// A connection-failure finish is a retryable truncation, not
+			// a clean end: surface it as an error event so the caller can
+			// fall back (or, if content already flowed, terminate cleanly).
+			return r.errorChunk("provider reported an upstream connection failure"), true
+		}
+		return r.chunkFinish(reason, u), true
+	case "error":
 		return nil, false
 	default:
 		// text-start, reasoning-start, start, start-step, reasoning-end,
@@ -3011,9 +3087,10 @@ func (r *ccStreamToChatReader) translateLineFast(line []byte) ([]byte, bool) {
 }
 
 // aggregateLineFast is translateLineFast's twin for ccAggregateStream:
-// text/reasoning deltas folded from spans, no-op kinds skipped.
+// text/reasoning deltas folded from spans, no-op kinds skipped, and
+// tool-call/finish-step/finish state recorded from spans (R95).
 // handled=false declines to the ccEvent decode.
-func aggregateLineFast(line []byte, fullText, reasoningText *strings.Builder, scratch *[]jsonSpan) bool {
+func aggregateLineFast(line []byte, st *ccAggState, scratch *[]jsonSpan) bool {
 	root, ok := scanJSONObjectScratch(line, *scratch)
 	*scratch = root.Spans
 	if !ok || hasEscapedKey(line, root) || countJSONMember(root, "type") != 1 {
@@ -3035,20 +3112,88 @@ func aggregateLineFast(line []byte, fullText, reasoningText *strings.Builder, sc
 				return false
 			}
 		}
-		fullText.WriteString(text)
+		st.fullText.WriteString(text)
 		return true
 	case "reasoning-delta":
 		text, ok := ccSpanString(line, root, "text")
 		if !ok {
 			return false
 		}
-		reasoningText.WriteString(text)
+		st.reasoningText.WriteString(text)
 		return true
-	case "tool-call", "finish-step", "finish", "error":
+	case "tool-call":
+		id, ok := ccSpanString(line, root, "toolCallId")
+		if !ok {
+			return false
+		}
+		name, ok := ccSpanString(line, root, "toolName")
+		if !ok {
+			return false
+		}
+		if id == "" {
+			id = "call_" + ccRandomHex(6)
+		}
+		inputSpan, hasInput := findJSONMember(root, "input")
+		var input json.RawMessage
+		if hasInput {
+			input = json.RawMessage(line[inputSpan.Start:inputSpan.End])
+		}
+		st.toolCalls = append(st.toolCalls, ccAggToolCall{id: id, name: name, arguments: ccInputString(input)})
+		return true
+	case "finish-step":
+		fr, ok := ccSpanString(line, root, "finishReason")
+		if !ok {
+			return false
+		}
+		usage, present, ok := ccSpanUsage(line, root, "usage")
+		if !ok {
+			return false
+		}
+		st.sawFinish = true
+		if fr != "" {
+			st.finishReason = ccMapFinishReason(fr)
+		}
+		if present {
+			u := usage
+			st.usage = &u
+		}
+		return true
+	case "finish":
+		fr, ok := ccSpanString(line, root, "finishReason")
+		if !ok {
+			return false
+		}
+		usage, present, ok := ccSpanUsage(line, root, "totalUsage")
+		if !ok {
+			return false
+		}
+		st.sawFinish = true
+		if fr != "" {
+			st.finishReason = ccMapFinishReason(fr)
+		}
+		if present {
+			u := usage
+			st.usage = &u
+		}
+		return true
+	case "error":
 		return false
 	default:
 		return true
 	}
+}
+
+// ccAggState is ccAggregateStream's accumulation state, factored so the
+// span fast path and the decode path share one record (R95).
+type ccAggState struct {
+	fullText            strings.Builder
+	reasoningText       strings.Builder
+	toolCalls           []ccAggToolCall
+	sawFinish           bool
+	finishReason        string
+	usage               *ccUsage
+	upstreamError       string
+	upstreamErrorStatus int
 }
 
 // ccSpanString reads member name from root as a string: absent or null
@@ -3060,6 +3205,103 @@ func ccSpanString(line []byte, root jsonObject, name string) (string, bool) {
 		return "", true
 	}
 	return spanStringValue(line, span)
+}
+
+// ccSpanUsage reads the usage object named name cursor-style:
+// absent or null reads present=false (the decoder's nil pointer); a
+// decodable object reads its int fields; anything else declines.
+// Keys compare as raw bytes, so an escaped key declines the whole
+// object (the decoder would have matched it).
+func ccSpanUsage(line []byte, root jsonObject, name string) (ccUsage, bool, bool) {
+	var u ccUsage
+	span, found := findJSONMember(root, name)
+	if !found {
+		return u, false, true
+	}
+	i := skipJSONSpace(line, span.Start)
+	if i >= span.End {
+		return u, false, false
+	}
+	if line[i] == 'n' {
+		if string(line[span.Start:span.End]) == "null" {
+			return u, false, true
+		}
+		return u, false, false
+	}
+	if line[i] != '{' {
+		return u, false, false
+	}
+	i++
+	for {
+		i = skipJSONSpace(line, i)
+		if i >= len(line) {
+			return u, false, false
+		}
+		if line[i] == '}' {
+			return u, true, true
+		}
+		if line[i] != '"' {
+			return u, false, false
+		}
+		keyStart := i
+		keyEnd, kok := scanJSONString(line, i)
+		if !kok {
+			return u, false, false
+		}
+		key := line[keyStart+1 : keyEnd-1]
+		if bytes.IndexByte(key, '\\') >= 0 {
+			return u, false, false
+		}
+		i = skipJSONSpace(line, keyEnd)
+		if i >= len(line) || line[i] != ':' {
+			return u, false, false
+		}
+		i = skipJSONSpace(line, i+1)
+		var dst *int
+		switch string(key) {
+		case "inputTokens":
+			dst = &u.InputTokens
+		case "outputTokens":
+			dst = &u.OutputTokens
+		case "cachedInputTokens":
+			dst = &u.CachedInputTokens
+		}
+		if dst != nil {
+			end := i
+			for end < len(line) && line[end] >= '0' && line[end] <= '9' {
+				end++
+			}
+			// A leading '-' or a fraction/exponent suffix declines:
+			// the decoder folds floats into int fields differently.
+			if end == i {
+				return u, false, false
+			}
+			nv, nok := parseSmallInt(line[i:end])
+			if !nok {
+				return u, false, false
+			}
+			*dst = nv
+			i = end
+		} else {
+			end, vok := scanJSONValue(line, i)
+			if !vok {
+				return u, false, false
+			}
+			i = end
+		}
+		i = skipJSONSpace(line, i)
+		if i >= len(line) {
+			return u, false, false
+		}
+		switch line[i] {
+		case ',':
+			i++
+		case '}':
+			return u, true, true
+		default:
+			return u, false, false
+		}
+	}
 }
 
 // ccFirstNonEmpty returns the first non-empty string.
@@ -3190,17 +3432,8 @@ type ccAggToolCall struct {
 }
 
 func ccAggregateStream(body []byte, model string, created int64) ([]byte, error) {
-	var (
-		fullText            strings.Builder
-		reasoningText       strings.Builder
-		toolCalls           []ccAggToolCall
-		sawFinish           bool
-		finishReason        = "stop"
-		usage               *ccUsage
-		upstreamError       string
-		upstreamErrorStatus int
-		scanScratch         []jsonSpan
-	)
+	st := ccAggState{finishReason: "stop"}
+	var scanScratch []jsonSpan
 
 	scanner := bufio.NewScanner(bytes.NewReader(body))
 	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -3212,7 +3445,7 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 		if bytes.HasPrefix(line, []byte("data:")) {
 			line = bytes.TrimSpace(line[5:])
 		}
-		if aggregateLineFast(line, &fullText, &reasoningText, &scanScratch) {
+		if aggregateLineFast(line, &st, &scanScratch) {
 			continue
 		}
 		var ev ccEvent
@@ -3225,30 +3458,30 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 			if text == "" {
 				text = ev.Delta
 			}
-			fullText.WriteString(text)
+			st.fullText.WriteString(text)
 		case "reasoning-delta":
-			reasoningText.WriteString(ev.Text)
+			st.reasoningText.WriteString(ev.Text)
 		case "tool-call":
 			id := ev.ToolCallID
 			if id == "" {
 				id = "call_" + ccRandomHex(6)
 			}
-			toolCalls = append(toolCalls, ccAggToolCall{id: id, name: ev.ToolName, arguments: ccInputString(ev.Input)})
+			st.toolCalls = append(st.toolCalls, ccAggToolCall{id: id, name: ev.ToolName, arguments: ccInputString(ev.Input)})
 		case "finish-step":
-			sawFinish = true
+			st.sawFinish = true
 			if ev.FinishReason != "" {
-				finishReason = ccMapFinishReason(ev.FinishReason)
+				st.finishReason = ccMapFinishReason(ev.FinishReason)
 			}
 			if ev.Usage != nil {
-				usage = ev.Usage
+				st.usage = ev.Usage
 			}
 		case "finish":
-			sawFinish = true
+			st.sawFinish = true
 			if ev.FinishReason != "" {
-				finishReason = ccMapFinishReason(ev.FinishReason)
+				st.finishReason = ccMapFinishReason(ev.FinishReason)
 			}
 			if ev.TotalUsage != nil {
-				usage = ev.TotalUsage
+				st.usage = ev.TotalUsage
 			}
 		case "error":
 			msg := ev.Message
@@ -3262,46 +3495,46 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 			if msg == "" {
 				msg = "Unknown CC error"
 			}
-			upstreamError = msg
-			upstreamErrorStatus = errStatus
+			st.upstreamError = msg
+			st.upstreamErrorStatus = errStatus
 		}
 	}
 
 	// A stream that never reached a finish event was truncated.
-	if !sawFinish && upstreamError == "" {
+	if !st.sawFinish && st.upstreamError == "" {
 		return nil, &ProviderError{StatusCode: 502, Body: []byte(`{"error":{"message":"Upstream stream ended without a completion finish (no finish event) — response was truncated","type":"upstream_error"}}`), RetryAfter: 10 * time.Second}
 	}
-	if upstreamError != "" {
+	if st.upstreamError != "" {
 		// Remap the upstream status code so the ranking
 		// sees the OpenAI-equivalent (402->429, 404 page-not-found->502, etc.)
-		status := upstreamErrorStatus
+		status := st.upstreamErrorStatus
 		if status == 0 {
 			status = 502
 		}
-		if mapped := ccMapError(status, []byte(upstreamError)); mapped != nil {
+		if mapped := ccMapError(status, []byte(st.upstreamError)); mapped != nil {
 			return nil, mapped
 		}
-		return nil, &ProviderError{StatusCode: 502, Body: []byte(`{"error":{"message":"` + jsonEscape(upstreamError) + `","type":"upstream_error"}}`), RetryAfter: 10 * time.Second}
+		return nil, &ProviderError{StatusCode: 502, Body: []byte(`{"error":{"message":"` + jsonEscape(st.upstreamError) + `","type":"upstream_error"}}`), RetryAfter: 10 * time.Second}
 	}
 
-	ccNormalizeUsage(usage)
+	ccNormalizeUsage(st.usage)
 	outputTokens := 0
 	inputTokens := 0
 	cachedTokens := 0
-	if usage != nil {
-		outputTokens = usage.OutputTokens
-		inputTokens = usage.InputTokens
-		cachedTokens = usage.CachedInputTokens
+	if st.usage != nil {
+		outputTokens = st.usage.OutputTokens
+		inputTokens = st.usage.InputTokens
+		cachedTokens = st.usage.CachedInputTokens
 	}
 
 	// Zero-output guard: a finish with no output tokens is an empty
 	// response, which the upstream treats as a rate-limit-family
 	// failure (retryable), not a successful empty answer.
-	if outputTokens == 0 && len(toolCalls) == 0 {
+	if outputTokens == 0 && len(st.toolCalls) == 0 {
 		return nil, &ProviderError{StatusCode: 429, Body: []byte(`{"error":{"message":"Empty response from upstream (zero output tokens)","type":"rate_limit_error"},"retry_after":10}`), RetryAfter: 10 * time.Second}
 	}
 
-	fr := ccToOpenAIFinishReason(finishReason)
+	fr := ccToOpenAIFinishReason(st.finishReason)
 	// Hand-assembled: json.Marshal over the same nested map was the shape
 	// (R92), but the field set is fixed and sorted here instead of
 	// reflected per call.
@@ -3309,15 +3542,15 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 	out = append(out, `{"choices":[{"finish_reason":`...)
 	out = appendJSONEncoded(out, []byte(fr))
 	out = append(out, `,"index":0,"message":{"content":`...)
-	out = appendJSONEncoded(out, []byte(fullText.String()))
-	if reasoningText.Len() > 0 {
+	out = appendJSONEncoded(out, []byte(st.fullText.String()))
+	if st.reasoningText.Len() > 0 {
 		out = append(out, `,"reasoning_content":`...)
-		out = appendJSONEncoded(out, []byte(reasoningText.String()))
+		out = appendJSONEncoded(out, []byte(st.reasoningText.String()))
 	}
 	out = append(out, `,"role":"assistant"`...)
-	if len(toolCalls) > 0 {
+	if len(st.toolCalls) > 0 {
 		out = append(out, `,"tool_calls":[`...)
-		for i, tc := range toolCalls {
+		for i, tc := range st.toolCalls {
 			if i > 0 {
 				out = append(out, ',')
 			}
