@@ -329,12 +329,20 @@ func ccAssertParity(t *testing.T, name, body string) {
 	if got.model != want.model || got.maxTokens != want.maxTokens || got.promptCacheKey != want.promptCacheKey {
 		t.Fatalf("%s: scalars drift: got (%q,%d,%q) want (%q,%d,%q)", name, got.model, got.maxTokens, got.promptCacheKey, want.model, want.maxTokens, want.promptCacheKey)
 	}
-	// Session identity must match oracle trees via the lookup map.
-	params := map[string]any{"model": got.model, "messages": got.ccMessages}
-	if len(got.systemBlocks) > 0 {
-		params["system"] = got.systemBlocks
+	// Session identity must match oracle trees via the lookup map. A
+	// span-spliced parts (R74) carries no tree: derive through the fast
+	// session inputs with the body's own model, exactly as assembly
+	// would for that model.
+	var sidGot string
+	if got.fastSession != nil {
+		sidGot = ccDeriveSessionIDFast(nil, ccTestAPIKey, got.model, got.fastSession)
+	} else {
+		params := map[string]any{"model": got.model, "messages": got.ccMessages}
+		if len(got.systemBlocks) > 0 {
+			params["system"] = got.systemBlocks
+		}
+		sidGot = ccSessionID(nil, ccTestAPIKey, params)
 	}
-	sidGot := ccSessionID(nil, ccTestAPIKey, params)
 	paramsW := map[string]any{"model": want.model, "messages": want.ccMessages}
 	if len(want.systemBlocks) > 0 {
 		paramsW["system"] = want.systemBlocks
