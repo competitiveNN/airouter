@@ -41,6 +41,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // ── protocol version & fixed salts ─────────────────────────────────
@@ -1716,7 +1717,7 @@ func ccAppendJSONStringHTML(dst []byte, s string) []byte {
 	start := 0
 	i := 0
 	for i < len(s) {
-		if i+8 <= len(s) && !ccWordNeedsEscape(binary.LittleEndian.Uint64([]byte(s[i:]))) {
+		if i+8 <= len(s) && !ccWordNeedsEscape(binary.LittleEndian.Uint64(unsafe.Slice(unsafe.StringData(s[i:]), 8))) {
 			i += 8
 			continue
 		}
@@ -1751,20 +1752,36 @@ func ccWordNeedsEscape(w uint64) bool {
 	if ((w - 0x2020202020202020) &^ w & ccSWARHighs) != 0 {
 		return true // < 0x20
 	}
-	for _, set := range [6]uint64{
-		0x2222222222222222, // "
-		0x5c5c5c5c5c5c5c5c, // \
-		0x3c3c3c3c3c3c3c3c, // <
-		0x3e3e3e3e3e3e3e3e, // >
-		0x2626262626262626, // &
-		0x7f7f7f7f7f7f7f7f, // DEL
-	} {
-		x := w ^ set
-		if ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
-			return true
-		}
+	// Unrolled has-zero over the six singleton sets (same verdicts).
+	if x := w ^ 0x2222222222222222; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
+		return true
+	}
+	if x := w ^ 0x5c5c5c5c5c5c5c5c; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
+		return true
+	}
+	if x := w ^ 0x3c3c3c3c3c3c3c3c; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
+		return true
+	}
+	if x := w ^ 0x3e3e3e3e3e3e3e3e; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
+		return true
+	}
+	if x := w ^ 0x2626262626262626; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
+		return true
+	}
+	if x := w ^ 0x7f7f7f7f7f7f7f7f; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
+		return true
 	}
 	return false
+}
+
+// ccCtrlEscapes is the \u00XX escape for each control byte (\b/\f included,
+// matching json.Marshal; \t/\n/\r are served by the switch above but listed
+// so the table is complete).
+var ccCtrlEscapes = [32]string{
+	`\u0000`, `\u0001`, `\u0002`, `\u0003`, `\u0004`, `\u0005`, `\u0006`, `\u0007`,
+	`\b`, `\t`, `\n`, `\u000b`, `\f`, `\r`, `\u000e`, `\u000f`,
+	`\u0010`, `\u0011`, `\u0012`, `\u0013`, `\u0014`, `\u0015`, `\u0016`, `\u0017`,
+	`\u0018`, `\u0019`, `\u001a`, `\u001b`, `\u001c`, `\u001d`, `\u001e`, `\u001f`,
 }
 
 // ccJSONByteEscape returns the json.Marshal escape for s[i] (or "" when
@@ -1790,8 +1807,7 @@ func ccJSONByteEscape(s string, i int, c byte) (string, int) {
 		return `\u0026`, 1
 	}
 	if c < 0x20 {
-		const hexd = "0123456789abcdef"
-		return string([]byte{'\\', 'u', '0', '0', hexd[c>>4], hexd[c&0xf]}), 1
+		return ccCtrlEscapes[c], 1
 	}
 	if c == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
 		if s[i+2] == 0xa8 {
