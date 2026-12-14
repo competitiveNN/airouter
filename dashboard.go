@@ -662,12 +662,29 @@ function renderInflight(inflight){
             }
             meta.appendChild(tagRow);
           }
-          let txt='';
-          if(f30) txt+='first: '+f30;
-          if(l30) txt+=(txt?' | ':'')+'last: '+l30;
-          if(txt){
-            const line=el('div','',txt);
-            meta.appendChild(line);
+          // The snippet preview gets its own lines with the label bold:
+          // a long conversation opening and tail run together on one row
+          // and the boundary between them is unreadable.
+          if(f30||l30){
+            const msgs=el('div','');
+            msgs.style.marginTop='.15rem';
+            const msgLine=(label,val)=>{
+              const line=el('div','');
+              line.style.display='flex';
+              line.style.gap='.35rem';
+              const b=el('b',null,label);
+              b.style.color='#334155';
+              b.style.flex='0 0 auto';
+              const v=el('span',null,val);
+              v.style.flex='1';
+              v.style.minWidth='0';
+              line.appendChild(b);
+              line.appendChild(v);
+              msgs.appendChild(line);
+            };
+            if(f30) msgLine('first:',f30);
+            if(l30) msgLine('last:',l30);
+            meta.appendChild(msgs);
           }
           sdiv.appendChild(meta);
         }

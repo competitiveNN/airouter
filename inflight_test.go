@@ -352,6 +352,32 @@ func TestDashboardPageReadsTheInflightSessionSnippetFields(t *testing.T) {
 	}
 }
 
+// TestDashboardSnippetLabelsAreBoldOwnRows pins the readability contract of the
+// inflight session preview: first and last message sit on separate rows and
+// their labels are bold. A single joined "first: ... | last: ..." string puts
+// the boundary between the two snippets out of sight.
+func TestDashboardSnippetLabelsAreBoldOwnRows(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{}}
+	g := dashboardTestGateway(t, cfg)
+
+	pageReq := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	pageReq.Header.Set("Authorization", "Bearer secret")
+	pageW := httptest.NewRecorder()
+	g.HandleAdminDashboard(pageW, pageReq)
+	if pageW.Code != http.StatusOK {
+		t.Fatalf("page: status = %d, want 200", pageW.Code)
+	}
+	html := pageW.Body.String()
+	for _, want := range []string{"msgLine('first:'", "msgLine('last:'", "el('b',null,label)"} {
+		if !contains(html, want) {
+			t.Errorf("dashboard page does not render %q — snippet rows lost their bold separate labels", want)
+		}
+	}
+	if contains(html, "txt+='first: ") {
+		t.Errorf("dashboard page still joins the snippets on one row")
+	}
+}
+
 // same way TestDashboardPageReadsTheFieldsThePayloadEmits
 // pins the percentile columns: the page fetches the payload
 // and renders m.model, m.sessions and e.endpoint, and a

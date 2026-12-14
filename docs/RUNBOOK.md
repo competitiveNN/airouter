@@ -327,7 +327,9 @@ for a selectable window:
   carries `first_30_tokens` / `last_30_tokens` — the opening and trailing 30
   tokens of that conversation (system prompt excluded, it is identical across
   sessions) plus `tags`, the most frequent content words, to hint at the
-  topic. Edge punctuation is trimmed from each tag and punctuation-only or
+  topic. Each snippet gets its own row with a bold `first:` / `last:` label,
+  so the boundary between a long opening and a long tail stays readable.
+  Edge punctuation is trimmed from each tag and punctuation-only or
   numeric-only tokens are excluded entirely, so a tag always carries a
   letter; the preview windows themselves keep the client's words verbatim.
   session's topic without correlating a body-derived hash.
