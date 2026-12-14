@@ -2428,16 +2428,234 @@ func ccInputString(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return "{}"
 	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
+	start := skipJSONSpace(raw, 0)
+	if start >= len(raw) {
+		return string(raw)
 	}
+	switch raw[start] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+		return string(raw)
+	case 'n':
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return ""
+		}
+		return string(raw)
+	}
+	end, ok := scanJSONValue(raw, start)
+	if !ok || skipJSONSpace(raw, end) != len(raw) {
+		return ccInputStringLegacy(raw)
+	}
+	if canonical, ok := ccCanonicalJSON(raw, start, end); ok {
+		return string(canonical)
+	}
+	return ccInputStringLegacy(raw)
+}
+
+func ccInputStringLegacy(raw json.RawMessage) string {
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return string(raw)
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// ccCanonicalJSON emits the exact bytes json.Marshal produces after
+// decoding into any, without building the decoded value. It declines
+// (ok=false) for every shape where the span walk might not be an exact
+// oracle; callers then use the legacy decode+marshal path.
+//
+// The emitted form is Marshal's:
+//   - object members sorted by decoded key, duplicates resolved to the
+//     last value;
+//   - strings HTML-escaped (<, >, &) with U+2028/U+2029 escaped;
+//   - numbers normalized through float64.
+func ccCanonicalJSON(body []byte, start, end int) ([]byte, bool) {
+	if start < 0 || end > len(body) || start >= end {
+		return nil, false
+	}
+	out := make([]byte, 0, end-start+16)
+	out, ok := appendCCCanonicalJSON(out, body, start, end)
+	if !ok {
+		return nil, false
+	}
+	return out, true
+}
+
+func appendCCCanonicalJSON(out, body []byte, start, end int) ([]byte, bool) {
+	if start < 0 || end > len(body) || start >= end {
+		return nil, false
+	}
+	switch body[start] {
+	case '"':
+		if bytes.IndexByte(body[start:end], '\\') < 0 {
+			if !utf8.Valid(body[start+1 : end-1]) {
+				return nil, false
+			}
+			return appendCCJSONStringHTML(out, body[start+1:end-1]), true
+		}
+		s, ok := unescapeJSONStringSpan(body, start, end)
+		if !ok {
+			return nil, false
+		}
+		return appendCCJSONStringHTML(out, []byte(s)), true
+	case '{':
+		obj, ok := scanJSONObjectAt(body, start, nil)
+		if !ok || obj.End+1 != end {
+			return nil, false
+		}
+		if len(obj.Spans) == 0 {
+			return append(out, "{}"...), true
+		}
+		type member struct {
+			key string
+			val jsonSpan
+		}
+		members := make([]member, 0, len(obj.Spans))
+		seen := make(map[string]int, len(obj.Spans))
+		for _, sp := range obj.Spans {
+			key := string(sp.Key)
+			if idx, dup := seen[key]; dup {
+				members[idx].val = sp
+				continue
+			}
+			seen[key] = len(members)
+			members = append(members, member{key: key, val: sp})
+		}
+		sort.Slice(members, func(i, j int) bool { return members[i].key < members[j].key })
+		out = append(out, '{')
+		for i, m := range members {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			out = appendCCJSONStringHTML(out, []byte(m.key))
+			out = append(out, ':')
+			var ok bool
+			out, ok = appendCCCanonicalJSON(out, body, m.val.Start, m.val.End)
+			if !ok {
+				return nil, false
+			}
+		}
+		return append(out, '}'), true
+	case '[':
+		elems, ok := jsonArrayElements(body, jsonSpan{Start: start, End: end})
+		if !ok {
+			return nil, false
+		}
+		out = append(out, '[')
+		for i, el := range elems {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			var ok bool
+			out, ok = appendCCCanonicalJSON(out, body, el.Start, el.End)
+			if !ok {
+				return nil, false
+			}
+		}
+		return append(out, ']'), true
+	case 't':
+		if string(body[start:end]) != "true" {
+			return nil, false
+		}
+		return append(out, "true"...), true
+	case 'f':
+		if string(body[start:end]) != "false" {
+			return nil, false
+		}
+		return append(out, "false"...), true
+	case 'n':
+		if string(body[start:end]) != "null" {
+			return nil, false
+		}
+		return append(out, "null"...), true
+	default:
+		f, err := strconv.ParseFloat(string(body[start:end]), 64)
+		if err != nil {
+			return nil, false
+		}
+		// json.Marshal uses 'f' for magnitudes in [1e-6, 1e21) and 'e'
+		// otherwise (with exponent cleanup); strconvAppendFloat matches.
+		return appendCCJSONNumber(out, f), true
+	}
+}
+
+// appendCCJSONStringHTML appends s as a JSON string with encoding/json's
+// HTML escaping on: the same wire bytes json.Marshal emits here.
+func appendCCJSONStringHTML(out, s []byte) []byte {
+	out = append(out, '"')
+	for i := 0; i < len(s); i++ {
+		if b := s[i]; b < utf8.RuneSelf {
+			switch b {
+			case '"', '\\':
+				out = append(out, '\\', b)
+			case '\n':
+				out = append(out, '\\', 'n')
+			case '\r':
+				out = append(out, '\\', 'r')
+			case '\t':
+				out = append(out, '\\', 't')
+			case '<':
+				out = append(out, '\\', 'u', '0', '0', '3', 'c')
+			case '>':
+				out = append(out, '\\', 'u', '0', '0', '3', 'e')
+			case '&':
+				out = append(out, '\\', 'u', '0', '0', '2', '6')
+			default:
+				if b < 0x20 {
+					out = append(out, '\\', 'u', '0', '0', hexDigit[b>>4], hexDigit[b&0xF])
+				} else {
+					out = append(out, b)
+				}
+			}
+			continue
+		}
+		r, size := utf8.DecodeRune(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			out = append(out, '\\', 'u', 'f', 'f', 'f', 'd')
+			i++
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			out = append(out, '\\', 'u', '2', '0', '2', hexDigit[r&0xF])
+			i += size - 1
+			continue
+		}
+		out = append(out, s[i:i+size]...)
+		i += size - 1
+	}
+	return append(out, '"')
+}
+
+// appendCCJSONNumber emits f exactly as encoding/json marshals a float64
+// decoded into any.
+func appendCCJSONNumber(out []byte, f float64) []byte {
+	abs := f
+	if abs < 0 {
+		abs = -abs
+	}
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	out = strconv.AppendFloat(out, f, fmtByte, -1, 64)
+	if fmtByte == 'e' {
+		// strconv pads a one-digit exponent ("e-05"); Marshal cleans
+		// it to "e-5". The mantissa may end at the 'e'.
+		n := len(out)
+		if n >= 4 && out[n-4] == 'e' && out[n-3] == '-' && out[n-2] == '0' {
+			out[n-2] = out[n-1]
+			out = out[:n-1]
+		} else if n >= 3 && out[n-3] == 'e' && out[n-2] == '0' {
+			out[n-2] = out[n-1]
+			out = out[:n-1]
+		}
+	}
+	return out
 }
 
 // ── finish-reason mapping ────────────────────────────────────────
@@ -2639,23 +2857,17 @@ func (r *ccStreamToChatReader) translateLine(line []byte) []byte {
 		if text == "" {
 			return nil
 		}
-		delta := map[string]any{"content": text}
-		if r.chunkIndex == 0 {
-			delta["role"] = "assistant"
-		}
+		withRole := r.chunkIndex == 0
 		r.chunkIndex++
-		return r.chunk(delta, nil, nil)
+		return r.chunkContent(text, withRole)
 
 	case "reasoning-delta":
 		if ev.Text == "" {
 			return nil
 		}
-		delta := map[string]any{"reasoning_content": ev.Text}
-		if r.chunkIndex == 0 {
-			delta["role"] = "assistant"
-		}
+		withRole := r.chunkIndex == 0
 		r.chunkIndex++
-		return r.chunk(delta, nil, nil)
+		return r.chunkReasoning(ev.Text, withRole)
 
 	case "tool-call":
 		id := ev.ToolCallID
@@ -2668,23 +2880,11 @@ func (r *ccStreamToChatReader) translateLine(line []byte) []byte {
 		// dedicated toolCallIndex counter for exactly this reason;
 		// reusing the chunk counter would mis-index every call
 		// that follows content.
-		tc := map[string]any{
-			"index": r.toolCallIndex,
-			"id":    id,
-			"type":  "function",
-			"function": map[string]any{
-				"name":      ev.ToolName,
-				"arguments": ccInputString(ev.Input),
-			},
-		}
-		delta := map[string]any{"tool_calls": []any{tc}}
-		if r.chunkIndex == 0 {
-			delta["role"] = "assistant"
-			delta["content"] = nil
-		}
+		first := r.chunkIndex == 0
+		idx := r.toolCallIndex
 		r.chunkIndex++
 		r.toolCallIndex++
-		return r.chunk(delta, nil, nil)
+		return r.chunkToolCall(id, ev.ToolName, ccInputString(ev.Input), idx, first)
 
 	case "finish-step":
 		r.sawFinish = true
@@ -2708,24 +2908,13 @@ func (r *ccStreamToChatReader) translateLine(line []byte) []byte {
 			r.outputTokens = u.OutputTokens
 		}
 		ccNormalizeUsage(u)
-		var usage any
-		if u != nil {
-			usage = map[string]any{
-				"prompt_tokens":     u.InputTokens,
-				"completion_tokens": u.OutputTokens,
-				"total_tokens":      u.InputTokens + u.OutputTokens,
-				"prompt_tokens_details": map[string]any{
-					"cached_tokens": u.CachedInputTokens,
-				},
-			}
-		}
 		if reason == "upstream_error" {
 			// A connection-failure finish is a retryable truncation, not
 			// a clean end: surface it as an error event so the caller can
 			// fall back (or, if content already flowed, terminate cleanly).
 			return r.errorChunk("provider reported an upstream connection failure")
 		}
-		return r.chunk(map[string]any{}, reason, usage)
+		return r.chunkFinish(reason, u)
 
 	case "error":
 		// The upstream event also carries statusCode / code / isRetryable
@@ -2770,42 +2959,70 @@ func anyStr(v any) string {
 	return ""
 }
 
-// chunk emits one Chat Completions SSE chunk. Hand-assembled rather than
-// json.Marshal over maps: the field set is fixed, and Marshal sorted the
-// keys per call into exactly the order written here (R92).
-func (r *ccStreamToChatReader) chunk(delta any, finishReason any, usage any) []byte {
-	fr, _ := finishReason.(string)
-	if u, ok := usage.(map[string]any); ok {
-		return r.chunkUsage(delta, fr, intAt(u, "prompt_tokens"), intAt(u, "completion_tokens"), intAt(u, "total_tokens"), intAt(chainAny(u, "prompt_tokens_details"), "cached_tokens"))
+// Typed delta emitters for the four chunk shapes translateLine can
+// produce. They replace the map[string]any deltas the previous generic
+// emitter walked: same sorted wire bytes, no map/slice allocation per
+// chunk (R93).
+func (r *ccStreamToChatReader) chunkContent(text string, withRole bool) []byte {
+	out := r.chunkPrefix()
+	if withRole {
+		out = append(out, `{"content":`...)
+	} else {
+		out = append(out, `{"content":`...)
 	}
-	return r.chunkBytes(delta, fr, false, ccUsage{})
-}
-
-func intAt(m map[string]any, key string) int {
-	if v, ok := m[key].(int); ok {
-		return v
+	out = appendJSONEncoded(out, []byte(text))
+	if withRole {
+		out = append(out, `,"role":"assistant"}`...)
+	} else {
+		out = append(out, '}')
 	}
-	return 0
+	return r.chunkSuffix(out, "", nil)
 }
 
-func chainAny(m map[string]any, key string) map[string]any {
-	if v, ok := m[key].(map[string]any); ok {
-		return v
+func (r *ccStreamToChatReader) chunkReasoning(text string, withRole bool) []byte {
+	out := r.chunkPrefix()
+	out = append(out, `{"reasoning_content":`...)
+	out = appendJSONEncoded(out, []byte(text))
+	if withRole {
+		out = append(out, `,"role":"assistant"}`...)
+	} else {
+		out = append(out, '}')
 	}
-	return nil
+	return r.chunkSuffix(out, "", nil)
 }
 
-func (r *ccStreamToChatReader) chunkUsage(delta any, finishReason string, promptTokens, completionTokens, totalTokens, cachedTokens int) []byte {
-	u := ccUsage{InputTokens: promptTokens, OutputTokens: completionTokens, CachedInputTokens: cachedTokens}
-	_ = totalTokens
-	return r.chunkBytes(delta, finishReason, true, u)
+func (r *ccStreamToChatReader) chunkToolCall(id, name, arguments string, index int, first bool) []byte {
+	out := r.chunkPrefix()
+	out = append(out, `{"tool_calls":[{"function":{"arguments":`...)
+	out = appendJSONEncoded(out, []byte(arguments))
+	out = append(out, `,"name":`...)
+	out = appendJSONEncoded(out, []byte(name))
+	out = append(out, `},"id":`...)
+	out = appendJSONEncoded(out, []byte(id))
+	out = append(out, `,"index":`...)
+	out = strconv.AppendInt(out, int64(index), 10)
+	out = append(out, `,"type":"function"}]`...)
+	if first {
+		out = append(out, `,"content":null,"role":"assistant"}`...)
+	} else {
+		out = append(out, '}')
+	}
+	return r.chunkSuffix(out, "", nil)
 }
 
-func (r *ccStreamToChatReader) chunkBytes(delta any, finishReason string, withUsage bool, u ccUsage) []byte {
+func (r *ccStreamToChatReader) chunkFinish(reason string, u *ccUsage) []byte {
+	out := r.chunkPrefix()
+	out = append(out, "{}"...)
+	return r.chunkSuffix(out, reason, u)
+}
+
+func (r *ccStreamToChatReader) chunkPrefix() []byte {
 	out := make([]byte, 0, 512)
-	out = append(out, "data: "...)
-	out = append(out, `{"choices":[{"delta":`...)
-	out = appendCCDelta(out, delta)
+	out = append(out, `data: {"choices":[{"delta":`...)
+	return out
+}
+
+func (r *ccStreamToChatReader) chunkSuffix(out []byte, finishReason string, u *ccUsage) []byte {
 	out = append(out, `,"finish_reason":`...)
 	if finishReason == "" {
 		out = append(out, "null"...)
@@ -2819,7 +3036,7 @@ func (r *ccStreamToChatReader) chunkBytes(delta any, finishReason string, withUs
 	out = append(out, `,"model":`...)
 	out = appendJSONEncoded(out, []byte(r.model))
 	out = append(out, `,"object":"chat.completion.chunk"`...)
-	if withUsage {
+	if u != nil {
 		out = append(out, `,"usage":{"completion_tokens":`...)
 		out = strconv.AppendInt(out, int64(u.OutputTokens), 10)
 		out = append(out, `,"prompt_tokens":`...)
@@ -2832,92 +3049,6 @@ func (r *ccStreamToChatReader) chunkBytes(delta any, finishReason string, withUs
 	}
 	out = append(out, '}', '\n', '\n')
 	return out
-}
-
-func appendCCDelta(out []byte, delta any) []byte {
-	switch d := delta.(type) {
-	case nil:
-		return append(out, "null"...)
-	case map[string]any:
-		if len(d) == 0 {
-			return append(out, "{}"...)
-		}
-		// Sorted keys: content, reasoning_content, role, tool_calls.
-		out = append(out, '{')
-		first := true
-		write := func(name string, val any) {
-			if !first {
-				out = append(out, ',')
-			}
-			first = false
-			out = appendJSONEncoded(out, []byte(name))
-			out = append(out, ':')
-			out = appendCCValue(out, val)
-		}
-		if v, ok := d["content"]; ok {
-			write("content", v)
-		}
-		if v, ok := d["reasoning_content"]; ok {
-			write("reasoning_content", v)
-		}
-		if v, ok := d["role"]; ok {
-			write("role", v)
-		}
-		if v, ok := d["tool_calls"]; ok {
-			write("tool_calls", v)
-		}
-		return append(out, '}')
-	default:
-		return out // marshalled below as null-equivalent for an unhandled kind
-	}
-}
-
-func appendCCValue(out []byte, v any) []byte {
-	switch x := v.(type) {
-	case nil:
-		return append(out, "null"...)
-	case string:
-		return appendJSONEncoded(out, []byte(x))
-	case []any:
-		out = append(out, '[')
-		for i, e := range x {
-			if i > 0 {
-				out = append(out, ',')
-			}
-			out = appendCCValue(out, e)
-		}
-		return append(out, ']')
-	case map[string]any:
-		// Tool call objects: sorted keys function, id, index, type.
-		if _, isFn := x["function"]; isFn {
-			out = append(out, `{"function":`...)
-			out = appendCCValue(out, x["function"])
-			out = append(out, `,"id":`...)
-			out = appendCCValue(out, x["id"])
-			if idx, ok := x["index"]; ok {
-				out = append(out, `,"index":`...)
-				out = appendCCValue(out, idx)
-			}
-			out = append(out, `,"type":`...)
-			out = appendCCValue(out, x["type"])
-			return append(out, '}')
-		}
-		// Function objects: arguments, name.
-		if _, isName := x["name"]; isName {
-			out = append(out, `{"arguments":`...)
-			out = appendCCValue(out, x["arguments"])
-			out = append(out, `,"name":`...)
-			out = appendCCValue(out, x["name"])
-			return append(out, '}')
-		}
-		return append(out, "{}"...)
-	default:
-		// Numbers (toolCallIndex) marshal bare.
-		if n, ok := v.(int); ok {
-			return strconv.AppendInt(out, int64(n), 10)
-		}
-		return append(out, "{}"...)
-	}
 }
 
 // errorChunk emits an SSE error object. streamSSE's ExtractSSEError

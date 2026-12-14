@@ -331,6 +331,59 @@ func TestCCStreamToChatReaderTruncated(t *testing.T) {
 	}
 }
 
+// TestCCInputStringParity pins ccInputString's span-canonical form to
+// the legacy decode+Marshal oracle byte-for-byte, including the cases
+// a plain compact would get wrong: key sorting/dedup, float64 number
+// normalization, HTML escaping, escaped keys, and the string/null/
+// invalid fallbacks (R93).
+func TestCCInputStringParity(t *testing.T) {
+	oracle := func(raw json.RawMessage) string {
+		if len(raw) == 0 {
+			return "{}"
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return string(raw)
+		}
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+	cases := []string{
+		`{"b":1,"a":2}`,
+		`{"a":2,"a":1}`,
+		`  {"a":1}  `,
+		"{\"a\":1.50,\"b\":1e2,\"c\":9007199254740993,\"d\":0.1}",
+		"{\"\":\"<>&\",\"x\":\"\\u00e9\"}",
+		`[1, 2 ,3]`,
+		`123`,
+		`"plain"`,
+		`true`,
+		`null`,
+		``,
+		`{bad}`,
+		`{"a":}`,
+		`{"x":"line\nbreak\ttab\"q\"\\slash"}`,
+		`{"deep":{"z":[true,false,null,{"k":"v"},1e21,1e-7,-0.0]}}`,
+		`{"dup":1,"dup":2,"a":3}`,
+		"  null  ",
+		`"a<b>&c"`,
+		`{"arr":[{"b":1,"a":2}]}`,
+		`{"é":1,"e":2}`,
+		`{"a":1e100,"b":5e-324,"c":0.000001,"d":0.0000001}`,
+		`{"s":"  "}`,
+	}
+	for _, tc := range cases {
+		raw := json.RawMessage(tc)
+		if got, want := ccInputString(raw), oracle(raw); got != want {
+			t.Errorf("ccInputString(%q):\n got %q\nwant %q", tc, got, want)
+		}
+	}
+}
+
 // TestCCEmitterByteShape pins the hand-assembled emitters (R92) to the
 // byte shape json.Marshal produced over the same nested maps: keys sorted,
 // compact, and the usage/tool-call nesting identical. The random completion
