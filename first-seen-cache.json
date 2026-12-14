@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2026-12-11T15:37:53.575403Z",
+  "fetched_at": "2026-12-14T05:06:50.881371Z",
   "first_seen": {
     "ai21labs/jamba-1.5-large-instruct": "2026-11-06",
     "beam-free": "2026-10-16",
@@ -79,10 +79,12 @@
     "nemotron-3-super": "2026-12-04",
     "nemotron-3-ultra": "2026-12-04",
     "recursive/flint-v1.0:free": "2026-12-04",
+    "seaglass-alpha-free": "2026-12-14",
     "seedance-2.5": "2026-12-11",
     "seedance-2.5-flash": "2026-12-11",
     "seedream-5.5": "2026-12-11",
     "stealth/tinsel-alpha:free": "2026-12-09",
+    "subquadratic/subq-savant-1.4:free": "2026-12-14",
     "tidepool-alpha-free": "2026-11-25",
     "tinsel-alpha-free": "2026-12-08",
     "veo-3.1": "2026-12-11",
