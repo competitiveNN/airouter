@@ -512,6 +512,144 @@ func TestCCInputStringParity(t *testing.T) {
 // byte shape json.Marshal produced over the same nested maps: keys sorted,
 // compact, and the usage/tool-call nesting identical. The random completion
 // id is the only variable piece, so it is normalised away.
+// TestCCStreamReaderPartialReadsMatchBulk pins the reader's buffer
+// discipline (R98): Read keeps a read offset into pend and pump
+// compacts the unread remainder, so the byte stream a client sees must
+// not depend on the size of the buffer it reads into. A 1-byte-at-a-time
+// drain and a 64 KiB drain MUST produce identical bytes, in the same
+// order -- this is what a truncated or duplicated chunk under a slow
+// client looks like.
+func TestCCStreamReaderPartialReadsMatchBulk(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`{"type":"start"}`,
+		`{"type":"reasoning-delta","text":"think \"deeply\""}`,
+		`{"type":"text-delta","text":"hello <world> & goodbye"}`,
+		`{"type":"tool-call","toolCallId":"call_1","toolName":"read","input":{"path":"f1","n":3}}`,
+		`{"type":"tool-call","toolCallId":"call_2","toolName":"glob","input":"raw"}`,
+		`{"type":"finish","finishReason":"tool-calls","totalUsage":{"inputTokens":10,"outputTokens":5,"cachedInputTokens":2}}`,
+	}, "\n")
+
+	// Every drain size must yield the same bytes. The no-trailing-newline
+	// body is the truncated shape (its finish line arrives as the tail);
+	// the CRLF body exercises the '\r' strip on the pump side.
+	bodies := []struct {
+		name string
+		src  string
+	}{
+		{"trailing-newline", ndjson + "\n"},
+		{"no-trailing-newline", ndjson},
+		{"crlf", strings.ReplaceAll(ndjson, "\n", "\r\n") + "\r\n"},
+	}
+	for _, tc := range bodies {
+		bulk := newCCStreamToChatReader(strings.NewReader(tc.src), "m1", 7)
+		wantRaw, err := io.ReadAll(bulk)
+		if err != nil {
+			t.Fatalf("%s: bulk read: %v", tc.name, err)
+		}
+		if !bulk.sawFinish {
+			t.Fatalf("%s: bulk reader never saw the finish event", tc.name)
+		}
+		// The [DONE] sentinel is exactly one, and last, on a stream that
+		// ended with a newline (the tail path leaves it to streamSSE).
+		if tc.name == "trailing-newline" || tc.name == "crlf" {
+			if n := strings.Count(string(wantRaw), "data: [DONE]\n\n"); n != 1 {
+				t.Errorf("%s: [DONE] count = %d, want exactly 1:\n%s", tc.name, n, wantRaw)
+			}
+			if !strings.HasSuffix(string(wantRaw), "data: [DONE]\n\n") {
+				t.Errorf("%s: stream does not end on [DONE]:\n%s", tc.name, wantRaw)
+			}
+		}
+		// Byte-at-a-time: exercises every pendOff advance and every
+		// pump-side compaction.
+		slow := newCCStreamToChatReader(&oneByteReader{s: tc.src}, "m1", 7)
+		got := make([]byte, 0, len(wantRaw))
+		buf := make([]byte, 1)
+		for {
+			n, rerr := slow.Read(buf)
+			got = append(got, buf[:n]...)
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				t.Fatalf("%s: 1-byte read: %v", tc.name, rerr)
+			}
+		}
+		// Each reader mints its own random chatcmpl id, so normalise it
+		// before comparing: every other byte must match exactly.
+		norm := func(b []byte) string {
+			s := string(b)
+			pos := 0
+			for {
+				i := strings.Index(s[pos:], `"id":"chatcmpl-`)
+				if i < 0 {
+					break
+				}
+				i += pos
+				s = s[:i+len(`"id":"chatcmpl-`)] + "XXXXXXXXXXXX" + s[i+len(`"id":"chatcmpl-`)+12:]
+				pos = i + len(`"id":"chatcmpl-`) + 12
+			}
+			return s
+		}
+		if norm(got) != norm(wantRaw) {
+			t.Errorf("%s: 1-byte drain differs from bulk drain:\n got: %s\nwant: %s", tc.name, got, wantRaw)
+		}
+	}
+}
+
+// TestCCAggregateLineSplitterRules pins the CC line splitter to bufio's
+// rules (R98): a CRLF line strips its '\r', a final line without a
+// trailing newline is still folded, and blank lines, [DONE] and SSE
+// comments are skipped. The body-without-newline case is the shape a
+// truncated upstream produces.
+func TestCCAggregateLineSplitterRules(t *testing.T) {
+	lf := strings.Join([]string{
+		`{"type":"text-delta","text":"a"}`,
+		`: comment`,
+		``,
+		`[DONE]`,
+		`{"type":"reasoning-delta","text":"b"}`,
+		`{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1,"outputTokens":4}}`,
+		``,
+	}, "\n")
+	// CRLF variant of the same body.
+	crlf := strings.ReplaceAll(lf, "\n", "\r\n")
+	// No trailing newline (the truncated shape).
+	noTail := strings.TrimRight(lf, "\n")
+	// Only a leading blank + comment, then the finish: a leading blank
+	// line must not swallow the first event.
+	leadingBlank := "\n\n" + lf
+
+	var agg struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{{"crlf", crlf}, {"no-trailing-newline", noTail}, {"leading-blank", leadingBlank}} {
+		body, err := ccAggregateStream([]byte(tc.body), "m", 1)
+		if err != nil {
+			t.Fatalf("%s: ccAggregateStream: %v", tc.name, err)
+		}
+		if err := json.Unmarshal(body, &agg); err != nil {
+			t.Fatalf("%s: decode: %v", tc.name, err)
+		}
+		if len(agg.Choices) != 1 {
+			t.Fatalf("%s: no choice folded", tc.name)
+		}
+		if agg.Choices[0].Message.Content != "a" {
+			t.Errorf("%s: content = %q, want %q", tc.name, agg.Choices[0].Message.Content, "a")
+		}
+		if agg.Choices[0].Message.ReasoningContent != "b" {
+			t.Errorf("%s: reasoning = %q, want %q", tc.name, agg.Choices[0].Message.ReasoningContent, "b")
+		}
+	}
+}
+
 func TestCCEmitterByteShape(t *testing.T) {
 	ndjson := `{"type":"reasoning-delta","text":"think \"<x>\""}
 {"type":"text-delta","text":"hello <world>"}
@@ -1157,6 +1295,60 @@ func TestCCErrorFastPathParity(t *testing.T) {
 					t.Errorf("line %s: expected truncation, got %v", line, err)
 				}
 			}
+		}
+	}
+}
+
+func ccR98BenchBody() string {
+	ndjson := strings.Join([]string{
+		`{"type":"start"}`,
+		`{"type":"reasoning-delta","text":"think \"deeply\""}`,
+		`{"type":"reasoning-delta","text":"more thought"}`,
+		`{"type":"text-delta","text":"hello <world> & goodbye"}`,
+		`{"type":"tool-call","toolCallId":"call_1","toolName":"read","input":{"path":"src/main.go","offset":0,"limit":40}}`,
+		`{"type":"tool-call","toolCallId":"call_2","toolName":"glob","input":{"pattern":"**/*.go"}}`,
+		`{"type":"finish","finishReason":"tool-calls","totalUsage":{"inputTokens":1200,"outputTokens":800,"cachedInputTokens":40}}`,
+	}, "\n")
+	return strings.Repeat(ndjson+"\n", 64)
+}
+
+// BenchmarkCCStreamReaderBulk measures the one-shot drain of a long CC
+// stream: the byte-native span reads and the direct pend emitters (R98).
+func BenchmarkCCStreamReaderBulk(b *testing.B) {
+	body := ccR98BenchBody()
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for i := 0; i < b.N; i++ {
+		r := newCCStreamToChatReader(strings.NewReader(body), "m1", 7)
+		if _, err := io.ReadAll(r); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkCCStreamReaderDrip measures a 1-byte drain: every pump-side
+// carry compaction and every pendOff recycle (R98).
+func BenchmarkCCStreamReaderDrip(b *testing.B) {
+	body := ccR98BenchBody()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		r := newCCStreamToChatReader(&oneByteReader{s: body}, "m1", 7)
+		if _, err := io.ReadAll(r); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkCCAggregateStream measures the non-streaming fold over the
+// same body: the typed aggregate calls (R95) on the byte-native spans
+// (R98).
+func BenchmarkCCAggregateStream(b *testing.B) {
+	body := []byte(ccR98BenchBody())
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for i := 0; i < b.N; i++ {
+		if _, err := ccAggregateStream(body, "m1", 7); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
