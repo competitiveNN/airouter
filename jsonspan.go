@@ -2146,7 +2146,10 @@ func jsonObjectInsertion(body []byte, obj jsonObject) (int, string) {
 
 // jsonArrayElements returns the spans of the elements of the array at span.
 // It fails when the value is not an array.
-func jsonArrayElements(body []byte, span jsonSpan) ([]jsonSpan, bool) {
+// jsonArrayElementsScratch is jsonArrayElements with a caller-owned
+// element scratch: the loop that walks a long array pays the slice growth
+// once instead of per call, and the scratch can be recycled by a pool.
+func jsonArrayElementsScratch(body []byte, span jsonSpan, dst []jsonSpan) ([]jsonSpan, bool) {
 	if span.Start < 0 || span.End > len(body) || span.Start >= span.End || body[span.Start] != '[' {
 		return nil, false
 	}
@@ -2155,25 +2158,28 @@ func jsonArrayElements(body []byte, span jsonSpan) ([]jsonSpan, bool) {
 		return nil, false
 	}
 	i := skipJSONSpace(body, span.Start+1)
-	var elems []jsonSpan
 	if i == end {
-		return elems, true
+		return dst[:0], true
 	}
 	for {
 		stop, ok := scanJSONValue(body, i)
 		if !ok || stop > end {
 			return nil, false
 		}
-		elems = append(elems, jsonSpan{Start: i, End: stop})
+		dst = append(dst, jsonSpan{Start: i, End: stop})
 		i = skipJSONSpace(body, stop)
 		if i == end {
-			return elems, true
+			return dst, true
 		}
 		if i > end || body[i] != ',' {
 			return nil, false
 		}
 		i = skipJSONSpace(body, i+1)
 	}
+}
+
+func jsonArrayElements(body []byte, span jsonSpan) ([]jsonSpan, bool) {
+	return jsonArrayElementsScratch(body, span, nil)
 }
 
 // jsonArrayLastElementSpans walks the elements of the array at span in array

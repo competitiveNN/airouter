@@ -782,23 +782,25 @@ func TestCCAssembledEnvelopeMatchesMapMarshal(t *testing.T) {
 		if err := json.Unmarshal(env1, &probe); err != nil {
 			t.Fatalf("unmarshal assembled envelope: %v\n%s", err, env1)
 		}
-		var msgJSON []byte
+		var msgJSON, sysJSON []byte
 		if parts.fastSession != nil {
-			// Span-spliced parts carry no tree (R74); grade against the
-			// decode-only oracle's marshaled tree, not the spliced bytes.
+			// Span-spliced parts carry no tree and no system blocks
+			// (R83); grade both fragments against the decode-only
+			// oracle's marshaled maps, not the spliced bytes.
 			oracle, oerr := ccPrepareEnvelopeDecodeOnly([]byte(body))
 			if oerr != nil {
 				t.Fatalf("oracle: %v", oerr)
 			}
 			msgJSON, _ = json.Marshal(oracle.ccMessages)
+			sysJSON, _ = json.Marshal(oracle.systemBlocks)
 		} else {
 			msgJSON, _ = json.Marshal(parts.ccMessages)
+			sysJSON, _ = json.Marshal(parts.systemBlocks)
 		}
 		if !bytes.Equal(probe.Params.Messages, msgJSON) {
 			t.Fatalf("messages fragment drift:\n got %s\nwant %s", probe.Params.Messages, msgJSON)
 		}
 		if len(parts.sysJSON) > 0 {
-			sysJSON, _ := json.Marshal(parts.systemBlocks)
 			if !bytes.Equal(probe.Params.System, sysJSON) {
 				t.Fatalf("system fragment drift:\n got %s\nwant %s", probe.Params.System, sysJSON)
 			}
