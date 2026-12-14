@@ -279,6 +279,80 @@ func TestCCBuildEnvelopeAssistantToolCallAndToolResult(t *testing.T) {
 	}
 }
 
+// TestCCLineFastPathParity pins the span fast path (R94) to the
+// ccEvent decode's semantics on both readers: text via text or delta,
+// last-duplicate wins, null reads "", escaped keys and duplicated
+// "type" decline to the decode, non-string text declines, no-op kinds
+// emit nothing, and tool-call/finish lines still take the decode.
+func TestCCLineFastPathParity(t *testing.T) {
+	lines := []string{
+		`{"type":"text-delta","text":"hello"}`,
+		`{"type":"text-delta","delta":"via delta"}`,
+		`{"type":"text-delta","text":""}`,
+		`{"type":"text-delta"}`,
+		`{"type":"text-delta","text":null,"delta":"n"}`,
+		`{"type":"text-delta","text":123}`,
+		`{"type":"text-delta","text":"a","text":"b"}`,
+		`{"type":"reasoning-delta","text":"think"}`,
+		`{"type":"reasoning-delta","text":""}`,
+		`{"type":"start"}`,
+		`{"type":"text-start","id":"1"}`,
+		`{"foo":"bar"}`,
+		`{"type":"unknown-kind","text":"x"}`,
+		`{"type":"text-delta","te\u0078t":"esc key"}`,
+		`{"ty\u0070e":"text-delta","text":"esc type"}`,
+		`{"type":"text-delta","type":"start","text":"dup type"}`,
+		`{"type":"text-delta","text":"esc\"q\ttab\nnl"}`,
+		`{"type":"text-delta","text":"é<>&"}`,
+		`{"type":123,"text":"bad"}`,
+		`{"type":"tool-call","toolCallId":"c1","toolName":"f","input":{"b":1,"a":2}}`,
+		`{"type":"finish","finishReason":"tool-calls","totalUsage":{"inputTokens":10,"outputTokens":5,"cachedInputTokens":2}}`,
+		`not json`,
+		`{"type":"text-delta","text":"x"}trailing`,
+		`[1,2,3]`,
+	}
+	joined := strings.Join(lines, "\n") + "\n"
+
+	r := newCCStreamToChatReader(strings.NewReader(joined), "m", 1)
+	raw, _ := io.ReadAll(r)
+	got := string(raw)
+	for _, want := range []string{"hello", "via delta", `"content":"n"`, `"content":"b"`, "think", `"name":"f"`, `"arguments":"{\"a\":2,\"b\":1}"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stream missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, `"content":123`) {
+		t.Errorf("numeric text leaked into stream: %s", got)
+	}
+
+	body, err := ccAggregateStream([]byte(joined), "m", 42)
+	if err != nil {
+		t.Fatalf("aggregate: %v", err)
+	}
+	var agg struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &agg); err != nil {
+		t.Fatalf("agg decode: %v", err)
+	}
+	for _, want := range []string{"hello", "via delta", "n", "b", "esc\"q\ttab\nnl", "esc key", "esc type"} {
+		if !strings.Contains(agg.Choices[0].Message.Content, want) {
+			t.Errorf("aggregate content missing %q (content=%q)", want, agg.Choices[0].Message.Content)
+		}
+	}
+	if agg.Choices[0].Message.ReasoningContent != "think" {
+		t.Errorf("reasoning = %q, want think", agg.Choices[0].Message.ReasoningContent)
+	}
+	if strings.Contains(agg.Choices[0].Message.Content, "dup type") {
+		t.Errorf("duplicated-type line leaked into aggregate: %q", agg.Choices[0].Message.Content)
+	}
+}
+
 func TestCCStreamToChatReader(t *testing.T) {
 	ndjson := strings.Join([]string{
 		`{"type":"start"}`,
