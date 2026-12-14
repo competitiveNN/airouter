@@ -3081,7 +3081,40 @@ func (r *ccStreamToChatReader) translateLineFast(line []byte) ([]byte, bool) {
 		}
 		return r.chunkFinish(reason, u), true
 	case "error":
-		return nil, false
+		topMsg, ok := ccSpanString(line, root, "message")
+		if !ok {
+			return nil, false
+		}
+		errMsg := ""
+		hasErr := false
+		if errSpan, found := findJSONMember(root, "error"); found {
+			i := skipJSONSpace(line, errSpan.Start)
+			if i >= errSpan.End {
+				return nil, false
+			}
+			if line[i] == 'n' {
+				if string(line[errSpan.Start:errSpan.End]) != "null" {
+					return nil, false
+				}
+			} else if line[i] == '{' {
+				hasErr = true
+				em, _, ok2 := ccSpanErrorFields(line, errSpan)
+				if !ok2 {
+					return nil, false
+				}
+				errMsg = em
+			} else {
+				return nil, false
+			}
+		}
+		msg := topMsg
+		if hasErr && errMsg != "" {
+			msg = errMsg
+		}
+		if msg == "" {
+			msg = "Unknown error"
+		}
+		return r.errorChunk(msg), true
 	default:
 		// text-start, reasoning-start, start, start-step, reasoning-end,
 		// provider-metadata, tool-input-*, tool-error, text-end: no
@@ -3182,7 +3215,44 @@ func aggregateLineFast(line []byte, st *ccAggState, scratch *[]jsonSpan) bool {
 		}
 		return true
 	case "error":
-		return false
+		topMsg, ok := ccSpanString(line, root, "message")
+		if !ok {
+			return false
+		}
+		errMsg := ""
+		errStatus := 0
+		hasErr := false
+		if errSpan, found := findJSONMember(root, "error"); found {
+			i := skipJSONSpace(line, errSpan.Start)
+			if i >= errSpan.End {
+				return false
+			}
+			if line[i] == 'n' {
+				if string(line[errSpan.Start:errSpan.End]) != "null" {
+					return false
+				}
+			} else if line[i] == '{' {
+				hasErr = true
+				em, es, ok2 := ccSpanErrorFields(line, errSpan)
+				if !ok2 {
+					return false
+				}
+				errMsg = em
+				errStatus = es
+			} else {
+				return false
+			}
+		}
+		msg := topMsg
+		if hasErr && errMsg != "" {
+			msg = errMsg
+		}
+		if msg == "" {
+			msg = "Unknown CC error"
+		}
+		st.upstreamError = msg
+		st.upstreamErrorStatus = errStatus
+		return true
 	default:
 		return true
 	}
@@ -3210,6 +3280,43 @@ func ccSpanString(line []byte, root jsonObject, name string) (string, bool) {
 		return "", true
 	}
 	return spanStringValue(line, span)
+}
+
+// ccSpanErrorFields reads the message and statusCode members of a CC
+// error object span. Absent members read their zero values; an escaped
+// key, a non-string message, or a non-integer statusCode declines the
+// whole object (the decoder would error the line).
+func ccSpanErrorFields(line []byte, span jsonSpan) (string, int, bool) {
+	i := skipJSONSpace(line, span.Start)
+	if i >= span.End || line[i] != '{' {
+		return "", 0, false
+	}
+	obj, ok := scanJSONObjectAt(line, i, nil)
+	if !ok || obj.End+1 != span.End {
+		return "", 0, false
+	}
+	if hasEscapedKey(line, obj) {
+		return "", 0, false
+	}
+	msg := ""
+	status := 0
+	for _, sp := range obj.Spans {
+		switch {
+		case spanKeyEq(sp.Key, "message"):
+			s, sok := spanStringValue(line, sp)
+			if !sok {
+				return "", 0, false
+			}
+			msg = s
+		case spanKeyEq(sp.Key, "statusCode"):
+			n, nok := parseSmallInt(line[sp.Start:sp.End])
+			if !nok {
+				return "", 0, false
+			}
+			status = n
+		}
+	}
+	return msg, status, true
 }
 
 // ccSpanUsage reads the usage object named name cursor-style:
