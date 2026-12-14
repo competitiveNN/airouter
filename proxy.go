@@ -3403,8 +3403,18 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// [DONE] time. Half-formed or truncated tool calls produce artifacts like
 	// `maki_unknown_tool` on the client side; coalescing them atomically
 	// avoids that entirely.
-	emittedTC := map[int]bool{}
-	pendingToolCalls := map[int]*pendingTC{}
+	//
+	// R86: the map is lazy -- most streams never carry a tool call, and an
+	// eager map paid one allocation (plus hash seed) per attempt for
+	// nothing. ensurePending runs before every write cluster; reads
+	// (takePendingToolCallIndex, the synthesis range, the release defer)
+	// are nil-safe in Go and need no guard.
+	var pendingToolCalls map[int]*pendingTC
+	ensurePending := func() {
+		if pendingToolCalls == nil {
+			pendingToolCalls = map[int]*pendingTC{}
+		}
+	}
 	// R85: shells in pendingToolCalls are pool-owned; every return path
 	// releases them through this defer. Entries are value mirrors of tcs
 	// slots after the first fold (seedPendingFromStreamTC), so aliasing
@@ -3516,6 +3526,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			payload := finalPayload
 			cleaned, extracted := patch.TransformStreamChunk(patchState, payload)
 			for _, c := range extracted {
+				ensurePending()
 				idx := takePendingToolCallIndex(pendingToolCalls)
 				ptc := pendingTCNew()
 				ptc.idB = append(ptc.idB, c.ID...)
@@ -3584,6 +3595,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			if payload := finalPayload; len(payload) > 0 && (hasTokens || markupState.holdsFragment()) {
 				if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {
 					for _, c := range calls {
+						ensurePending()
 						idx := takePendingToolCallIndex(pendingToolCalls)
 						ptc := pendingTCNew()
 						ptc.idB = append(ptc.idB, c.ID...)
@@ -3791,6 +3803,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						}
 						ptc, ok := pendingToolCalls[fd.index]
 						if !ok {
+							ensurePending()
 							ptc = pendingTCNew()
 							pendingToolCalls[fd.index] = ptc
 						}
@@ -3835,6 +3848,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 					// toolDeltaOnly events are suppressed; both folds are
 					// already committed above.
 				} else if hasToolCallsNeedle {
+					ensurePending()
 					toolDeltaOnly = mergeToolDeltas(finalPayload, pendingToolCalls, scratchTool)
 					if !toolDeltaOnly {
 						accumulateDeltaPayload(&acc, &tcs, finalPayload, reasoning, scratch, fold, &ss.argsGrow, tcIndex)
@@ -4025,6 +4039,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	if patch != nil {
 		final, extracted := patch.FlushStream(patchState)
 		for _, c := range extracted {
+			ensurePending()
 			idx := takePendingToolCallIndex(pendingToolCalls)
 			ptc := pendingTCNew()
 			ptc.idB = append(ptc.idB, c.ID...)
@@ -4056,6 +4071,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// has an empty tail and costs nothing.
 	tail := markupState.scrubMarkupTail()
 	for _, c := range tail.calls {
+		ensurePending()
 		idx := takePendingToolCallIndex(pendingToolCalls)
 		ptc := pendingTCNew()
 		ptc.idB = append(ptc.idB, c.ID...)
@@ -4112,9 +4128,6 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		sort.Ints(indices)
 		for _, idx := range indices {
 			ptc := pendingToolCalls[idx]
-			if emittedTC[idx] {
-				continue
-			}
 			// Skip incomplete tool calls: a name with no arguments (or no name
 			// at all) produces an invalid tool call event. If the upstream was
 			// simply slow, the next Read would have given us more data; if it
@@ -4129,7 +4142,6 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				if _, err := w.Write(synth); err != nil {
 					return acc.String(), tcs, completionTokens, err
 				}
-				emittedTC[idx] = true
 				flusher.Flush()
 			}
 		}
