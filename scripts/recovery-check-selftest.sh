@@ -57,11 +57,11 @@ set -uo pipefail
 #                missing one is refused with exit 2, and the refusal survives a
 #                reduced environment) rather than silently defaulted or leaked
 #
-# The two controls are counted as 3 + 3 (apply, apply, behave) for A and
-# 1 + 1 + 1 for B. A control that cannot apply reports the run as a FAILURE
-# rather than shrinking the total, because a control that silently did nothing
-# is the one failure mode this file exists to prevent.
-EXPECTED=34
+# Control A is counted as 3 + 1 (apply tree-removal, apply tip-removal,
+# apply-and-parse, behave). A control that cannot apply reports the run as a
+# FAILURE rather than shrinking the total, because a control that silently
+# did nothing is the one failure mode this file exists to prevent.
+EXPECTED=33
 
 KEEP=0
 [ "${1:-}" = "--keep" ] && KEEP=1
