@@ -444,6 +444,13 @@ func scanJSONStringFact(body []byte, i int) (int, bool, bool) {
 	// escape, or control byte. Past the window the SIMD pair wins
 	// (~48B crossover, measured).
 	window := 49
+	// knownEsc records that the fused pass deferred on a backslash at or
+	// after j (R89): the long path then knows hasEscapeOrControl(span)
+	// would answer true, so its IndexByte + fused-pass pair is dead work
+	// and the escape-aware walk starts directly. The walk visits the
+	// backslash itself (it sits at j or at j+k past a clean prefix), so
+	// sawEsc still derives there exactly as before.
+	knownEsc := false
 fused:
 	for window >= 8 {
 		if j+8 > len(body) {
@@ -452,6 +459,7 @@ fused:
 				case c == '"':
 					return j + 1, false, true
 				case c == '\\':
+					knownEsc = true
 					break fused
 				case c < 0x20:
 					return 0, false, false
@@ -478,31 +486,35 @@ fused:
 		case c < 0x20:
 			return 0, false, false
 		}
+		knownEsc = true
 		break // c == '\\': deferred to the long path
 	}
 	for j < len(body) {
-		// The closing quote is found with IndexByte (SIMD) instead of a
-		// byte-at-a-time loop: a request body is mostly ONE long string, and
-		// the scan that walks it used to dominate the per-attempt cost of
-		// rewriting the model name (measured 80% of a 1 MiB attempt).
-		q := bytes.IndexByte(body[j:], '"')
-		if q < 0 {
-			return 0, false, false
+		if !knownEsc {
+			// The closing quote is found with IndexByte (SIMD) instead of a
+			// byte-at-a-time loop: a request body is mostly ONE long string, and
+			// the scan that walks it used to dominate the per-attempt cost of
+			// rewriting the model name (measured 80% of a 1 MiB attempt).
+			q := bytes.IndexByte(body[j:], '"')
+			if q < 0 {
+				return 0, false, false
+			}
+			q += j
+			// Short strings never reach here (scanStringShort below owns
+			// them); past the crossover the SIMD pair wins and grows the
+			// gap. A backslash may escape the quote just found, and a
+			// control byte (< 0x20) is invalid in a JSON string, so either
+			// hit falls back to the escape-aware byte walk, which returns
+			// the same offsets and rejects control bytes.
+			span := body[j:q]
+			// One fused word pass derives both facts (a backslash may escape
+			// the quote just found, a control byte is invalid): the separate
+			// IndexByte + hasControlByte pair walked the span twice.
+			if !hasEscapeOrControl(span) {
+				return q + 1, false, true
+			}
 		}
-		q += j
-		// Short strings never reach here (scanStringShort below owns
-		// them); past the crossover the SIMD pair wins and grows the
-		// gap. A backslash may escape the quote just found, and a
-		// control byte (< 0x20) is invalid in a JSON string, so either
-		// hit falls back to the escape-aware byte walk, which returns
-		// the same offsets and rejects control bytes.
-		span := body[j:q]
-		// One fused word pass derives both facts (a backslash may escape
-		// the quote just found, a control byte is invalid): the separate
-		// IndexByte + hasControlByte pair walked the span twice.
-		if !hasEscapeOrControl(span) {
-			return q + 1, false, true
-		}
+		knownEsc = false
 		sawEsc := false
 		for m := j; m < len(body); {
 			switch body[m] {
