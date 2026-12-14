@@ -817,6 +817,12 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 	var buf bytes.Buffer
 	buf.Grow(len(parts.msgJSON) + len(parts.sysJSON) + len(parts.toolsJSON) + 512)
 	buf.WriteString("{")
+	// R80: static keys are written quoted verbatim (every key below is
+	// ASCII whose json.Marshal form is the quoted literal) and scalar
+	// values go through strconv/escaper instead of json.Marshal, which
+	// allocated a reflect encoder per write. The bytes are identical by
+	// construction; writeKV survives only for the config map and the
+	// tool_choice value, whose shapes are dynamic.
 	writeKV := func(key string, val any, first *bool) {
 		if !*first {
 			buf.WriteString(",")
@@ -828,26 +834,35 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 		buf.WriteString(":")
 		buf.Write(vb)
 	}
-	writeRawKV := func(key string, raw []byte, first *bool) {
+	writeKey := func(key string, first *bool) {
 		if !*first {
-			buf.WriteString(",")
+			buf.WriteByte(',')
 		}
 		*first = false
-		kb, _ := json.Marshal(key)
-		buf.Write(kb)
-		buf.WriteString(":")
+		buf.WriteByte('"')
+		buf.WriteString(key)
+		buf.WriteString(`":`)
+	}
+	writeRawKV := func(key string, raw []byte, first *bool) {
+		writeKey(key, first)
 		buf.Write(raw)
 	}
 	first := true
 	writeKV("config", config, &first)
-	writeKV("memory", nil, &first)
-	writeKV("taste", nil, &first)
-	writeKV("skills", nil, &first)
-	writeKV("permissionMode", "standard", &first)
+	writeKey("memory", &first)
+	buf.WriteString("null")
+	writeKey("taste", &first)
+	buf.WriteString("null")
+	writeKey("skills", &first)
+	buf.WriteString("null")
+	writeKey("permissionMode", &first)
+	buf.WriteString(`"standard"`)
 	if ccIsWireUUID(sessionID) {
-		writeKV("threadId", sessionID, &first)
+		writeKey("threadId", &first)
+		buf.Write(ccAppendJSONStringHTML(nil, sessionID))
 	}
-	writeKV("mode", ccCliMode(), &first)
+	writeKey("mode", &first)
+	buf.Write(ccAppendJSONStringHTML(nil, ccCliMode()))
 	// params, key-sorted as json.Marshal would sort the map:
 	// max_tokens, messages, model, parallel_tool_calls?, reasoning_effort?,
 	// stream, system?, temperature?, tool_choice?, tools.
@@ -857,23 +872,34 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 	first = false
 	buf.WriteString(`"params":{`)
 	pFirst := true
-	writeKV("max_tokens", parts.maxTokens, &pFirst)
+	writeKey("max_tokens", &pFirst)
+	buf.WriteString(strconv.Itoa(parts.maxTokens))
 	writeRawKV("messages", parts.msgJSON, &pFirst)
-	writeKV("model", model, &pFirst)
+	writeKey("model", &pFirst)
+	buf.Write(ccAppendJSONStringHTML(nil, model))
 	if parts.parallelToolCalls != nil {
-		writeKV("parallel_tool_calls", *parts.parallelToolCalls, &pFirst)
+		writeKey("parallel_tool_calls", &pFirst)
+		if *parts.parallelToolCalls {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
 	}
 	if parts.reasoningEffort != nil {
-		writeKV("reasoning_effort", *parts.reasoningEffort, &pFirst)
+		writeKey("reasoning_effort", &pFirst)
+		buf.Write(ccAppendJSONStringHTML(nil, *parts.reasoningEffort))
 	}
-	writeKV("stream", true, &pFirst)
+	writeKey("stream", &pFirst)
+	buf.WriteString("true")
 	if len(parts.sysJSON) > 0 {
 		writeRawKV("system", parts.sysJSON, &pFirst)
 	} else if ccEmptySystemPlaceholder() {
-		writeKV("system", []any{map[string]any{"type": "text", "text": " "}}, &pFirst)
+		writeKey("system", &pFirst)
+		buf.WriteString(`[{"text":" ","type":"text"}]`)
 	}
 	if parts.temperature != nil {
-		writeKV("temperature", *parts.temperature, &pFirst)
+		writeKey("temperature", &pFirst)
+		buf.WriteString(strconv.FormatFloat(*parts.temperature, 'g', -1, 64))
 	}
 	if parts.toolChoice != nil {
 		if cleared, ok := parts.toolChoice.(bool); !ok || cleared {
@@ -1756,26 +1782,18 @@ func ccWordNeedsEscape(w uint64) bool {
 	if ((w - 0x2020202020202020) &^ w & ccSWARHighs) != 0 {
 		return true // < 0x20
 	}
-	// Unrolled has-zero over the six singleton sets (same verdicts).
-	if x := w ^ 0x2222222222222222; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
-		return true
-	}
-	if x := w ^ 0x5c5c5c5c5c5c5c5c; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
-		return true
-	}
-	if x := w ^ 0x3c3c3c3c3c3c3c3c; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
-		return true
-	}
-	if x := w ^ 0x3e3e3e3e3e3e3e3e; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
-		return true
-	}
-	if x := w ^ 0x2626262626262626; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
-		return true
-	}
-	if x := w ^ 0x7f7f7f7f7f7f7f7f; ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
-		return true
-	}
-	return false
+	// One fused mask over the six singleton sets (R80), the shape
+	// scanJSONStringFact uses for its quote/backslash/control union.
+	xq := w ^ 0x2222222222222222 // '"' broadcast
+	xb := w ^ 0x5c5c5c5c5c5c5c5c // '\\' broadcast
+	xl := w ^ 0x3c3c3c3c3c3c3c3c // '<' broadcast
+	xg := w ^ 0x3e3e3e3e3e3e3e3e // '>' broadcast
+	xa := w ^ 0x2626262626262626 // '&' broadcast
+	xd := w ^ 0x7f7f7f7f7f7f7f7f // DEL broadcast
+	hits := (((xq - ccSWAROnes) &^ xq) | ((xb - ccSWAROnes) &^ xb) |
+		((xl - ccSWAROnes) &^ xl) | ((xg - ccSWAROnes) &^ xg) |
+		((xa - ccSWAROnes) &^ xa) | ((xd - ccSWAROnes) &^ xd)) & ccSWARHighs
+	return hits != 0
 }
 
 // ccCtrlEscapes is the \u00XX escape for each control byte (\b/\f included,
