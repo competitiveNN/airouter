@@ -3786,6 +3786,20 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						for i := range tcs {
 							tcIndex[tcs[i].Index] = i
 						}
+						// R89: pre-size the slot array alongside its
+						// index. Once the map exists the stream is
+						// tool-heavy, and slotFor otherwise re-doubles
+						// the 104B structs from empty: on the 50-index
+						// fixture that ladder was 23% of alloc bytes
+						// (11.5MB of 49MB sampled). 64 slots (~6.6KiB)
+						// covers common parallel-call turns in one
+						// allocation; longer streams still ladder
+						// from there, geometrically.
+						if cap(tcs) < 64 {
+							grown := make([]streamToolCall, len(tcs), 64)
+							copy(grown, tcs)
+							tcs = grown
+						}
 					}
 					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow, tcIndex)
 					for _, fd := range evFold.tools {
@@ -3905,6 +3919,20 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 						tcIndex = make(streamTCIndex, 16)
 						for i := range tcs {
 							tcIndex[tcs[i].Index] = i
+						}
+						// R89: pre-size the slot array alongside its
+						// index. Once the map exists the stream is
+						// tool-heavy, and slotFor otherwise re-doubles
+						// the 104B structs from empty: on the 50-index
+						// fixture that ladder was 23% of alloc bytes
+						// (11.5MB of 49MB sampled). 64 slots (~6.6KiB)
+						// covers common parallel-call turns in one
+						// allocation; longer streams still ladder
+						// from there, geometrically.
+						if cap(tcs) < 64 {
+							grown := make([]streamToolCall, len(tcs), 64)
+							copy(grown, tcs)
+							tcs = grown
 						}
 					}
 					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow, tcIndex)
