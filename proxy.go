@@ -3405,6 +3405,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// avoids that entirely.
 	emittedTC := map[int]bool{}
 	pendingToolCalls := map[int]*pendingTC{}
+	// R85: shells in pendingToolCalls are pool-owned; every return path
+	// releases them through this defer. Entries are value mirrors of tcs
+	// slots after the first fold (seedPendingFromStreamTC), so aliasing
+	// their buffers is safe and the release never touches tcs state.
+	defer func() { pendingTCReleaseAll(pendingToolCalls) }()
 
 	// buffered is the pre-release prefix. flushBuffered folds it into the
 	// accumulator and writes it, in that order, so the fallback replay sees
@@ -3512,13 +3517,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			cleaned, extracted := patch.TransformStreamChunk(patchState, payload)
 			for _, c := range extracted {
 				idx := takePendingToolCallIndex(pendingToolCalls)
-				pendingToolCalls[idx] = &pendingTC{
-					idB:          []byte(c.ID),
-					nameB:        []byte(c.Name),
-					argsB:        []byte(c.Arguments),
-					argsReceived: true,
-					complete:     true,
-				}
+				ptc := pendingTCNew()
+				ptc.idB = append(ptc.idB, c.ID...)
+				ptc.nameB = append(ptc.nameB, c.Name...)
+				ptc.argsB = append(ptc.argsB, c.Arguments...)
+				ptc.argsReceived = true
+				ptc.complete = true
+				pendingToolCalls[idx] = ptc
 				// Also accumulate for the fallback replay: a
 				// mid-stream failure must replay an already-
 				// extracted call via appendAssistantMessage.
@@ -3580,7 +3585,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				if cleaned, calls := scrubMarkupChunk(markupState, payload); len(calls) > 0 || !bytes.Equal(cleaned, payload) {
 					for _, c := range calls {
 						idx := takePendingToolCallIndex(pendingToolCalls)
-						pendingToolCalls[idx] = &pendingTC{idB: []byte(c.ID), nameB: []byte(c.Name), argsB: []byte(c.Arguments), argsReceived: true, complete: true}
+						ptc := pendingTCNew()
+						ptc.idB = append(ptc.idB, c.ID...)
+						ptc.nameB = append(ptc.nameB, c.Name...)
+						ptc.argsB = append(ptc.argsB, c.Arguments...)
+						ptc.argsReceived = true
+						ptc.complete = true
+						pendingToolCalls[idx] = ptc
 						tcs = append(tcs, streamToolCall{Index: idx, idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
 						tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 						tcIndex.observe(idx, len(tcs)-1)
@@ -3744,6 +3755,17 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// because the replay fold already walked every released
 				// event. A shape the fused walk declines runs the legacy
 				// sequence verbatim.
+				//
+				// R85: commitAccumulate runs FIRST (the replay accumulator
+				// is the single definition, seeded straight from the
+				// fold), then pending shells alias the tcs slots via
+				// seedPendingFromStreamTC. The legacy pending fold
+				// (commitPending) is skipped on fused events; the shells
+				// exist only so a later decline can fold into them
+				// identically without re-deriving state. Shell bytes are
+				// identical to the slots' (same growSet/appendArgs
+				// sequence) and complete latches exactly as
+				// commitPending did.
 				toolDeltaOnly := false
 				fused := foldPayload
 				if fused {
@@ -3753,8 +3775,38 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 							tcIndex[tcs[i].Index] = i
 						}
 					}
-					evFold.commitPending(pendingToolCalls, &ss.argsGrow)
 					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow, tcIndex)
+					for _, fd := range evFold.tools {
+						pos, found := streamTCIndex(tcIndex).lookup(fd.index)
+						if !found {
+							for i := range tcs {
+								if tcs[i].Index == fd.index {
+									pos, found = i, true
+									break
+								}
+							}
+						}
+						if !found {
+							continue
+						}
+						ptc, ok := pendingToolCalls[fd.index]
+						if !ok {
+							ptc = pendingTCNew()
+							pendingToolCalls[fd.index] = ptc
+						}
+						seedPendingFromStreamTC(ptc, &tcs[pos])
+						// An empty-but-present arguments member
+						// leaves no bytes in the slot; the
+						// fold's presence fact is the only
+						// record of it (commitPending latches
+						// argsReceived on it).
+						if fd.argsPresent {
+							ptc.argsReceived = true
+							if len(ptc.nameB) > 0 {
+								ptc.complete = true
+							}
+						}
+					}
 					toolDeltaOnly = evFold.toolDeltaOnly()
 				}
 				if fused {
@@ -3974,13 +4026,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		final, extracted := patch.FlushStream(patchState)
 		for _, c := range extracted {
 			idx := takePendingToolCallIndex(pendingToolCalls)
-			pendingToolCalls[idx] = &pendingTC{
-				idB:          []byte(c.ID),
-				nameB:        []byte(c.Name),
-				argsB:        []byte(c.Arguments),
-				argsReceived: true,
-				complete:     true,
-			}
+			ptc := pendingTCNew()
+			ptc.idB = append(ptc.idB, c.ID...)
+			ptc.nameB = append(ptc.nameB, c.Name...)
+			ptc.argsB = append(ptc.argsB, c.Arguments...)
+			ptc.argsReceived = true
+			ptc.complete = true
+			pendingToolCalls[idx] = ptc
 			tcs = append(tcs, streamToolCall{
 				Index: idx,
 				idB:   []byte(c.ID),
@@ -4005,7 +4057,13 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	tail := markupState.scrubMarkupTail()
 	for _, c := range tail.calls {
 		idx := takePendingToolCallIndex(pendingToolCalls)
-		pendingToolCalls[idx] = &pendingTC{idB: []byte(c.ID), nameB: []byte(c.Name), argsB: []byte(c.Arguments), argsReceived: true, complete: true}
+		ptc := pendingTCNew()
+		ptc.idB = append(ptc.idB, c.ID...)
+		ptc.nameB = append(ptc.nameB, c.Name...)
+		ptc.argsB = append(ptc.argsB, c.Arguments...)
+		ptc.argsReceived = true
+		ptc.complete = true
+		pendingToolCalls[idx] = ptc
 		tcs = append(tcs, streamToolCall{Index: idx, idB: []byte(c.ID), typB: []byte("function"), nameB: []byte(c.Name)})
 		tcs[len(tcs)-1].appendArgs([]byte(c.Arguments))
 		tcIndex.observe(idx, len(tcs)-1)
@@ -4723,6 +4781,47 @@ type pendingTC struct {
 	complete     bool
 }
 
+// pendingTCPool recycles pendingTC shells across streams (R85): a fresh
+// &pendingTC{} per index per stream was a top allocator on the multi-index
+// tool-calls bench. The reset keeps capacities, so a recycled shell's
+// growSet/growAppend appends land in buffers already sized for the shape.
+// Factories (patch/scrub tails, legacy folds) must construct through
+// pendingTCNew and the streamSSE map must return its shells via
+// pendingTCReleaseAll before the map dies; the Responses translator owns
+// its entries for its whole run and never releases.
+var pendingTCPool = sync.Pool{New: func() any { return new(pendingTC) }}
+
+func pendingTCNew() *pendingTC {
+	p := pendingTCPool.Get().(*pendingTC)
+	p.idB, p.nameB, p.argsB = p.idB[:0], p.nameB[:0], p.argsB[:0]
+	p.argsReceived, p.complete = false, false
+	return p
+}
+
+func pendingTCReleaseAll(m map[int]*pendingTC) {
+	for _, p := range m {
+		pendingTCPool.Put(p)
+	}
+}
+
+// seedPendingFromStreamTC mirrors a tcs slot into a pending shell (R85).
+// streamSSE's fused branch folds pending through the legacy walkers;
+// those walkers only ever READ idB/nameB/argsB/argsReceived/complete, so
+// zero-copy aliasing of the slot's buffers is safe within the event.
+// argsReceived mirrors commitPending's latch: a name or any arguments
+// delta seen. argsPresent carries the empty-but-present arguments
+// member the slot's bytes cannot show (a no-arg call's only delta):
+// commitPending latches argsReceived on it, and the seeded shell must
+// too, or the synthesized event would be dropped. The shell's
+// predecessor state is preserved: a later event's fold ORs its own
+// presence fact in before re-seeding.
+func seedPendingFromStreamTC(p *pendingTC, t *streamToolCall) {
+	argsSeen := p.argsReceived || len(t.nameB) > 0 || len(t.argsB) > 0
+	p.idB, p.nameB, p.argsB = t.idB, t.nameB, t.argsB
+	p.argsReceived = argsSeen
+	p.complete = len(p.nameB) > 0 && p.argsReceived
+}
+
 func (p *pendingTC) id() string   { return string(p.idB) }
 func (p *pendingTC) name() string { return string(p.nameB) }
 
@@ -4957,7 +5056,7 @@ func mergeToolDeltas(payload []byte, pending map[int]*pendingTC, t *toolDecode) 
 		for _, d := range tc.Delta.ToolCalls {
 			ptc, ok := pending[d.Index]
 			if !ok {
-				ptc = &pendingTC{}
+				ptc = pendingTCNew()
 				pending[d.Index] = ptc
 			}
 			if d.ID != "" {
@@ -5078,7 +5177,7 @@ scan:
 	for _, f := range scratch {
 		ptc, ok := pending[f.index]
 		if !ok {
-			ptc = &pendingTC{}
+			ptc = pendingTCNew()
 			pending[f.index] = ptc
 		}
 		if len(f.idB) > 0 {
@@ -5236,11 +5335,17 @@ func (f *eventFold) toolDeltaOnly() bool {
 // arguments peak (see chatStreamScratch.argsGrow): a new slot's argsB is
 // pre-grown to it so the append ladder stops re-doubling from zero; nil
 // keeps the growAppend path. The peak tracks the slot's final length.
+//
+// Production note (R85): streamSSE's fused branch no longer calls this
+// -- it commits the fold into the replay accumulator first and seeds
+// pending shells from the slots (seedPendingFromStreamTC). commitPending
+// remains as the parity oracle both paths are pinned against
+// (TestFusedEventFoldMatchesLegacySequence, TestSeedPending*).
 func (f *eventFold) commitPending(pending map[int]*pendingTC, argsGrow *int) {
 	for _, fd := range f.tools {
 		ptc, ok := pending[fd.index]
 		if !ok {
-			ptc = &pendingTC{}
+			ptc = pendingTCNew()
 			pending[fd.index] = ptc
 		}
 		if len(fd.idB) > 0 {
