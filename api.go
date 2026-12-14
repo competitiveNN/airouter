@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2001,7 +2002,9 @@ func lowerASCII(w []byte) string {
 const maxPreviewTags = 8
 
 // topPreviewTags returns the most frequent words, ties broken by the word
-// itself so the list is a pure function of the counts.
+// itself so the list is a pure function of the counts. R87: the sort runs on
+// a stack tag array (no sort.Slice closure/reflection) and orders (count,
+// word) with slices.SortFunc over the same comparator.
 func topPreviewTags(counts map[string]int32, values []int32, limit int) []string {
 	if len(counts) == 0 {
 		return nil
@@ -2010,15 +2013,26 @@ func topPreviewTags(counts map[string]int32, values []int32, limit int) []string
 		word  string
 		count int32
 	}
-	tags := make([]tag, 0, len(counts))
+	var buf [64]tag
+	tags := buf[:0]
+	tags = slices.Grow(tags, len(counts))
 	for w, idx := range counts {
 		tags = append(tags, tag{w, values[idx]})
 	}
-	sort.Slice(tags, func(i, j int) bool {
-		if tags[i].count != tags[j].count {
-			return tags[i].count > tags[j].count
+	slices.SortFunc(tags, func(a, b tag) int {
+		if a.count != b.count {
+			if a.count > b.count {
+				return -1
+			}
+			return 1
 		}
-		return tags[i].word < tags[j].word
+		switch {
+		case a.word < b.word:
+			return -1
+		case a.word > b.word:
+			return 1
+		}
+		return 0
 	})
 	if len(tags) > limit {
 		tags = tags[:limit]
