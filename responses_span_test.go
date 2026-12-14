@@ -1035,6 +1035,14 @@ func TestParseSSEErrorGateMatchesScratch(t *testing.T) {
 		`not json at all`,
 		`{"choices":[{"delta":{"content":"a<\/b> error"}}]}`,
 		`{"choices":[{"delta":{"reasoning_content":"thinking about error handling"}}]}`,
+		// Round 91: the gate decides from the root facts alone, so the
+		// verdict must hold for every root spelling the scan resolves --
+		// including whitespace between the key and its colon, which the
+		// old needle pre-filter only admitted by its skip-space tail.
+		`{"error" : {"message":"spaced colon"}}`,
+		"{\"error\"\n: {\"message\":\"newline colon\"}}",
+		`{ "Error" : {"message":"spaced folded"}}`,
+		`{"message" : "flat, spaced colon"}`,
 	}
 	for _, raw := range cases {
 		var scratch []jsonSpan
