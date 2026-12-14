@@ -385,6 +385,14 @@ func respSpanString(body []byte, span jsonSpan) (string, bool) {
 	if !hasEscapeOrControl(inner) && utf8.Valid(inner) {
 		return string(inner), true
 	}
+	// Escaped strings (every tool-call "arguments" value) decode through the
+	// hand unescaper instead of encoding/json: one buffer instead of a
+	// decodeState plus copies. It declines anything encoding/json would
+	// resolve differently (bad hex, lone surrogates, invalid UTF-8 in the
+	// raw bytes); the decoder stays the oracle for those.
+	if s, ok := unescapeJSONStringSpan(body, span.Start, span.End); ok {
+		return s, true
+	}
 	return jsonStringValue(body, span, true)
 }
 
@@ -529,7 +537,12 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 		}
 	}
 
-	// messages
+	// messages. spanScratch is reused for every per-object walk below (the
+	// message object, its tool-call and function objects, content parts,
+	// the tools array): each walk discards its spans before the next, so
+	// one backing array serves the whole translation instead of allocating
+	// a fresh spans slice per object (~1.2M allocs measured on the bench).
+	var spanScratch []jsonSpan
 	var msgElems []jsonSpan
 	if span, found := findJSONMember(root, "messages"); found {
 		elems, eok := jsonArrayElements(body, span)
@@ -542,22 +555,19 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 	// Walk messages straight into the output buffer: the oracle marshals a
 	// map, so its keys sort alphabetically and "input" is first — items can
 	// be emitted in place with no second copy. The buffer pre-grows to the
-	// body size (the translated body tracks it closely).
+	// body size (the translated body tracks it closely). Items are emitted
+	// directly into out (respSpanMessageItemsInto) instead of being built
+	// as held buffers and copied again: on a 455KB body that copy was the
+	// single largest allocation site (~30% of alloc space).
 	out := make([]byte, 0, len(body)+64)
 	out = append(out, `{"input":[`...)
 	firstItem := true
-	emitItem := func(item []byte) {
-		if !firstItem {
-			out = append(out, ',')
-		}
-		firstItem = false
-		out = append(out, item...)
-	}
 
 	var instructions []byte // encoded JSON string token; nil = none
 	restStart := 0
 	if len(msgElems) > 0 {
-		o, uok := respSpanMessageObject(body, msgElems[0])
+		o, scr, _, uok := respSpanMessageObjectScratch(body, msgElems[0], spanScratch)
+		spanScratch = scr
 		if !uok {
 			return nil, nil, false
 		}
@@ -573,12 +583,10 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 		}
 	}
 	for idx := restStart; idx < len(msgElems); idx++ {
-		elems, eok := respSpanMessageItems(body, msgElems[idx])
-		if !eok {
+		var iok bool
+		out, spanScratch, iok = respSpanMessageItemsInto(body, msgElems[idx], out, &firstItem, spanScratch)
+		if !iok {
 			return nil, nil, false
-		}
-		for _, it := range elems {
-			emitItem(it)
 		}
 	}
 	out = append(out, ']')
@@ -586,7 +594,7 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 	// tools
 	var toolsBuf []byte
 	if span, found := findJSONMember(root, "tools"); found {
-		tb, tok := respSpanTools(body, span)
+		tb, tok := respSpanTools(body, span, spanScratch)
 		if !tok {
 			return nil, nil, false
 		}
@@ -649,22 +657,35 @@ func respSpanIsIntLiteral(v []byte) bool {
 
 // respSpanMessageObject scans one message element. It declines non-objects.
 func respSpanMessageObject(body []byte, elem jsonSpan) (jsonObject, bool) {
+	obj, _, _, ok := respSpanMessageObjectScratch(body, elem, nil)
+	return obj, ok
+}
+
+// respSpanMessageObjectScratch is respSpanMessageObject with a caller-owned
+// spans scratch, reused across the whole translation. The message object's
+// own spans live in scratch; the nested tool-call validation walks ride a
+// SEPARATE inner scratch, because overwriting the message spans mid-walk
+// would corrupt the member lookups the caller still makes (role, content,
+// tool_calls). The caller owns both slices across the loop: obj is valid
+// only until the next respSpanMessageObjectScratch call.
+func respSpanMessageObjectScratch(body []byte, elem jsonSpan, scratch []jsonSpan) (jsonObject, []jsonSpan, []jsonSpan, bool) {
 	if elem.Start >= len(body) || body[elem.Start] != '{' {
-		return jsonObject{}, false
+		return jsonObject{}, scratch, nil, false
 	}
-	obj, ok := jsonObjectAt(body, elem)
+	obj, scr, ok := jsonObjectAtScratch(body, elem, scratch)
 	if !ok {
-		return jsonObject{}, false
+		return jsonObject{}, scr, nil, false
 	}
+	scr = obj.Spans
 	if hasEscapedKey(body, obj) {
-		return jsonObject{}, false
+		return jsonObject{}, scr, nil, false
 	}
 	if respSpanFoldCollision(obj, "role", "content", "name", "tool_calls", "tool_call_id") {
-		return jsonObject{}, false
+		return jsonObject{}, scr, nil, false
 	}
 	for _, k := range []string{"role", "content", "tool_calls", "tool_call_id", "name"} {
 		if respSpanKeyCount(obj, k) > 1 {
-			return jsonObject{}, false
+			return jsonObject{}, scr, nil, false
 		}
 	}
 	// Typed members the oracle decodes for EVERY message (any role) must be
@@ -675,28 +696,31 @@ func respSpanMessageObject(body []byte, elem jsonSpan) (jsonObject, bool) {
 	// helper; the double walk is over tool_calls only.)
 	if span, found := findJSONMember(obj, "name"); found {
 		if _, sok := respSpanString(body, span); !sok {
-			return jsonObject{}, false
+			return jsonObject{}, scr, nil, false
 		}
 	}
 	if span, found := findJSONMember(obj, "tool_call_id"); found {
 		if _, sok := respSpanString(body, span); !sok {
-			return jsonObject{}, false
+			return jsonObject{}, scr, nil, false
 		}
 	}
+	var inner []jsonSpan
 	if span, found := findJSONMember(obj, "tool_calls"); found {
 		if !bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
 			tcs, tok := jsonArrayElements(body, span)
 			if !tok {
-				return jsonObject{}, false
+				return jsonObject{}, scr, inner, false
 			}
 			for _, tc := range tcs {
-				if _, _, _, ok := respSpanToolCallFields(body, tc); !ok {
-					return jsonObject{}, false
+				var fok bool
+				_, _, _, inner, fok = respSpanToolCallFieldsScratch(body, tc, inner)
+				if !fok {
+					return jsonObject{}, scr, inner, false
 				}
 			}
 		}
 	}
-	return obj, true
+	return obj, scr, inner, true
 }
 
 // respSpanRole reads a message's role. ok=false declines. A missing role
@@ -775,49 +799,55 @@ type respContentPart struct {
 // type/text/image_url decline. A part holding neither text nor image_url
 // yields nothing (the oracle drops it).
 func respSpanContentPart(body []byte, elem jsonSpan) (respContentPart, bool) {
+	po, _, ok := respSpanContentPartScratch(body, elem, nil)
+	return po, ok
+}
+
+// respSpanContentPartScratch is respSpanContentPart with a caller-owned spans scratch.
+func respSpanContentPartScratch(body []byte, elem jsonSpan, scratch []jsonSpan) (respContentPart, []jsonSpan, bool) {
 	if elem.Start < 0 || elem.End > len(body) || elem.Start >= elem.End || body[elem.Start] != '{' {
-		return respContentPart{}, false
+		return respContentPart{}, scratch, false
 	}
-	obj, ok := jsonObjectAt(body, elem)
+	obj, scr, ok := jsonObjectAtScratch(body, elem, scratch)
 	if !ok || hasEscapedKey(body, obj) {
-		return respContentPart{}, false
+		return respContentPart{}, scr, false
 	}
 	if respSpanFoldCollision(obj, "type", "text", "image_url") {
-		return respContentPart{}, false
+		return respContentPart{}, scr, false
 	}
 	for _, s := range obj.Spans {
 		key := string(s.Key)
 		switch key {
 		case "type", "text", "image_url":
 		default:
-			return respContentPart{}, false
+			return respContentPart{}, scr, false
 		}
 	}
 	for _, k := range []string{"type", "text", "image_url"} {
 		if respSpanKeyCount(obj, k) > 1 {
-			return respContentPart{}, false
+			return respContentPart{}, scr, false
 		}
 	}
 	if span, found := findJSONMember(obj, "type"); found {
 		if _, sok := respSpanString(body, span); !sok {
-			return respContentPart{}, false
+			return respContentPart{}, scr, false
 		}
 	}
 	if span, found := findJSONMember(obj, "image_url"); found {
 		url, uok := respSpanImageURL(body, span)
 		if !uok {
-			return respContentPart{}, false
+			return respContentPart{}, scr, false
 		}
-		return respContentPart{imageURL: strPtr(url)}, true
+		return respContentPart{imageURL: strPtr(url)}, scr, true
 	}
 	if span, found := findJSONMember(obj, "text"); found {
 		s, sok := respSpanString(body, span)
 		if !sok {
-			return respContentPart{}, false
+			return respContentPart{}, scr, false
 		}
-		return respContentPart{text: s}, true
+		return respContentPart{text: s}, scr, true
 	}
-	return respContentPart{}, true
+	return respContentPart{}, scr, true
 }
 
 // respSpanImageURL reads an image_url member the way chatContentToParts
@@ -841,139 +871,147 @@ func respSpanImageURL(body []byte, span jsonSpan) (string, bool) {
 	return respSpanString(body, obj.Spans[0])
 }
 
-// respSpanMessageItems builds the wire items for one non-system-leading
-// message, mirroring chatBodyToResponsesDecode's switch. Returns nil items
-// with ok=true for an assistant message that carried neither text nor
-// tool calls (the oracle emits nothing for it).
-func respSpanMessageItems(body []byte, elem jsonSpan) ([][]byte, bool) {
-	obj, uok := respSpanMessageObject(body, elem)
+// respSpanMessageItemsInto emits the wire items for one non-system-leading
+// message directly into out, mirroring chatBodyToResponsesDecode's switch.
+// *first tracks whether any item has been emitted yet (the ',' separator);
+// it is updated in place. An assistant message with neither text nor tool
+// calls emits nothing, exactly as the oracle.
+func respSpanMessageItemsInto(body []byte, elem jsonSpan, out []byte, first *bool, scratch []jsonSpan) ([]byte, []jsonSpan, bool) {
+	obj, scr, inner, uok := respSpanMessageObjectScratch(body, elem, scratch)
 	if !uok {
-		return nil, false
+		return nil, scr, false
 	}
 	role, rok := respSpanRole(body, obj)
 	if !rok {
-		return nil, false
+		return nil, scr, false
+	}
+	sep := func() {
+		if !*first {
+			out = append(out, ',')
+		}
+		*first = false
 	}
 	// "name" is type-checked in respSpanMessageObject (oracle decodes it).
 	switch role {
 	case "assistant":
-		var items [][]byte
 		nonEmpty, tok, tokok := respSpanFlatText(body, elem, obj)
 		if !tokok {
-			return nil, false
+			return nil, scr, false
 		}
 		if nonEmpty {
-			var it []byte
-			it = append(it, `{"type":"message","role":"assistant","content":[{"type":"output_text","text":`...)
-			it = append(it, tok...)
-			it = append(it, `}]}`...)
-			items = append(items, it)
+			sep()
+			out = append(out, `{"type":"message","role":"assistant","content":[{"type":"output_text","text":`...)
+			out = append(out, tok...)
+			out = append(out, `}]}`...)
 		}
 		span, found := findJSONMember(obj, "tool_calls")
 		if !found {
-			return items, true
+			return out, scr, true
+		}
+		if bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
+			return out, scr, true
 		}
 		tcs, tokOK := jsonArrayElements(body, span)
 		if !tokOK {
-			return nil, false
+			return nil, scr, false
 		}
 		for i, tcElem := range tcs {
-			it, iok := respSpanToolCall(body, tcElem, i)
+			var iok bool
+			sep()
+			out, inner, iok = respSpanToolCallInto(body, tcElem, i, out, inner)
 			if !iok {
-				return nil, false
+				return nil, scr, false
 			}
-			items = append(items, it)
 		}
-		return items, true
+		return out, scr, true
 	case "tool":
 		// tool_call_id: present non-string declines (span reader would
 		// decline); absent reads "" (oracle omitempty drops call_id).
 		var callID string
-		callF := false
 		if span, found := findJSONMember(obj, "tool_call_id"); found {
 			s, sok := respSpanString(body, span)
 			if !sok {
-				return nil, false
+				return nil, scr, false
 			}
-			callID, callF = s, true
+			callID = s
 		}
-		_ = callF
 		_, tok, tokok := respSpanFlatText(body, elem, obj)
 		if !tokok {
-			return nil, false
+			return nil, scr, false
 		}
-		if tok == nil {
-			tok = []byte(`""`)
-		}
-		var it []byte
-		it = append(it, `{"type":"function_call_output"`...)
+		sep()
+		out = append(out, `{"type":"function_call_output"`...)
 		if callID != "" {
-			it = append(it, `,"call_id":`...)
-			it = appendJSONEncoded(it, []byte(callID))
+			out = append(out, `,"call_id":`...)
+			out = appendJSONString(out, callID)
 		}
-		it = append(it, `,"output":`...)
-		it = append(it, tok...)
-		it = append(it, `}`...)
-		return [][]byte{it}, true
+		out = append(out, `,"output":`...)
+		if tok == nil {
+			out = append(out, `""`...)
+		} else {
+			out = append(out, tok...)
+		}
+		out = append(out, `}`...)
+		return out, scr, true
 	default:
 		// user / anything else (incl. absent role -> "user").
-		parts, pok := respSpanUserParts(body, obj)
-		if !pok {
-			return nil, false
-		}
 		roleOut := role
 		if roleOut == "" {
 			roleOut = "user"
 		}
-		var it []byte
-		it = append(it, `{"type":"message","role":`...)
-		it = append(it, encodeJSONString(roleOut)...)
-		it = append(it, `,"content":`...)
-		it = append(it, parts...)
-		it = append(it, `}`...)
-		return [][]byte{it}, true
+		sep()
+		out = append(out, `{"type":"message","role":`...)
+		out = appendJSONString(out, roleOut)
+		out = append(out, `,"content":`...)
+		var pok bool
+		out, inner, pok = respSpanUserPartsInto(body, obj, out, inner)
+		if !pok {
+			return nil, scr, false
+		}
+		out = append(out, `}`...)
+		return out, scr, true
 	}
 }
 
-// respSpanUserParts emits the content array for a user-ish message, exactly
-// as chatContentToParts + upstreamParts would: empty -> one empty input_text
-// part; string -> one input_text part (empty string -> the empty part);
-// array -> text/image parts in order, empty-text parts dropped (the oracle
-// drops a part whose text is "" and which carries no image_url).
-func respSpanUserParts(body []byte, obj jsonObject) ([]byte, bool) {
+// respSpanUserPartsInto appends the content array for a user-ish message
+// directly to out, exactly as chatContentToParts + upstreamParts would:
+// empty -> one empty input_text part; string -> one input_text part (empty
+// string -> the empty part); array -> text/image parts in order, empty-text
+// parts dropped (the oracle drops a part whose text is "" and which carries
+// no image_url).
+func respSpanUserPartsInto(body []byte, obj jsonObject, out []byte, scratch []jsonSpan) ([]byte, []jsonSpan, bool) {
 	span, found := findJSONMember(obj, "content")
-	wrapEmpty := func() []byte { return []byte(`[{"type":"input_text","text":""}]`) }
+	wrapEmpty := func() []byte { return append(out, `[{"type":"input_text","text":""}]`...) }
 	if !found {
-		return wrapEmpty(), true
+		return wrapEmpty(), scratch, true
 	}
 	if body[span.Start] == 'n' {
 		if !bytes.Equal(jsonLiteralValue(body, span, true), []byte("null")) {
-			return nil, false
+			return nil, scratch, false
 		}
-		return wrapEmpty(), true
+		return wrapEmpty(), scratch, true
 	}
 	switch body[span.Start] {
 	case '"':
 		if span.End-span.Start <= 2 {
-			return wrapEmpty(), true
+			return wrapEmpty(), scratch, true
 		}
-		var out []byte
 		out = append(out, `[{"type":"input_text","text":`...)
 		out = append(out, body[span.Start:span.End]...)
 		out = append(out, `}]`...)
-		return out, true
+		return out, scratch, true
 	case '[':
 		elems, eok := jsonArrayElements(body, span)
 		if !eok {
-			return nil, false
+			return nil, scratch, false
 		}
-		var out []byte
 		out = append(out, '[')
 		first := true
 		for _, el := range elems {
-			po, pok := respSpanContentPart(body, el)
+			po, scr, pok := respSpanContentPartScratch(body, el, scratch)
+			scratch = scr
 			if !pok {
-				return nil, false
+				return nil, scratch, false
 			}
 			if po.imageURL != nil {
 				if !first {
@@ -998,25 +1036,27 @@ func respSpanUserParts(body []byte, obj jsonObject) ([]byte, bool) {
 			// empty-text, no-image parts drop, exactly as the oracle.
 		}
 		if first {
-			return wrapEmpty(), true
+			out = append(out, `{"type":"input_text","text":""}`...)
+			out = append(out, `]`...)
+			return out, scratch, true
 		}
 		out = append(out, ']')
-		return out, true
+		return out, scratch, true
 	default:
-		return nil, false
+		return nil, scratch, false
 	}
 }
 
 func appendJSONEncodedPart(dst []byte, s string) []byte {
 	dst = append(dst, `{"type":"input_text","text":`...)
-	dst = appendJSONEncoded(dst, []byte(s))
+	dst = appendJSONString(dst, s)
 	dst = append(dst, `}`...)
 	return dst
 }
 
 // appendImageRef re-encodes an image URL the way imageRef marshals: a bare
 // string.
-func appendImageRef(dst []byte, url string) []byte { return appendJSONEncoded(dst, []byte(url)) }
+func appendImageRef(dst []byte, url string) []byte { return appendJSONString(dst, url) }
 
 // respSpanToolCallFields validates one tool_calls element exactly as the
 // oracle's typed decode would (object; string id; object function with
@@ -1024,92 +1064,101 @@ func appendImageRef(dst []byte, url string) []byte { return appendJSONEncoded(ds
 // and returns its fields. It backs both emission (assistant) and up-front
 // validation (every role: the oracle decodes the field regardless).
 func respSpanToolCallFields(body []byte, elem jsonSpan) (id, name, args string, ok bool) {
+	id, name, args, _, ok = respSpanToolCallFieldsScratch(body, elem, nil)
+	return id, name, args, ok
+}
+
+// respSpanToolCallFieldsScratch is respSpanToolCallFields with a caller-owned
+// spans scratch (one backing array for the element and function objects).
+func respSpanToolCallFieldsScratch(body []byte, elem jsonSpan, scratch []jsonSpan) (id, name, args string, scr []jsonSpan, ok bool) {
+	scr = scratch
 	if elem.Start >= len(body) || body[elem.Start] != '{' {
-		return "", "", "", false
+		return "", "", "", scr, false
 	}
-	obj, ook := jsonObjectAt(body, elem)
+	obj, s2, ook := jsonObjectAtScratch(body, elem, scr)
+	scr = s2
 	if !ook || hasEscapedKey(body, obj) {
-		return "", "", "", false
+		return "", "", "", scr, false
 	}
 	if respSpanFoldCollision(obj, "id", "function") {
-		return "", "", "", false
+		return "", "", "", scr, false
 	}
 	for _, k := range []string{"id", "function"} {
 		if respSpanKeyCount(obj, k) > 1 {
-			return "", "", "", false
+			return "", "", "", scr, false
 		}
 	}
 	if span, found := findJSONMember(obj, "id"); found {
 		s, sok := respSpanString(body, span)
 		if !sok {
-			return "", "", "", false
+			return "", "", "", scr, false
 		}
 		id = s
 	}
 	fnSpan, hasFn := findJSONMember(obj, "function")
 	if hasFn {
 		if fnSpan.Start >= len(body) || body[fnSpan.Start] != '{' {
-			return "", "", "", false
+			return "", "", "", scr, false
 		}
-		fn, fok := jsonObjectAt(body, fnSpan)
+		fn, s3, fok := jsonObjectAtScratch(body, fnSpan, scr)
+		scr = s3
 		if !fok || hasEscapedKey(body, fn) {
-			return "", "", "", false
+			return "", "", "", scr, false
 		}
 		if respSpanFoldCollision(fn, "name", "arguments") {
-			return "", "", "", false
+			return "", "", "", scr, false
 		}
 		for _, k := range []string{"name", "arguments"} {
 			if respSpanKeyCount(fn, k) > 1 {
-				return "", "", "", false
+				return "", "", "", scr, false
 			}
 		}
 		if span, found := findJSONMember(fn, "name"); found {
 			s, sok := respSpanString(body, span)
 			if !sok {
-				return "", "", "", false
+				return "", "", "", scr, false
 			}
 			name = s
 		}
 		if span, found := findJSONMember(fn, "arguments"); found {
 			s, sok := respSpanString(body, span)
 			if !sok {
-				return "", "", "", false
+				return "", "", "", scr, false
 			}
 			args = s
 		}
 	}
-	return id, name, args, true
+	return id, name, args, scr, true
 }
 
-// respSpanToolCall builds one function_call item from a tool_calls element,
-// mirroring the oracle: call_id = id, else function.name, else call_<i>;
-// name always present (even ""); arguments = toolCallArguments(...).
-func respSpanToolCall(body []byte, elem jsonSpan, idx int) ([]byte, bool) {
-	id, name, args, ok := respSpanToolCallFields(body, elem)
+// respSpanToolCallInto appends one function_call item to out, mirroring the
+// oracle: call_id = id, else function.name, else call_<i>; name always
+// present (even ""); arguments = toolCallArguments(...).
+func respSpanToolCallInto(body []byte, elem jsonSpan, idx int, out []byte, scratch []jsonSpan) ([]byte, []jsonSpan, bool) {
+	id, name, args, scr, ok := respSpanToolCallFieldsScratch(body, elem, scratch)
 	if !ok {
-		return nil, false
+		return nil, scr, false
 	}
 	callID := firstNonEmpty(id, name)
-	if callID == "" {
-		callID = fmt.Sprintf("call_%d", idx)
-	}
-	// name is a *string in the oracle: always present, even "".
-	var out []byte
 	out = append(out, `{"type":"function_call","call_id":`...)
-	out = appendJSONEncoded(out, []byte(callID))
+	if callID == "" {
+		out = appendJSONString(out, fmt.Sprintf("call_%d", idx))
+	} else {
+		out = appendJSONString(out, callID)
+	}
 	out = append(out, `,"name":`...)
-	out = appendJSONEncoded(out, []byte(name))
+	out = appendJSONString(out, name)
 	out = append(out, `,"arguments":`...)
-	out = appendJSONEncoded(out, []byte(toolCallArguments(args)))
+	out = appendJSONString(out, toolCallArguments(args))
 	out = append(out, `}`...)
-	return out, true
+	return out, scr, true
 }
 
 // respSpanTools translates the tools array exactly as chatToolsToResponses:
 // non-function types dropped, empty-name dropped, firstNonEmpty over the
 // flat/envelope spellings for name/description/parameters. Returns the
 // encoded array ("[]" when nothing survives).
-func respSpanTools(body []byte, span jsonSpan) ([]byte, bool) {
+func respSpanTools(body []byte, span jsonSpan, scratch []jsonSpan) ([]byte, bool) {
 	elems, eok := jsonArrayElements(body, span)
 	if !eok {
 		return nil, false
@@ -1128,7 +1177,8 @@ func respSpanTools(body []byte, span jsonSpan) ([]byte, bool) {
 		if el.Start >= len(body) || body[el.Start] != '{' {
 			return nil, false
 		}
-		obj, ok := jsonObjectAt(body, el)
+		obj, scr, ok := jsonObjectAtScratch(body, el, scratch)
+		scratch = scr
 		if !ok || hasEscapedKey(body, obj) {
 			return nil, false
 		}
@@ -1184,7 +1234,8 @@ func respSpanTools(body []byte, span jsonSpan) ([]byte, bool) {
 			if fs.Start >= len(body) || body[fs.Start] != '{' {
 				return nil, false
 			}
-			fn, fok := jsonObjectAt(body, fs)
+			fn, scr2, fok := jsonObjectAtScratch(body, fs, scratch)
+			scratch = scr2
 			if !fok || hasEscapedKey(body, fn) {
 				return nil, false
 			}
@@ -1236,12 +1287,12 @@ func respSpanTools(body []byte, span jsonSpan) ([]byte, bool) {
 		tsep := ""
 		if desc != "" {
 			tool = append(tool, `"description":`...)
-			tool = appendJSONEncoded(tool, []byte(desc))
+			tool = appendJSONString(tool, desc)
 			tsep = ","
 		}
 		tool = append(tool, tsep...)
 		tool = append(tool, `"name":`...)
-		tool = appendJSONEncoded(tool, []byte(name))
+		tool = appendJSONString(tool, name)
 		if len(params) > 0 {
 			tool = append(tool, `,"parameters":`...)
 			tool = append(tool, params...)
