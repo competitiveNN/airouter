@@ -2606,6 +2606,67 @@ func TestStreamSSE_MultipleToolCalls(t *testing.T) {
 	}
 }
 
+// TestStreamSSE_MultipleToolCallsReuseScratch pins the synthesized tool-call
+// events when more than one is built into the stream's shared scratch buffer:
+// each must carry its OWN complete payload, so no trace of the previous call's
+// id/name/arguments survives into the next one. A reuse defect shows up as a
+// missing or cross-contaminated field, which the Contains-style assertions in
+// TestStreamSSE_MultipleToolCalls cannot see.
+func TestStreamSSE_MultipleToolCallsReuseScratch(t *testing.T) {
+	input := "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"\"}}]}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"/tmp/x\\\",\\\"mode\\\":\\\"r\\\"}\"}}]}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"/tmp/y\\\",\\\"mode\\\":\\\"w\\\"}\"}}]}}]}\n\n" +
+		"data: [DONE]\n\n"
+
+	buf := &bytes.Buffer{}
+	flusher := &testFlusher{buf}
+	p := &Proxy{}
+	p.SetToolCalls(true)
+	if _, _, _, err := p.streamSSE(flusher, flusher, strings.NewReader(input), "m", nil); err != nil {
+		t.Fatalf("streamSSE: %v", err)
+	}
+
+	var got []map[string]any
+	for _, ev := range strings.Split(buf.String(), "\n\n") {
+		if !strings.HasPrefix(ev, "data: ") || strings.Contains(ev, "[DONE]") {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					ToolCalls []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(ev, "data: ")), &chunk); err != nil {
+			t.Fatalf("event %q not valid JSON: %v", ev, err)
+		}
+		for _, ch := range chunk.Choices {
+			for _, tc := range ch.Delta.ToolCalls {
+				got = append(got, map[string]any{
+					"index": tc.Index, "id": tc.ID,
+					"name": tc.Function.Name, "arguments": tc.Function.Arguments,
+				})
+			}
+		}
+	}
+	want := []map[string]any{
+		{"index": 0, "id": "call_a", "name": "read_file", "arguments": `{"path":"/tmp/x","mode":"r"}`},
+		{"index": 1, "id": "call_b", "name": "write_file", "arguments": `{"path":"/tmp/y","mode":"w"}`},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("synthesized tool calls mismatch\n got: %v\nwant: %v\nfull stream:\n%s", got, want, buf.String())
+	}
+}
+
 // TestStreamSSE_ToolCallWithContent verifies that when an upstream event
 // carries both content and a tool call delta, the content is forwarded
 // verbatim AND the tool call is coalesced — the client sees the content
