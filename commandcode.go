@@ -2490,6 +2490,54 @@ func ccInputBytes(raw json.RawMessage) []byte {
 	return []byte(ccInputStringLegacy(raw))
 }
 
+// ccInputAppend is ccInputBytes that appends into dst instead of
+// allocating: the reader's tool-call path reuses one scratch buffer, so
+// a whole stream of tool calls costs no per-call allocation (R99). The
+// returned bytes are valid until the next ccInputAppend call.
+func ccInputAppend(dst []byte, raw json.RawMessage) []byte {
+	if len(raw) == 0 {
+		return append(dst, '{', '}')
+	}
+	start := skipJSONSpace(raw, 0)
+	if start >= len(raw) {
+		return append(dst, raw...)
+	}
+	switch raw[start] {
+	case '"':
+		// unescapeJSONStringInto appends the decoded value onto dst, so the
+		// returned slice is already dst extended -- return it, do not copy.
+		if d, ok := appendJSONStringInto(dst, raw, start); ok {
+			return d
+		}
+		return append(dst, raw...)
+	case 'n':
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return dst
+		}
+		return append(dst, raw...)
+	}
+	end, ok := scanJSONValue(raw, start)
+	if !ok || skipJSONSpace(raw, end) != len(raw) {
+		return append(dst, ccInputStringLegacy(raw)...)
+	}
+	out, ok := appendCCCanonicalJSON(dst, raw, start, end)
+	if !ok {
+		return append(dst, ccInputStringLegacy(raw)...)
+	}
+	return out
+}
+
+// appendJSONStringInto decodes the JSON string at raw[start] and appends
+// its value bytes to dst. It declines exactly the forms the decoder
+// rejects: a non-string value, an unterminated string, trailing garbage.
+func appendJSONStringInto(dst []byte, raw json.RawMessage, start int) ([]byte, bool) {
+	_, _, end, ok := fastJSONString(raw, start)
+	if !ok || skipJSONSpace(raw, end) != len(raw) {
+		return nil, false
+	}
+	return unescapeJSONStringInto(dst, raw, start, end)
+}
+
 func ccInputStringLegacy(raw json.RawMessage) string {
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -2784,15 +2832,41 @@ type ccStreamToChatReader struct {
 	// scanScratch backs the per-line root scan in translateLineFast;
 	// reused across lines so the spans slice grows once per stream.
 	scanScratch []jsonSpan
+	// argScratch backs the canonical tool-call argument bytes:
+	// ccInputAppend appends one call's args and the chunk emitter escapes
+	// them straight into pend, so no per-call allocation remains (R99).
+	argScratch []byte
+	// tail is the per-reader chunk envelope tail: everything past the
+	// created timestamp is fixed for the life of the reader, so it is
+	// assembled once instead of re-appended per chunk (R99).
+	tail []byte
 }
 
 func newCCStreamToChatReader(src io.Reader, model string, created int64) *ccStreamToChatReader {
 	return &ccStreamToChatReader{
-		src:     src,
-		model:   model,
-		created: created,
-		id:      "chatcmpl-" + ccRandomHex(6),
+		src:        src,
+		model:      model,
+		created:    created,
+		id:         "chatcmpl-" + ccRandomHex(6),
+		pend:       make([]byte, 0, 512),
+		argScratch: make([]byte, 0, 256),
 	}
+}
+
+// buildTail assembles r.tail lazily: the chunk envelope tail every delta
+// carries after the created timestamp (R99).
+func (r *ccStreamToChatReader) buildTail() []byte {
+	if r.tail != nil {
+		return r.tail
+	}
+	t := r.tail
+	t = append(t, `,"id":`...)
+	t = appendJSONString(t, r.id)
+	t = append(t, `,"model":`...)
+	t = appendJSONString(t, r.model)
+	t = append(t, `,"object":"chat.completion.chunk"`...)
+	r.tail = t
+	return t
 }
 
 func (r *ccStreamToChatReader) Read(p []byte) (int, error) {
@@ -3103,11 +3177,12 @@ func (r *ccStreamToChatReader) translateLineFast(line []byte) bool {
 		if hasInput {
 			input = json.RawMessage(line[inputSpan.Start:inputSpan.End])
 		}
+		r.argScratch = ccInputAppend(r.argScratch[:0], input)
 		first := r.chunkIndex == 0
 		idx := r.toolCallIndex
 		r.chunkIndex++
 		r.toolCallIndex++
-		r.chunkToolCallBytes(id, name, ccInputBytes(input), idx, first)
+		r.chunkToolCallBytes(id, name, r.argScratch, idx, first)
 		return true
 	case "finish-step":
 		fr, ok := ccSpanString(line, root, "finishReason")
@@ -3776,7 +3851,7 @@ func (r *ccStreamToChatReader) appendChunkFinish(reason string, u *ccUsage) {
 	if reason == "" {
 		r.pend = append(r.pend, "null"...)
 	} else {
-		r.pend = appendJSONEncoded(r.pend, []byte(reason))
+		r.pend = appendJSONString(r.pend, reason)
 	}
 	r.pend = append(r.pend, `,"index":0}],`...)
 	r.appendEnvelopeTail(u)
@@ -3793,11 +3868,7 @@ func (r *ccStreamToChatReader) appendChunkSuffix() {
 func (r *ccStreamToChatReader) appendEnvelopeTail(u *ccUsage) {
 	r.pend = append(r.pend, `"created":`...)
 	r.pend = strconv.AppendInt(r.pend, r.created, 10)
-	r.pend = append(r.pend, `,"id":`...)
-	r.pend = appendJSONEncoded(r.pend, []byte(r.id))
-	r.pend = append(r.pend, `,"model":`...)
-	r.pend = appendJSONEncoded(r.pend, []byte(r.model))
-	r.pend = append(r.pend, `,"object":"chat.completion.chunk"`...)
+	r.pend = append(r.pend, r.buildTail()...)
 	if u != nil {
 		r.pend = append(r.pend, `,"usage":{"completion_tokens":`...)
 		r.pend = strconv.AppendInt(r.pend, int64(u.OutputTokens), 10)
