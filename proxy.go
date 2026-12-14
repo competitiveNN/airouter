@@ -3747,8 +3747,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				toolDeltaOnly := false
 				fused := foldPayload
 				if fused {
-					if tcIndex == nil && len(evFold.tools) > 0 {
+					if tcIndex == nil && (len(tcs) >= 4 || len(evFold.tools) > 4) {
 						tcIndex = make(streamTCIndex, 16)
+						for i := range tcs {
+							tcIndex[tcs[i].Index] = i
+						}
 					}
 					evFold.commitPending(pendingToolCalls, &ss.argsGrow)
 					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow, tcIndex)
@@ -3832,8 +3835,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				// runs the legacy sequence verbatim.
 				fused := foldPayload
 				if fused {
-					if tcIndex == nil && len(evFold.tools) > 0 {
+					if tcIndex == nil && (len(tcs) >= 4 || len(evFold.tools) > 4) {
 						tcIndex = make(streamTCIndex, 16)
+						for i := range tcs {
+							tcIndex[tcs[i].Index] = i
+						}
 					}
 					evFold.commitAccumulate(&acc, &tcs, reasoning, &ss.argsGrow, tcIndex)
 					out.Reset()
