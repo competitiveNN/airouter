@@ -1447,11 +1447,15 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 	var systemBlocks []map[string]any
 	// toolNameMap needs every assistant tool call before conversion.
 	toolNameMap := map[string]string{}
+	var mScratch []jsonSpan
 	for _, el := range elems {
 		if el.Start < 0 || el.Start >= len(clientBody) || clientBody[el.Start] != '{' {
 			return nil, false
 		}
-		mObj, ok := jsonObjectAt(clientBody, el)
+		var mObj jsonObject
+		var mok bool
+		mObj, mScratch, mok = jsonObjectAtScratch(clientBody, el, mScratch)
+		ok := mok
 		if !ok {
 			return nil, false
 		}
