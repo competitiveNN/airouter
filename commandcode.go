@@ -2780,7 +2780,10 @@ func (r *ccStreamToChatReader) pump() error {
 	n, err := r.src.Read(buf)
 	if n > 0 {
 		r.carry = append(r.carry, buf[:n]...)
-		var out []byte
+		// Append translations directly to pend in line order (R96):
+		// the old build-out-then-prepend copied pend on every pump.
+		produced := false
+		consumed := false
 		for {
 			idx := bytes.IndexByte(r.carry, '\n')
 			if idx < 0 {
@@ -2788,17 +2791,19 @@ func (r *ccStreamToChatReader) pump() error {
 			}
 			line := bytes.TrimRight(r.carry[:idx], "\r")
 			r.carry = r.carry[idx+1:]
+			consumed = true
 			if translated := r.translateLine(line); len(translated) > 0 {
-				out = append(out, translated...)
+				r.pend = append(r.pend, translated...)
+				produced = true
 			}
 		}
-		if len(out) > 0 {
-			// Fully consumed carry: reset instead of letting the
-			// re-sliced tail pin ever-growing backing arrays.
-			if len(r.carry) == 0 {
-				r.carry = r.carry[:0]
-			}
-			r.pend = append(out, r.pend...)
+		if consumed && len(r.carry) > 0 {
+			// Compact a partially consumed carry to the front so the
+			// backing does not pin every byte ever read (R96);
+			// lines already extracted were copied out by translateLine.
+			r.carry = append(r.carry[:0], r.carry...)
+		}
+		if produced {
 			return nil
 		}
 	}
@@ -3319,7 +3324,7 @@ func ccFirstNonEmpty(vals ...string) string {
 // emitter walked: same sorted wire bytes, no map/slice allocation per
 // chunk (R93).
 func (r *ccStreamToChatReader) chunkContent(text string, withRole bool) []byte {
-	out := r.chunkPrefix()
+	out := r.chunkPrefixSized(len(text))
 	if withRole {
 		out = append(out, `{"content":`...)
 	} else {
@@ -3335,7 +3340,7 @@ func (r *ccStreamToChatReader) chunkContent(text string, withRole bool) []byte {
 }
 
 func (r *ccStreamToChatReader) chunkReasoning(text string, withRole bool) []byte {
-	out := r.chunkPrefix()
+	out := r.chunkPrefixSized(len(text))
 	out = append(out, `{"reasoning_content":`...)
 	out = appendJSONEncoded(out, []byte(text))
 	if withRole {
@@ -3347,7 +3352,7 @@ func (r *ccStreamToChatReader) chunkReasoning(text string, withRole bool) []byte
 }
 
 func (r *ccStreamToChatReader) chunkToolCall(id, name, arguments string, index int, first bool) []byte {
-	out := r.chunkPrefix()
+	out := r.chunkPrefixSized(len(id) + len(name) + len(arguments))
 	out = append(out, `{"tool_calls":[{"function":{"arguments":`...)
 	out = appendJSONEncoded(out, []byte(arguments))
 	out = append(out, `,"name":`...)
@@ -3366,13 +3371,17 @@ func (r *ccStreamToChatReader) chunkToolCall(id, name, arguments string, index i
 }
 
 func (r *ccStreamToChatReader) chunkFinish(reason string, u *ccUsage) []byte {
-	out := r.chunkPrefix()
+	out := r.chunkPrefixSized(len(reason))
 	out = append(out, "{}"...)
 	return r.chunkSuffix(out, reason, u)
 }
 
-func (r *ccStreamToChatReader) chunkPrefix() []byte {
-	out := make([]byte, 0, 512)
+// chunkPrefixSized pre-sizes the chunk buffer to the fixed envelope
+// (~192B: prefix, suffix, id/model/created) plus the payload hint,
+// so short deltas stop paying a 512B allocation and long ones stop
+// paying growth copies (R96).
+func (r *ccStreamToChatReader) chunkPrefixSized(payloadHint int) []byte {
+	out := make([]byte, 0, 192+payloadHint)
 	out = append(out, `data: {"choices":[{"delta":`...)
 	return out
 }
