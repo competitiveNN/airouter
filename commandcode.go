@@ -1436,6 +1436,116 @@ func ccSpanDecodeString(body []byte, span jsonSpan) string {
 	return string(body[span.Start+1 : span.End-1])
 }
 
+// ccPlainEmpty reports whether the plain string at span is the empty
+// string: the span is exactly the two quotes. Equivalent to
+// ccSpanDecodeString(...) == "" without the copy, so a caller that only
+// needs the emptiness fact does not allocate.
+func ccPlainEmpty(span jsonSpan) bool { return span.End-span.Start == 2 }
+
+// ccAppendSpanStringHTML appends the JSON string at body[span] escaped
+// exactly the way json.Marshal escapes it, proving plainness in the SAME
+// pass (R82). The old triple -- ccIsPlainStringSpan (escape probe, quote
+// probe, utf8.Valid), ccSpanDecodeString (copy) and
+// ccAppendJSONStringHTML (utf8.ValidString again, then the SWAR walk) --
+// walked one plain string five times and copied it twice, and the R79
+// zero-copy splice failed precisely because it kept that structure while
+// removing only the copy. One word walk now owns the whole decision: a
+// clean word advances, a high byte is validated by utf8.DecodeRune, an
+// escaped byte is emitted and everything else is copied verbatim.
+//
+// ok=false is returned exactly where ccIsPlainStringSpan declined (an
+// embedded quote or backslash, invalid UTF-8, a malformed span). Those
+// values still reach the whole-body slow path, which decodes the string
+// and marshals it -- producing the same bytes as the old call sequence.
+// dst is left partially written on a decline; callers discard it.
+func ccAppendSpanStringHTML(dst, body []byte, span jsonSpan) ([]byte, bool) {
+	if span.Start < 0 || span.End > len(body) || span.End-span.Start < 2 {
+		return dst, false
+	}
+	if body[span.Start] != '"' || body[span.End-1] != '"' {
+		return dst, false
+	}
+	s := body[span.Start+1 : span.End-1]
+	dst = append(dst, '"')
+	start, i := 0, 0
+	for i < len(s) {
+		if i+8 <= len(s) && !ccWordNeedsEscape(binary.LittleEndian.Uint64(s[i:i+8])) {
+			i += 8
+			continue
+		}
+		c := s[i]
+		if c >= 0x80 {
+			r, size := utf8.DecodeRune(s[i:])
+			if size == 1 {
+				return dst, false // invalid UTF-8: the slow path owns it
+			}
+			if r == 0x2028 || r == 0x2029 {
+				// The only two valid runes json.Marshal escapes; every
+				// other multi-byte sequence passes through verbatim.
+				dst = append(dst, s[start:i]...)
+				if r == 0x2028 {
+					dst = append(dst, `\u2028`...)
+				} else {
+					dst = append(dst, `\u2029`...)
+				}
+				i += size
+				start = i
+				continue
+			}
+			i += size
+			continue
+		}
+		if c == '"' || c == '\\' {
+			return dst, false
+		}
+		esc, n := ccJSONByteEscapeB(s, i, c)
+		if esc == "" {
+			i++
+			continue
+		}
+		dst = append(dst, s[start:i]...)
+		dst = append(dst, esc...)
+		i += n
+		start = i
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"'), true
+}
+
+// ccJSONByteEscapeB is ccJSONByteEscape over a byte slice: the span fast
+// path writes from the request body instead of a decoded copy. Both must
+// stay identical (TestCCJSONByteEscapeParity).
+func ccJSONByteEscapeB(s []byte, i int, c byte) (string, int) {
+	switch c {
+	case '"':
+		return `\"`, 1
+	case '\\':
+		return `\\`, 1
+	case '\n':
+		return `\n`, 1
+	case '\r':
+		return `\r`, 1
+	case '\t':
+		return `\t`, 1
+	case '<':
+		return `\u003c`, 1
+	case '>':
+		return `\u003e`, 1
+	case '&':
+		return `\u0026`, 1
+	}
+	if c < 0x20 {
+		return ccCtrlEscapes[c], 1
+	}
+	if c == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
+		if s[i+2] == 0xa8 {
+			return `\u2028`, 3
+		}
+		return `\u2029`, 3
+	}
+	return "", 1
+}
+
 // ccPrepareEnvelopeFast is the R71 span fast path for ccPrepareEnvelope:
 // it locates the messages array with the jsonspan scanner, decodes only
 // the scalar/role/tool fields per message, and converts plain-string
@@ -1557,16 +1667,12 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 	type spanMsg struct {
 		role            string
 		content         jsonSpan
-		hasContent      bool
 		reasoning       string
 		toolCalls       []ccClientMessageToolCall
-		rawToolCalls    json.RawMessage
 		toolCallID      string
 		name            string
-		plainText       string
 		isPlain         bool
-		isNull          bool
-		isEmpty         bool
+		plainEmpty      bool
 		isArrayFallback bool
 	}
 	var msgs []spanMsg
@@ -1574,6 +1680,11 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 	// toolNameMap needs every assistant tool call before conversion.
 	toolNameMap := map[string]string{}
 	var mScratch []jsonSpan
+	// The session-id leading run and the content copies it needs are
+	// collected during this walk, in msgs order, so the spliced assembly
+	// pass below reads content straight out of clientBody.
+	var sessUsers []string
+	lead := true
 	for _, el := range elems {
 		if el.Start < 0 || el.Start >= len(clientBody) || clientBody[el.Start] != '{' {
 			return nil, false
@@ -1624,24 +1735,23 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 			}
 			sm.name = ccSpanDecodeString(clientBody, sp)
 		}
+		// Content state: a plain string, or a non-string span that forces
+		// the whole-body fallback. Null and absent content need no flag --
+		// every role renders them as "".
 		if sp, f := findJSONMember(mObj, "content"); f {
-			sm.content, sm.hasContent = sp, true
+			sm.content = sp
 			tok := clientBody[sp.Start:sp.End]
 			switch {
-			case len(tok) == 0:
-				sm.isEmpty = true
 			case tok[0] == '"':
-				if !ccIsPlainStringSpan(clientBody, sp) {
-					return nil, false
-				}
-				sm.plainText, sm.isPlain = ccSpanDecodeString(clientBody, sp), true
-			case string(tok) == "null":
-				sm.isNull = true
+				// Plainness is proven by the fused write below
+				// (ccAppendSpanStringHTML); a decline there takes
+				// the same whole-body slow path this probe used to.
+				sm.isPlain = true
+				sm.plainEmpty = ccPlainEmpty(sp)
+			case len(tok) == 0 || string(tok) == "null":
 			default:
 				sm.isArrayFallback = true
 			}
-		} else {
-			sm.isEmpty = true
 		}
 		if role == "assistant" {
 			if sp, f := findJSONMember(mObj, "tool_calls"); f {
@@ -1683,10 +1793,19 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 			}
 			// System blocks from the plain/null/empty content already
 			// decoded above; mirrors ccSystemBlocks string/null/absent.
-			if sm.isPlain && sm.plainText != "" {
-				systemBlocks = append(systemBlocks, map[string]any{"type": "text", "text": sm.plainText})
+			if sm.isPlain && !sm.plainEmpty {
+				systemBlocks = append(systemBlocks, map[string]any{"type": "text", "text": ccSpanDecodeString(clientBody, sm.content)})
 			}
 			continue
+		}
+		// Session-id leading run is collected here, in msgs order, so the
+		// assembly pass below never needs the decoded content copy.
+		if lead {
+			if sm.role == "assistant" || sm.role == "tool" {
+				lead = false
+			} else if sm.isPlain && !sm.plainEmpty {
+				sessUsers = append(sessUsers, ccSpanDecodeString(clientBody, sm.content))
+			}
 		}
 		msgs = append(msgs, sm)
 	}
@@ -1702,23 +1821,17 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 	// json.Marshal(ccMessages) -- pinned by TestCCSpanMsgJSONMatchesMap.
 	// No converted tree exists, so ccDeriveSessionID's inputs are
 	// collected here (model is resolved at assembly time).
-	msgJSON := make([]byte, 0, len(clientBody)/2+64)
+	// Capacity: the messages array span is the source of every emitted
+	// byte, plus ~48 bytes of scaffolding per message. Sizing it at that
+	// (not len(clientBody)/2) avoids the one doubling append on a
+	// message-heavy body and still costs nothing on a tools-heavy one,
+	// whose message span is a small slice of the request.
+	msgJSON := make([]byte, 0, (msgsSpan.End-msgsSpan.Start)+64+48*len(elems))
 	msgJSON = append(msgJSON, '[')
-	var sessUsers []string
-	lead := true
 	for i := range msgs {
 		sm := &msgs[i]
 		if sm.isArrayFallback {
 			return nil, false
-		}
-		if lead {
-			// Only the leading run of user messages feeds the session id;
-			// an unknown role converts to user, exactly as the map path.
-			if sm.role == "assistant" || sm.role == "tool" {
-				lead = false
-			} else if sm.isPlain && sm.plainText != "" {
-				sessUsers = append(sessUsers, sm.plainText)
-			}
 		}
 		if i > 0 {
 			msgJSON = append(msgJSON, ',')
@@ -1732,9 +1845,12 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 			msgJSON = append(msgJSON, `{"content":[{"text":`...)
 			msgJSON = ccAppendJSONStringHTML(msgJSON, reasoning)
 			msgJSON = append(msgJSON, `,"type":"reasoning"}`...)
-			if sm.isPlain && sm.plainText != "" {
+			if sm.isPlain && !sm.plainEmpty {
 				msgJSON = append(msgJSON, `,{"text":`...)
-				msgJSON = ccAppendJSONStringHTML(msgJSON, sm.plainText)
+				var wok bool
+				if msgJSON, wok = ccAppendSpanStringHTML(msgJSON, clientBody, sm.content); !wok {
+					return nil, false
+				}
 				msgJSON = append(msgJSON, `,"type":"text"}`...)
 			}
 			for _, tc := range sm.toolCalls {
@@ -1756,29 +1872,35 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 			if name == "" {
 				name = sm.name
 			}
-			outVal := ""
-			if sm.isPlain {
-				outVal = sm.plainText
-			}
 			// Non-plain spans that reach here are null/absent only (array,
 			// numeric and object spans decline via isArrayFallback above);
 			// ccToolOutputValue maps both to "".
 			msgJSON = append(msgJSON, `{"content":[{"output":{"type":"text","value":`...)
-			msgJSON = ccAppendJSONStringHTML(msgJSON, outVal)
+			if sm.isPlain {
+				var wok bool
+				if msgJSON, wok = ccAppendSpanStringHTML(msgJSON, clientBody, sm.content); !wok {
+					return nil, false
+				}
+			} else {
+				msgJSON = append(msgJSON, `""`...)
+			}
 			msgJSON = append(msgJSON, `},"toolCallId":`...)
 			msgJSON = ccAppendJSONStringHTML(msgJSON, sm.toolCallID)
 			msgJSON = append(msgJSON, `,"toolName":`...)
 			msgJSON = ccAppendJSONStringHTML(msgJSON, name)
 			msgJSON = append(msgJSON, `,"type":"tool-result"}],"role":"tool"}`...)
 		default: // "user" and any unknown role, both converted to user
-			txt := ""
-			if sm.isPlain {
-				txt = sm.plainText
-			}
 			// As for tool above: non-plain reaching here is null/absent,
 			// both "" under ccStringContent.
 			msgJSON = append(msgJSON, `{"content":[{"text":`...)
-			msgJSON = ccAppendJSONStringHTML(msgJSON, txt)
+			if sm.isPlain {
+				var wok bool
+				if msgJSON, wok = ccAppendSpanStringHTML(msgJSON, clientBody, sm.content); !wok {
+					return nil, false
+				}
+			} else {
+				msgJSON = append(msgJSON, `""`...)
+			}
 			msgJSON = append(msgJSON, `,"type":"text"}],"role":"user"}`...)
 		}
 	}
