@@ -2745,6 +2745,9 @@ type ccStreamToChatReader struct {
 	// reported (finish-step / finish usage). It feeds the
 	// zero-output guard below.
 	outputTokens int
+	// scanScratch backs the per-line root scan in translateLineFast;
+	// reused across lines so the spans slice grows once per stream.
+	scanScratch []jsonSpan
 }
 
 func newCCStreamToChatReader(src io.Reader, model string, created int64) *ccStreamToChatReader {
@@ -2790,6 +2793,11 @@ func (r *ccStreamToChatReader) pump() error {
 			}
 		}
 		if len(out) > 0 {
+			// Fully consumed carry: reset instead of letting the
+			// re-sliced tail pin ever-growing backing arrays.
+			if len(r.carry) == 0 {
+				r.carry = r.carry[:0]
+			}
 			r.pend = append(out, r.pend...)
 			return nil
 		}
@@ -2842,6 +2850,9 @@ func (r *ccStreamToChatReader) translateLine(line []byte) []byte {
 	// SSE-framed upstream works too.
 	if bytes.HasPrefix(trimmed, []byte("data:")) {
 		trimmed = bytes.TrimSpace(trimmed[5:])
+	}
+	if out, handled := r.translateLineFast(trimmed); handled {
+		return out
 	}
 	var ev ccEvent
 	if err := json.Unmarshal(trimmed, &ev); err != nil || ev.Type == "" {
@@ -2942,19 +2953,121 @@ func (r *ccStreamToChatReader) translateLine(line []byte) []byte {
 	}
 }
 
+// translateLineFast handles the text/reasoning/no-op event kinds from
+// spans instead of a full ccEvent decode (R94). handled=false declines
+// to the decode below for every shape the span walk cannot prove
+// identical: a duplicated "type", an escaped key anywhere, a field
+// the branch reads that is not a decodable string, or a root that is
+// not a single object. The text it returns view the line bytes, which
+// outlive the call (pump copies the chunk out before the next read).
+func (r *ccStreamToChatReader) translateLineFast(line []byte) ([]byte, bool) {
+	root, ok := scanJSONObjectScratch(line, r.scanScratch)
+	r.scanScratch = root.Spans
+	if !ok || hasEscapedKey(line, root) || countJSONMember(root, "type") != 1 {
+		return nil, false
+	}
+	typ, ok := ccSpanString(line, root, "type")
+	if !ok {
+		return nil, false
+	}
+	switch typ {
+	case "text-delta":
+		text, ok := ccSpanString(line, root, "text")
+		if !ok {
+			return nil, false
+		}
+		if text == "" {
+			text, ok = ccSpanString(line, root, "delta")
+			if !ok {
+				return nil, false
+			}
+		}
+		if text == "" {
+			return nil, true
+		}
+		withRole := r.chunkIndex == 0
+		r.chunkIndex++
+		return r.chunkContent(text, withRole), true
+	case "reasoning-delta":
+		text, ok := ccSpanString(line, root, "text")
+		if !ok {
+			return nil, false
+		}
+		if text == "" {
+			return nil, true
+		}
+		withRole := r.chunkIndex == 0
+		r.chunkIndex++
+		return r.chunkReasoning(text, withRole), true
+	case "tool-call", "finish-step", "finish", "error":
+		return nil, false
+	default:
+		// text-start, reasoning-start, start, start-step, reasoning-end,
+		// provider-metadata, tool-input-*, tool-error, text-end: no
+		// user-visible content. A line with no "type" member reads ""
+		// here and the decode declines it the same way (ev.Type=="").
+		return nil, true
+	}
+}
+
+// aggregateLineFast is translateLineFast's twin for ccAggregateStream:
+// text/reasoning deltas folded from spans, no-op kinds skipped.
+// handled=false declines to the ccEvent decode.
+func aggregateLineFast(line []byte, fullText, reasoningText *strings.Builder, scratch *[]jsonSpan) bool {
+	root, ok := scanJSONObjectScratch(line, *scratch)
+	*scratch = root.Spans
+	if !ok || hasEscapedKey(line, root) || countJSONMember(root, "type") != 1 {
+		return false
+	}
+	typ, ok := ccSpanString(line, root, "type")
+	if !ok {
+		return false
+	}
+	switch typ {
+	case "text-delta":
+		text, ok := ccSpanString(line, root, "text")
+		if !ok {
+			return false
+		}
+		if text == "" {
+			text, ok = ccSpanString(line, root, "delta")
+			if !ok {
+				return false
+			}
+		}
+		fullText.WriteString(text)
+		return true
+	case "reasoning-delta":
+		text, ok := ccSpanString(line, root, "text")
+		if !ok {
+			return false
+		}
+		reasoningText.WriteString(text)
+		return true
+	case "tool-call", "finish-step", "finish", "error":
+		return false
+	default:
+		return true
+	}
+}
+
+// ccSpanString reads member name from root as a string: absent or null
+// reads "" (the decoder's zero value); a decodable string reads its
+// value; anything else declines.
+func ccSpanString(line []byte, root jsonObject, name string) (string, bool) {
+	span, found := findJSONMember(root, name)
+	if !found {
+		return "", true
+	}
+	return spanStringValue(line, span)
+}
+
 // ccFirstNonEmpty returns the first non-empty string.
 func ccFirstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if v != "" {
 			return v
 		}
-	}
-	return ""
-}
-
-func anyStr(v any) string {
-	if s, ok := v.(string); ok {
-		return s
 	}
 	return ""
 }
@@ -3068,16 +3181,25 @@ func (r *ccStreamToChatReader) errorChunk(message string) []byte {
 // Chat Completions object. It returns an error when the upstream did
 // not reach a finish event (truncated) or produced zero output tokens,
 // so the caller treats the attempt as failed and falls back.
+// ccAggToolCall is one accumulated tool call in ccAggregateStream
+// (R94: a typed record instead of nested maps read back via anyStr).
+type ccAggToolCall struct {
+	id        string
+	name      string
+	arguments string
+}
+
 func ccAggregateStream(body []byte, model string, created int64) ([]byte, error) {
 	var (
 		fullText            strings.Builder
 		reasoningText       strings.Builder
-		toolCalls           []map[string]any
+		toolCalls           []ccAggToolCall
 		sawFinish           bool
 		finishReason        = "stop"
 		usage               *ccUsage
 		upstreamError       string
 		upstreamErrorStatus int
+		scanScratch         []jsonSpan
 	)
 
 	scanner := bufio.NewScanner(bytes.NewReader(body))
@@ -3089,6 +3211,9 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 		}
 		if bytes.HasPrefix(line, []byte("data:")) {
 			line = bytes.TrimSpace(line[5:])
+		}
+		if aggregateLineFast(line, &fullText, &reasoningText, &scanScratch) {
+			continue
 		}
 		var ev ccEvent
 		if err := json.Unmarshal(line, &ev); err != nil || ev.Type == "" {
@@ -3108,14 +3233,7 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 			if id == "" {
 				id = "call_" + ccRandomHex(6)
 			}
-			toolCalls = append(toolCalls, map[string]any{
-				"id":   id,
-				"type": "function",
-				"function": map[string]any{
-					"name":      ev.ToolName,
-					"arguments": ccInputString(ev.Input),
-				},
-			})
+			toolCalls = append(toolCalls, ccAggToolCall{id: id, name: ev.ToolName, arguments: ccInputString(ev.Input)})
 		case "finish-step":
 			sawFinish = true
 			if ev.FinishReason != "" {
@@ -3204,19 +3322,12 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 				out = append(out, ',')
 			}
 			out = append(out, `{"function":{"arguments":`...)
-			if fn, ok := tc["function"].(map[string]any); ok {
-				out = appendJSONEncoded(out, []byte(anyStr(fn["arguments"])))
-				out = append(out, `,"name":`...)
-				out = appendJSONEncoded(out, []byte(anyStr(fn["name"])))
-				out = append(out, '}')
-			} else {
-				out = append(out, "null"...)
-			}
-			out = append(out, `,"id":`...)
-			out = appendJSONEncoded(out, []byte(anyStr(tc["id"])))
-			out = append(out, `,"type":`...)
-			out = appendJSONEncoded(out, []byte(anyStr(tc["type"])))
-			out = append(out, '}')
+			out = appendJSONEncoded(out, []byte(tc.arguments))
+			out = append(out, `,"name":`...)
+			out = appendJSONEncoded(out, []byte(tc.name))
+			out = append(out, `},"id":`...)
+			out = appendJSONEncoded(out, []byte(tc.id))
+			out = append(out, `,"type":"function"}`...)
 		}
 		out = append(out, ']')
 	}
