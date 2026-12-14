@@ -279,11 +279,13 @@ func TestCCBuildEnvelopeAssistantToolCallAndToolResult(t *testing.T) {
 	}
 }
 
-// TestCCLineFastPathParity pins the span fast path (R94) to the
+// TestCCLineFastPathParity pins the span fast path (R94/R95) to the
 // ccEvent decode's semantics on both readers: text via text or delta,
 // last-duplicate wins, null reads "", escaped keys and duplicated
 // "type" decline to the decode, non-string text declines, no-op kinds
-// emit nothing, and tool-call/finish lines still take the decode.
+// emit nothing, tool-call/finish lines read from spans, and a usage
+// shape the span reader cannot judge (float, negative, escaped key)
+// declines to the decode.
 func TestCCLineFastPathParity(t *testing.T) {
 	lines := []string{
 		`{"type":"text-delta","text":"hello"}`,
@@ -350,6 +352,54 @@ func TestCCLineFastPathParity(t *testing.T) {
 	}
 	if strings.Contains(agg.Choices[0].Message.Content, "dup type") {
 		t.Errorf("duplicated-type line leaked into aggregate: %q", agg.Choices[0].Message.Content)
+	}
+
+	// R95 shapes: finish-step usage, finish without totalUsage (falls
+	// back to the step usage), a float usage token (declines to the
+	// decode, which folds it), and an escaped usage key (declines).
+	lines2 := []string{
+		`{"type":"finish-step","finishReason":"tool-calls","usage":{"inputTokens":7,"outputTokens":3,"cachedInputTokens":1}}`,
+		`{"type":"tool-call","toolCallId":"c2","toolName":"g","input":"raw"}`,
+		`{"type":"finish","finishReason":"tool-calls"}`,
+	}
+	joined2 := strings.Join(lines2, "\n") + "\n"
+	r2 := newCCStreamToChatReader(strings.NewReader(joined2), "m", 1)
+	raw2, _ := io.ReadAll(r2)
+	for _, want := range []string{`"name":"g"`, `"arguments":"raw"`, `"completion_tokens":3`, `"prompt_tokens":7`, `"cached_tokens":1`, `"finish_reason":"tool_calls"`} {
+		if !strings.Contains(string(raw2), want) {
+			t.Errorf("stream2 missing %q:\n%s", want, raw2)
+		}
+	}
+	body2, err := ccAggregateStream([]byte(joined2), "m", 42)
+	if err != nil {
+		t.Fatalf("aggregate2: %v", err)
+	}
+	for _, want := range []string{`"arguments":"raw"`, `"completion_tokens":3`, `"finish_reason":"tool_calls"`} {
+		if !strings.Contains(string(body2), want) {
+			t.Errorf("aggregate2 missing %q:\n%s", want, body2)
+		}
+	}
+
+	lines3 := []string{
+		`{"type":"text-delta","text":"x"}`,
+		`{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":10,"outputTokens":5.9,"cachedInputTokens":2}}`,
+	}
+	// A float usage token declines to the decode, which errors the
+	// whole line (cannot unmarshal 5.9 into int): the finish never
+	// lands, so the reader surfaces the truncation error at EOF.
+	r3 := newCCStreamToChatReader(strings.NewReader(strings.Join(lines3, "\n")+"\n"), "m", 1)
+	raw3, _ := io.ReadAll(r3)
+	if !strings.Contains(string(raw3), "truncated") {
+		t.Errorf("float usage line was not dropped by the decode:\n%s", raw3)
+	}
+	lines4 := []string{
+		`{"type":"text-delta","text":"x"}`,
+		`{"type":"finish","finishReason":"stop","totalUsage":{"input\u0054okens":10,"outputTokens":6}}`,
+	}
+	r4 := newCCStreamToChatReader(strings.NewReader(strings.Join(lines4, "\n")+"\n"), "m", 1)
+	raw4, _ := io.ReadAll(r4)
+	if !strings.Contains(string(raw4), `"completion_tokens":6`) || !strings.Contains(string(raw4), `"prompt_tokens":10`) {
+		t.Errorf("escaped usage key did not decode:\n%s", raw4)
 	}
 }
 
