@@ -26,6 +26,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -522,6 +523,12 @@ func ccDeriveSessionID(apiKey string, params map[string]any) string {
 	sum := h.Sum(nil)[:16]
 	sum[6] = (sum[6] & 0x0f) | 0x40
 	sum[8] = (sum[8] & 0x3f) | 0x80
+	return ccSessionUUID(sum)
+}
+
+// ccSessionUUID formats a 16-byte digest as the CLI's uuid-shaped
+// session id (version 4, variant 1 bits set by the caller).
+func ccSessionUUID(sum []byte) string {
 	hx := hex.EncodeToString(sum)
 	return fmt.Sprintf("%s-%s-%s-%s-%s", hx[0:8], hx[8:12], hx[12:16], hx[16:20], hx[20:32])
 }
@@ -613,6 +620,20 @@ type ccEnvelopeParts struct {
 	msgJSON   []byte
 	sysJSON   []byte
 	toolsJSON []byte
+	// fastSession is non-nil when msgJSON was spliced from the client's
+	// spans (R74) instead of marshaling ccMessages: no converted tree
+	// exists, so these are the values ccDeriveSessionID reads. The
+	// model is resolved by the assembly (it takes the endpoint model).
+	fastSession *ccFastSession
+}
+
+// ccFastSession carries the ccDeriveSessionID inputs for a
+// span-spliced envelope (R74): the leading user texts. The model is
+// resolved by the assembly; system texts are never hashed today (the
+// derive's []any assertion never fires on []map[string]any blocks), so
+// they are not carried here.
+type ccFastSession struct {
+	users []string
 }
 
 // ccPrepareEnvelope decodes the client body and converts it to CC wire
@@ -750,23 +771,29 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 	}
 	resultModel = model
 
-	// Session derivation reads the same values the params map carried
-	// (model, system texts, leading user texts); build the lookup map
-	// over the converted trees exactly as before. It is never marshaled:
-	// the params object below is written by hand over the pre-marshaled
-	// fragments, in the same key-sorted order json.Marshal gave the map.
-	params := map[string]any{
-		"model":    model,
-		"messages": parts.ccMessages,
+	// Resolve the session id now, so threadId and x-session-id agree.
+	// A span-spliced envelope (R74) carries no converted tree, so its
+	// inputs arrive directly; both forms hash the same values in the
+	// same order, and both honor the client header precedence.
+	if parts.fastSession != nil {
+		sessionID = ccDeriveSessionIDFast(clientHeaders, apiKey, model, parts.fastSession)
+	} else {
+		// Session derivation reads the same values the params map
+		// carried (model, system texts, leading user texts); build the
+		// lookup map over the converted trees exactly as before. It is
+		// never marshaled: the params object below is written by hand
+		// over the pre-marshaled fragments, in the same key-sorted
+		// order json.Marshal gave the map.
+		params := map[string]any{
+			"model":    model,
+			"messages": parts.ccMessages,
+		}
+		if len(parts.systemBlocks) > 0 {
+			params["system"] = parts.systemBlocks
+		}
+		sessionID = ccSessionID(clientHeaders, apiKey, params)
+		_ = params
 	}
-	if len(parts.systemBlocks) > 0 {
-		params["system"] = parts.systemBlocks
-	}
-
-	// Resolve the session id now that params is built, so threadId and
-	// x-session-id agree.
-	sessionID = ccSessionID(clientHeaders, apiKey, params)
-	_ = params
 
 	prof := ccNewDeviceProfile()
 	config := map[string]any{
@@ -1537,111 +1564,120 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 			systemBlocks[i]["text"] = text + "\n"
 		}
 	}
-	ccMessages := make([]any, 0, len(msgs))
-	for _, sm := range msgs {
+	// R74: splice msgJSON from the decoded spans instead of building a
+	// converted []any tree and marshaling it. The emitted key order is
+	// the one json.Marshal gives those maps (alphabetical) and every
+	// string is escaped the same way, so the bytes are identical to
+	// json.Marshal(ccMessages) -- pinned by TestCCSpanMsgJSONMatchesMap.
+	// No converted tree exists, so ccDeriveSessionID's inputs are
+	// collected here (model is resolved at assembly time).
+	msgJSON := make([]byte, 0, len(clientBody)/2+64)
+	msgJSON = append(msgJSON, '[')
+	var sessUsers []string
+	lead := true
+	for i := range msgs {
+		sm := &msgs[i]
 		if sm.isArrayFallback {
 			return nil, false
 		}
-		var rawContent json.RawMessage
-		if sm.hasContent {
-			rawContent = json.RawMessage(clientBody[sm.content.Start:sm.content.End])
+		if lead {
+			// Only the leading run of user messages feeds the session id;
+			// an unknown role converts to user, exactly as the map path.
+			if sm.role == "assistant" || sm.role == "tool" {
+				lead = false
+			} else if sm.isPlain && sm.plainText != "" {
+				sessUsers = append(sessUsers, sm.plainText)
+			}
+		}
+		if i > 0 {
+			msgJSON = append(msgJSON, ',')
 		}
 		switch sm.role {
-		case "user":
-			if sm.isPlain {
-				ccMessages = append(ccMessages, map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": sm.plainText}}})
-			} else if sm.isNull {
-				ccMessages = append(ccMessages, map[string]any{"role": "user", "content": ccUserContent(json.RawMessage("null"))})
-			} else {
-				ccMessages = append(ccMessages, map[string]any{"role": "user", "content": ccUserContent(rawContent)})
-			}
 		case "assistant":
 			reasoning := sm.reasoning
 			if reasoning == "" {
 				reasoning = ccMissingReasoning
 			}
-			parts := []any{map[string]any{"type": "reasoning", "text": reasoning}}
-			if sm.isPlain {
-				if sm.plainText != "" {
-					parts = append(parts, map[string]any{"type": "text", "text": sm.plainText})
-				}
-			} else if sm.isNull || sm.isEmpty {
-				// ccAssistantContent returns (nil,false) for null/absent.
-			} else {
-				return nil, false
+			msgJSON = append(msgJSON, `{"content":[{"text":`...)
+			msgJSON = ccAppendJSONStringHTML(msgJSON, reasoning)
+			msgJSON = append(msgJSON, `,"type":"reasoning"}`...)
+			if sm.isPlain && sm.plainText != "" {
+				msgJSON = append(msgJSON, `,{"text":`...)
+				msgJSON = ccAppendJSONStringHTML(msgJSON, sm.plainText)
+				msgJSON = append(msgJSON, `,"type":"text"}`...)
 			}
 			for _, tc := range sm.toolCalls {
-				parts = append(parts, map[string]any{
-					"type":       "tool-call",
-					"toolCallId": tc.ID,
-					"toolName":   tc.Function.Name,
-					"input":      ccParseToolInput(tc.Function.Arguments),
-				})
+				in, merr := json.Marshal(ccParseToolInput(tc.Function.Arguments))
+				if merr != nil {
+					return nil, false
+				}
+				msgJSON = append(msgJSON, `,{"input":`...)
+				msgJSON = append(msgJSON, in...)
+				msgJSON = append(msgJSON, `,"toolCallId":`...)
+				msgJSON = ccAppendJSONStringHTML(msgJSON, tc.ID)
+				msgJSON = append(msgJSON, `,"toolName":`...)
+				msgJSON = ccAppendJSONStringHTML(msgJSON, tc.Function.Name)
+				msgJSON = append(msgJSON, `,"type":"tool-call"}`...)
 			}
-			ccMessages = append(ccMessages, map[string]any{"role": "assistant", "content": parts})
+			msgJSON = append(msgJSON, `],"role":"assistant"}`...)
 		case "tool":
 			name := toolNameMap[sm.toolCallID]
 			if name == "" {
 				name = sm.name
 			}
-			var outVal string
+			outVal := ""
 			if sm.isPlain {
 				outVal = sm.plainText
-			} else {
-				outVal = ccToolOutputValue(rawContent)
 			}
-			ccMessages = append(ccMessages, map[string]any{
-				"role": "tool",
-				"content": []any{map[string]any{
-					"type":       "tool-result",
-					"toolCallId": sm.toolCallID,
-					"toolName":   name,
-					"output":     map[string]any{"type": "text", "value": outVal},
-				}},
-			})
-		default:
-			var txt string
+			// Non-plain spans that reach here are null/absent only (array,
+			// numeric and object spans decline via isArrayFallback above);
+			// ccToolOutputValue maps both to "".
+			msgJSON = append(msgJSON, `{"content":[{"output":{"type":"text","value":`...)
+			msgJSON = ccAppendJSONStringHTML(msgJSON, outVal)
+			msgJSON = append(msgJSON, `},"toolCallId":`...)
+			msgJSON = ccAppendJSONStringHTML(msgJSON, sm.toolCallID)
+			msgJSON = append(msgJSON, `,"toolName":`...)
+			msgJSON = ccAppendJSONStringHTML(msgJSON, name)
+			msgJSON = append(msgJSON, `,"type":"tool-result"}],"role":"tool"}`...)
+		default: // "user" and any unknown role, both converted to user
+			txt := ""
 			if sm.isPlain {
 				txt = sm.plainText
-			} else {
-				txt = ccStringContent(rawContent)
 			}
-			ccMessages = append(ccMessages, map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": txt}}})
+			// As for tool above: non-plain reaching here is null/absent,
+			// both "" under ccStringContent.
+			msgJSON = append(msgJSON, `{"content":[{"text":`...)
+			msgJSON = ccAppendJSONStringHTML(msgJSON, txt)
+			msgJSON = append(msgJSON, `,"type":"text"}],"role":"user"}`...)
 		}
 	}
-	// Cache breakpoint probe mirrors the original walk exactly.
-	hasCacheMarker := false
-	for _, b := range systemBlocks {
-		if _, ok := b["cache_control"]; ok {
-			hasCacheMarker = true
-			break
-		}
-	}
-	if !hasCacheMarker {
-		for _, m := range ccMessages {
-			if msg, ok := m.(map[string]any); ok {
-				if content, ok := msg["content"].([]any); ok {
-					for _, p := range content {
-						if part, ok := p.(map[string]any); ok {
-							if _, ok := part["cache_control"]; ok {
-								hasCacheMarker = true
-							}
-						}
-					}
-				}
-			}
-			if hasCacheMarker {
+	msgJSON = append(msgJSON, ']')
+
+	// Cache breakpoint: mirror HEAD. Spliced content parts never carry
+	// cache_control, so only the system blocks can hold a marker; the
+	// fast path's system blocks are plain-string only, so no marker
+	// exists and prompt_cache_key marks the last block when present.
+	if promptCacheKey != "" && len(systemBlocks) > 0 {
+		has := false
+		for _, b := range systemBlocks {
+			if _, ok := b["cache_control"]; ok {
+				has = true
 				break
 			}
 		}
+		if !has {
+			systemBlocks[len(systemBlocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
+		}
 	}
-	if promptCacheKey != "" && !hasCacheMarker && len(systemBlocks) > 0 {
-		systemBlocks[len(systemBlocks)-1]["cache_control"] = map[string]any{"type": "ephemeral"}
-	}
+
+	// ccDeriveSessionID's system branch asserts params["system"] to
+	// []any while every caller passes []map[string]any, so it never
+	// hashes system texts (see the derive comment above
+	// ccDeriveSessionIDFast). Leave the fast session's system nil to
+	// match; the populated field is retained only for the parity pin.
 	parts := &ccEnvelopeParts{
 		model:             model,
 		systemBlocks:      systemBlocks,
-		ccMessages:        ccMessages,
 		maxTokens:         ccMaxTokens(maxTok),
 		temperature:       temperature,
 		reasoningEffort:   reasoningEffort,
@@ -1649,8 +1685,9 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 		toolChoice:        ccConvertToolChoice(toolChoiceRaw),
 		parallelToolCalls: parallel,
 		promptCacheKey:    promptCacheKey,
+		fastSession:       &ccFastSession{users: sessUsers},
 	}
-	parts.msgJSON, _ = json.Marshal(ccMessages)
+	parts.msgJSON = msgJSON
 	if len(systemBlocks) > 0 {
 		parts.sysJSON, _ = json.Marshal(systemBlocks)
 	}
@@ -1662,6 +1699,137 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 		parts.toolsJSON = []byte("[]")
 	}
 	return parts, true
+}
+
+// ccAppendJSONStringHTML appends s as a JSON string escaped the way
+// json.Marshal escapes it (HTML escaping ON), so a spliced span is
+// byte-identical to marshaling the same Go string. Clean ASCII runs are
+// copied a word at a time (SWAR): a byte needs escaping iff it is a
+// control byte, DEL, one of " \ < > &, or non-ASCII (the U+2028/29
+// check); invalid UTF-8 delegates to json.Marshal above.
+func ccAppendJSONStringHTML(dst []byte, s string) []byte {
+	if !utf8.ValidString(s) {
+		b, _ := json.Marshal(s)
+		return append(dst, b...)
+	}
+	dst = append(dst, '"')
+	start := 0
+	i := 0
+	for i < len(s) {
+		if i+8 <= len(s) && !ccWordNeedsEscape(binary.LittleEndian.Uint64([]byte(s[i:]))) {
+			i += 8
+			continue
+		}
+		c := s[i]
+		esc, n := ccJSONByteEscape(s, i, c)
+		if esc == "" {
+			i++
+			continue
+		}
+		dst = append(dst, s[start:i]...)
+		dst = append(dst, esc...)
+		i += n
+		start = i
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"')
+}
+
+const (
+	ccSWAROnes  = 0x0101010101010101
+	ccSWARHighs = 0x8080808080808080
+)
+
+// ccWordNeedsEscape reports whether any byte of w is not plain printable
+// ASCII outside the HTML-escaped set. SWAR has-zero / borrow tricks per
+// class; false positives would only cost a byte loop, so the tests stay
+// tight.
+func ccWordNeedsEscape(w uint64) bool {
+	if w&ccSWARHighs != 0 {
+		return true // >= 0x80
+	}
+	if ((w - 0x2020202020202020) &^ w & ccSWARHighs) != 0 {
+		return true // < 0x20
+	}
+	for _, set := range [6]uint64{
+		0x2222222222222222, // "
+		0x5c5c5c5c5c5c5c5c, // \
+		0x3c3c3c3c3c3c3c3c, // <
+		0x3e3e3e3e3e3e3e3e, // >
+		0x2626262626262626, // &
+		0x7f7f7f7f7f7f7f7f, // DEL
+	} {
+		x := w ^ set
+		if ((x - ccSWAROnes) &^ x & ccSWARHighs) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ccJSONByteEscape returns the json.Marshal escape for s[i] (or "" when
+// the byte passes through) and how many bytes it consumes (3 for a
+// U+2028/29 lead, else 1).
+func ccJSONByteEscape(s string, i int, c byte) (string, int) {
+	switch c {
+	case '"':
+		return `\"`, 1
+	case '\\':
+		return `\\`, 1
+	case '\n':
+		return `\n`, 1
+	case '\r':
+		return `\r`, 1
+	case '\t':
+		return `\t`, 1
+	case '<':
+		return `\u003c`, 1
+	case '>':
+		return `\u003e`, 1
+	case '&':
+		return `\u0026`, 1
+	}
+	if c < 0x20 {
+		const hexd = "0123456789abcdef"
+		return string([]byte{'\\', 'u', '0', '0', hexd[c>>4], hexd[c&0xf]}), 1
+	}
+	if c == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
+		if s[i+2] == 0xa8 {
+			return `\u2028`, 3
+		}
+		return `\u2029`, 3
+	}
+	return "", 1
+}
+
+// ccDeriveSessionIDFast is ccDeriveSessionID for a span-spliced envelope
+// (R74): same header precedence, same hash inputs, same output, without
+// the converted tree the map form reads them from. System texts are
+// deliberately not hashed: ccDeriveSessionID asserts
+// params["system"] to []any but every caller passes
+// []map[string]any, so that branch never runs -- hashing them here
+// would make fast and slow paths derive different ids.
+func ccDeriveSessionIDFast(clientHeaders map[string]string, apiKey, model string, fs *ccFastSession) string {
+	for _, h := range []string{"x-session-id", "x-claude-code-session-id", "session_id"} {
+		if v := clientHeaders[h]; len(v) >= 8 {
+			return v
+		}
+	}
+	h := sha256.New()
+	h.Write([]byte(apiKey))
+	h.Write([]byte{0})
+	if model != "" {
+		h.Write([]byte(model))
+	}
+	h.Write([]byte{0})
+	for _, t := range fs.users {
+		h.Write([]byte(t))
+		h.Write([]byte{0})
+	}
+	sum := h.Sum(nil)[:16]
+	sum[6] = (sum[6] & 0x0f) | 0x40
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return ccSessionUUID(sum)
 }
 
 // ccClientMessageToolCall mirrors one element of ccClientMessage.ToolCalls

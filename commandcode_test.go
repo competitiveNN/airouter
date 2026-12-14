@@ -782,7 +782,18 @@ func TestCCAssembledEnvelopeMatchesMapMarshal(t *testing.T) {
 		if err := json.Unmarshal(env1, &probe); err != nil {
 			t.Fatalf("unmarshal assembled envelope: %v\n%s", err, env1)
 		}
-		msgJSON, _ := json.Marshal(parts.ccMessages)
+		var msgJSON []byte
+		if parts.fastSession != nil {
+			// Span-spliced parts carry no tree (R74); grade against the
+			// decode-only oracle's marshaled tree, not the spliced bytes.
+			oracle, oerr := ccPrepareEnvelopeDecodeOnly([]byte(body))
+			if oerr != nil {
+				t.Fatalf("oracle: %v", oerr)
+			}
+			msgJSON, _ = json.Marshal(oracle.ccMessages)
+		} else {
+			msgJSON, _ = json.Marshal(parts.ccMessages)
+		}
 		if !bytes.Equal(probe.Params.Messages, msgJSON) {
 			t.Fatalf("messages fragment drift:\n got %s\nwant %s", probe.Params.Messages, msgJSON)
 		}
