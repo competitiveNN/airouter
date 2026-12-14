@@ -3433,14 +3433,23 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// finish_reason: "tool_calls" so the client parser recognizes this as a
 	// terminal tool-call response (without it the client keeps waiting for
 	// more deltas and eventually drops the stream).
-	synthesizeToolCallEvent := func(index int, tc *pendingTC, model string) []byte {
+	synthesizeToolCallEvent := func(dst []byte, index int, tc *pendingTC, model string) []byte {
 		// Typed encode (appendToolCallEventJSON): the old map marshal
 		// allocated three nested maps plus the payload and its string
 		// copy per synthesized call -- once per tool call in the turn.
 		// Pre-size from the pending byte lengths (no string() copies):
 		// literal ~190B + escaped args/name/id/model; 2x headroom for
 		// escapes makes growth rare in one pass.
-		buf := make([]byte, 0, 256+2*(len(tc.argsB)+len(tc.nameB)+len(tc.idB))+len(model))
+		// dst is the caller's reusable buffer, reset here: the only write
+		// of this event happens (and returns) before the next one is
+		// built, and progressWriter plus the ResponseWriter forward
+		// without retaining, so no writer can observe a buffer that is
+		// still being appended to.
+		buf := dst[:0]
+		if need := 256 + 2*(len(tc.argsB)+len(tc.nameB)+len(tc.idB)) + len(model); cap(buf) < need {
+			grown := make([]byte, 0, need)
+			buf = grown
+		}
 		buf = append(buf, "data: "...)
 		buf = appendToolCallEventJSONBytes(buf, index, tc.idB, tc.nameB, tc.argsB, model, time.Now().Unix())
 		buf = append(buf, "\n\n"...)
@@ -4029,6 +4038,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// scrubber) is itself gated on that flag, so a disabled stream
 	// forwards the upstream's own tool-call events verbatim.
 	if toolCalls {
+		// synthBuf is reused across the finalized calls below: one event is
+		// written and flushed before the next is built into it.
+		var synthBuf []byte
 		var indices []int
 		for idx := range pendingToolCalls {
 			indices = append(indices, idx)
@@ -4047,7 +4059,8 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			if len(ptc.nameB) == 0 || !ptc.complete {
 				continue
 			}
-			synth := synthesizeToolCallEvent(idx, ptc, streamModel)
+			synth := synthesizeToolCallEvent(synthBuf, idx, ptc, streamModel)
+			synthBuf = synth
 			if synth != nil {
 				if _, err := w.Write(synth); err != nil {
 					return acc.String(), tcs, completionTokens, err
