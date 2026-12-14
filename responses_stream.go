@@ -1995,18 +1995,23 @@ type respRootErrFacts struct {
 }
 
 // parseSSEErrorGate is parseSSEErrorScratch's verdict with the root facts
-// already known: the needle/`\u` pre-filter still admits (its superset covers
-// every escaped or folded spelling the span scan decodes identically), and
-// the root-scan admissions read from facts instead of a second scan. A
-// payload the root scan declined has no facts and resolves through
-// parseSSEErrorScratch exactly as before.
+// already known: the root-scan admissions read from facts instead of a second
+// scan, and with facts in hand they decide outright (no pre-filter: the
+// needle/`\u` sweeps can only admit, and every admission they could make is
+// already a fact -- see parseSSEErrorGate's body). A payload the root scan
+// declined has no facts and resolves through parseSSEErrorScratch, pre-filter
+// included, exactly as before.
 func parseSSEErrorGate(raw []byte, scratch *[]jsonSpan, facts respRootErrFacts) (code, message string, ok bool) {
 	if !facts.hasFacts {
 		return parseSSEErrorScratch(raw, scratch)
 	}
-	if !bytes.Contains(raw, sseUnicodeEscape) && !sseErrorNeedleHit(raw) {
-		return "", "", false
-	}
+	// Facts in hand, the needle/`\u` pre-filter is dead weight: it only ever
+	// ADMITS a payload to the decode, and every admission it could make is
+	// already covered by the facts -- a root member the scan resolves to
+	// "error" (case-folded, escape-decoded, exactly what decodeSSEError's
+	// Unmarshal binds to) or a root "message" with no "choices". The two
+	// whole-payload sweeps existed to spare a decode on a payload the scan
+	// could NOT judge, which is the hasFacts=false branch above.
 	if facts.exactError || facts.foldedError || facts.messageNoChoices {
 		return decodeSSEError(raw)
 	}
