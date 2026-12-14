@@ -39,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -165,6 +166,69 @@ func ccNewDeviceProfile() ccDeviceProfile {
 		IsContainer: false,
 		ProjectDir:  ccDeviceProjectDir(),
 	}
+}
+
+// ccConfigEntry is one cached marshaling of the envelope's config object
+// (R81). Everything but the wall-clock date is static, so the fragment is
+// rebuilt only when the date or the env-driven project dir moves.
+type ccConfigEntry struct {
+	date string
+	dir  string
+	json []byte
+}
+
+var ccConfigCache atomic.Pointer[ccConfigEntry]
+
+// ccConfigJSON returns the pre-marshaled config object for the current
+// UTC day and profile. The bytes are exactly what marshaling the map
+// would produce (same map, same encoder), just built at most once per
+// day instead of once per attempt.
+func ccConfigJSON(prof ccDeviceProfile) []byte {
+	date := ccUTCDate(time.Now().UTC())
+	if e := ccConfigCache.Load(); e != nil && e.date == date && e.dir == prof.ProjectDir {
+		return e.json
+	}
+	config := map[string]any{
+		"workingDir":    prof.ProjectDir,
+		"date":          date,
+		"environment":   prof.Platform,
+		"structure":     []any{},
+		"isGitRepo":     false,
+		"currentBranch": "",
+		"mainBranch":    "",
+		"gitStatus":     "",
+		"recentCommits": []any{},
+	}
+	b, err := json.Marshal(config)
+	if err != nil {
+		// Unreachable: every field is a supported type.
+		return []byte("{}")
+	}
+	ccConfigCache.Store(&ccConfigEntry{date: date, dir: prof.ProjectDir, json: b})
+	return b
+}
+
+// ccUTCDate formats t as the CLI's date string ("2006-01-02" in the
+// time's own location, which every caller sets to UTC).
+func ccUTCDate(t time.Time) string {
+	y, m, d := t.Date()
+	var out [10]byte
+	n := y
+	pos := 4
+	if n < 0 {
+		n = 0
+	}
+	for i := pos - 1; i >= 0; i-- {
+		out[i] = byte('0' + n%10)
+		n /= 10
+	}
+	out[4] = '-'
+	out[5] = byte('0' + m/10)
+	out[6] = byte('0' + m%10)
+	out[7] = '-'
+	out[8] = byte('0' + d/10)
+	out[9] = byte('0' + d%10)
+	return string(out[:])
 }
 
 // ── fingerprint derivation ───────────────────────────────────────
@@ -460,16 +524,35 @@ func ccPostJSON(ctx context.Context, client *http.Client, url string, headers ma
 
 // ── session id ───────────────────────────────────────────────────
 
-// ccWireUUIDRe matches a canonical lowercase-hex UUID, the only shape
-// the CLI puts in the envelope's threadId.
-var ccWireUUIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-
 // ccDateRe matches the envelope config date value (wall clock); tests
 // normalizing two builds mask it so a midnight straddle cannot flake.
 var ccDateRe = regexp.MustCompile(`"date":"[^"]*"`)
 
+// R81: the regexp's verdict, byte-wise: trimmed then lowercased, a
+// canonical lowercase hex UUID is 36 bytes with dashes at 8/13/18/23.
 func ccIsWireUUID(v string) bool {
-	return ccWireUUIDRe.MatchString(strings.ToLower(strings.TrimSpace(v)))
+	v = strings.TrimSpace(v)
+	if len(v) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if v[i] != '-' {
+				return false
+			}
+			continue
+		}
+		if !ccIsHexDigit(v[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// ccIsHexDigit accepts either case, matching the regexp's lowercase
+// input after ToLower.
+func ccIsHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // ccDeriveSessionID derives a UUID v4-shaped session id from the API
@@ -530,8 +613,32 @@ func ccDeriveSessionID(apiKey string, params map[string]any) string {
 // ccSessionUUID formats a 16-byte digest as the CLI's uuid-shaped
 // session id (version 4, variant 1 bits set by the caller).
 func ccSessionUUID(sum []byte) string {
-	hx := hex.EncodeToString(sum)
-	return fmt.Sprintf("%s-%s-%s-%s-%s", hx[0:8], hx[8:12], hx[12:16], hx[16:20], hx[20:32])
+	if len(sum) != 16 {
+		hx := hex.EncodeToString(sum)
+		return fmt.Sprintf("%s-%s-%s-%s-%s", hx[0:8], hx[8:12], hx[12:16], hx[16:20], hx[20:32])
+	}
+	// R81: same bytes as hex.EncodeToString + Sprintf without either
+	// (lowercase hex, dashes at 8/13/18/23).
+	var out [36]byte
+	d := 0
+	for i := 0; i < 16; i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			out[d] = '-'
+			d++
+		}
+		out[d] = ccHexLower(sum[i] >> 4)
+		out[d+1] = ccHexLower(sum[i] & 0x0f)
+		d += 2
+	}
+	return string(out[:])
+}
+
+// ccHexLower returns the lowercase hex digit for a nibble.
+func ccHexLower(n byte) byte {
+	if n < 10 {
+		return '0' + n
+	}
+	return 'a' + n - 10
 }
 
 // ccSessionID resolves the session id with the CLI's precedence: a
@@ -796,18 +903,11 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 		_ = params
 	}
 
-	prof := ccNewDeviceProfile()
-	config := map[string]any{
-		"workingDir":    prof.ProjectDir,
-		"date":          time.Now().UTC().Format("2006-01-02"),
-		"environment":   prof.Platform,
-		"structure":     []any{},
-		"isGitRepo":     false,
-		"currentBranch": "",
-		"mainBranch":    "",
-		"gitStatus":     "",
-		"recentCommits": []any{},
-	}
+	// R81: the config object is static except for the wall-clock date
+	// (changes once per UTC day), so the marshaled fragment is cached and
+	// rebuilt only when either the date or the env-driven project dir
+	// moves. Keyed on both, so an env change still takes effect.
+	cfgJSON := ccConfigJSON(ccNewDeviceProfile())
 
 	// Assemble the envelope in the CLI's wire order. encoding/json
 	// sorts map keys, so the ordered shape is produced by a manual
@@ -848,7 +948,7 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 		buf.Write(raw)
 	}
 	first := true
-	writeKV("config", config, &first)
+	writeRawKV("config", cfgJSON, &first)
 	writeKey("memory", &first)
 	buf.WriteString("null")
 	writeKey("taste", &first)
