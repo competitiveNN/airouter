@@ -46,36 +46,29 @@ func (g *GatewayContext) HandleResponses(w http.ResponseWriter, r *http.Request)
 	}
 	defer releaseRaw()
 
-	var req responsesRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		writeAPIError(w, 400, "Invalid JSON", "invalid_request_error", "bad_json")
-		g.recordRequest("", 400, time.Since(start))
-		return
-	}
-	if !IsValidModel(req.Model) {
-		writeAPIError(w, 400, fmt.Sprintf("Unknown model: %s. Available: %s", req.Model, strings.Join(LogicalModels, ", ")), "invalid_request_error", "model_not_found")
-		g.recordRequest("", 400, time.Since(start))
-		return
-	}
-	if len(raw) > requestBytesForModel(req.Model) {
-		writeAPIError(w, 413, "Request body too large", "invalid_request_error", "request_too_large")
-		g.recordRequest(req.Model, 413, time.Since(start))
-		return
-	}
-
-	chatReq, err := toChatCompletionRequest(&req)
-	if err != nil {
-		writeAPIError(w, 400, "Invalid input items", "invalid_request_error", "bad_input")
-		g.recordRequest("", 400, time.Since(start))
-		return
-	}
-	// body is the Chat Completions JSON actually forwarded upstream. The
-	// proxy reads the model out of it and replaces it with the endpoint's
-	// concrete model id, so it must be the translated form, not the original.
-	body, err := buildChatBody(chatReq)
-	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, "Failed to encode upstream request", "invalid_request_error", "encode_failed")
-		g.recordRequest(req.Model, http.StatusBadRequest, time.Since(start))
+	// Translate the Responses request to the chat body forwarded upstream.
+	// responsesInboundTranslate tries the span fast path first and falls back
+	// to the decode+translate+encode oracle on any shape it does not fully
+	// understand, so the forwarded body is identical either way.
+	model, body, chatReq, preTokens, terr := responsesInboundTranslate(raw)
+	if terr != nil {
+		switch {
+		case errors.Is(terr, errResponsesUnknownModel):
+			writeAPIError(w, 400, fmt.Sprintf("Unknown model: %s. Available: %s", model, strings.Join(LogicalModels, ", ")), "invalid_request_error", "model_not_found")
+			g.recordRequest("", 400, time.Since(start))
+		case errors.Is(terr, errResponsesTooLarge):
+			writeAPIError(w, 413, "Request body too large", "invalid_request_error", "request_too_large")
+			g.recordRequest(model, 413, time.Since(start))
+		case errors.Is(terr, errResponsesBadJSON):
+			writeAPIError(w, 400, "Invalid JSON", "invalid_request_error", "bad_json")
+			g.recordRequest("", 400, time.Since(start))
+		case errors.Is(terr, errResponsesBadInput):
+			writeAPIError(w, 400, "Invalid input items", "invalid_request_error", "bad_input")
+			g.recordRequest("", 400, time.Since(start))
+		default:
+			writeAPIError(w, http.StatusBadRequest, "Failed to encode upstream request", "invalid_request_error", "encode_failed")
+			g.recordRequest(model, http.StatusBadRequest, time.Since(start))
+		}
 		return
 	}
 
@@ -84,7 +77,7 @@ func (g *GatewayContext) HandleResponses(w http.ResponseWriter, r *http.Request)
 	// parsed check is correct for the Responses surface too.
 	bs := scanRequestBody(body)
 	if chatReq.MaxTokens == nil {
-		if def := g.defaultMaxTokensForModel(req.Model); def > 0 {
+		if def := g.defaultMaxTokensForModel(model); def > 0 {
 			body, bs = injectMaxTokensScanned(body, bs, def)
 		}
 	}
@@ -97,16 +90,16 @@ func (g *GatewayContext) HandleResponses(w http.ResponseWriter, r *http.Request)
 	// Same up-front context check as the chat surface: a prompt no reachable
 	// model can hold would otherwise spend the whole interruption budget on
 	// attempts that cannot produce anything. See HandleChatCompletions.
-	if tokens := estimateTokens(chatReq); tokens > 0 {
-		if fits, largest := g.router.ContextCapacity(req.Model, tokens); !fits {
-			msg := fmt.Sprintf("Request is about %d tokens, which exceeds every %s model's context window (largest advertised: %d tokens). Reduce the conversation, or use a model whose window fits it.", tokens, req.Model, largest)
+	if preTokens > 0 {
+		if fits, largest := g.router.ContextCapacity(model, preTokens); !fits {
+			msg := fmt.Sprintf("Request is about %d tokens, which exceeds every %s model's context window (largest advertised: %d tokens). Reduce the conversation, or use a model whose window fits it.", preTokens, model, largest)
 			writeAPIError(w, 400, msg, "invalid_request_error", "context_length_exceeded")
-			g.recordRequest(req.Model, 400, time.Since(start))
+			g.recordRequest(model, 400, time.Since(start))
 			return
 		}
 	}
 
-	if req.Stream {
+	if chatReq.Stream {
 		g.handleResponsesStream(w, r, body, chatReq, sessionID, bs)
 		return
 	}
