@@ -331,6 +331,56 @@ func TestCCStreamToChatReaderTruncated(t *testing.T) {
 	}
 }
 
+// TestCCEmitterByteShape pins the hand-assembled emitters (R92) to the
+// byte shape json.Marshal produced over the same nested maps: keys sorted,
+// compact, and the usage/tool-call nesting identical. The random completion
+// id is the only variable piece, so it is normalised away.
+func TestCCEmitterByteShape(t *testing.T) {
+	ndjson := `{"type":"reasoning-delta","text":"think \"<x>\""}
+{"type":"text-delta","text":"hello <world>"}
+{"type":"tool-call","toolCallId":"call_1","toolName":"read","input":{"path":"f1","n":3}}
+{"type":"tool-call","toolCallId":"call_2","toolName":"glob","input":"raw & string"}
+{"type":"finish","finishReason":"tool-calls","totalUsage":{"inputTokens":10,"outputTokens":5,"cachedInputTokens":2}}
+`
+	body, err := ccAggregateStream([]byte(ndjson), "m1", 1700000000)
+	if err != nil {
+		t.Fatalf("ccAggregateStream: %v", err)
+	}
+	got := string(body)
+	// Normalise the random chatcmpl id (6 hex bytes, 12 chars).
+	if i := strings.Index(got, `"id":"chatcmpl-`); i >= 0 {
+		got = got[:i+len(`"id":"chatcmpl-`)] + "XXXXXXXXXXXX" + got[i+len(`"id":"chatcmpl-`)+12:]
+	}
+	// The hand emitter uses the gateway's HTML-off wire form (appendJSONEncoded),
+	// so < > & emit raw where json.Marshal escaped them as \u003c etc. Same
+	// JSON value; the want below is written in the HTML-off form.
+	want := `{"choices":[{"finish_reason":"tool_calls","index":0,"message":{"content":"hello <world>","reasoning_content":"think \"<x>\"","role":"assistant","tool_calls":[{"function":{"arguments":"{\"n\":3,\"path\":\"f1\"}","name":"read"},"id":"call_1","type":"function"},{"function":{"arguments":"raw & string","name":"glob"},"id":"call_2","type":"function"}]}}],"created":1700000000,"id":"chatcmpl-XXXXXXXXXXXX","model":"m1","object":"chat.completion","usage":{"completion_tokens":5,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":2},"total_tokens":15}}`
+	if got != want {
+		t.Errorf("aggregated body mismatch:\n got: %s\nwant: %s", got, want)
+	}
+
+	// Stream chunk shape: reasoning first (role attached), text, tool call,
+	// then the terminal finish chunk carrying usage.
+	r := newCCStreamToChatReader(strings.NewReader(ndjson), "m1", 1700000000)
+	raw, _ := io.ReadAll(r)
+	s := string(raw)
+	for _, frag := range []string{
+		`"delta":{"reasoning_content":"think \"<x>\"","role":"assistant"}`,
+		`"delta":{"content":"hello <world>"}`,
+		`"delta":{"tool_calls":[{"function":{"arguments":"{\"n\":3,\"path\":\"f1\"}","name":"read"},"id":"call_1","index":0,"type":"function"}]}`,
+		`"finish_reason":"tool_calls"`,
+		`"usage":{"completion_tokens":5,"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":2},"total_tokens":15}`,
+		"data: [DONE]\n\n",
+	} {
+		if !strings.Contains(s, frag) {
+			t.Errorf("stream missing %q:\n%s", frag, s)
+		}
+	}
+	if !r.sawFinish {
+		t.Error("reader did not see the finish event")
+	}
+}
+
 func TestCCAggregateStream(t *testing.T) {
 	ndjson := strings.Join([]string{
 		`{"type":"text-delta","text":"Hello"}`,

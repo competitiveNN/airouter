@@ -2763,41 +2763,172 @@ func ccFirstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// chunk emits one Chat Completions SSE chunk.
+func anyStr(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+// chunk emits one Chat Completions SSE chunk. Hand-assembled rather than
+// json.Marshal over maps: the field set is fixed, and Marshal sorted the
+// keys per call into exactly the order written here (R92).
 func (r *ccStreamToChatReader) chunk(delta any, finishReason any, usage any) []byte {
-	choice := map[string]any{
-		"index":         0,
-		"delta":         delta,
-		"finish_reason": finishReason,
+	fr, _ := finishReason.(string)
+	if u, ok := usage.(map[string]any); ok {
+		return r.chunkUsage(delta, fr, intAt(u, "prompt_tokens"), intAt(u, "completion_tokens"), intAt(u, "total_tokens"), intAt(chainAny(u, "prompt_tokens_details"), "cached_tokens"))
 	}
-	payload := map[string]any{
-		"id":      r.id,
-		"object":  "chat.completion.chunk",
-		"created": r.created,
-		"model":   r.model,
-		"choices": []any{choice},
+	return r.chunkBytes(delta, fr, false, ccUsage{})
+}
+
+func intAt(m map[string]any, key string) int {
+	if v, ok := m[key].(int); ok {
+		return v
 	}
-	if usage != nil {
-		payload["usage"] = usage
+	return 0
+}
+
+func chainAny(m map[string]any, key string) map[string]any {
+	if v, ok := m[key].(map[string]any); ok {
+		return v
 	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return nil
+	return nil
+}
+
+func (r *ccStreamToChatReader) chunkUsage(delta any, finishReason string, promptTokens, completionTokens, totalTokens, cachedTokens int) []byte {
+	u := ccUsage{InputTokens: promptTokens, OutputTokens: completionTokens, CachedInputTokens: cachedTokens}
+	_ = totalTokens
+	return r.chunkBytes(delta, finishReason, true, u)
+}
+
+func (r *ccStreamToChatReader) chunkBytes(delta any, finishReason string, withUsage bool, u ccUsage) []byte {
+	out := make([]byte, 0, 512)
+	out = append(out, "data: "...)
+	out = append(out, `{"choices":[{"delta":`...)
+	out = appendCCDelta(out, delta)
+	out = append(out, `,"finish_reason":`...)
+	if finishReason == "" {
+		out = append(out, "null"...)
+	} else {
+		out = appendJSONEncoded(out, []byte(finishReason))
 	}
-	return append(append([]byte("data: "), b...), '\n', '\n')
+	out = append(out, `,"index":0}],"created":`...)
+	out = strconv.AppendInt(out, r.created, 10)
+	out = append(out, `,"id":`...)
+	out = appendJSONEncoded(out, []byte(r.id))
+	out = append(out, `,"model":`...)
+	out = appendJSONEncoded(out, []byte(r.model))
+	out = append(out, `,"object":"chat.completion.chunk"`...)
+	if withUsage {
+		out = append(out, `,"usage":{"completion_tokens":`...)
+		out = strconv.AppendInt(out, int64(u.OutputTokens), 10)
+		out = append(out, `,"prompt_tokens":`...)
+		out = strconv.AppendInt(out, int64(u.InputTokens), 10)
+		out = append(out, `,"prompt_tokens_details":{"cached_tokens":`...)
+		out = strconv.AppendInt(out, int64(u.CachedInputTokens), 10)
+		out = append(out, `},"total_tokens":`...)
+		out = strconv.AppendInt(out, int64(u.InputTokens+u.OutputTokens), 10)
+		out = append(out, '}')
+	}
+	out = append(out, '}', '\n', '\n')
+	return out
+}
+
+func appendCCDelta(out []byte, delta any) []byte {
+	switch d := delta.(type) {
+	case nil:
+		return append(out, "null"...)
+	case map[string]any:
+		if len(d) == 0 {
+			return append(out, "{}"...)
+		}
+		// Sorted keys: content, reasoning_content, role, tool_calls.
+		out = append(out, '{')
+		first := true
+		write := func(name string, val any) {
+			if !first {
+				out = append(out, ',')
+			}
+			first = false
+			out = appendJSONEncoded(out, []byte(name))
+			out = append(out, ':')
+			out = appendCCValue(out, val)
+		}
+		if v, ok := d["content"]; ok {
+			write("content", v)
+		}
+		if v, ok := d["reasoning_content"]; ok {
+			write("reasoning_content", v)
+		}
+		if v, ok := d["role"]; ok {
+			write("role", v)
+		}
+		if v, ok := d["tool_calls"]; ok {
+			write("tool_calls", v)
+		}
+		return append(out, '}')
+	default:
+		return out // marshalled below as null-equivalent for an unhandled kind
+	}
+}
+
+func appendCCValue(out []byte, v any) []byte {
+	switch x := v.(type) {
+	case nil:
+		return append(out, "null"...)
+	case string:
+		return appendJSONEncoded(out, []byte(x))
+	case []any:
+		out = append(out, '[')
+		for i, e := range x {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			out = appendCCValue(out, e)
+		}
+		return append(out, ']')
+	case map[string]any:
+		// Tool call objects: sorted keys function, id, index, type.
+		if _, isFn := x["function"]; isFn {
+			out = append(out, `{"function":`...)
+			out = appendCCValue(out, x["function"])
+			out = append(out, `,"id":`...)
+			out = appendCCValue(out, x["id"])
+			if idx, ok := x["index"]; ok {
+				out = append(out, `,"index":`...)
+				out = appendCCValue(out, idx)
+			}
+			out = append(out, `,"type":`...)
+			out = appendCCValue(out, x["type"])
+			return append(out, '}')
+		}
+		// Function objects: arguments, name.
+		if _, isName := x["name"]; isName {
+			out = append(out, `{"arguments":`...)
+			out = appendCCValue(out, x["arguments"])
+			out = append(out, `,"name":`...)
+			out = appendCCValue(out, x["name"])
+			return append(out, '}')
+		}
+		return append(out, "{}"...)
+	default:
+		// Numbers (toolCallIndex) marshal bare.
+		if n, ok := v.(int); ok {
+			return strconv.AppendInt(out, int64(n), 10)
+		}
+		return append(out, "{}"...)
+	}
 }
 
 // errorChunk emits an SSE error object. streamSSE's ExtractSSEError
 // recognizes this shape and signals the fallback walk.
 func (r *ccStreamToChatReader) errorChunk(message string) []byte {
-	payload := map[string]any{
-		"error": map[string]any{
-			"message": message,
-			"type":    "upstream_error",
-		},
-	}
-	b, _ := json.Marshal(payload)
-	return append(append([]byte("data: "), b...), '\n', '\n')
+	out := make([]byte, 0, 128)
+	out = append(out, `data: {"error":{"message":`...)
+	out = appendJSONEncoded(out, []byte(message))
+	out = append(out, `,"type":"upstream_error"}}`...)
+	out = append(out, '\n', '\n')
+	return out
 }
 
 // ── non-stream aggregation (NDJSON -> Chat Completions object) ───
@@ -2921,35 +3052,59 @@ func ccAggregateStream(body []byte, model string, created int64) ([]byte, error)
 		return nil, &ProviderError{StatusCode: 429, Body: []byte(`{"error":{"message":"Empty response from upstream (zero output tokens)","type":"rate_limit_error"},"retry_after":10}`), RetryAfter: 10 * time.Second}
 	}
 
-	message := map[string]any{"role": "assistant", "content": fullText.String()}
-	if reasoningText.Len() > 0 {
-		message["reasoning_content"] = reasoningText.String()
-	}
-	if len(toolCalls) > 0 {
-		message["tool_calls"] = toolCalls
-	}
-
 	fr := ccToOpenAIFinishReason(finishReason)
-	completion := map[string]any{
-		"id":      "chatcmpl-" + ccRandomHex(6),
-		"object":  "chat.completion",
-		"created": created,
-		"model":   model,
-		"choices": []any{map[string]any{
-			"index":         0,
-			"message":       message,
-			"finish_reason": fr,
-		}},
-		"usage": map[string]any{
-			"prompt_tokens":     inputTokens,
-			"completion_tokens": outputTokens,
-			"total_tokens":      inputTokens + outputTokens,
-			"prompt_tokens_details": map[string]any{
-				"cached_tokens": cachedTokens,
-			},
-		},
+	// Hand-assembled: json.Marshal over the same nested map was the shape
+	// (R92), but the field set is fixed and sorted here instead of
+	// reflected per call.
+	out := make([]byte, 0, 512)
+	out = append(out, `{"choices":[{"finish_reason":`...)
+	out = appendJSONEncoded(out, []byte(fr))
+	out = append(out, `,"index":0,"message":{"content":`...)
+	out = appendJSONEncoded(out, []byte(fullText.String()))
+	if reasoningText.Len() > 0 {
+		out = append(out, `,"reasoning_content":`...)
+		out = appendJSONEncoded(out, []byte(reasoningText.String()))
 	}
-	return json.Marshal(completion)
+	out = append(out, `,"role":"assistant"`...)
+	if len(toolCalls) > 0 {
+		out = append(out, `,"tool_calls":[`...)
+		for i, tc := range toolCalls {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			out = append(out, `{"function":{"arguments":`...)
+			if fn, ok := tc["function"].(map[string]any); ok {
+				out = appendJSONEncoded(out, []byte(anyStr(fn["arguments"])))
+				out = append(out, `,"name":`...)
+				out = appendJSONEncoded(out, []byte(anyStr(fn["name"])))
+				out = append(out, '}')
+			} else {
+				out = append(out, "null"...)
+			}
+			out = append(out, `,"id":`...)
+			out = appendJSONEncoded(out, []byte(anyStr(tc["id"])))
+			out = append(out, `,"type":`...)
+			out = appendJSONEncoded(out, []byte(anyStr(tc["type"])))
+			out = append(out, '}')
+		}
+		out = append(out, ']')
+	}
+	out = append(out, `}}],"created":`...)
+	out = strconv.AppendInt(out, created, 10)
+	out = append(out, `,"id":"chatcmpl-`...)
+	out = append(out, ccRandomHex(6)...)
+	out = append(out, `","model":`...)
+	out = appendJSONEncoded(out, []byte(model))
+	out = append(out, `,"object":"chat.completion","usage":{"completion_tokens":`...)
+	out = strconv.AppendInt(out, int64(outputTokens), 10)
+	out = append(out, `,"prompt_tokens":`...)
+	out = strconv.AppendInt(out, int64(inputTokens), 10)
+	out = append(out, `,"prompt_tokens_details":{"cached_tokens":`...)
+	out = strconv.AppendInt(out, int64(cachedTokens), 10)
+	out = append(out, `},"total_tokens":`...)
+	out = strconv.AppendInt(out, int64(inputTokens+outputTokens), 10)
+	out = append(out, `}}`...)
+	return out, nil
 }
 
 // ccMapError maps a Command Code HTTP error status to the
@@ -2984,21 +3139,26 @@ func ccMapError(status int, body []byte) *ProviderError {
 		}
 	}
 
-	errPayload := map[string]any{
-		"error": map[string]any{
-			"message": message,
-			"type":    errType,
-		},
-	}
+	// Hand-assembled (R92): json.Marshal sorted the keys to
+	// {"error":{"code":..,"message":..,"type":..}}; code is omitted when empty.
+	out := make([]byte, 0, 128)
+	out = append(out, `{"error":{`...)
 	if code != "" {
-		errPayload["error"].(map[string]any)["code"] = code
+		out = append(out, `"code":`...)
+		out = appendJSONEncoded(out, []byte(code))
+		out = append(out, `,"message":`...)
+	} else {
+		out = append(out, `"message":`...)
 	}
+	out = appendJSONEncoded(out, []byte(message))
+	out = append(out, `,"type":`...)
+	out = appendJSONEncoded(out, []byte(errType))
+	out = append(out, `}}`...)
 	retryAfter := time.Duration(0)
 	if status == 429 {
 		retryAfter = 30 * time.Second
 	}
-	b, _ := json.Marshal(errPayload)
-	return &ProviderError{StatusCode: mappedStatus, Body: b, RetryAfter: retryAfter}
+	return &ProviderError{StatusCode: mappedStatus, Body: out, RetryAfter: retryAfter}
 }
 
 // ccStatusMap is the proxy's CC_STATUS_MAP: an upstream status
