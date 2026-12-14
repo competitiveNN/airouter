@@ -422,11 +422,13 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 	// here; anything else must reach the oracle so its error — not a span
 	// success — is what the caller sees. The cheap structural scan runs
 	// first (it is ~17x cheaper than a full json.Valid on a 455KB body and
-	// rejects most garbage); json.Valid then gates the survivors, mirroring
-	// what the full decode would accept. On the production shape the body
-	// arrives already validated by the chat handlers, so this is one cheap
-	// pass the oracle's decode used to subsume many times over.
-	if !json.Valid(body) {
+	// rejects most garbage); jsonValidFast then gates the survivors,
+	// mirroring what the full decode would accept. On the production shape
+	// the body arrives already validated by the chat handlers, so this is
+	// one cheap pass the oracle's decode used to subsume many times over.
+	// jsonValidFast is graded byte-for-byte against encoding/json by
+	// TestJSONValidFastMatchesEncodingJSON and FuzzJSONValidFast.
+	if !jsonValidFast(body) {
 		return nil, nil, false
 	}
 	root, ok := scanJSONObject(body)
@@ -1138,6 +1140,10 @@ func respSpanTools(body []byte, span jsonSpan) ([]byte, bool) {
 				return nil, false
 			}
 		}
+		// The oracle decodes every member of EVERY entry before it drops
+		// any non-function tool, so a bad-typed member on a dropped entry is
+		// a decode error there and must decline the span path too. All
+		// member reads therefore run before the drop test below.
 		var typ string
 		var hasTyp bool
 		if s, found := findJSONMember(obj, "type"); found {
@@ -1146,9 +1152,6 @@ func respSpanTools(body []byte, span jsonSpan) ([]byte, bool) {
 				return nil, false
 			}
 			typ, hasTyp = v, true
-		}
-		if hasTyp && typ != "" && typ != "function" {
-			continue // non-function tool dropped, exactly as the oracle
 		}
 		// flat spellings
 		var flatName, flatDesc string
@@ -1213,6 +1216,9 @@ func respSpanTools(body []byte, span jsonSpan) ([]byte, bool) {
 					return nil, false
 				}
 			}
+		}
+		if hasTyp && typ != "" && typ != "function" {
+			continue // non-function tool dropped, exactly as the oracle
 		}
 		name := firstNonEmpty(flatName, fnName)
 		if name == "" {

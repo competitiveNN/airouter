@@ -100,6 +100,34 @@ func TestChatBodyToResponsesSpanParity(t *testing.T) {
 		`{"input":[],"model":"m"}`, true)
 }
 
+// TestChatBodyToResponsesSpanToolDecodeOrder pins the decode-order parity the
+// dropped-tool case exposed: the oracle decodes every member of EVERY tools
+// entry before it drops any non-function tool, so a bad-typed member on an
+// entry the span walk would splice away is still a decode error there. The
+// span path must decline (and inherit the oracle's error), never succeed.
+func TestChatBodyToResponsesSpanToolDecodeOrder(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"m","messages":[],"tools":[{"type":"retrieval","name":{}}]}`,
+		`{"model":"m","messages":[],"tools":[{"type":"0000","name":{}}]}`,
+		`{"model":"m","messages":[],"tools":[{"type":"retrieval","name":"r","description":[]}]}`,
+		`{"model":"m","messages":[],"tools":[{"type":"retrieval","function":{"name":1}}]}`,
+		`{"model":"m","messages":[],"tools":[{"type":"retrieval","function":{"description":{}}}]}`,
+	} {
+		got, gerr := chatBodyToResponses([]byte(body), "m")
+		_, werr := chatBodyToResponsesDecode([]byte(body), "m")
+		if gerr == nil {
+			t.Errorf("body %s: span succeeded with %s, want the oracle's decode error", body, got)
+			continue
+		}
+		if gerr.Error() != werr.Error() {
+			t.Errorf("body %s: err %q != oracle %q", body, gerr, werr)
+		}
+		if _, _, ok := chatBodyToResponsesSpan([]byte(body), "m"); ok {
+			t.Errorf("body %s: span took it, want decline", body)
+		}
+	}
+}
+
 // TestChatBodyToResponsesSpanGarbage pins the error fall-through: unparseable
 // bodies error identically to the oracle.
 func TestChatBodyToResponsesSpanGarbage(t *testing.T) {

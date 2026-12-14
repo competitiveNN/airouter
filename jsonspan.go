@@ -523,6 +523,379 @@ fused:
 	return 0, false, false
 }
 
+// jsonMaxNestingDepth is the container depth jsonValidFast accepts before
+// returning false, mirroring encoding/json's own limit: a body deeper than
+// this is rejected there, so a "valid" verdict here would disagree.
+const jsonMaxNestingDepth = 10000
+
+// json valid states: what the parser is waiting for at the current position.
+const (
+	jsonStateValue = iota // a value (document root, array element, object value)
+	jsonStateKey          // an object member key
+	jsonStateColon        // the ':' after a key
+	jsonStateAfter        // ',' or a container close
+	jsonStateComma        // after a ',' inside a container: a member, never a close
+)
+
+// jsonValidFast reports whether body is one JSON document with nothing but
+// whitespace around it, matching json.Valid byte for byte (fuzz-graded by
+// TestJSONValidFastMatchesEncodingJSON / FuzzJSONValidFast). encoding/json's
+// own validator walks every byte through a state machine; this one keeps the
+// same grammar but walks string interiors eight bytes at a time (clean words
+// advance, the first quote/backslash/control byte decides), which is the
+// shape a request body actually has: a few containers around one very long
+// string.
+//
+// It is deliberately conservative: any byte the fast paths do not positively
+// channel (an unknown structural byte, a truncated escape, a depth overflow)
+// answers false, and callers treat false as "decline" -- the decode oracle
+// runs and reports the same error the handler's own unmarshal would. A false
+// on a valid body only costs the slower route; a true on an invalid one would
+// forward a mangled request, so the fast paths never "guess" valid.
+func jsonValidFast(body []byte) bool {
+	var stack []byte // open containers: '{' or '['
+	state := jsonStateValue
+	i := 0
+	for i < len(body) {
+		c := body[i]
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			i++
+			continue
+		}
+		switch state {
+		case jsonStateValue:
+			switch c {
+			case '{', '[':
+				stack = append(stack, c)
+				if len(stack) > jsonMaxNestingDepth {
+					return false
+				}
+				state = jsonStateKey
+				if c == '[' {
+					state = jsonStateValue
+				}
+				i++
+			case ']':
+				// An empty array: ']' immediately after '['.
+				if !jsonStackTop(stack, '[') {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+				state = jsonStateAfter
+				i++
+			case '"':
+				end, ok := jsonValidStringFast(body, i)
+				if !ok {
+					return false
+				}
+				i = end
+				state = jsonStateAfter
+			case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 't', 'f', 'n':
+				end, ok := jsonValidScalarFast(body, i)
+				if !ok {
+					return false
+				}
+				i = end
+				state = jsonStateAfter
+			default:
+				return false
+			}
+		case jsonStateKey:
+			switch c {
+			case '}':
+				// An empty object: '}' right after '{'.
+				if !jsonStackTop(stack, '{') {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+				state = jsonStateAfter
+				i++
+			case '"':
+				end, ok := jsonValidStringFast(body, i)
+				if !ok {
+					return false
+				}
+				i = end
+				state = jsonStateColon
+			default:
+				return false
+			}
+		case jsonStateComma:
+			// The ',' consumed. A trailing comma is invalid in both
+			// container kinds, so no closer is accepted here: the next
+			// token is an object key or an array element, by container.
+			// Unlike the state right after '{', this one has seen a member.
+			switch c {
+			case '{', '[':
+				// Only an array takes a value here. Inside an object the
+				// ',' demands a member key, so a nested container is
+				// exactly the "invalid character '{' looking for beginning
+				// of object key string" error encoding/json reports.
+				if !jsonStackTop(stack, '[') {
+					return false
+				}
+				stack = append(stack, c)
+				if len(stack) > jsonMaxNestingDepth {
+					return false
+				}
+				state = jsonStateKey
+				if c == '[' {
+					state = jsonStateValue
+				}
+				i++
+			case '"':
+				end, ok := jsonValidStringFast(body, i)
+				if !ok {
+					return false
+				}
+				i = end
+				if jsonStackTop(stack, '[') {
+					state = jsonStateAfter
+				} else {
+					state = jsonStateColon
+				}
+			case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 't', 'f', 'n':
+				if !jsonStackTop(stack, '[') {
+					return false // an object takes a key, never a scalar
+				}
+				end, ok := jsonValidScalarFast(body, i)
+				if !ok {
+					return false
+				}
+				i = end
+				state = jsonStateAfter
+			default:
+				return false
+			}
+		case jsonStateColon:
+			if c != ':' {
+				return false
+			}
+			state = jsonStateValue
+			i++
+		case jsonStateAfter:
+			switch c {
+			case ',':
+				if len(stack) == 0 {
+					return false
+				}
+				// A trailing comma is invalid in both container kinds:
+				// after a ',' the next token must be a value/key, never a
+				// close. jsonStateComma rejects every closer.
+				state = jsonStateComma
+				i++
+			case '}':
+				if !jsonStackTop(stack, '{') {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+				i++
+			case ']':
+				if !jsonStackTop(stack, '[') {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+				i++
+			default:
+				return false
+			}
+		}
+	}
+	// The document must end with every container closed, on a completed
+	// value or an empty container (state After), with no open key.
+	return len(stack) == 0 && (state == jsonStateAfter)
+}
+
+// jsonStackTop reports whether the innermost open container is want and pops
+// nothing; false when the stack is empty or holds something else.
+func jsonStackTop(stack []byte, want byte) bool {
+	return len(stack) > 0 && stack[len(stack)-1] == want
+}
+
+// jsonValidStringFast returns the offset just past the closing quote of the
+// string at body[i], or ok=false when the string is malformed (raw control
+// byte, invalid escape, unterminated). String interiors are the bulk of a
+// request body, so clean words advance eight bytes at a time.
+func jsonValidStringFast(body []byte, i int) (int, bool) {
+	j := i + 1
+	for j+8 <= len(body) {
+		v := binary.LittleEndian.Uint64(body[j:])
+		const ones = 0x0101010101010101
+		const highs = 0x8080808080808080
+		const bs = 0x5c5c5c5c5c5c5c5c
+		const qt = 0x2222222222222222
+		xq := v ^ qt
+		xb := v ^ bs
+		hits := (((xq-ones)&^xq | (xb-ones)&^xb | (v-0x20*ones)&^v) & highs)
+		if hits == 0 {
+			j += 8
+			continue
+		}
+		k := j + int(bits.TrailingZeros64(hits)>>3)
+		c := body[k]
+		switch {
+		case c == '"':
+			return k + 1, true
+		case c == '\\':
+			return jsonValidStringEscapeWalk(body, i)
+		default:
+			return 0, false // control byte
+		}
+	}
+	return jsonValidStringWalk(body, i)
+}
+
+// jsonValidStringWalk is the byte-at-a-time twin of jsonValidStringFast for
+// the tail, the first escape, and any word that carries one.
+func jsonValidStringWalk(body []byte, i int) (int, bool) {
+	j := i + 1
+	for j < len(body) {
+		c := body[j]
+		switch {
+		case c == '"':
+			return j + 1, true
+		case c == '\\':
+			return jsonValidStringEscapeWalk(body, i)
+		case c < 0x20:
+			return 0, false
+		}
+		j++
+	}
+	return 0, false
+}
+
+// jsonValidStringEscapeWalk validates every escape from the first backslash
+// at or after body[i]: an escape is one of \" \\ \/ \b \f \n \r \t or \uXXXX
+// with four hex digits. It returns the end offset (just past the string's
+// closing quote) when the whole rest of the string is well formed.
+func jsonValidStringEscapeWalk(body []byte, i int) (int, bool) {
+	j := i + 1
+	for j < len(body) {
+		c := body[j]
+		switch {
+		case c == '"':
+			return j + 1, true
+		case c == '\\':
+			if j+1 >= len(body) {
+				return 0, false
+			}
+			switch body[j+1] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				j += 2
+			case 'u':
+				if j+5 >= len(body) || !jsonHex4(body[j+2:j+6]) {
+					return 0, false
+				}
+				j += 6
+			default:
+				return 0, false
+			}
+		case c < 0x20:
+			return 0, false
+		default:
+			j++
+		}
+	}
+	return 0, false
+}
+
+// jsonHex4 reports whether b is four hex digits.
+func jsonHex4(b []byte) bool {
+	for _, c := range b {
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// jsonValidScalarFast validates a number or true/false/null literal starting
+// at body[i] and returns the offset just past it. The grammar mirrors
+// encoding/json exactly: no leading zeros, a digit required after the sign,
+// after '.' and inside every exponent, and no other literal spelling.
+func jsonValidScalarFast(body []byte, i int) (int, bool) {
+	switch body[i] {
+	case 't':
+		return jsonLiteralEnd(body, i, 4, "true")
+	case 'f':
+		return jsonLiteralEnd(body, i, 5, "false")
+	case 'n':
+		return jsonLiteralEnd(body, i, 4, "null")
+	}
+	// Number: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+	j := i
+	if body[j] == '-' {
+		j++
+		if j >= len(body) {
+			return 0, false
+		}
+	}
+	if body[j] < '0' || body[j] > '9' {
+		return 0, false
+	}
+	if body[j] == '0' {
+		j++
+	} else {
+		for j < len(body) && body[j] >= '0' && body[j] <= '9' {
+			j++
+		}
+	}
+	if j < len(body) && body[j] == '.' {
+		j++
+		if j >= len(body) || body[j] < '0' || body[j] > '9' {
+			return 0, false
+		}
+		for j < len(body) && body[j] >= '0' && body[j] <= '9' {
+			j++
+		}
+	}
+	if j < len(body) && (body[j] == 'e' || body[j] == 'E') {
+		j++
+		if j < len(body) && (body[j] == '+' || body[j] == '-') {
+			j++
+		}
+		if j >= len(body) || body[j] < '0' || body[j] > '9' {
+			return 0, false
+		}
+		for j < len(body) && body[j] >= '0' && body[j] <= '9' {
+			j++
+		}
+	}
+	// The literal must end at a structural boundary, not inside bytes that
+	// only look like part of it (encoding/json stops at ws, ',', '}', ']' or
+	// ':' and rejects anything else glued on).
+	if j < len(body) {
+		switch body[j] {
+		case ' ', '\t', '\n', '\r', ',', ':', '}', ']':
+		default:
+			return 0, false
+		}
+	}
+	return j, true
+}
+
+// jsonLiteralEnd validates the exact spelling lit at body[i].
+func jsonLiteralEnd(body []byte, i, n int, lit string) (int, bool) {
+	if len(body)-i < n {
+		return 0, false
+	}
+	for k := 0; k < n; k++ {
+		if body[i+k] != lit[k] {
+			return 0, false
+		}
+	}
+	if i+n < len(body) {
+		switch body[i+n] {
+		case ' ', '\t', '\n', '\r', ',', ':', '}', ']':
+		default:
+			return 0, false
+		}
+	}
+	return i + n, true
+}
+
 // hasEscapeOrControl reports whether b holds a backslash or a control byte
 // (< 0x20): the two conditions that disqualify a JSON string from the plain
 // fast path. The backslash test is a SIMD memchr and the control test the
