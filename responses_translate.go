@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -176,4 +177,78 @@ func toChatCompletionRequest(req *responsesRequest) (*ChatCompletionRequest, err
 // (chat completions providers reject unknown fields).
 func buildChatBody(req *ChatCompletionRequest) ([]byte, error) {
 	return json.Marshal(req)
+}
+
+// Errors reported by responsesInboundTranslate. The callers map them onto
+// the client-facing error codes (bad_json, bad_input, encode_failed,
+// model_not_found, request_too_large).
+var (
+	errResponsesBadJSON      = errors.New("invalid responses json")
+	errResponsesBadInput     = errors.New("invalid responses input items")
+	errResponsesEncodeFailed = errors.New("failed to encode upstream request")
+	errResponsesUnknownModel = errors.New("unknown model")
+	errResponsesTooLarge     = errors.New("request body too large")
+)
+
+// responsesInboundTranslate translates a raw Responses request body into the
+// chat completions body forwarded upstream. It returns the logical model,
+// the translated body, the chat request the routing code needs, and the
+// prompt-size estimate.
+//
+// The span fast path (responses_span.go) translates the request by splicing
+// the client's own JSON spans; it is used only when every shape is fully
+// understood. Anything else falls back to the decode+translate+encode oracle
+// below, so the translation semantics are identical either way.
+//
+// The HTTP surface calls this; the WebSocket surface calls
+// responsesInboundTranslateTurn, which does not enforce the body-size cap
+// (the socket turn never did).
+func responsesInboundTranslate(raw []byte) (model string, body []byte, chat *ChatCompletionRequest, tokens int, err error) {
+	return responsesInboundTranslateLimited(raw, true)
+}
+
+// responsesInboundTranslateTurn is the WebSocket turn variant: same
+// translation, no request-size cap (the socket surface did not apply one
+// before the span fast path existed).
+func responsesInboundTranslateTurn(raw []byte) (model string, body []byte, chat *ChatCompletionRequest, tokens int, err error) {
+	return responsesInboundTranslateLimited(raw, false)
+}
+
+// responsesInboundTranslateLimited does the work for both surfaces. The
+// checks run in the order the old handlers used, so the client-visible
+// error class of every rejected request is unchanged: decode, then model,
+// then (HTTP only) size, then the translation.
+func responsesInboundTranslateLimited(raw []byte, enforceSize bool) (model string, body []byte, chat *ChatCompletionRequest, tokens int, err error) {
+	// Span fast path first: a shape the translator fully understands never
+	// pays for the oracle's three decodes. Declined shapes fall through to
+	// the decode below, which is exactly the old path.
+	if m, b, c, tk, ok := spanTranslateResponses(raw); ok {
+		if !IsValidModel(m) {
+			return m, nil, nil, 0, fmt.Errorf("%w: %s", errResponsesUnknownModel, m)
+		}
+		if enforceSize && len(raw) > requestBytesForModel(m) {
+			return m, nil, nil, 0, errResponsesTooLarge
+		}
+		return m, b, c, tk, nil
+	}
+	var req responsesRequest
+	if e := json.Unmarshal(raw, &req); e != nil {
+		return "", nil, nil, 0, fmt.Errorf("%w: %v", errResponsesBadJSON, e)
+	}
+	model = req.Model
+	if !IsValidModel(model) {
+		return model, nil, nil, 0, fmt.Errorf("%w: %s", errResponsesUnknownModel, model)
+	}
+	if enforceSize && len(raw) > requestBytesForModel(model) {
+		return model, nil, nil, 0, errResponsesTooLarge
+	}
+	chat, e := toChatCompletionRequest(&req)
+	if e != nil {
+		return model, nil, nil, 0, fmt.Errorf("%w: %v", errResponsesBadInput, e)
+	}
+	body, e = buildChatBody(chat)
+	if e != nil {
+		return model, nil, nil, 0, fmt.Errorf("%w: %v", errResponsesEncodeFailed, e)
+	}
+	return model, body, chat, estimateTokens(chat), nil
 }

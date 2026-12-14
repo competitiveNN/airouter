@@ -135,24 +135,21 @@ func (g *GatewayContext) HandleResponsesWebSocket(w http.ResponseWriter, r *http
 // emitting every Responses event back on the socket.
 func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Request, corrID string, raw json.RawMessage) {
 	socketDead := connDeadContext(r)
-	var req responsesRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		g.wsSendError(conn, corrID, "Invalid JSON", "invalid_request_error", "bad_json")
-		return
-	}
-	if !IsValidModel(req.Model) {
-		g.wsSendError(conn, corrID, fmt.Sprintf("Unknown model: %s. Available: %s", req.Model, strings.Join(LogicalModels, ", ")), "invalid_request_error", "model_not_found")
-		return
-	}
-
-	chatReq, err := toChatCompletionRequest(&req)
-	if err != nil {
-		g.wsSendError(conn, corrID, "Invalid input items", "invalid_request_error", "bad_input")
-		return
-	}
-	body, err := buildChatBody(chatReq)
-	if err != nil {
-		g.wsSendError(conn, corrID, "Failed to encode upstream request", "server_error", "encode_failed")
+	// Translate via the same span fast path + oracle fallback as the HTTP
+	// surface (responsesInboundTranslate in responses_translate.go). The
+	// socket turn applies no request-size cap, as it never did.
+	model, body, chatReq, _, terr := responsesInboundTranslateTurn(raw)
+	if terr != nil {
+		switch {
+		case errors.Is(terr, errResponsesUnknownModel):
+			g.wsSendError(conn, corrID, fmt.Sprintf("Unknown model: %s. Available: %s", model, strings.Join(LogicalModels, ", ")), "invalid_request_error", "model_not_found")
+		case errors.Is(terr, errResponsesBadJSON):
+			g.wsSendError(conn, corrID, "Invalid JSON", "invalid_request_error", "bad_json")
+		case errors.Is(terr, errResponsesBadInput):
+			g.wsSendError(conn, corrID, "Invalid input items", "invalid_request_error", "bad_input")
+		default:
+			g.wsSendError(conn, corrID, "Failed to encode upstream request", "server_error", "encode_failed")
+		}
 		return
 	}
 
@@ -160,7 +157,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	// surfaces). chatReq.MaxTokens mirrors req.MaxOutputTokens.
 	bs := scanRequestBody(body)
 	if chatReq.MaxTokens == nil {
-		if def := g.defaultMaxTokensForModel(req.Model); def > 0 {
+		if def := g.defaultMaxTokensForModel(model); def > 0 {
 			body, bs = injectMaxTokensScanned(body, bs, def)
 		}
 	}
@@ -185,10 +182,10 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	// bounds each upstream attempt, so a stalled provider cannot hold the
 	// socket for longer than the turn's own budget allows.
 	timeout := requestAttemptTimeout(estimateTokens(chatReq))
-	chainLen := g.router.ChainLength(req.Model)
+	chainLen := g.router.ChainLength(model)
 	walk := newBudgetState(turnStart, timeout, chainLen)
 	tokens := estimateTokens(chatReq)
-	g.logContextSubset(sessionID, req.Model, tokens)
+	g.logContextSubset(sessionID, model, tokens)
 
 	maxAttempts := chainLen*3 + 1
 	if maxAttempts <= 1 {
@@ -198,7 +195,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 
 	servingModel := g.router.ServingChain(sessionID)
 	if servingModel == "" {
-		servingModel = req.Model
+		servingModel = model
 	}
 	f30, l30, tags := previewSnippetsScanned(body, bs)
 	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
@@ -220,7 +217,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	// as a single WebSocket text message, tagged with the correlation id.
 	wsEvents := &responsesWSEventSink{conn: conn, corrID: corrID}
 
-	log.Printf("[serveResponsesWSTurn] START for corrID=%s model=%s", corrID, req.Model)
+	log.Printf("[serveResponsesWSTurn] START for corrID=%s model=%s", corrID, model)
 
 	for {
 		if ctx.Err() != nil {
@@ -228,7 +225,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			return
 		}
 		if walk.exhaustedNow() {
-			log.Printf("[debug] session=%s model=%s -> ws turn pass spent its budget after %d attempts in %v (budget %v); cycling the %s chain again", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget, req.Model)
+			log.Printf("[debug] session=%s model=%s -> ws turn pass spent its budget after %d attempts in %v (budget %v); cycling the %s chain again", sessionID, model, walk.attempts, walk.elapsed().Round(time.Millisecond), walk.budget, model)
 			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
 			case cycleAgain:
 				continue
@@ -241,7 +238,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			}
 		}
 		if walk.attempts >= maxAttempts {
-			log.Printf("[debug] session=%s model=%s -> ws turn attempt limit (%d) reached in %v; cycling the %s chain again", sessionID, req.Model, maxAttempts, walk.elapsed().Round(time.Millisecond), req.Model)
+			log.Printf("[debug] session=%s model=%s -> ws turn attempt limit (%d) reached in %v; cycling the %s chain again", sessionID, model, maxAttempts, walk.elapsed().Round(time.Millisecond), model)
 			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
 			case cycleAgain:
 				continue
@@ -255,7 +252,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		}
 		walk.next()
 
-		ep, _ := g.router.SelectEndpointForTokens(req.Model, sessionID, needsVision, tried, tokens)
+		ep, _ := g.router.SelectEndpointForTokens(model, sessionID, needsVision, tried, tokens)
 		if ep == nil {
 			if chainLen == 0 {
 				// A genuinely empty chain: nothing to cycle.
@@ -264,7 +261,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			}
 			// One full pass of the chain failed: cycle it again rather than
 			// send a degraded turn.
-			log.Printf("[debug] session=%s model=%s -> full pass of the %s chain failed after %d attempts in %v; cycling the chain again", sessionID, req.Model, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+			log.Printf("[debug] session=%s model=%s -> full pass of the %s chain failed after %d attempts in %v; cycling the chain again", sessionID, model, model, walk.attempts, walk.elapsed().Round(time.Millisecond))
 			switch g.cycleOrAnswer(ctx, walk, tried, nil) {
 			case cycleAgain:
 				continue
@@ -308,7 +305,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			if attemptBase > 0 {
 				// The walk ran out of TIME, not the endpoint out of timeout:
 				// a VISIBLE failure frame, never a degraded completion.
-				log.Printf("[debug] session=%s model=%s -> ws fallback budget exhausted after %d attempts in %v; answering 503", sessionID, req.Model, walk.attempts, walk.elapsed().Round(time.Millisecond))
+				log.Printf("[debug] session=%s model=%s -> ws fallback budget exhausted after %d attempts in %v; answering 503", sessionID, model, walk.attempts, walk.elapsed().Round(time.Millisecond))
 				g.wsSendCycleExhausted(conn, corrID, walk.elapsed())
 				return
 			}
@@ -316,7 +313,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			return
 		}
 		var buf strings.Builder
-		attempt := newResponsesStreamWriter(&buf, nopFlusher{}, req.Model)
+		attempt := newResponsesStreamWriter(&buf, nopFlusher{}, model)
 		// The first text delta is the first token the model produced: it
 		// resets the walk's interruption budget AND marks the session as
 		// having output, so a turn that never produces a token does not show
@@ -352,7 +349,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			if isTimeoutFailure(err) {
 				if walk.increaseTimeoutMultiplier(timeout) {
 					log.Printf("[debug] session=%s model=%s -> ws timeout on %s/%s, increasing timeout multiplier to %.2f for subsequent attempts",
-						sessionID, req.Model, ep.Provider, ep.Model, walk.timeoutMultiplier)
+						sessionID, model, ep.Provider, ep.Model, walk.timeoutMultiplier)
 				}
 			}
 			continue
