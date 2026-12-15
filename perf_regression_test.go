@@ -2825,6 +2825,18 @@ func TestArgsInitCapFloor(t *testing.T) {
 	if got := argsInitCap(&big); got != 4096 {
 		t.Fatalf("argsInitCap(4096) = %d, want peak", got)
 	}
+	small := 16
+	if got := argsInitCap(&small); got != minArgsObservedFloor {
+		t.Fatalf("argsInitCap(16) = %d, want observed floor %d", got, minArgsObservedFloor)
+	}
+	mid := 100
+	if got := argsInitCap(&mid); got != 100 {
+		t.Fatalf("argsInitCap(100) = %d, want observed peak", got)
+	}
+	cur := 1024
+	if got := argsAppendInit(&small, cur); got != cur {
+		t.Fatalf("argsAppendInit(small, 1024) = %d, want incoming chunk", got)
+	}
 	// First slot on a stream: capacity floored, contents exact.
 	var acc strings.Builder
 	var tcs []streamToolCall
