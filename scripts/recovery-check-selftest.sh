@@ -36,21 +36,22 @@ set -uo pipefail
 # Unlike the attribution self-test there is no clone-with-everything case, which
 # is why this file has a single expected number.
 #
-#   case 1  (4)  healthy artifacts recover end to end
+#   case 1  (3)  healthy artifacts recover end to end
 #   case 2  (1)  a stale artifact is refused
 #   case 3  (1)  a corrupted bundle is refused
 #   case 4  (1)  a patch that does not apply is refused
 #   case 4b (4)  an EMPTY patch is diagnosed specifically, not just "failed",
 #                and the underlying git am error is surfaced
 #   case 4c (1)  a failed run leaves no temporary directory behind
-#   case 4d (3)  a reduced run reports its skip count, and a full run does not
-#                claim to be reduced
+#   case 4d (4)  a reduced run reports its skip count and passes, the real
+#                repository also passes, and a full run does not claim to be
+#                reduced
 #   case 5  (2)  missing artifacts is "cannot run" (exit 2), not a failure
 #   case 6  (1)  no upstream ref is "cannot run" (exit 2)
 #   case 7  (1)  nothing unpushed is a clean exit 0
 #   case 8  (1)  an unknown argument is refused (exit 2)
 #   case 9  (2)  --quick really does skip the build, and says so
-#   case 10 (6)  negative controls A and B, each asserted to have applied
+#   case 10 (4)  negative control A, each edit asserted to have applied
 #   case 11 (3)  a bundle exported under a CUSTOM ref name still recovers, and
 #                the discovered ref is named in the output
 #   case 12 (5)  an ambient UPSTREAM is honoured (a real one is actually used, a
@@ -61,7 +62,7 @@ set -uo pipefail
 # apply-and-parse, behave). A control that cannot apply reports the run as a
 # FAILURE rather than shrinking the total, because a control that silently
 # did nothing is the one failure mode this file exists to prevent.
-EXPECTED=33
+EXPECTED=34
 
 KEEP=0
 [ "${1:-}" = "--keep" ] && KEEP=1
