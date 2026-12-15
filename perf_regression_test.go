@@ -3738,3 +3738,201 @@ func TestStreamSSEToolMapNoCrossStreamLeak(t *testing.T) {
 		t.Errorf("a high-index argument leaked into the low-index stream:\n%s", got)
 	}
 }
+
+// TestRespTCIndexPoolRecycles pins the Round 106 recycling of the Responses
+// surface's per-stream tool-call index map: the pool hands back an EMPTY map
+// (a recycled value must be indistinguishable from a fresh one), an oversized
+// map is dropped rather than pinned between requests, a nil Put is a no-op,
+// and -- the property the optimization depends on -- the map is promoted
+// INSIDE the span fold, so a stream that carries no tool call never builds one.
+func TestRespTCIndexPoolRecycles(t *testing.T) {
+	idx := respTCIndexGet()
+	if idx == nil || len(idx) != 0 {
+		t.Fatalf("respTCIndexGet returned %d entries, want 0", len(idx))
+	}
+	idx[0], idx[3], idx[19] = 0, 3, 19
+	if len(idx) != 3 {
+		t.Fatalf("index map after fills = %d entries, want 3", len(idx))
+	}
+	respTCIndexPut(idx)
+	again := respTCIndexGet()
+	if len(again) != 0 {
+		t.Fatalf("recycled index map still holds %d entries, want cleared", len(again))
+	}
+	if v, ok := again[3]; ok {
+		t.Fatalf("cleared index map still maps 3 to %d", v)
+	}
+	respTCIndexPut(nil) // must not panic
+
+	// Promotion-gated: a chunk with no tool_calls must leave the caller's
+	// map nil, and the stream then returns nothing to the pool.
+	var scratch []jsonSpan
+	var esc []byte
+	var acc []streamToolCall
+	var promoted map[int]int
+	_, _, ok := scanRespChunkScratch([]byte(`{"choices":[{"delta":{"content":"hi"}}]}`), &scratch, &esc, &acc, &promoted, nil)
+	if !ok {
+		t.Fatal("scanRespChunkScratch declined a plain content chunk")
+	}
+	if promoted != nil {
+		t.Fatalf("content-only chunk promoted a %d-entry index map", len(promoted))
+	}
+	// A tool-call chunk must promote it, so the pool has something to
+	// recycle on the stream's way out.
+	_, _, ok = scanRespChunkScratch([]byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`), &scratch, &esc, &acc, &promoted, nil)
+	if !ok {
+		t.Fatal("scanRespChunkScratch declined a tool-call chunk")
+	}
+	if promoted == nil || len(promoted) == 0 {
+		t.Fatal("tool-call chunk left the index map unpromoted")
+	}
+	if len(acc) != 1 || acc[0].Name() != "f" {
+		t.Fatalf("tool call folded into %+v, want one named f", acc)
+	}
+}
+
+// TestTranslateChatSSETextIsTheWriterAccumulator pins the Round 106 removal of
+// the second text accumulator on the Responses path: the translator used to
+// keep its own builder holding every byte the writer's accumulator held, so
+// the reply was accumulated twice. The text handed back for fallback replay
+// must still be the whole reply, in order, and must not drift when the
+// writer is reused afterwards (the view contract the optimization rests on).
+func TestTranslateChatSSETextIsTheWriterAccumulator(t *testing.T) {
+	input := buildChunkStream(20)
+	content := strings.Repeat("word ", 10)
+	out := responsesAttemptBufGet()
+	defer responsesAttemptBufPut(out)
+	sw := newResponsesStreamWriter(out, benchFlusher{}, "smart")
+	text, tcs, err := translateChatSSE(strings.NewReader(input), sw, "m", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tcs) != 0 {
+		t.Fatalf("content-only stream returned %d tool calls", len(tcs))
+	}
+	if want := strings.Repeat(content, 20); text != want {
+		t.Fatalf("returned text = %d bytes, want %d", len(text), len(want))
+	}
+	if text != sw.text() {
+		t.Fatal("returned text drifted from the writer's accumulator")
+	}
+	if text != sw.acc.String() {
+		t.Fatal("returned text is not the writer's accumulator view")
+	}
+	// The terminal frame must carry the same bytes the caller replays, or a
+	// fallback would replay text the client never saw.
+	if !strings.Contains(out.String(), `"text":`+jsonString(text)) {
+		t.Fatal("terminal frame text does not match the returned text")
+	}
+}
+
+// offsetToolChunkStream is multiToolChunkStream with every tool-call index
+// lifted by base, so two streams can exercise the same pool with disjoint
+// index spaces.
+func offsetToolChunkStream(calls, deltas, base int) string {
+	var sb strings.Builder
+	sb.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n")
+	for c := 0; c < calls; c++ {
+		for d := 0; d < deltas; d++ {
+			sb.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":` +
+				itoa(base+c) + `,"id":"call_` + itoa(base+c) + `","type":"function","function":{"name":"read","arguments":"{\"path\":\"f` + itoa(d) + `\"}"}}]}}]}` + "\n\n")
+		}
+	}
+	sb.WriteString("data: [DONE]\n\n")
+	return sb.String()
+}
+
+// TestTranslateChatSSEIndexMapNoCrossStreamLeak runs two tool-heavy streams
+// back to back through the same pool: a recycled-but-uncleared index map
+// would misroute the second stream's deltas into the first stream's slots,
+// and the argument strings would cross over.
+func TestTranslateChatSSEIndexMapNoCrossStreamLeak(t *testing.T) {
+	want := fmt.Sprintf(`{"path":"f0"}{"path":"f1"}{"path":"f2"}`)
+	for _, base := range []int{0, 40} {
+		out := responsesAttemptBufGet()
+		sw := newResponsesStreamWriter(out, benchFlusher{}, "smart")
+		_, tcs, err := translateChatSSE(strings.NewReader(offsetToolChunkStream(4, 3, base)), sw, "m", true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Read the frames BEFORE the Put: the pool reset drops the bytes,
+		// exactly the contract pooledBufString documents.
+		got := out.String()
+		responsesAttemptBufPut(out)
+		if len(tcs) != 4 {
+			t.Fatalf("base %d folded %d tool calls, want 4", base, len(tcs))
+		}
+		for i, tc := range tcs {
+			if tc.Index != base+i {
+				t.Errorf("base %d slot %d carries provider index %d, want %d", base, i, tc.Index, base+i)
+			}
+			if tc.Arguments() != want {
+				t.Errorf("base %d slot %d arguments = %q, want %q", base, i, tc.Arguments(), want)
+			}
+			if tc.Name() != "read" {
+				t.Errorf("base %d slot %d name = %q, want read", base, i, tc.Name())
+			}
+		}
+		// The client's frames must carry this stream's call ids only: a
+		// recycled map that was never cleared would fold the other
+		// stream's deltas into the same slots.
+		for i := 0; i < 4; i++ {
+			if !strings.Contains(got, fmt.Sprintf(`"call_%d"`, base+i)) {
+				t.Errorf("base %d client stream missing call_id %d:\n%s", base, base+i, got)
+			}
+		}
+		for _, foreign := range []int{40, 41, 42, 43, 0, 1, 2, 3} {
+			if foreign >= base && foreign < base+4 {
+				continue
+			}
+			if strings.Contains(got, fmt.Sprintf(`"call_%d"`, foreign)) {
+				t.Errorf("foreign call_id %d leaked into the base %d stream:\n%s", foreign, base, got)
+			}
+		}
+	}
+}
+
+// TestResponsesFinishEventOrder pins the event sequence of a completion that
+// carries BOTH text and tool calls, in order. Round 106 restructured finish
+// (the fc ids are minted up front and the text-done frames moved into their
+// own emit), so the terminal sequence must stay exactly as it was: the
+// message item's added/part-added/deltas, its two done events, its
+// output_item.done, then each tool call's added/args-done/item-done, then
+// the terminal event last.
+func TestResponsesFinishEventOrder(t *testing.T) {
+	mixed := multiToolChunkStream(2, 2)
+	// A text event ahead of the tool calls, so the stream has both halves.
+	mixed = strings.Replace(mixed,
+		`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+		`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hello "}}]}`, 1)
+	out := responsesAttemptBufGet()
+	defer responsesAttemptBufPut(out)
+	sw := newResponsesStreamWriter(out, benchFlusher{}, "smart")
+	if _, _, err := translateChatSSE(strings.NewReader(mixed), sw, "m", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, block := range strings.Split(strings.TrimSpace(out.String()), "\n\n") {
+		for _, line := range strings.Split(block, "\n") {
+			if strings.HasPrefix(line, "event: ") {
+				got = append(got, strings.TrimPrefix(line, "event: "))
+			}
+		}
+	}
+	want := []string{
+		evResponseCreated, evResponseInProgress,
+		evOutputItemAdded, evContentPartAdded, evOutputTextDelta,
+		evOutputTextDone, evContentPartDone, evOutputItemDone,
+		evOutputItemAdded, evFunctionCallArgsDone, evOutputItemDone,
+		evOutputItemAdded, evFunctionCallArgsDone, evOutputItemDone,
+		evResponseCompleted,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("completion emitted %d events, want %d:\n%v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("event %d = %s, want %s (full: %v)", i, got[i], want[i], got)
+		}
+	}
+}

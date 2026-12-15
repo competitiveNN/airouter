@@ -127,6 +127,31 @@ func responsesAttemptBufPut(b *bytes.Buffer) {
 	}
 }
 
+// respTCIndexPool recycles the per-stream tool-call index map, the twin of
+// the chat path's streamTCIndexPool (proxy.go). It is PROMOTION-gated the
+// same way: scanRespToolCalls draws it from the pool on the first tool call
+// a chunk carries and the translator returns it cleared once per stream, so
+// the bucket array is the capacity being kept and a content-only stream
+// never builds a map at all. A map that grew past maxRecycledMapLen came
+// from a pathological turn and is dropped to the GC instead of pinned.
+var respTCIndexPool = sync.Pool{
+	New: func() any { return map[int]int{} },
+}
+
+func respTCIndexGet() map[int]int {
+	m := respTCIndexPool.Get().(map[int]int)
+	clear(m)
+	return m
+}
+
+func respTCIndexPut(m map[int]int) {
+	if m == nil || len(m) > maxRecycledMapLen {
+		return
+	}
+	clear(m)
+	respTCIndexPool.Put(m)
+}
+
 // pooledBufString views a pooled attempt buffer without copying it,
 // mirroring the zero-copy views responses_stream.go already takes of its
 // string fields. The view is valid until the buffer is written again or
@@ -161,6 +186,17 @@ func newResponsesStreamWriter(w io.Writer, flusher flushWriter, logicalModel str
 	s.emitSkeleton(evResponseCreated, "in_progress", nil)
 	s.emitSkeleton(evResponseInProgress, "in_progress", nil)
 	return s
+}
+
+// reserveFrame grows the reused frame to need when it is short, the single
+// allocation emitTerminalBytes pays for the terminal frame.
+// The old buffer is dropped rather than copied because it is empty here --
+// the previous event was already written out -- so the capacity being kept
+// is the one the next event needs.
+func (s *responsesStreamWriter) reserveFrame(need int) {
+	if need > cap(s.frame) {
+		s.frame = make([]byte, 0, need)
+	}
 }
 
 // respSkeleton is the response object embedded in lifecycle events.
@@ -877,9 +913,9 @@ func (s *responsesStreamWriter) emitSkeleton(name, status string, err *respError
 // through appendTerminalSkeletonJSONBytes, so no []item of
 // materialized strings is built just to encode the terminal frame.
 func (s *responsesStreamWriter) emitTerminalBytes(name, status string, textItem *item, toolCalls []streamToolCall, fcIDs [][]byte) {
-	if need := s.terminalBytesFrameLen(name, status, textItem, toolCalls, fcIDs); need > cap(s.frame) {
-		s.frame = make([]byte, 0, need)
-	}
+	// Exact byte count, so the terminal frame is one allocation sized to
+	// the whole completion instead of the doubling ladder.
+	s.reserveFrame(s.terminalBytesFrameLen(name, status, textItem, toolCalls, fcIDs))
 	frame := s.frame[:0]
 	frame = append(frame, "event: "...)
 	frame = append(frame, name...)
@@ -1007,6 +1043,15 @@ func (s *responsesStreamWriter) textDelta(text string) {
 	s.acc.WriteString(text)
 	s.emitTextDelta(text)
 }
+
+// text is the reply the translator streams back to the caller for fallback
+// replay, as a zero-copy view of the accumulator textDelta already writes
+// into: the surface used to keep a SECOND builder holding the same bytes, so
+// every reply was accumulated twice on the Responses path. The view follows
+// strings.Builder.String's contract -- it is valid until the accumulator is
+// written again, and nothing writes it after finish, since a caller that
+// falls back builds a fresh writer per attempt.
+func (s *responsesStreamWriter) text() string { return s.acc.String() }
 
 func (s *responsesStreamWriter) emitTextDelta(text string) {
 	frame := s.frame[:0]
@@ -1183,7 +1228,6 @@ func translateChatSSE(r io.Reader, sw *responsesStreamWriter, upstreamModel stri
 func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel string, toolCalls bool, reasoning *strings.Builder, schemas *toolSchemaSet) (string, []streamToolCall, error) {
 	var buffered bytes.Buffer
 	released := false
-	var acc strings.Builder
 	tcs := []streamToolCall{}
 
 	// This surface buffers the whole attempt and replays it only on success,
@@ -1226,9 +1270,10 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		released = true
 		if buffered.Len() > 0 {
 			// Re-interpret the buffered prefix as a text delta.
-			sText := buffered.String()
-			acc.WriteString(sText)
-			sw.textDelta(sText)
+			// textDelta appends it to the writer's accumulator, which is
+			// where the translator now reads the text back from (sw.text),
+			// so no second copy of the reply is kept.
+			sw.textDelta(buffered.String())
 			buffered.Reset()
 		}
 	}
@@ -1245,7 +1290,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			sseScanBufPool.Put(bufp)
 		}
 	}()
-	// One spans scratch for the whole stream: scanRespChunk scans five
+	// One spans scratch for the whole stream: scanRespChunkFacts scans five
 	// objects per event and nothing it returns retains a span past the
 	// event, so the growth is paid once instead of per event. The
 	// unescape scratch follows the same rule (see spanStringValueScratch).
@@ -1253,8 +1298,14 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	var escScratch []byte
 	// tcIndex maps a tool-call index to its slot in tcs, so the span
 	// path's byte-native fold is O(1) per delta (accumulateResponsesToolCall
-	// linear-scans for the decoder path, which has no index map).
-	tcIndex := make(map[int]int)
+	// linear-scans for the decoder path, which has no index map). It is
+	// promoted from respTCIndexPool on the stream's first tool call and
+	// returned cleared here, once per stream.
+	var tcIndex map[int]int
+	// The deferred call reads tcIndex through the closure rather than
+	// capturing it: the map is nil on entry and promoted later, inside
+	// scanRespToolCalls.
+	defer func() { respTCIndexPut(tcIndex) }()
 	// argsPeak is the largest arguments length any tool call on this
 	// stream has presented: a fresh accumulator's argsB pre-grows to
 	// it so the append ladder stops re-doubling from zero per call
@@ -1290,7 +1341,6 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			// must reach the client (and the fallback replay) or the
 			// answer arrives truncated.
 			if tail.content != "" {
-				acc.WriteString(tail.content)
 				sw.textDelta(tail.content)
 			}
 			if tail.reasoning != "" {
@@ -1298,7 +1348,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 			}
 			finish := lastFinishReason(tcs)
 			sw.finish(finish, tcs)
-			return acc.String(), tcs, nil
+			return sw.text(), tcs, nil
 		}
 
 		// An upstream SSE error event is a real failure, not a parse hiccup.
@@ -1344,7 +1394,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// reasoning_content, that choice's tool_calls (folded byte-native
 		// into tcs by scanRespToolCalls), and usage.completion_tokens --
 		// all read from spans, with the decoder below judging every shape
-		// the span walk cannot prove identical. scanRespChunk is that
+		// the span walk cannot prove identical. scanRespChunkFacts is that
 		// reader; it declines (and the decode runs) on: a missing/duplicate/escaped key at any level
 		// it reads, a non-string content or reasoning_content (null
 		// counts as absent for content, as the decoder's zero value
@@ -1354,7 +1404,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// completion_tokens that is not a plain non-negative integer,
 		// or trailing bytes after the top-level object.
 		var errFacts respRootErrFacts
-		choice, usage, spanOK := scanRespChunkFacts(raw, &spanScratch, &escScratch, &tcs, tcIndex, &argsPeak, &errFacts)
+		choice, usage, spanOK := scanRespChunkFacts(raw, &spanScratch, &escScratch, &tcs, &tcIndex, &argsPeak, &errFacts)
 		// The error gate (Round 67): an upstream SSE error event aborts the
 		// attempt so the caller falls back -- judging it here, after the
 		// rewrites, from the root facts the chunk scan folded, instead of a
@@ -1363,7 +1413,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// gate, exactly as before. The gate runs before any output below is
 		// committed, so an error event still surfaces nothing.
 		if code, msg, isErr := parseSSEErrorGate(raw, &spanScratch, errFacts); isErr {
-			return acc.String(), tcs, &ProviderError{
+			return sw.text(), tcs, &ProviderError{
 				StatusCode: statusForStreamError(code),
 				Body:       []byte(msg),
 			}
@@ -1401,7 +1451,6 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 				release()
 				continue
 			}
-			acc.WriteString(d)
 			sw.textDelta(d)
 		}
 		// The span path folded tool_calls into tcs already (byte-native,
@@ -1412,7 +1461,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return acc.String(), tcs, err
+		return sw.text(), tcs, err
 	}
 	if patch != nil {
 		_, extracted := patch.FlushStream(patchState)
@@ -1427,7 +1476,6 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	// Text the scrubber held back is text the upstream sent: it must reach
 	// the client (and the fallback replay) or the answer arrives truncated.
 	if tail.content != "" {
-		acc.WriteString(tail.content)
 		sw.textDelta(tail.content)
 	}
 	if tail.reasoning != "" {
@@ -1437,7 +1485,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	if reasoning != nil && sw.reasoning.Len() > 0 {
 		reasoning.WriteString(sw.reasoning.String())
 	}
-	return acc.String(), tcs, nil
+	return sw.text(), tcs, nil
 }
 
 // respChunkChoice is the first choice's delta as translateChatSSETools
@@ -1470,7 +1518,7 @@ type respChunk struct {
 	usage int
 }
 
-// scanRespChunk reads one chat.completion.chunk payload the way the old
+// scanRespChunkScratch reads one chat.completion.chunk payload the way the old
 // decoder did -- choices[0]'s delta content / reasoning_content /
 // tool_calls and usage.completion_tokens -- but from spans, with no
 // reflection and no per-field string copies on the unescaped path.
@@ -1490,21 +1538,13 @@ type respChunk struct {
 // A choices array with no first choice (empty, or a first element that
 // is not an object) reads as present=false with ok=true only when the
 // element is an object; anything else declines.
-func scanRespChunk(raw []byte) (respChunkChoice, int, bool) {
-	var scratch []jsonSpan
-	var esc []byte
-	var acc []streamToolCall
-	accIndex := make(map[int]int)
-	argsPeak := 0
-	return scanRespChunkScratch(raw, &scratch, &esc, &acc, accIndex, &argsPeak)
-}
 
 // scanRespChunkScratch is scanRespChunk with caller-owned spans,
 // unescape and tool-call-accumulator scratches. Tool calls are folded
 // straight into acc (see scanRespToolCalls), so the returned choice
 // carries no tool_calls: out.Delta.ToolCalls is always empty on this
 // path and the caller must read tool calls from acc.
-func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int, argsPeak *int) (respChunkChoice, int, bool) {
+func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int) (respChunkChoice, int, bool) {
 	return scanRespChunkFacts(raw, scratch, esc, acc, accIndex, argsPeak, nil)
 }
 
@@ -1517,7 +1557,7 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 // pay before this scan ran (Round 67); the caller still judges admission
 // with parseSSEErrorGate, whose pre-filter superset keeps every admission
 // byte-identical.
-func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int, argsPeak *int, errFacts *respRootErrFacts) (respChunkChoice, int, bool) {
+func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int, errFacts *respRootErrFacts) (respChunkChoice, int, bool) {
 	var out respChunkChoice
 	root, ok := scanJSONObjectScratch(raw, *scratch)
 	if !ok {
@@ -1703,15 +1743,22 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 // into acc (byte-native) so the escaped-scratch views from
 // spanBytesValueScratch are copied out before the next field read
 // clobbers them -- no string materializes on the span path at all.
-// accIndex tracks each entry's position in acc so the fold can find
+// accIndex (may be nil on entry, promoted on the first tool call -- see
+// respTCIndexPool) tracks each entry's position in acc so the fold can find
 // its target in O(1) by tool-call index. argsPeak (may be nil) is the
 // stream's largest arguments length so far: a fresh entry's argsB
 // pre-grows to it (see translateChatSSETools), an existing entry
 // keeps geometric append.
-func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex map[int]int, argsPeak *int) bool {
+func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int) bool {
 	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End || raw[span.Start] != '[' {
 		return false
 	}
+	// Promote the index map on the stream's FIRST tool call: a chunk with
+	// none never pays for one, and every later call reuses the same map.
+	if *accIndex == nil {
+		*accIndex = respTCIndexGet()
+	}
+	idxAt := *accIndex
 	arrEnd := span.End - 1 // the ']' the span's End sits just past
 	if raw[arrEnd] != ']' {
 		return false
@@ -1763,12 +1810,12 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			}
 			idx = n
 		}
-		pos, exists := accIndex[idx]
+		pos, exists := idxAt[idx]
 		fresh := !exists
 		if fresh {
 			*acc = append(*acc, streamToolCall{Index: idx})
 			pos = len(*acc) - 1
-			accIndex[idx] = pos
+			idxAt[idx] = pos
 		}
 		target := &(*acc)[pos]
 		if haveID {
@@ -1975,7 +2022,7 @@ func spanIndexValue(raw []byte, span jsonSpan) (int, bool) {
 }
 
 // decodeRespChunk is the old per-event decoder, kept verbatim as the
-// fallback for every shape scanRespChunk declines. It fails exactly
+// fallback for every shape scanRespChunkScratch declines. It fails exactly
 // where the old Unmarshal failed, so the caller keeps the old
 // "skip the event" behaviour there.
 func decodeRespChunk(raw []byte) (respChunk, error) {
