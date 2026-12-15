@@ -4738,13 +4738,36 @@ func (t *streamToolCall) appendArgs(b []byte) { t.argsB = append(t.argsB, b...) 
 // pays one small, short-lived buffer.
 const minArgsInitCap = 256
 
+// minArgsObservedFloor is the floor once the stream has observed a
+// non-empty arguments peak: a 16-byte call does not justify a 256-byte
+// buffer for every later call, while 64B still absorbs the common next
+// delta without an immediate ladder (Round 101).
+const minArgsObservedFloor = 64
+
 // argsInitCap sizes a fresh accumulator: the stream peak when known,
-// never below minArgsInitCap. peak is nil on paths without a tracker.
+// never below minArgsInitCap for a first call, floored by
+// minArgsObservedFloor once a smaller peak has been observed. peak is
+// nil on paths without a tracker.
 func argsInitCap(peak *int) int {
-	if peak != nil && *peak > minArgsInitCap {
+	if peak != nil && *peak > 0 {
+		if *peak < minArgsObservedFloor {
+			return minArgsObservedFloor
+		}
 		return *peak
 	}
 	return minArgsInitCap
+}
+
+// argsAppendInit sizes a fresh accumulator that is about to receive
+// current bytes: the observed/floor capacity, or the incoming chunk
+// itself when it is larger, so a large first delta does not pay an
+// immediate append-ladder copy.
+func argsAppendInit(peak *int, current int) int {
+	want := argsInitCap(peak)
+	if current > want {
+		return current
+	}
+	return want
 }
 
 func (t *streamToolCall) setID(b []byte)   { t.idB = growSet(t.idB, b) }
@@ -4964,7 +4987,7 @@ func accumulateChunkPayloadIdx(acc *strings.Builder, tcs *[]streamToolCall, payl
 			// picks up the observed peak (or the floor when none
 			// has been seen yet).
 			if argsGrow != nil && len(target.argsB) == 0 && len(f.argsB) > 0 {
-				target.argsB = make([]byte, 0, argsInitCap(argsGrow))
+				target.argsB = make([]byte, 0, argsAppendInit(argsGrow, len(f.argsB)))
 			}
 			target.appendArgs(f.argsB)
 			if argsGrow != nil && len(target.argsB) > *argsGrow {
@@ -4990,7 +5013,7 @@ func accumulateChunkPayloadIdx(acc *strings.Builder, tcs *[]streamToolCall, payl
 			pos, _ := idxMap.slotFor(tcs, tc.Index)
 			target := &(*tcs)[pos]
 			if argsGrow != nil && len(target.argsB) == 0 && tc.Function.Arguments != "" {
-				target.argsB = make([]byte, 0, argsInitCap(argsGrow))
+				target.argsB = make([]byte, 0, argsAppendInit(argsGrow, len(tc.Function.Arguments)))
 			}
 			if tc.ID != "" {
 				target.setID([]byte(tc.ID))
@@ -5402,7 +5425,7 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC, argsGrow *int) {
 			ptc.argsReceived = true
 		}
 		if argsGrow != nil && len(ptc.argsB) == 0 && len(fd.argsB) > 0 {
-			ptc.argsB = make([]byte, 0, argsInitCap(argsGrow))
+			ptc.argsB = make([]byte, 0, argsAppendInit(argsGrow, len(fd.argsB)))
 		}
 		ptc.argsB = growAppend(ptc.argsB, fd.argsB)
 		if argsGrow != nil && len(ptc.argsB) > *argsGrow {
@@ -5490,7 +5513,7 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 			// carries no arguments leaves argsB empty and pays no
 			// allocation; the first args-bearing delta still gets
 			// the floor/peak.
-			target.argsB = make([]byte, 0, argsInitCap(argsGrow))
+			target.argsB = make([]byte, 0, argsAppendInit(argsGrow, len(fd.argsB)))
 		}
 		target.appendArgs(fd.argsB)
 		if argsGrow != nil && len(target.argsB) > *argsGrow {
