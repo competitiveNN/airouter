@@ -682,8 +682,8 @@ function renderInflight(inflight){
               line.appendChild(v);
               msgs.appendChild(line);
             };
-            if(f30) msgLine('first:',f30);
-            if(l30) msgLine('last:',l30);
+            if(f30) msgLine('head:',f30);
+            if(l30) msgLine('tail:',l30);
             meta.appendChild(msgs);
           }
           sdiv.appendChild(meta);
