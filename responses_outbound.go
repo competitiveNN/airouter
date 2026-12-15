@@ -42,7 +42,7 @@ const (
 	// protocolResponses is POST <url>/responses with a Responses-shaped body.
 	protocolResponses protocol = "responses"
 	// protocolCommandCode addresses a provider that speaks Command Code's
-	// internal /alpha/generate protocol (api.commandcode.ai). The gateway
+	// internal /v1/generate protocol (api.commandcode.ai). The gateway
 	// translates an OpenAI Chat Completions request into the CC envelope --
 	// including the per-key device-fingerprint and lifecycle pre-requests the
 	// CLI performs -- and translates the CC NDJSON event stream back into Chat
@@ -71,7 +71,7 @@ func (p protocol) upstreamPath() string {
 	case protocolResponses:
 		return "/responses"
 	case protocolCommandCode:
-		return "/alpha/generate"
+		return ccGeneratePath
 	default:
 		return "/chat/completions"
 	}

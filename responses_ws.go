@@ -313,6 +313,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			return
 		}
 		var buf strings.Builder
+		buf.Grow(512)
 		attempt := newResponsesStreamWriter(&buf, nopFlusher{}, model)
 		// The first text delta is the first token the model produced: it
 		// resets the walk's interruption budget AND marks the session as

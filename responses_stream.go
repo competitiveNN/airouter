@@ -331,6 +331,108 @@ func appendCallIDJSON(dst []byte, idB []byte, i int) []byte {
 	return append(dst, '"')
 }
 
+func intDigits(n int64) int {
+	digits := 1
+	if n < 0 {
+		digits++ // the minus sign
+		n = -n
+	}
+	for n >= 10 {
+		digits++
+		n /= 10
+	}
+	return digits
+}
+
+func jsonEncodedLen(b []byte) int {
+	n := 2 + len(b)
+	for _, c := range b {
+		switch {
+		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f':
+			n++
+		case c < 0x20:
+			n += 5
+		}
+	}
+	return n
+}
+
+func jsonEncodedStrLen(s string) int {
+	n := 2 + len(s)
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f':
+			n++
+		case c < 0x20:
+			n += 5
+		}
+	}
+	return n
+}
+
+func callIDJSONLen(idB []byte, i int) int {
+	if len(idB) > 0 {
+		return jsonEncodedLen(idB)
+	}
+	return len(`"call_`) + intDigits(int64(i)) + 1
+}
+
+func contentPartJSONLen(p contentPart) int {
+	n := len(`{"type":`) + jsonEncodedStrLen(p.Type)
+	if p.Text != "" {
+		n += len(`,"text":`) + jsonEncodedStrLen(p.Text)
+	}
+	if p.ImageURL != "" {
+		n += len(`,"image_url":`) + jsonEncodedStrLen(string(p.ImageURL))
+	}
+	return n + 1
+}
+
+func itemJSONLen(it item) int {
+	n := len(`{"type":`) + jsonEncodedStrLen(it.Type)
+	if it.ID != "" {
+		n += len(`,"id":`) + jsonEncodedStrLen(it.ID)
+	}
+	if it.Role != "" {
+		n += len(`,"role":`) + jsonEncodedStrLen(it.Role)
+	}
+	if len(it.Content) > 0 {
+		n += len(`,"content":[`)
+		for i, p := range it.Content {
+			if i > 0 {
+				n++
+			}
+			n += contentPartJSONLen(p)
+		}
+		n += len("]")
+	}
+	if it.CallID != "" {
+		n += len(`,"call_id":`) + jsonEncodedStrLen(it.CallID)
+	}
+	if it.Name != "" {
+		n += len(`,"name":`) + jsonEncodedStrLen(it.Name)
+	}
+	if it.Arguments != "" {
+		n += len(`,"arguments":`) + jsonEncodedStrLen(it.Arguments)
+	}
+	if it.Output != "" {
+		n += len(`,"output":`) + jsonEncodedStrLen(it.Output)
+	}
+	return n + 1
+}
+
+func functionCallItemJSONLen(tc streamToolCall, itemID []byte, n int) int {
+	total := len(`{"type":"function_call","id":`) + jsonEncodedLen(itemID)
+	total += len(`,"call_id":`) + callIDJSONLen(tc.idB, n)
+	if len(tc.nameB) > 0 {
+		total += len(`,"name":`) + jsonEncodedLen(tc.nameB)
+	}
+	if len(tc.argsB) > 0 {
+		total += len(`,"arguments":`) + jsonEncodedLen(tc.argsB)
+	}
+	return total + 1
+}
+
 // appendFunctionCallItemJSON encodes a function_call item exactly as
 // appendItemJSON does for a Type=="function_call" item, reading the
 // accumulator's byte fields directly. The field order and omission
@@ -610,6 +712,33 @@ func (s *responsesStreamWriter) appendTerminalSkeletonJSON(dst []byte, status st
 // terminal frame never needs a materialized []item of strings and
 // the minted fc id is encoded twice (item event + terminal) from
 // the same []byte without the interim string(itemID) copy.
+// terminalBytesFrameLen is emitTerminalBytes's exact byte count, so the
+// frame is grown once instead of through append's doubling ladder.
+func (s *responsesStreamWriter) terminalBytesFrameLen(name, status string, textItem *item, toolCalls []streamToolCall, fcIDs [][]byte) int {
+	n := len("event: ") + len(name) + len("\ndata: ")
+	n += len(`{"type":`) + jsonEncodedStrLen(name)
+	n += len(`,"sequence_number":`) + intDigits(int64(s.seq))
+	n += len(`,"response":`)
+	n += len(`{"id":`) + jsonEncodedStrLen(s.respID)
+	n += len(`,"object":"response","created_at":`) + intDigits(s.created)
+	n += len(`,"status":`) + jsonEncodedStrLen(status)
+	n += len(`,"model":`) + jsonEncodedStrLen(s.model)
+	n += len(`,"output":[`)
+	first := true
+	if textItem != nil {
+		n += itemJSONLen(*textItem)
+		first = false
+	}
+	for i := range toolCalls {
+		if !first {
+			n++
+		}
+		first = false
+		n += functionCallItemJSONLen(toolCalls[i], fcIDs[i], i)
+	}
+	return n + len("]") + 4 // skeleton close, event close, and "\n\n"
+}
+
 func (s *responsesStreamWriter) appendTerminalSkeletonJSONBytes(dst []byte, status string, textItem *item, toolCalls []streamToolCall, fcIDs [][]byte) []byte {
 	dst = append(dst, `{"id":`...)
 	dst = appendJSONString(dst, s.respID)
@@ -707,6 +836,9 @@ func (s *responsesStreamWriter) emitSkeleton(name, status string, err *respError
 // through appendTerminalSkeletonJSONBytes, so no []item of
 // materialized strings is built just to encode the terminal frame.
 func (s *responsesStreamWriter) emitTerminalBytes(name, status string, textItem *item, toolCalls []streamToolCall, fcIDs [][]byte) {
+	if need := s.terminalBytesFrameLen(name, status, textItem, toolCalls, fcIDs); need > cap(s.frame) {
+		s.frame = make([]byte, 0, need)
+	}
 	frame := s.frame[:0]
 	frame = append(frame, "event: "...)
 	frame = append(frame, name...)
@@ -946,14 +1078,17 @@ func (s *responsesStreamWriter) finish(finishReason string, toolCalls []streamTo
 	if s.sawText {
 		base = 1
 	}
-	fcIDs := s.fcIDs[:0]
+	old := s.fcIDs
+	fcIDs := old[:0]
 	if cap(fcIDs) < len(toolCalls) {
+		idLen := len("fc_") + 16
 		grown := make([][]byte, len(toolCalls))
-		for j := range grown {
-			grown[j] = make([]byte, 0, len("fc_")+16)
+		copy(grown, old)
+		fresh := len(grown) - len(old)
+		slab := make([]byte, fresh*idLen)
+		for j := len(old); j < len(grown); j++ {
+			grown[j] = slab[(j-len(old))*idLen : (j+1-len(old))*idLen : (j+1-len(old))*idLen]
 		}
-		// Carry any warm slots over; grown's fresh slots cover the rest.
-		copy(grown, fcIDs)
 		fcIDs = grown
 	}
 	// Ensure every slot has capacity for "fc_" + 16 hex (warm slots

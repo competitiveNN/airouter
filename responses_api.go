@@ -614,6 +614,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
 		var buf strings.Builder
+		buf.Grow(512)
 		var attempt *responsesStreamWriter
 		// attemptStart times this single upstream attempt; `start` above is
 		// the request-level clock. Sharing them would make the TPS figure a
