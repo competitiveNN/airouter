@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,56 @@ func TestCCGenerateFingerprintDeterministic(t *testing.T) {
 	// A different key derives a different device.
 	if ccGenerateFingerprint("user_other-key").Thumbmark == fp1.Thumbmark {
 		t.Fatal("two keys derived the same device")
+	}
+}
+
+func TestCCV1APIContract(t *testing.T) {
+	// Command Code retired /alpha and gates the CLI on >= 1.96.0.
+	parts := strings.Split(ccProtocolVersion, ".")
+	if len(parts) != 3 {
+		t.Fatalf("ccProtocolVersion = %q, want major.minor.patch", ccProtocolVersion)
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if major < 1 || (major == 1 && minor < 96) {
+		t.Fatalf("ccProtocolVersion = %q, must cross the 1.96.0 gate", ccProtocolVersion)
+	}
+	if protocolCommandCode.upstreamPath() != "/v1/generate" {
+		t.Fatalf("commandcode upstream path = %q, want /v1/generate", protocolCommandCode.upstreamPath())
+	}
+	if ccFingerprintPath != "/v1/fingerprint/record" || ccLifecyclePath != "/v1/lifecycle-events" {
+		t.Fatalf("lifecycle paths = %q/%q", ccFingerprintPath, ccLifecyclePath)
+	}
+	for _, base := range []string{"https://api.commandcode.ai", "https://api.commandcode.ai/", "https://api.commandcode.ai/v1", "https://api.commandcode.ai/v1/"} {
+		if got := ccJoinURL(base, ccGeneratePath); got != "https://api.commandcode.ai/v1/generate" {
+			t.Errorf("ccJoinURL(%q, generate) = %q", base, got)
+		}
+		if got := ccJoinURL(base, ccFingerprintPath); got != "https://api.commandcode.ai/v1/fingerprint/record" {
+			t.Errorf("ccJoinURL(%q, fingerprint) = %q", base, got)
+		}
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://api.commandcode.ai/v1/generate", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccSetRequestHeaders(req, ccTestAPIKey, "session-id")
+	for k, want := range map[string]string{
+		"User-Agent":             "cli",
+		"x-command-code-version": ccProtocolVersion,
+		"x-cli-environment":      "production",
+		"x-cli-surface":          "cli",
+		"x-taste-learning":       "false",
+		"x-session-id":           "session-id",
+	} {
+		if got := req.Header.Get(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
 	}
 }
 
@@ -846,6 +897,17 @@ func TestCCMapErrorGoPageNotFound(t *testing.T) {
 	pe = ccMapError(404, []byte(`{"error":{"message":"Model 'x' not found.","code":"NOT_FOUND"}}`))
 	if pe.StatusCode != 404 {
 		t.Fatalf("a genuine commandcode 404 mapped to %d, want 404 (permanent)", pe.StatusCode)
+	}
+}
+
+func TestCCMapErrorRetiredRoute(t *testing.T) {
+	// A retired route must read as transient upstream failure, never the
+	// permanent model-not-found verdict a genuine 404 earns.
+	if pe := ccMapError(410, []byte(`{"error":{"message":"This API version is retired."}}`)); pe.StatusCode != 502 {
+		t.Fatalf("410 mapped to %d, want 502", pe.StatusCode)
+	}
+	if pe := ccMapError(404, []byte("404 page not found\n")); pe.StatusCode != 502 {
+		t.Fatalf("retired-route 404 mapped to %d, want 502", pe.StatusCode)
 	}
 }
 

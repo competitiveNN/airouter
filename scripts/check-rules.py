@@ -241,7 +241,7 @@ def _bad_protocol(ep: dict) -> bool:
     that says one thing and routes another.
 
     The Command Code spellings are legal only on a commandcode provider: the
-    router posts them to that provider's /alpha/generate envelope, so a chat
+    router posts them to that provider's /v1/generate envelope, so a chat
     provider declaring one would ship the wrong wire shape to the wrong host.
     Provider-gated here (and in validate-config.py) so the two checks agree.
     """

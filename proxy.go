@@ -1574,7 +1574,7 @@ func (p *Proxy) buildRequestOpts(ctx context.Context, body []byte, endpoint Mode
 	}
 
 	// Command Code: translate the Chat Completions request into the
-	// /alpha/generate envelope and fire the per-key device-fingerprint
+	// /v1/generate envelope and fire the per-key device-fingerprint
 	// and lifecycle pre-requests. The envelope is assembled from parts
 	// prepared once per request when available (ccParts); otherwise the
 	// attempt body is prepared here as before. params.model names the
@@ -1616,7 +1616,11 @@ func (p *Proxy) buildRequestOpts(ctx context.Context, body []byte, endpoint Mode
 		backendBody = opencodeGateBody(backendBody)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", providerCfg.URL+path, newPooledRequestBody(backendBody))
+	upstreamURL := providerCfg.URL + path
+	if proto == protocolCommandCode {
+		upstreamURL = ccJoinURL(providerCfg.URL, path)
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", upstreamURL, newPooledRequestBody(backendBody))
 	if err != nil {
 		return nil, err
 	}
@@ -2632,7 +2636,7 @@ func (p *Proxy) StreamToClient(ctx context.Context, w io.Writer, flusher http.Fl
 	// and returned a plain JSON body. Forwarding that as SSE would garble the
 	// client's stream (abrupt / malformed termination), so treat it as a failure
 	// and fall back to the next model in the chain. Command Code is exempt: its
-	// /alpha/generate always answers with an NDJSON event stream whose Content-
+	// /v1/generate always answers with an NDJSON event stream whose Content-
 	// Type is not text/event-stream, and the translator below turns it into SSE.
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") && p.effectiveProtocol(&endpoint) != protocolCommandCode {
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBytes))

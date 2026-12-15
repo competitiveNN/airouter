@@ -196,7 +196,7 @@ models:
 		t.Fatalf("completion does not echo the requested model: %s", out)
 	}
 	if !upstream.sawGenerate() {
-		t.Fatal("the fake upstream never saw /alpha/generate: the binary did not proxy the request")
+		t.Fatal("the fake upstream never saw /v1/generate: the binary did not proxy the request")
 	}
 
 	// Streaming must work through the same listener.

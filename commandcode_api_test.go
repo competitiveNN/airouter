@@ -7,6 +7,7 @@ package main
 // the model passthrough contract, key failover, and the non-streaming fold.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,7 +29,7 @@ const ccShimNDJSON = `{"type":"start"}
 
 // ccShimUpstream is a fake Command Code upstream. It answers the background
 // fingerprint/lifecycle pre-requests with an empty object and every
-// /alpha/generate call with whatever respond returns.
+// /v1/generate call with whatever respond returns.
 type ccShimUpstream struct {
 	mu      sync.Mutex
 	paths   []string
@@ -47,7 +48,7 @@ func (u *ccShimUpstream) handler() http.HandlerFunc {
 			_, _ = w.Write([]byte(u.catalog))
 			return
 		}
-		if r.URL.Path != "/alpha/generate" {
+		if r.URL.Path != "/v1/generate" {
 			u.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte("{}"))
@@ -73,11 +74,43 @@ func (u *ccShimUpstream) sawGenerate() bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for _, p := range u.paths {
-		if p == "/alpha/generate" {
+		if p == "/v1/generate" {
 			return true
 		}
 	}
 	return false
+}
+
+func (u *ccShimUpstream) sawPath(path string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return containsString(u.paths, path)
+}
+
+func TestCCLifecyclePreRequestsUseV1Paths(t *testing.T) {
+	up := &ccShimUpstream{}
+	srv := httptest.NewServer(up.handler())
+	t.Cleanup(srv.Close)
+
+	// A unique key cannot inherit another test's throttle window.
+	key := "user_v1-lifecycle"
+	st := ccGetKeyState(key)
+	st.mu.Lock()
+	st.nextInitAt = time.Time{}
+	st.inFlight = false
+	st.mu.Unlock()
+
+	ccEnsureInitialized(context.Background(), srv.Client(), srv.URL+"/", key)
+	deadline := time.Now().Add(2 * time.Second)
+	for !up.sawPath(ccFingerprintPath) || !up.sawPath(ccLifecyclePath) {
+		if time.Now().After(deadline) {
+			t.Fatalf("pre-requests not observed: %v", up.paths)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if up.sawGenerate() {
+		t.Fatal("lifecycle initialization must not call the generate route")
+	}
 }
 
 // ccShimGateway builds a gateway whose commandcode/commandcode2 providers both

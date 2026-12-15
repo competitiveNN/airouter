@@ -127,7 +127,7 @@ the standalone Command Code shim; `make airouter-proxy` compiles with the
 The Command Code endpoint exists because `api.commandcode.ai` is not an
 OpenAI-compatible surface. It is the built-in replacement for the separate
 `commandcode-proxy` process: clients POST normal Chat Completions bodies and
-name any Command Code model id, and the shim translates to `/alpha/generate`
+name any Command Code model id, and the shim translates to `/v1/generate`
 and back. It uses the same gateway key and shares the state database, so an
 attempt that failed against one key is ranked the same way on both surfaces.
 
