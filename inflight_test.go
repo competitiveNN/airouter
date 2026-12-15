@@ -368,7 +368,7 @@ func TestDashboardSnippetLabelsAreBoldOwnRows(t *testing.T) {
 		t.Fatalf("page: status = %d, want 200", pageW.Code)
 	}
 	html := pageW.Body.String()
-	for _, want := range []string{"msgLine('first:'", "msgLine('last:'", "el('b',null,label)"} {
+	for _, want := range []string{"msgLine('head:'", "msgLine('tail:'", "el('b',null,label)"} {
 		if !contains(html, want) {
 			t.Errorf("dashboard page does not render %q — snippet rows lost their bold separate labels", want)
 		}
