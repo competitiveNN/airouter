@@ -1003,6 +1003,74 @@ func TestResponsesStreamWriterFrameWarm(t *testing.T) {
 	}
 }
 
+// TestResponsesTerminalFrameReserveExact pins the terminal frame's byte-count
+// model to the bytes emitTerminalBytes writes: an underestimate would silently
+// fall back to append's growth ladder, which the reserve exists to remove.
+func TestResponsesTerminalFrameReserveExact(t *testing.T) {
+	textItem := func(id string) *item {
+		return &item{Type: "message", ID: id, Role: "assistant", Content: []contentPart{{Type: "output_text", Text: "hi\t\"from\"\n"}}}
+	}
+	tcs := []streamToolCall{
+		{Index: 0, idB: []byte("call_0"), nameB: []byte("read"), argsB: []byte("{}\"")},
+		{Index: 1, idB: []byte("call_\n1\\"), nameB: []byte(""), argsB: []byte("")},
+		{Index: 2, nameB: []byte("quote\"\\\n\x01"), argsB: []byte("a\x1fb")},
+	}
+	for _, tc := range []struct {
+		name   string
+		status string
+		text   bool
+	}{{name: evResponseCompleted, status: "completed", text: false}, {name: "custom\"event", status: "in\"complete", text: true}} {
+		var out bytes.Buffer
+		sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+		sw.respID = "resp_\"id"
+		sw.model = "mo\\del"
+		sw.created = 1234567
+		sw.seq = 12
+		var item *item
+		if tc.text {
+			item = textItem(sw.itemID())
+		}
+		fcIDs := make([][]byte, len(tcs))
+		for i := range fcIDs {
+			fcIDs[i] = make([]byte, 0, len("fc_")+16)
+			fcIDs[i] = newCorrelationIDBytesInto(fcIDs[i], "fc")
+		}
+		want := sw.terminalBytesFrameLen(tc.name, tc.status, item, tcs, fcIDs)
+		before := out.Len()
+		sw.emitTerminalBytes(tc.name, tc.status, item, tcs, fcIDs)
+		if got := out.Len() - before; got != want {
+			t.Errorf("%s: emitted %d bytes, reserve computed %d", tc.name, got, want)
+		}
+		if cap(sw.frame) < want {
+			t.Errorf("%s: frame cap %d < reserve %d", tc.name, cap(sw.frame), want)
+		}
+	}
+}
+
+// TestStreamToolCallTypeSharesFunctionSlot pins the type interning: every
+// "function" slot shares one read-only buffer, while a non-function type still
+// owns its bytes and equal-repeat rewrites do not reallocate.
+func TestStreamToolCallTypeSharesFunctionSlot(t *testing.T) {
+	a, b := &streamToolCall{}, &streamToolCall{}
+	a.setType([]byte("function"))
+	b.setType([]byte("function"))
+	if a.Type() != "function" || b.Type() != "function" {
+		t.Fatalf("types = %q/%q", a.Type(), b.Type())
+	}
+	if &a.typB[0] != &b.typB[0] {
+		t.Fatal("function type slots are not shared")
+	}
+	c := &streamToolCall{}
+	c.setType([]byte("custom"))
+	if c.Type() != "custom" || &c.typB[0] == &functionTypeBytes[0] {
+		t.Fatalf("custom type = %q (aliased=%v)", c.Type(), &c.typB[0] == &functionTypeBytes[0])
+	}
+	c.setType([]byte("custom"))
+	if c.Type() != "custom" {
+		t.Fatalf("equal repeat changed type: %q", c.Type())
+	}
+}
+
 // TestParseSSEErrorGateMatchesScratch pins the Round-67 fused error gate:
 // parseSSEErrorGate fed with scanRespChunkFacts' folded root facts must
 // return decodeSSEError's verdict exactly as parseSSEErrorScratch does --

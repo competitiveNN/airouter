@@ -4774,8 +4774,19 @@ func argsAppendInit(peak *int, current int) int {
 	return want
 }
 
-func (t *streamToolCall) setID(b []byte)   { t.idB = growSet(t.idB, b) }
-func (t *streamToolCall) setType(b []byte) { t.typB = growSet(t.typB, b) }
+// functionTypeBytes is the only type an upstream tool-call delta carries in
+// practice. setType shares this read-only slot instead of allocating the same
+// eight bytes on every fresh call; no caller mutates typB in place.
+var functionTypeBytes = []byte("function")
+
+func (t *streamToolCall) setID(b []byte) { t.idB = growSet(t.idB, b) }
+func (t *streamToolCall) setType(b []byte) {
+	if len(b) == len(functionTypeBytes) && bytes.Equal(b, functionTypeBytes) {
+		t.typB = functionTypeBytes
+		return
+	}
+	t.typB = growSet(t.typB, b)
+}
 func (t *streamToolCall) setName(b []byte) { t.nameB = growSet(t.nameB, b) }
 
 // appendToolCallEventJSON encodes the synthesized complete-tool-call
