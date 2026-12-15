@@ -6404,7 +6404,7 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 			// The function scan writes name/args straight into this
 			// slot's buffers (reusing their capacity); a declined
 			// scan declines the event, so partial writes never commit.
-			fe, fargsOK, fok := scanFunctionForMerge(payload, i, esc, &f.nameB, &f.argsB)
+			fe, fargsOK, fok := scanFunctionForMerge(payload, i, &f.nameB, &f.argsB)
 			if !fok {
 				return 0, false
 			}
@@ -6438,11 +6438,10 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 // arguments strings, and whether arguments was present at all (the
 // no-arg completion rule: a function member with an empty arguments
 // string still completes the call). nameB/argsB are caller buffers the
-// values decode into (the escaped form via the shared esc scratch, then
-// copied out, so neither buffer aliases esc); an unescaped span is
-// copied too -- the slot buffers are reused across events and must not
-// retain a slice of one event's payload.
-func scanFunctionForMerge(payload []byte, i int, esc *[]byte, nameB, args *[]byte) (end int, argsPresent bool, ok bool) {
+// values decode into: an escaped span decodes straight into them, an
+// unescaped span is copied too -- the slot buffers are reused across
+// events and must not retain a slice of one event's payload.
+func scanFunctionForMerge(payload []byte, i int, nameB, args *[]byte) (end int, argsPresent bool, ok bool) {
 	if i >= len(payload) || payload[i] != '{' {
 		return 0, false, false
 	}
@@ -6471,18 +6470,16 @@ func scanFunctionForMerge(payload []byte, i int, esc *[]byte, nameB, args *[]byt
 		i = skipJSONSpace(payload, i+1)
 		switch {
 		case len(key) == 4 && key[0] == 'n' && string(key) == "name":
-			b, endv, sok := mergeBytesValueScratch(payload, i, esc)
+			endv, sok := setStringMemberGrow(nameB, payload, i)
 			if !sok {
 				return 0, false, false
 			}
-			*nameB = growSet(*nameB, b)
 			i = endv
 		case len(key) == 9 && key[0] == 'a' && string(key) == "arguments":
-			a, endv, sok := mergeBytesValueScratch(payload, i, esc)
+			endv, sok := setStringMemberGrow(args, payload, i)
 			if !sok {
 				return 0, false, false
 			}
-			*args = growSet(*args, a)
 			argsPresent = true
 			i = endv
 		default:
@@ -6531,6 +6528,29 @@ func mergeStringValue(payload []byte, i int) (string, int, bool) {
 // string(text) allocation this way.
 func mergeBytesValue(payload []byte, i int) ([]byte, int, bool) {
 	return mergeBytesValueScratch(payload, i, nil)
+}
+
+// setStringMemberGrow reads one JSON string member's value straight into
+// dst. An unescaped span is copied through growSet (the slot buffer must
+// not alias the scanned payload); an escaped one decodes directly into
+// dst instead of decoding into shared scratch and then copying -- one
+// pass over the bytes. It declines exactly where mergeBytesValueScratch
+// would, so a call site falls back identically.
+func setStringMemberGrow(dst *[]byte, payload []byte, i int) (int, bool) {
+	text, escaped, end, ok := fastJSONString(payload, i)
+	if !ok {
+		return 0, false
+	}
+	if !escaped {
+		*dst = growSet(*dst, text)
+		return end, true
+	}
+	b, uok := unescapeJSONStringInto((*dst)[:0], payload, i, end)
+	if !uok {
+		return 0, false
+	}
+	*dst = b
+	return end, true
 }
 
 // mergeBytesValueScratch is mergeBytesValue with caller-owned unescape
