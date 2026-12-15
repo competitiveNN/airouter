@@ -687,18 +687,48 @@ def _give_the_terminator_a_score(text):
             + text[m.end("entry"):])
 
 
+def _profile_indent(text, profile):
+    """Top-level indentation of a profile block, derived from the live config."""
+    m = re.search(rf"(?m)^(?P<ind>[ ]+){profile}:[ \t]*$", text)
+    assert m, f"no {profile} profile block to anchor the mutation"
+    return m.group("ind")
+
+
+def _append_extra_profile(text):
+    """Append an unroutable top-level profile at the real models indent."""
+    ind = _profile_indent(text, "smart")
+    child = ind + "  "
+    sep = "" if text.endswith("\n") else "\n"
+    return text + sep + (
+        f"{ind}test:\n"
+        f"{child}chain:\n"
+        f"{child}  - provider: kilocode\n"
+        f"{child}    model: kilo-auto/free\n"
+        f"{child}    vision: true\n"
+    )
+
+
+def _empty_fast_chain(text):
+    """Empty the fast chain while preserving the profile's own indentation."""
+    m = re.search(
+        r"(?ms)^(?P<ind>[ ]+)fast:[ \t]*\n +chain:[ \t]*\n.*?(?=^ +\w+:[ \t]*$|\Z)",
+        text,
+    )
+    assert m, "no fast profile block to empty"
+    ind = m.group("ind")
+    return text[:m.start()] + f"{ind}fast:\n{ind}  chain: []\n" + text[m.end():]
+
+
 # (label, mutation applied to config.yaml, expected substring in the output)
 CHECK_RULE_CASES = [
     (
         "extra profile",
-        lambda t: t + "    test:\n        chain:\n            - provider: kilocode\n"
-                  "              model: kilo-auto/free\n              vision: true\n",
+        _append_extra_profile,
         "rule5: models section is",
     ),
     (
         "empty chain",
-        lambda t: re.sub(r"(?ms)^ +fast:[ \t]*\n +chain:[ \t]*\n.*?(?=^ +\w+:[ \t]*$|\Z)",
-                         "    fast:\n        chain: []\n", t),
+        _empty_fast_chain,
         "chain is empty",
     ),
     (
