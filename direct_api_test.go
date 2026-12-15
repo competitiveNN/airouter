@@ -119,6 +119,6 @@ func TestDirectAPIServersServesChatCompletions(t *testing.T) {
 		t.Fatalf("completion body missing upstream text: %s", out)
 	}
 	if !up.sawGenerate() {
-		t.Fatal("the fake upstream never saw /alpha/generate: the request was not translated")
+		t.Fatal("the fake upstream never saw /v1/generate: the request was not translated")
 	}
 }

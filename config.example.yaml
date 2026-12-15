@@ -158,7 +158,7 @@ providers:
 
   # CommandCode (api.commandcode.ai) is not OpenAI-compatible: point the
   # provider straight at the upstream and mark every endpoint that uses it
-  # with `protocol: commandcode`. The gateway then speaks /alpha/generate
+  # with `protocol: commandcode`. The gateway then speaks /v1/generate
   # itself, so no separate commandcode-proxy process is needed.
   # Use api_key_envs for multiple CommandCode keys.
   # commandcode:

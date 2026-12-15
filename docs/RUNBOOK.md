@@ -57,9 +57,10 @@ unless `-allow-no-auth` is passed (insecure).
 
 ### The Command Code endpoint
 
-`api.commandcode.ai` answers `/alpha/generate` with an NDJSON event stream, not
+`api.commandcode.ai` answers `/v1/generate` with an NDJSON event stream, not
 Chat Completions. Endpoints that use it carry `protocol: commandcode` and go
-through the translation in `commandcode.go`.
+through the translation in `commandcode.go`. The `npx taste` client is a thin
+wrapper over `command-code taste`, so that CLI must be `>= 1.96.0` (Node `>=22`).
 
 The same translation is also exposed as a standalone OpenAI-compatible surface
 on its own port, for clients that want a Command Code model directly rather

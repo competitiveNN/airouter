@@ -5,7 +5,7 @@ package main
 // This file re-implements commandcode-proxy (originally a single-file
 // Node.js reverse proxy) as a native airouter protocol. A provider whose
 // endpoint carries `protocol: commandcode` is addressed over Command
-// Code's internal /alpha/generate API (api.commandcode.ai), which is
+// Code's internal /v1/generate API (api.commandcode.ai), which is
 // NOT an OpenAI-compatible surface: the gateway must (a) derive a
 // deterministic device fingerprint from the API key, (b) register that
 // fingerprint and post a lifecycle event before the first generation,
@@ -16,7 +16,7 @@ package main
 // Completions shape.
 //
 // The wire protocol replicated here was recovered from the official CLI's
-// network traffic (command-code@1.53.1). Field names, the envelope key
+// network traffic (command-code@1.96.2). Field names, the envelope key
 // order, the header set and the fingerprint derivation are all load-
 // bearing: the upstream fingerprinting and retention checks key on them.
 
@@ -48,10 +48,30 @@ import (
 
 // ccProtocolVersion is the wire protocol version this implementation
 // speaks. It is pinned to the CLI version whose protocol shape it
-// replicates (command-code@1.53.1); it is NOT bumped automatically,
+// replicates (command-code@1.96.2); it is NOT bumped automatically,
 // because a version number that drifts ahead of the shape is a stronger
-// fingerprinting signal than a stale one.
-const ccProtocolVersion = "1.53.1"
+// fingerprinting signal than a stale one. Command Code retired the
+// /alpha routes and gates the CLI on >= 1.96.0.
+const ccProtocolVersion = "1.96.2"
+
+const (
+	ccGeneratePath    = "/v1/generate"
+	ccFingerprintPath = "/v1/fingerprint/record"
+	ccLifecyclePath   = "/v1/lifecycle-events"
+)
+
+// ccJoinURL composes a Command Code URL without doubling a trailing slash or
+// repeating /v1 when an operator already put the API version in the base.
+func ccJoinURL(base, path string) string {
+	base = strings.TrimRight(base, "/")
+	if base == "" {
+		return path
+	}
+	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	return base + path
+}
 
 // ccFPSalt is the CLI's fixed device-fingerprint hash salt. The proxy
 // hashes the raw signal values with this salt before sending them, so
@@ -303,7 +323,7 @@ type ccFingerprintComponents struct {
 	CollectorVersion int      `json:"collectorVersion"`
 }
 
-// ccFingerprint is the body POSTed to /alpha/fingerprint/record.
+// ccFingerprint is the body POSTed to /v1/fingerprint/record.
 type ccFingerprint struct {
 	Thumbmark  string                  `json:"thumbmark"`
 	Components ccFingerprintComponents `json:"components"`
@@ -481,7 +501,7 @@ func ccEnsureInitialized(ctx context.Context, client *http.Client, apiBase, apiK
 		go func() {
 			defer wg.Done()
 			body, _ := json.Marshal(fp)
-			ccPostJSON(ctx, client, apiBase+"/alpha/fingerprint/record", headers, body)
+			ccPostJSON(ctx, client, ccJoinURL(apiBase, ccFingerprintPath), headers, body)
 		}()
 
 		go func() {
@@ -496,7 +516,7 @@ func ccEnsureInitialized(ctx context.Context, client *http.Client, apiBase, apiK
 				},
 			}
 			body, _ := json.Marshal(lifecycle)
-			ccPostJSON(ctx, client, apiBase+"/alpha/lifecycle-events", headers, body)
+			ccPostJSON(ctx, client, ccJoinURL(apiBase, ccLifecyclePath), headers, body)
 		}()
 
 		wg.Wait()
@@ -862,7 +882,7 @@ func ccPrepareEnvelope(clientBody []byte) (*ccEnvelopeParts, error) {
 }
 
 // ccBuildEnvelope converts an OpenAI Chat Completions request into the
-// Command Code /alpha/generate envelope. It returns the envelope and
+// Command Code /v1/generate envelope. It returns the envelope and
 // the resolved session id (the caller needs it for the x-session-id
 // header and the envelope's threadId).
 //
@@ -2380,6 +2400,7 @@ func ccSetRequestHeaders(req *http.Request, apiKey, sessionID string) {
 	req.Header.Set("User-Agent", "cli")
 	req.Header.Set("x-command-code-version", ccProtocolVersion)
 	req.Header.Set("x-cli-environment", "production")
+	req.Header.Set("x-cli-surface", "cli")
 	req.Header.Set("x-project-slug", ccSlugifyProjectPath(ccDeviceProjectDir()))
 	req.Header.Set("x-taste-learning", "false")
 	req.Header.Set("x-session-id", sessionID)
@@ -2405,7 +2426,7 @@ type ccEventError struct {
 	IsRetryable bool   `json:"isRetryable"`
 }
 
-// ccEvent is one NDJSON line from /alpha/generate. Only the fields the
+// ccEvent is one NDJSON line from /v1/generate. Only the fields the
 // translator consumes are decoded; the rest are ignored.
 type ccEvent struct {
 	Type         string          `json:"type"`

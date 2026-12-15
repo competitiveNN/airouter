@@ -1623,7 +1623,7 @@ def test_an_unprobed_commandcode_record_keeps_the_configured_protocol():
     """The preservation regression, for the shape a commandcode chain needs.
 
     `protocol: commandcode` is the field that puts the router on the provider's
-    /alpha/generate envelope. The generator owns the whole models section, so a
+    /v1/generate envelope. The generator owns the whole models section, so a
     spelling it cannot re-emit is one it would silently delete on the next sync
     -- the endpoint would fall back to posting a chat envelope at Command Code.
     """
@@ -1728,7 +1728,7 @@ def test_every_protocol_in_the_shipped_config_is_one_the_router_honours():
 
     config.go's protocolFor maps anything unrecognised to chat; chat,
     responses and commandcode are the shapes the router actually uses
-    (commandcode goes to /alpha/generate via commandcode.go). The shipped
+    (commandcode goes to /v1/generate via commandcode.go). The shipped
     config is generated, so this reads it rather than assuming anything.
     """
     for (provider, model), protocol in gen.parse_protocols(CONFIG.read_text()).items():
@@ -1992,7 +1992,7 @@ def _a_commandcode_config():
 
 
 def test_validate_config_accepts_commandcode_on_a_commandcode_provider(tmp_path):
-    """config.go routes a commandcode spelling to the /alpha/generate envelope,
+    """config.go routes a commandcode spelling to the /v1/generate envelope,
     which is exactly right for a commandcode provider and nowhere else."""
     shaped = _inject_protocol(_a_commandcode_config(), "commandcode",
                               provider="commandcode")
@@ -2005,7 +2005,7 @@ def test_validate_config_accepts_commandcode_on_a_commandcode_provider(tmp_path)
 
 def test_validate_config_rejects_commandcode_on_a_non_commandcode_provider(tmp_path):
     """A chat provider claiming commandcode would make the router post an
-    /alpha/generate envelope to a host that never asked for it."""
+    /v1/generate envelope to a host that never asked for it."""
     shaped = _inject_protocol(CONFIG.read_text(), "commandcode")
     parsed = yaml.safe_load(shaped)["models"]["smart"]["chain"][0]
     assert parsed["provider"] != "commandcode"

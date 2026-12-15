@@ -716,7 +716,7 @@ def build_chain(
         protocol = m.protocol or protocols.get((provider, m.id))
         if protocol is None and provider.startswith('commandcode'):
             # Command Code has no OpenAI-compatible API surface: the gateway
-            # speaks the CLI's /alpha/generate envelope for it, so chat is
+            # speaks the CLI's /v1/generate envelope for it, so chat is
             # never a working shape for one of these endpoints.
             protocol = 'commandcode'
         return {

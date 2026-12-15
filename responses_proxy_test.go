@@ -378,7 +378,7 @@ func TestResponsesStreamCCMidStreamFailoverCarriesPartial(t *testing.T) {
 	// The first endpoint renders a partial answer and drops the connection
 	// mid-body: the walk must fail over, not surface an error.
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/alpha/generate" {
+		if r.URL.Path != "/v1/generate" {
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, "{}")
 			return
@@ -400,7 +400,7 @@ func TestResponsesStreamCCMidStreamFailoverCarriesPartial(t *testing.T) {
 	// The second endpoint answers normally; its envelope is the one that
 	// must carry the partial assistant message.
 	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/alpha/generate" {
+		if r.URL.Path != "/v1/generate" {
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, "{}")
 			return

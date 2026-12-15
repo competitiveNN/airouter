@@ -3,7 +3,7 @@ package main
 // Command Code API endpoint.
 //
 // Command Code (api.commandcode.ai) is not an OpenAI-compatible surface: it
-// answers POST /alpha/generate with an NDJSON event stream and has its own
+// answers POST /v1/generate with an NDJSON event stream and has its own
 // envelope, fingerprint lifecycle and header set. That translation already
 // lives in commandcode.go, but it is reachable only from the *inside* of the
 // router: a logical model (smart/work/fast/large) has to contain a Command Code
