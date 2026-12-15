@@ -537,6 +537,13 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 	// the original messages only, so the next attempt re-prepares.
 	var ccParts *ccEnvelopeParts
 
+	// The attempt buffer is pooled across the whole walk: one buffer serves
+	// every attempt and proxy retry (Reset keeps its capacity), and it is
+	// recycled on every exit path below instead of being re-grown from 512
+	// per attempt.
+	buf := responsesAttemptBufGet()
+	defer responsesAttemptBufPut(buf)
+
 	for {
 		if ctx.Err() != nil {
 			// The client is gone: nothing can be delivered, so stop. The
@@ -613,8 +620,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
 		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
-		var buf strings.Builder
-		buf.Grow(512)
+		buf.Reset()
 		var attempt *responsesStreamWriter
 		// attemptStart times this single upstream attempt; `start` above is
 		// the request-level clock. Sharing them would make the TPS figure a
@@ -679,7 +685,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 				ccParts, _ = ccPartsForBody(retryBody, bs)
 			}
 			buf.Reset()
-			attempt = newResponsesStreamWriter(&buf, nopFlusher{}, req.Model)
+			attempt = newResponsesStreamWriter(buf, nopFlusher{}, req.Model)
 			// Wire progress callback so the walk budget resets on first token.
 			// The same callback marks the session as having produced output:
 			// the first text delta is the first token the model generated.
@@ -752,7 +758,7 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		// Success: replay the buffered lifecycle + deltas to the client.
 		// The response id and sequence numbers were generated against the
 		// buffer, so replaying verbatim keeps them self-consistent.
-		fmt.Fprint(w, buf.String())
+		w.Write(buf.Bytes())
 		flusher.Flush()
 		g.router.RecordSuccess(ep)
 		g.router.RebindSessionOnSuccess(sessionID, *ep, tried)
