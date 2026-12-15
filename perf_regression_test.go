@@ -2914,6 +2914,51 @@ func TestLazyArgsPrealloc(t *testing.T) {
 	}
 }
 
+// TestScanFunctionForMergeDecodesEscapesDirect pins the direct-decode
+// read of a tool-call function object (Round 102): an escaped name or
+// arguments value must decode into the slot buffers exactly as the
+// scratch-plus-copy sequence did, a no-arguments member still reports
+// absent, and a declined escape declines the object.
+func TestScanFunctionForMergeDecodesEscapesDirect(t *testing.T) {
+	okCases := []struct {
+		payload string
+		name    string
+		args    string
+		present bool
+	}{
+		{`{"name":"f","arguments":"{}"}`, "f", "{}", true},
+		{`{"name":"a\"b","arguments":"{\"path\":\"x\"}"}`, `a"b`, `{"path":"x"}`, true},
+		{`{"name":"a\nb","arguments":"[]\t"}`, "a\nb", "[]\t", true},
+		{`{"arguments":"{\"u\":\"\u00e9\"}"}`, "", `{"u":"é"}`, true},
+		{`{"name":"g"}`, "g", "", false},
+	}
+	for _, tc := range okCases {
+		var nameB, argsB []byte
+		end, present, ok := scanFunctionForMerge([]byte(tc.payload), 0, &nameB, &argsB)
+		if !ok || end != len(tc.payload) {
+			t.Fatalf("scanFunctionForMerge(%s) = (%d,%v,%v), want (%d,%v,true)", tc.payload, end, present, ok, len(tc.payload), tc.present)
+		}
+		if present != tc.present {
+			t.Errorf("%s: argsPresent=%v, want %v", tc.payload, present, tc.present)
+		}
+		if string(nameB) != tc.name {
+			t.Errorf("%s: name=%q, want %q", tc.payload, nameB, tc.name)
+		}
+		if string(argsB) != tc.args {
+			t.Errorf("%s: args=%q, want %q", tc.payload, argsB, tc.args)
+		}
+	}
+	for _, bad := range []string{
+		`{"name":"a\uZZZZ","arguments":"x"}`,
+		`{"name":"f","arguments":"a\qb"}`,
+	} {
+		var nameB, argsB []byte
+		if _, _, ok := scanFunctionForMerge([]byte(bad), 0, &nameB, &argsB); ok {
+			t.Errorf("scanFunctionForMerge(%s) accepted a declined escape", bad)
+		}
+	}
+}
+
 // shape, folding through accumulateChunkPayload (which now walks
 // tool-bearing deltas structurally) must produce the same accumulator
 // content, reasoning, and tool calls as decoding the chunk and folding
