@@ -486,6 +486,7 @@ fused:
 		case c < 0x20:
 			return 0, false, false
 		}
+		j += k
 		knownEsc = true
 		break // c == '\\': deferred to the long path
 	}
