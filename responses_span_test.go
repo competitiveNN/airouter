@@ -62,7 +62,7 @@ func TestScanRespChunkDuplicateMembersLastWins(t *testing.T) {
 		var esc []byte
 		var acc []streamToolCall
 		accIndex := make(map[int]int)
-		span, usage, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, accIndex, nil)
+		span, usage, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, &accIndex, nil)
 		if ok != tc.ok {
 			t.Errorf("%q: ok=%v want %v", tc.raw, ok, tc.ok)
 			continue
@@ -89,7 +89,7 @@ func TestScanRespChunkDuplicateMembersLastWins(t *testing.T) {
 	}
 }
 
-// TestScanRespChunkMatchesDecoder pins scanRespChunk against the decoder it
+// TestScanRespChunkMatchesDecoder pins the scratch chunk reader against the decoder it
 // replaces: every payload either reads identically from spans or declines
 // to the decoder, and the declined set is exactly the shapes the reader
 // documents. The translate loop consumes only the first choice, its
@@ -148,7 +148,7 @@ func TestScanRespChunkMatchesDecoder(t *testing.T) {
 		var esc []byte
 		var acc []streamToolCall
 		accIndex := make(map[int]int)
-		span, usage, ok := scanRespChunkScratch([]byte(raw), &scratch, &esc, &acc, accIndex, nil)
+		span, usage, ok := scanRespChunkScratch([]byte(raw), &scratch, &esc, &acc, &accIndex, nil)
 		decoded, derr := decodeRespChunk([]byte(raw))
 		if !ok {
 			declined++
@@ -937,7 +937,7 @@ func TestScanRespToolCallsCursorWalkParity(t *testing.T) {
 		var esc []byte
 		var acc []streamToolCall
 		accIndex := make(map[int]int)
-		_, _, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, accIndex, nil)
+		_, _, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, &accIndex, nil)
 		if ok != tc.ok {
 			t.Errorf("%q: ok=%v want %v (slots=%d)", tc.raw, ok, tc.ok, len(acc))
 			continue
@@ -985,7 +985,7 @@ func TestScanRespChunkChoicesCursorWalkParity(t *testing.T) {
 		var esc []byte
 		var acc []streamToolCall
 		accIndex := make(map[int]int)
-		got, _, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, accIndex, nil)
+		got, _, ok := scanRespChunkScratch([]byte(tc.raw), &scratch, &esc, &acc, &accIndex, nil)
 		if ok != tc.ok {
 			t.Errorf("%q: ok=%v want %v", tc.raw, ok, tc.ok)
 			continue
@@ -1119,7 +1119,7 @@ func TestParseSSEErrorGateMatchesScratch(t *testing.T) {
 		var acc []streamToolCall
 		accIndex := make(map[int]int)
 		var facts respRootErrFacts
-		scanRespChunkFacts([]byte(raw), &scratch, &esc, &acc, accIndex, nil, &facts)
+		scanRespChunkFacts([]byte(raw), &scratch, &esc, &acc, &accIndex, nil, &facts)
 		var gateScratch []jsonSpan
 		gcode, gmsg, gok := parseSSEErrorGate([]byte(raw), &gateScratch, facts)
 		var wantScratch []jsonSpan
