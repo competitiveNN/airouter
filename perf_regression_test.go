@@ -3533,3 +3533,208 @@ func TestBenchPromptsAreDistinctAcrossConcurrentRequests(t *testing.T) {
 		t.Errorf("small bench bodies collide on session %q", s1)
 	}
 }
+
+// TestStreamTCIndexAndPendingTCsPoolsRecycle pins the Round 105 recycling of
+// the two per-stream tool-call maps: the pool hands back an EMPTY map (a
+// recycled value must be indistinguishable from a fresh one), an oversized map
+// is dropped rather than pinned, and a promoted map survives its own stream.
+func TestStreamTCIndexAndPendingTCsPoolsRecycle(t *testing.T) {
+	// tcIndex: draw, fill, return, draw again -- the second draw must be
+	// empty and must hold its bucket capacity.
+	idx := streamTCIndexGet()
+	if len(idx) != 0 {
+		t.Fatalf("recycled tcIndex = %d entries, want 0", len(idx))
+	}
+	if idx == nil {
+		t.Fatal("streamTCIndexGet returned a nil map")
+	}
+	idx[0], idx[1], idx[7] = 0, 1, 7
+	if len(idx) != 3 {
+		t.Fatalf("tcIndex after fills = %d, want 3", len(idx))
+	}
+	streamTCIndexPut(idx)
+	again := streamTCIndexGet()
+	if len(again) != 0 {
+		t.Fatalf("recycled tcIndex still holds %d entries, want cleared", len(again))
+	}
+	if again[0] != 0 {
+		t.Fatalf("cleared tcIndex maps 0 to %d", again[0])
+	}
+	// put with a nil map must be a no-op, not a panic.
+	streamTCIndexPut(nil)
+
+	// pendingTCs: same contract, and a shell parked in the map must be
+	// released exactly once.
+	p := pendingTCMapGet()
+	if len(p) != 0 {
+		t.Fatalf("recycled pendingTCs = %d entries, want 0", len(p))
+	}
+	shell := pendingTCNew()
+	shell.nameB = growSet(shell.nameB, []byte("f"))
+	shell.argsB = append(shell.argsB, []byte("{}")...)
+	p[3] = shell
+	pendingTCReleaseAll(p)
+	pendingTCMapPut(p)
+	back := pendingTCMapGet()
+	if len(back) != 0 {
+		t.Fatalf("cleared pendingTCs still holds %d entries", len(back))
+	}
+	if _, ok := back[3]; ok {
+		t.Fatal("cleared pendingTCs still maps index 3")
+	}
+	pendingTCMapPut(nil)
+
+	// An oversized map is dropped, not pooled: the drop is silent, and the
+	// next draw still answers a usable (empty) map.
+	huge := make(streamTCIndex, maxRecycledMapLen+1)
+	huge[0] = 0
+	streamTCIndexPut(huge) // must not panic and must not pin
+	if got := streamTCIndexGet(); len(got) != 0 {
+		t.Fatalf("post-oversized draw = %d entries, want 0", len(got))
+	}
+}
+
+// TestStreamSSETerminalFrameParity pins the Round 105 terminal-frame recycling:
+// the frame built into a recycled buffer must be byte-identical to the frame a
+// fresh buffer produces, so pooling the frame changes allocation behaviour and
+// nothing the client can observe.
+func TestStreamSSETerminalFrameParity(t *testing.T) {
+	model := "m"
+	ptc := pendingTCNew()
+	ptc.idB = growSet(ptc.idB, []byte("call_1"))
+	ptc.nameB = growSet(ptc.nameB, []byte("read_file"))
+	ptc.argsB = append(ptc.argsB, []byte(`{"path":"/tmp/a\"b"}`)...)
+	ptc.argsReceived, ptc.complete = true, true
+	defer func() { pendingTCMapPut(map[int]*pendingTC{0: ptc}) }()
+
+	fresh := func() []byte {
+		var dst []byte
+		return append([]byte(nil), synthesizeToolCallEvent(dst, 0, ptc, model)...)
+	}()
+	recycledOwn := terminalFrameGet()
+	defer terminalFramePut(recycledOwn)
+	out := synthesizeToolCallEvent(*recycledOwn, 0, ptc, model)
+	*recycledOwn = out
+	if !bytes.Equal(fresh, out) {
+		t.Fatalf("recycled frame differs:\n fresh %q\n recvd %q", fresh, out)
+	}
+	// A second frame into the same recycled buffer replaces the first: the
+	// [DONE] loop writes each event before building the next. The recycled
+	// buffer is by then larger than a fresh build, so the frame must not
+	// leak stale bytes past the new frame's end.
+	ptc.nameB = growSet(ptc.nameB, []byte("grep"))
+	second := synthesizeToolCallEvent(*recycledOwn, 1, ptc, model)
+	*recycledOwn = second
+	if len(second) >= len(out) {
+		t.Fatalf("second frame is not shorter than the first (%d vs %d); the recycled buffer kept stale bytes",
+			len(second), len(out))
+	}
+	var dst []byte
+	wantSecond := append([]byte(nil), synthesizeToolCallEvent(dst, 1, ptc, model)...)
+	if !bytes.Equal(wantSecond, second) {
+		t.Fatalf("rebuilt frame differs:\n want  %q\n recvd %q", wantSecond, second)
+	}
+	// terminalFramePut drops an oversized buffer rather than pinning it.
+	big := make([]byte, 0, 64*1024+1)
+	terminalFramePut(&big) // must not panic
+}
+
+// TestStreamSSEToolMapReuseAcrossStreams runs two tool-bearing streams over
+// the same pooled scratch state and pins that neither leaks state into the
+// other: the second stream must see the same client bytes and the same
+// accumulated tool calls as a stream that ran alone.
+func TestStreamSSEToolMapReuseAcrossStreams(t *testing.T) {
+	input := multiIndexToolChunkStream(6, 3)
+	p := &Proxy{}
+	p.toolCalls.Store(true)
+	solo := &captureWriter{}
+	accA, tcsA, _, err := p.streamSSE(solo, solo, strings.NewReader(input), "m", nil)
+	if err != nil {
+		t.Fatalf("first stream: %v", err)
+	}
+	soloB := &captureWriter{}
+	accB, tcsB, _, err := p.streamSSE(soloB, soloB, strings.NewReader(input), "m", nil)
+	if err != nil {
+		t.Fatalf("second stream: %v", err)
+	}
+	if accA != accB {
+		t.Errorf("recycled stream content differs: %q vs %q", accA, accB)
+	}
+	if len(tcsA) != len(tcsB) || len(tcsA) != 6 {
+		t.Fatalf("tool calls = %d/%d, want 6/6", len(tcsA), len(tcsB))
+	}
+	for i := range tcsA {
+		if tcsA[i].Index != tcsB[i].Index || tcsA[i].Name() != tcsB[i].Name() ||
+			tcsA[i].ID() != tcsB[i].ID() || tcsA[i].Arguments() != tcsB[i].Arguments() {
+			t.Errorf("slot %d differs: %+v vs %+v", i, tcsA[i], tcsB[i])
+		}
+	}
+	if !bytes.Equal(solo.Bytes(), soloB.Bytes()) {
+		t.Fatal("the recycled stream wrote different client bytes")
+	}
+}
+
+// indexOffsetToolChunkStream is multiIndexToolChunkStream shifted to start at
+// base: it lets a test give the recycled tool-call maps one set of provider
+// indices and then hand the next stream a different, lower set.
+func indexOffsetToolChunkStream(calls, deltas, base int) string {
+	var sb strings.Builder
+	sb.WriteString(`data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n")
+	for c := 0; c < calls; c++ {
+		for d := 0; d < deltas; d++ {
+			fmt.Fprintf(&sb, `data: {"id":"x","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"id":"call_%d","type":"function","function":{"name":"read","arguments":"{\"path\":\"f%d\"}"}}]}}]}`+"\n\n", base+c, base+c, d)
+		}
+	}
+	sb.WriteString("data: [DONE]\n\n")
+	return sb.String()
+}
+
+// TestStreamSSEToolMapNoCrossStreamLeak pins that the recycled tool-call maps
+// hand the next stream an empty one. The defect filters it guards against is
+// silent: a stale idx->slot entry routes the second stream's low indices into
+// the first stream's slots, so the client sees the wrong arguments per call and
+// nothing errors.
+func TestStreamSSEToolMapNoCrossStreamLeak(t *testing.T) {
+	p := &Proxy{}
+	p.toolCalls.Store(true)
+	// First stream: high provider indices, enough to promote the slot map.
+	high := indexOffsetToolChunkStream(6, 3, 40)
+	outHigh := &captureWriter{}
+	if _, _, _, err := p.streamSSE(outHigh, outHigh, strings.NewReader(high), "m", nil); err != nil {
+		t.Fatalf("high-index stream: %v", err)
+	}
+	// Second stream: the same shape at index 0. Every slot must land on its
+	// own arguments, exactly as an unpolluted stream would produce them.
+	low := indexOffsetToolChunkStream(4, 3, 0)
+	outLow := &captureWriter{}
+	_, tcs, _, err := p.streamSSE(outLow, outLow, strings.NewReader(low), "m", nil)
+	if err != nil {
+		t.Fatalf("low-index stream: %v", err)
+	}
+	if len(tcs) != 4 {
+		t.Fatalf("low-index stream produced %d slots, want 4 (%+v)", len(tcs), tcs)
+	}
+	for i, tc := range tcs {
+		want := fmt.Sprintf(`{"path":"f0"}{"path":"f1"}{"path":"f2"}`)
+		if tc.Index != i {
+			t.Errorf("slot %d has provider index %d, want %d", i, tc.Index, i)
+		}
+		if tc.Arguments() != want {
+			t.Errorf("slot %d arguments = %q, want %q", i, tc.Arguments(), want)
+		}
+		if tc.Name() != "read" {
+			t.Errorf("slot %d name = %q, want read", i, tc.Name())
+		}
+	}
+	// The client's frames must carry the calls in index order with no
+	// cross-stream debris (an argument string from the high-index stream).
+	got := outLow.String()
+	for i := 0; i < 4; i++ {
+		if !strings.Contains(got, fmt.Sprintf(`"index":%d`, i)) {
+			t.Errorf("client stream missing index %d:\n%s", i, got)
+		}
+	}
+	if strings.Contains(got, "f40") || strings.Contains(got, "f43") {
+		t.Errorf("a high-index argument leaked into the low-index stream:\n%s", got)
+	}
+}
