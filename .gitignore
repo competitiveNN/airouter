@@ -109,3 +109,8 @@ airouter-proxy
 opencode-serve
 
 /.scratch/
+
+# Agent worktrees live here and are whole checkouts. Leaving them untracked
+# rather than ignored means one stray `git add -A` commits a second copy of the
+# tree; each worktree carries its own .git file pointing back here.
+/worktrees/
