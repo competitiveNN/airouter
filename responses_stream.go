@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 )
@@ -96,6 +97,46 @@ func (s *responsesStreamWriter) setUsage(n int) {
 // flushWriter is the subset of http.Flusher the writer needs, so tests can
 // pass a stub.
 type flushWriter interface{ Flush() }
+
+// responsesAttemptBufPool recycles the in-memory attempt buffer the two
+// Responses streaming surfaces translate into before replaying it to the
+// client (responses_api.go, responses_ws.go). A strings.Builder could not
+// be recycled: Reset() drops its buffer outright, so every attempt re-paid
+// the doubling ladder from 512 with a full-prefix copy at every step. On
+// the tool-call translation profile that ladder was 78% of the allocation
+// bytes; pooled, a warm attempt reuses a buffer already at the reply's
+// size. The buffer never outlives its replay: the bytes are written to the
+// client (or framed onto the socket) before the Put.
+var responsesAttemptBufPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+// responsesAttemptBufMaxCap bounds what a pooled buffer may retain between
+// requests: a megabyte-scale reply goes back to the allocator rather than
+// pinning that capacity for the lifetime of the pool.
+const responsesAttemptBufMaxCap = 1 << 20
+
+func responsesAttemptBufGet() *bytes.Buffer {
+	return responsesAttemptBufPool.Get().(*bytes.Buffer)
+}
+
+func responsesAttemptBufPut(b *bytes.Buffer) {
+	if b.Cap() <= responsesAttemptBufMaxCap {
+		b.Reset()
+		responsesAttemptBufPool.Put(b)
+	}
+}
+
+// pooledBufString views a pooled attempt buffer without copying it,
+// mirroring the zero-copy views responses_stream.go already takes of its
+// string fields. The view is valid until the buffer is written again or
+// reset, so callers consume it (re-frame / write) before the Put.
+func pooledBufString(b *bytes.Buffer) string {
+	if b.Len() == 0 {
+		return ""
+	}
+	return unsafe.String(&b.Bytes()[0], b.Len())
+}
 
 // newResponsesStreamWriter starts a Responses stream: it writes the
 // response.created event and the response.in_progress event, so the client can

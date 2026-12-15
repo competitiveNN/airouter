@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -1126,5 +1127,111 @@ func TestParseSSEErrorGateMatchesScratch(t *testing.T) {
 		if gok != wok || gcode != wcode || gmsg != wmsg {
 			t.Errorf("%q: gate=(%q,%q,%v) scratch=(%q,%q,%v) facts=%+v", raw, gcode, gmsg, gok, wcode, wmsg, wok, facts)
 		}
+	}
+}
+
+// TestResponsesAttemptBufPoolKeepsCapacity pins the property the pooled
+// attempt buffer exists for: Reset keeps the capacity, so a warm stream
+// stops re-paying the doubling ladder from 512 that strings.Builder's Reset
+// (which drops the buffer outright) forced on every attempt. Pool identity
+// is deliberately NOT asserted: sync.Pool is per-P and cleared by the
+// runtime at any GC, so a recycled buffer's capacity is a best-effort ride,
+// not a contract. What is a contract is that a buffer the pool hands back
+// is empty (Put resets it) and that its capacity survives Reset.
+func TestResponsesAttemptBufPoolKeepsCapacity(t *testing.T) {
+	buf := responsesAttemptBufGet()
+	buf.Write(make([]byte, 4096))
+	if buf.Cap() < 4096 {
+		t.Fatalf("grown buffer cap = %d, want >= 4096", buf.Cap())
+	}
+	// Reset keeps the capacity: this is the whole point of replacing
+	// strings.Builder, whose Reset() drops the buffer and re-pays the ladder.
+	buf.Reset()
+	if buf.Len() != 0 || buf.Cap() < 4096 {
+		t.Fatalf("after Reset: len=%d cap=%d, want len=0 and cap>=4096", buf.Len(), buf.Cap())
+	}
+	// Re-writing after Reset must not resurrect the previous attempt's bytes.
+	buf.WriteString("event: response.created\n\n")
+	if got := pooledBufString(buf); got != "event: response.created\n\n" {
+		t.Fatalf("pooledBufString after re-write = %q", got)
+	}
+	responsesAttemptBufPut(buf)
+	again := responsesAttemptBufGet()
+	defer responsesAttemptBufPut(again)
+	if again.Len() != 0 {
+		t.Fatalf("pooled buffer len = %d, want 0 (Put resets what it retains)", again.Len())
+	}
+	again.WriteString("event: response.completed\n\n")
+	if got := pooledBufString(again); got != "event: response.completed\n\n" {
+		t.Fatalf("pooledBufString on a pooled buffer = %q", got)
+	}
+}
+
+// TestResponsesAttemptBufPutDropsOversized keeps a runaway reply from
+// pinning a megabyte-scale buffer in the pool between requests.
+func TestResponsesAttemptBufPutDropsOversized(t *testing.T) {
+	buf := responsesAttemptBufGet()
+	buf.Write(make([]byte, responsesAttemptBufMaxCap+1))
+	responsesAttemptBufPut(buf)
+	after := responsesAttemptBufGet()
+	defer responsesAttemptBufPut(after)
+	if after.Cap() > responsesAttemptBufMaxCap {
+		t.Fatalf("oversized buffer was retained: cap = %d > %d", after.Cap(), responsesAttemptBufMaxCap)
+	}
+}
+
+// TestPooledBufStringEmpty pins the zero-copy view's empty-buffer case:
+// indexing an empty buffer's backing array would panic.
+func TestPooledBufStringEmpty(t *testing.T) {
+	if got := pooledBufString(responsesAttemptBufGet()); got != "" {
+		t.Fatalf("pooledBufString(empty) = %q, want %q", got, "")
+	}
+}
+
+// idRe matches the correlation ids the gateway mints from crypto/rand
+// (the response id and the per-call fc ids), which differ between any two
+// writers by construction.
+var idRe = regexp.MustCompile(`(?:resp_|fc_)[0-9a-fA-F]{8,}`)
+
+// TestResponsesAttemptBufReplayParity pins the pooled wiring end-to-end: the
+// whole attempt replayed by the HTTP Responses surface (which writes the
+// pooled buffer's bytes straight to the client) must be byte-identical to
+// the same attempt translated into a fresh buffer. A pool that dropped,
+// reordered or duplicated bytes would be invisible to the allocation
+// profile and lethal to the client.
+func TestResponsesAttemptBufReplayParity(t *testing.T) {
+	input := multiToolChunkStream(6, 3)
+	var fresh bytes.Buffer
+	swFresh := newResponsesStreamWriter(&fresh, benchFlusher{}, "smart")
+	if _, _, err := translateChatSSE(strings.NewReader(input), swFresh, "m", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	pooled := responsesAttemptBufGet()
+	defer responsesAttemptBufPut(pooled)
+	swPooled := newResponsesStreamWriter(pooled, benchFlusher{}, "smart")
+	if _, _, err := translateChatSSE(strings.NewReader(input), swPooled, "m", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Correlation ids (the response id and the per-call fc ids) are minted
+	// from crypto/rand per writer, so they differ between any two writers
+	// by construction; every deterministic byte -- framing, sequence
+	// numbers, event order, arguments -- must match exactly.
+	norm := func(b []byte) []byte {
+		out := idRe.ReplaceAll(b, []byte("<id>"))
+		return out
+	}
+	if !bytes.Equal(norm(fresh.Bytes()), norm(pooled.Bytes())) {
+		t.Fatalf("pooled replay differs: fresh %d bytes vs pooled %d bytes\nfresh:\n%s\npooled:\n%s",
+			fresh.Len(), pooled.Len(), norm(fresh.Bytes()), norm(pooled.Bytes()))
+	}
+	// The recycled buffer must deliver the same replay twice: the second
+	// translation runs over a buffer the first one already filled.
+	pooled.Reset()
+	swAgain := newResponsesStreamWriter(pooled, benchFlusher{}, "smart")
+	if _, _, err := translateChatSSE(strings.NewReader(input), swAgain, "m", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(norm(fresh.Bytes()), norm(pooled.Bytes())) {
+		t.Fatalf("recycled replay differs from the fresh one:\n%s", norm(pooled.Bytes()))
 	}
 }

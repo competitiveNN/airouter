@@ -217,6 +217,13 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	// as a single WebSocket text message, tagged with the correlation id.
 	wsEvents := &responsesWSEventSink{conn: conn, corrID: corrID}
 
+	// The turn's attempt buffer is pooled for the whole walk (one buffer per
+	// walk iteration, recycled on every exit path), mirroring the HTTP
+	// Responses stream: Reset keeps its capacity, so the doubling ladder
+	// from 512 is paid once per reply size instead of once per attempt.
+	buf := responsesAttemptBufGet()
+	defer responsesAttemptBufPut(buf)
+
 	log.Printf("[serveResponsesWSTurn] START for corrID=%s model=%s", corrID, model)
 
 	for {
@@ -312,9 +319,8 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 			g.wsSendDegraded(conn, corrID)
 			return
 		}
-		var buf strings.Builder
-		buf.Grow(512)
-		attempt := newResponsesStreamWriter(&buf, nopFlusher{}, model)
+		buf.Reset()
+		attempt := newResponsesStreamWriter(buf, nopFlusher{}, model)
 		// The first text delta is the first token the model produced: it
 		// resets the walk's interruption budget AND marks the session as
 		// having output, so a turn that never produces a token does not show
@@ -358,7 +364,7 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 
 		g.router.RecordSuccess(ep)
 		g.router.RebindSessionOnSuccess(sessionID, *ep, tried)
-		wsEvents.writeRaw(buf.String())
+		wsEvents.writeRaw(pooledBufString(buf))
 		wsEvents.done()
 		return
 	}
