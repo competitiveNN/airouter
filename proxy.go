@@ -3299,12 +3299,11 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	}()
 	var acc strings.Builder
 	// The accumulator holds the whole streamed reply for a possible
-	// mid-stream replay; most replies fit in a few KiB, so pre-growing it
-	// saves the early doublings (each copies everything accumulated so
-	// far) on the common path. 16 KiB (round 63, measured): the 4 KiB
-	// seed paid two growth copies on a 10 KiB reply (38184 B/op, 6 allocs)
-	// while 64 KiB bought nothing over 16 KiB but tripled the bytes.
-	acc.Grow(16384)
+	// mid-stream replay. It starts unsized so tool-only and short replies
+	// (the common -tool-calls case) pay no 16 KiB buffer; growAccumulator
+	// below promotes to 16 KiB once the reply crosses 4 KiB, preserving
+	// the round-63 win for text replies without taxing streams that never
+	// reach it.
 	// One decode target for the whole stream: the events it is fed arrive
 	// one at a time, and reusing it keeps the decoder's slice capacity.
 	// The working state lives in a pooled chatStreamScratch: escape
@@ -4944,7 +4943,7 @@ func accumulateChunkPayloadIdx(acc *strings.Builder, tcs *[]streamToolCall, payl
 			reasoning.WriteString(fold.reasoning.String())
 		}
 		for _, f := range fold.toolCalls {
-			pos, fresh := idxMap.slotFor(tcs, f.index)
+			pos, _ := idxMap.slotFor(tcs, f.index)
 			target := &(*tcs)[pos]
 			if len(f.idB) > 0 {
 				target.setID(f.idB)
@@ -4958,8 +4957,13 @@ func accumulateChunkPayloadIdx(acc *strings.Builder, tcs *[]streamToolCall, payl
 			// Fresh-target peak pre-grow only, mirroring
 			// commitAccumulate (Round 39): an existing target's
 			// length IS the peak, so a length-guarded grow would
-			// copy the prefix on every delta.
-			if fresh && argsGrow != nil {
+			// copy the prefix on every delta. Pre-grow only when
+			// this delta actually contributes arguments: a name-
+			// only or empty-arg first delta leaves argsB empty
+			// and pays nothing, while a later args delta still
+			// picks up the observed peak (or the floor when none
+			// has been seen yet).
+			if argsGrow != nil && len(target.argsB) == 0 && len(f.argsB) > 0 {
 				target.argsB = make([]byte, 0, argsInitCap(argsGrow))
 			}
 			target.appendArgs(f.argsB)
@@ -4983,9 +4987,9 @@ func accumulateChunkPayloadIdx(acc *strings.Builder, tcs *[]streamToolCall, payl
 			reasoning.WriteString(rawReasoningText(ch.Delta.ReasoningText))
 		}
 		for _, tc := range ch.Delta.ToolCalls {
-			pos, fresh := idxMap.slotFor(tcs, tc.Index)
+			pos, _ := idxMap.slotFor(tcs, tc.Index)
 			target := &(*tcs)[pos]
-			if fresh && argsGrow != nil {
+			if argsGrow != nil && len(target.argsB) == 0 && tc.Function.Arguments != "" {
 				target.argsB = make([]byte, 0, argsInitCap(argsGrow))
 			}
 			if tc.ID != "" {
@@ -5397,7 +5401,7 @@ func (f *eventFold) commitPending(pending map[int]*pendingTC, argsGrow *int) {
 		if len(fd.nameB) > 0 || fd.argsPresent {
 			ptc.argsReceived = true
 		}
-		if argsGrow != nil && !ok {
+		if argsGrow != nil && len(ptc.argsB) == 0 && len(fd.argsB) > 0 {
 			ptc.argsB = make([]byte, 0, argsInitCap(argsGrow))
 		}
 		ptc.argsB = growAppend(ptc.argsB, fd.argsB)
@@ -5426,14 +5430,25 @@ func growAccumulator(acc *strings.Builder, pieces [][]byte) {
 		return
 	}
 	l, c := acc.Len(), acc.Cap()
-	if l+need > c {
-		// Grow to at least double the current length (or fit need).
-		grow := 2 * l
+	if l+need <= c {
+		return
+	}
+	// Grow to at least double the current length (or fit need). Once the
+	// reply crosses 4 KiB, promote to the 16 KiB seed so a long reply pays
+	// one allocation instead of the doubling ladder's repeated copies
+	// (round 63); below that, the ladder stays small and tool-only streams
+	// never allocate the 16 KiB buffer at all.
+	grow := 2 * l
+	if l+need > grow {
+		grow = l + need
+	}
+	if l+need > 4096 && grow < 16384 {
+		grow = 16384
 		if l+need > grow {
 			grow = l + need
 		}
-		acc.Grow(grow - l)
 	}
+	acc.Grow(grow - l)
 }
 
 // commitAccumulate folds content, reasoning and tool calls into the replay
@@ -5449,7 +5464,7 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 		reasoning.WriteString(f.reasoning.String())
 	}
 	for _, fd := range f.tools {
-		pos, fresh := m.slotFor(tcs, fd.index)
+		pos, _ := m.slotFor(tcs, fd.index)
 		target := &(*tcs)[pos]
 		if len(fd.idB) > 0 {
 			target.setID(fd.idB)
@@ -5460,7 +5475,7 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 		if len(fd.nameB) > 0 {
 			target.setName(fd.nameB)
 		}
-		if fresh && argsGrow != nil {
+		if argsGrow != nil && len(target.argsB) == 0 && len(fd.argsB) > 0 {
 			// Pre-grow a NEW accumulator to the stream peak (the
 			// largest arguments length seen so far, floored by
 			// argsInitCap so the first slot skips the ladder) so its
@@ -5471,7 +5486,10 @@ func (f *eventFold) commitAccumulate(acc *strings.Builder, tcs *[]streamToolCall
 			// on every delta (quadratic; measured 207 allocs/op on
 			// the tool-bearing OFF bench). Geometric append growth
 			// is the right answer once the buffer exists, and the
-			// peak only sizes first allocations.
+			// peak only sizes first allocations. A delta that
+			// carries no arguments leaves argsB empty and pays no
+			// allocation; the first args-bearing delta still gets
+			// the floor/peak.
 			target.argsB = make([]byte, 0, argsInitCap(argsGrow))
 		}
 		target.appendArgs(fd.argsB)
@@ -6350,14 +6368,14 @@ func scanToolCallForMerge(payload []byte, i int, scratch *[]toolDeltaFold, pos i
 			if !sok {
 				return 0, false
 			}
-			f.idB = append(f.idB[:0], b...)
+			f.idB = growSet(f.idB, b)
 			i = endv
 		case len(key) == 4 && key[0] == 't' && string(key) == "type":
 			b, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
 				return 0, false
 			}
-			f.typB = append(f.typB[:0], b...)
+			f.typB = growSet(f.typB, b)
 			i = endv
 		case len(key) == 8 && key[0] == 'f' && string(key) == "function":
 			// The function scan writes name/args straight into this
@@ -6434,14 +6452,14 @@ func scanFunctionForMerge(payload []byte, i int, esc *[]byte, nameB, args *[]byt
 			if !sok {
 				return 0, false, false
 			}
-			*nameB = append((*nameB)[:0], b...)
+			*nameB = growSet(*nameB, b)
 			i = endv
 		case len(key) == 9 && key[0] == 'a' && string(key) == "arguments":
 			a, endv, sok := mergeBytesValueScratch(payload, i, esc)
 			if !sok {
 				return 0, false, false
 			}
-			*args = append((*args)[:0], a...)
+			*args = growSet(*args, a)
 			argsPresent = true
 			i = endv
 		default:

@@ -2856,6 +2856,52 @@ func TestArgsInitCapFloor(t *testing.T) {
 	}
 }
 
+// TestLazyArgsPrealloc pins the lazy pre-grow: a first delta that carries no
+// arguments (name-only or empty arguments) must not pay the argsInitCap
+// allocation, while the first delta that does carry arguments still gets the
+// floor even when it arrives later, and an empty-arguments-only stream keeps
+// argsB empty.
+func TestLazyArgsPrealloc(t *testing.T) {
+	var acc strings.Builder
+	var tcs []streamToolCall
+	var fold fastChunkFold
+	peak := 0
+	// Name-only first delta: no args allocation.
+	nameOnly := []byte(`{"id":"x","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f"}}]}}]}`)
+	accumulateChunkPayload(&acc, &tcs, nameOnly, nil, &chunkDecode{}, &fold, &peak)
+	if len(tcs) != 1 {
+		t.Fatalf("slots = %d, want 1", len(tcs))
+	}
+	if cap(tcs[0].argsB) >= minArgsInitCap {
+		t.Errorf("name-only first slot cap = %d, want < floor %d", cap(tcs[0].argsB), minArgsInitCap)
+	}
+	if tcs[0].Arguments() != "" {
+		t.Errorf("args = %q, want empty", tcs[0].Arguments())
+	}
+	// Later args delta still gets the floor.
+	argsLater := []byte(`{"id":"x","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}`)
+	accumulateChunkPayload(&acc, &tcs, argsLater, nil, &chunkDecode{}, &fold, &peak)
+	if cap(tcs[0].argsB) < minArgsInitCap {
+		t.Errorf("late-args slot cap = %d, want >= floor %d", cap(tcs[0].argsB), minArgsInitCap)
+	}
+	if tcs[0].Arguments() != "{}" {
+		t.Errorf("args = %q, want {}", tcs[0].Arguments())
+	}
+	// Empty-arguments-only stream leaves argsB empty.
+	var acc2 strings.Builder
+	var tcs2 []streamToolCall
+	var fold2 fastChunkFold
+	peak2 := 0
+	emptyArgs := []byte(`{"id":"x","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"g","arguments":""}}]}}]}`)
+	accumulateChunkPayload(&acc2, &tcs2, emptyArgs, nil, &chunkDecode{}, &fold2, &peak2)
+	if len(tcs2) != 1 {
+		t.Fatalf("slots = %d, want 1", len(tcs2))
+	}
+	if tcs2[0].Arguments() != "" {
+		t.Errorf("args = %q, want empty", tcs2[0].Arguments())
+	}
+}
+
 // shape, folding through accumulateChunkPayload (which now walks
 // tool-bearing deltas structurally) must produce the same accumulator
 // content, reasoning, and tool calls as decoding the chunk and folding

@@ -1654,7 +1654,7 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 					// commitAccumulate (Round 39): an existing
 					// target's length IS the peak, so a guarded
 					// grow there would copy the prefix every delta.
-					if fresh && argsPeak != nil {
+					if argsPeak != nil && len(target.argsB) == 0 && len(b) > 0 {
 						target.argsB = make([]byte, 0, argsInitCap(argsPeak))
 					}
 					target.appendArgs(b)
