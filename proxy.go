@@ -3097,6 +3097,15 @@ type chatStreamScratch struct {
 	evFold      eventFold
 	scratchTool toolDecode
 	markup      markupStreamState
+	// tcIndex is the recycled replay-slot index (streamTCIndex): the
+	// per-stream map from a provider's tool-call index to its accumulator
+	// slot. Cleared -- not dropped -- by reset(), so a tool-heavy stream stops
+	// paying the map's growth ladder once per attempt.
+	tcIndex streamTCIndex
+	// pendingTCs is the recycled pending-tool-call map. Its shells are
+	// pool-owned (see pendingTCNew), so clearing the map loses no state and
+	// keeps the bucket array for the next stream.
+	pendingTCs map[int]*pendingTC
 	// Per-stream tool-call pre-sizing (Round 38): argsGrow is the
 	// largest arguments length any tool call on this stream has
 	// presented. It starts at zero (reset) and doubles as the stream's
@@ -3116,6 +3125,13 @@ func (s *chatStreamScratch) reset() {
 	s.evFold.reset()
 	s.scratchTool.reset()
 	s.markup = markupStreamState{}
+	// clear, not nil: the buckets are the capacity we are keeping.
+	if len(s.tcIndex) > 0 {
+		clear(s.tcIndex)
+	}
+	if len(s.pendingTCs) > 0 {
+		clear(s.pendingTCs)
+	}
 	// The arguments peak is a stream property: zeroed per stream.
 	s.argsGrow = 0
 }
@@ -3156,6 +3172,77 @@ func sseBufPut(b *bytes.Buffer) {
 	if b.Cap() <= 64*1024 {
 		sseBufPool.Put(b)
 	}
+}
+
+// terminalFramePool recycles the [DONE]-time tool-call frame buffer across
+// attempts. A synthesized frame carries the whole escaped arguments payload --
+// the tool call the model produced -- so a fresh buffer paid the exact-size
+// allocation once per attempt (7.3 KiB/op on the tool-bearing fixture, 40% of
+// its alloc bytes) and, before the capacity rode along, one per call in a
+// parallel turn. The bytes are written to the client synchronously before the
+// buffer is recycled, exactly like sseBufPool's three buffers. An oversized
+// frame is dropped to the GC rather than pinned between requests.
+var terminalFramePool = sync.Pool{New: func() any { b := make([]byte, 0, 512); return &b }}
+
+func terminalFrameGet() *[]byte {
+	b := terminalFramePool.Get().(*[]byte)
+	*b = (*b)[:0]
+	return b
+}
+
+func terminalFramePut(b *[]byte) {
+	if cap(*b) <= 64*1024 {
+		terminalFramePool.Put(b)
+	}
+}
+
+// streamTCIndexPool and pendingTCMapPool recycle the two per-stream tool-call
+// maps. Both are PROMOTION-gated in production (a stream builds one only once it
+// proves tool-heavy), so they are drawn at that promotion site and returned once
+// per stream -- never on scratch Get, which would hand a live map to a
+// content-only stream and defeat the R60/R86 laziness. Returned maps are cleared
+// rather than dropped, so the bucket array is the capacity being kept. A map
+// that grew past maxRecycledMapLen came from a pathological turn: it is dropped
+// to the GC instead of being pinned between requests.
+var (
+	streamTCIndexPool = sync.Pool{New: func() any {
+		return make(streamTCIndex, 16)
+	}}
+	pendingTCMapPool = sync.Pool{New: func() any {
+		return map[int]*pendingTC{}
+	}}
+)
+
+// maxRecycledMapLen is the entry count past which a per-stream tool-call map is
+// dropped instead of recycled (see streamTCIndexPool).
+const maxRecycledMapLen = 4096
+
+func streamTCIndexGet() streamTCIndex {
+	m := streamTCIndexPool.Get().(streamTCIndex)
+	clear(m)
+	return m
+}
+
+func streamTCIndexPut(m streamTCIndex) {
+	if m == nil || len(m) > maxRecycledMapLen {
+		return
+	}
+	clear(m)
+	streamTCIndexPool.Put(m)
+}
+
+func pendingTCMapGet() map[int]*pendingTC {
+	m := pendingTCMapPool.Get().(map[int]*pendingTC)
+	clear(m)
+	return m
+}
+
+func pendingTCMapPut(m map[int]*pendingTC) {
+	if m == nil || len(m) > maxRecycledMapLen {
+		return
+	}
+	clear(m)
+	pendingTCMapPool.Put(m)
 }
 
 // requestBodyBufPool recycles the rewritten request bodies that buildRequest
@@ -3324,8 +3411,9 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// lazily on the first tool-bearing fold, so a content-only stream
 	// never pays the map. commitAccumulate and the accumulate* folds
 	// resolve idx -> slot through it; the patch/scrub append sites
-	// below register through observe. The map is stream-local and
-	// dies with the stream; the slice order is unchanged.
+	// below register through observe. Round 105: it is drawn from a pool at
+	// the promotion sites below and returned there, so its bucket array is
+	// recycled without disturbing the nil-means-lazy contract.
 	var tcIndex streamTCIndex
 	released := false
 	completionTokens := 0
@@ -3412,17 +3500,29 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// nothing. ensurePending runs before every write cluster; reads
 	// (takePendingToolCallIndex, the synthesis range, the release defer)
 	// are nil-safe in Go and need no guard.
+	// Round 105: the map is drawn from a pool at first promotion (below), so
+	// a tool-heavy stream pays its growth ladder once per process instead of
+	// once per attempt. A stream that never promotes one sees nil, exactly as
+	// R86 intended.
 	var pendingToolCalls map[int]*pendingTC
 	ensurePending := func() {
 		if pendingToolCalls == nil {
-			pendingToolCalls = map[int]*pendingTC{}
+			pendingToolCalls = pendingTCMapGet()
 		}
 	}
 	// R85: shells in pendingToolCalls are pool-owned; every return path
 	// releases them through this defer. Entries are value mirrors of tcs
 	// slots after the first fold (seedPendingFromStreamTC), so aliasing
 	// their buffers is safe and the release never touches tcs state.
-	defer func() { pendingTCReleaseAll(pendingToolCalls) }()
+	//
+	// Round 105: the map is pooled too, and its return is registered FIRST
+	// so it runs LAST -- the shells must be back in their own pool before the
+	// map that held them is cleared and reused.
+	defer func() { pendingTCMapPut(pendingToolCalls) }()
+	defer func() {
+		pendingTCReleaseAll(pendingToolCalls)
+		streamTCIndexPut(tcIndex)
+	}()
 
 	// buffered is the pre-release prefix. flushBuffered folds it into the
 	// accumulator and writes it, in that order, so the fallback replay sees
@@ -3444,36 +3544,6 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 		flusher.Flush()
 		return nil
 	}
-	// synthesizeToolCallEvent builds a single SSE event that represents a
-	// complete tool call, ready to be flushed to the client. It mirrors the
-	// shape of the upstream deltas so client-side parsers see the same
-	// schema, just with the full payload already present. The choice carries
-	// finish_reason: "tool_calls" so the client parser recognizes this as a
-	// terminal tool-call response (without it the client keeps waiting for
-	// more deltas and eventually drops the stream).
-	synthesizeToolCallEvent := func(dst []byte, index int, tc *pendingTC, model string) []byte {
-		// Typed encode (appendToolCallEventJSON): the old map marshal
-		// allocated three nested maps plus the payload and its string
-		// copy per synthesized call -- once per tool call in the turn.
-		// Pre-size from the pending byte lengths (no string() copies):
-		// literal ~190B + escaped args/name/id/model; 2x headroom for
-		// escapes makes growth rare in one pass.
-		// dst is the caller's reusable buffer, reset here: the only write
-		// of this event happens (and returns) before the next one is
-		// built, and progressWriter plus the ResponseWriter forward
-		// without retaining, so no writer can observe a buffer that is
-		// still being appended to.
-		buf := dst[:0]
-		if need := 256 + 2*(len(tc.argsB)+len(tc.nameB)+len(tc.idB)) + len(model); cap(buf) < need {
-			grown := make([]byte, 0, need)
-			buf = grown
-		}
-		buf = append(buf, "data: "...)
-		buf = appendToolCallEventJSONBytes(buf, index, tc.idB, tc.nameB, tc.argsB, model, time.Now().Unix())
-		buf = append(buf, "\n\n"...)
-		return buf
-	}
-
 	// synthesizeTextDelta builds one SSE event carrying a text or reasoning
 	// delta. The upstream's own event was already forwarded with the
 	// fragment the scrubber held back missing from it, so the remainder
@@ -3785,7 +3855,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				fused := foldPayload
 				if fused {
 					if tcIndex == nil && (len(tcs) >= 4 || len(evFold.tools) > 4) {
-						tcIndex = make(streamTCIndex, 16)
+						tcIndex = streamTCIndexGet()
 						for i := range tcs {
 							tcIndex[tcs[i].Index] = i
 						}
@@ -3919,7 +3989,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 				fused := foldPayload
 				if fused {
 					if tcIndex == nil && (len(tcs) >= 4 || len(evFold.tools) > 4) {
-						tcIndex = make(streamTCIndex, 16)
+						tcIndex = streamTCIndexGet()
 						for i := range tcs {
 							tcIndex[tcs[i].Index] = i
 						}
@@ -4150,9 +4220,15 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	// forwards the upstream's own tool-call events verbatim.
 	if toolCalls {
 		// synthBuf is reused across the finalized calls below: one event is
-		// written and flushed before the next is built into it.
-		var synthBuf []byte
-		var indices []int
+		// written and flushed before the next is built into it. Round 105:
+		// it rides in a pool, so the biggest frame is sized once per process
+		// instead of once per attempt.
+		synthBufOwn := terminalFrameGet()
+		defer terminalFramePut(synthBufOwn)
+		synthBuf := (*synthBufOwn)[:0]
+		// One right-sized slice: the append ladder from empty re-allocated
+		// seven times for a 50-slot turn.
+		indices := make([]int, 0, len(pendingToolCalls))
 		for idx := range pendingToolCalls {
 			indices = append(indices, idx)
 		}
@@ -4169,6 +4245,7 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 			}
 			synth := synthesizeToolCallEvent(synthBuf, idx, ptc, streamModel)
 			synthBuf = synth
+			*synthBufOwn = synthBuf
 			if synth != nil {
 				if _, err := w.Write(synth); err != nil {
 					return acc.String(), tcs, completionTokens, err
@@ -4190,6 +4267,39 @@ func (p *Proxy) streamSSE(w io.Writer, flusher http.Flusher, body io.Reader, ups
 	}
 	flusher.Flush()
 	return acc.String(), tcs, completionTokens, nil
+}
+
+// synthesizeToolCallEvent builds a single SSE event that represents a complete
+// tool call, ready to be flushed to the client. It mirrors the shape of the
+// upstream deltas so client-side parsers see the same schema, just with the full
+// payload already present. The choice carries finish_reason: "tool_calls" so the
+// client parser recognizes this as a terminal tool-call response (without it the
+// client keeps waiting for more deltas and eventually drops the stream).
+//
+// It is package level (Round 105) so the frame it builds can be parity-tested
+// against a fresh buffer directly.
+func synthesizeToolCallEvent(dst []byte, index int, tc *pendingTC, model string) []byte {
+	// Typed encode (appendToolCallEventJSONBytes): the old map marshal
+	// allocated three nested maps plus the payload and its string copy per
+	// synthesized call -- once per tool call in the turn. Pre-size from the
+	// pending byte lengths (no string() copies): literal ~190B + escaped
+	// args/name/id/model; 2x headroom for escapes makes growth rare in one
+	// pass.
+	//
+	// dst is the caller's reusable buffer, reset here (Round 105: it rides in
+	// terminalFramePool, so a turn's frames share one array). The only write of
+	// this event happens and returns before the next one is built, and
+	// progressWriter plus the ResponseWriter forward without retaining, so no
+	// writer can observe a buffer that is still being appended to.
+	buf := dst[:0]
+	if need := 256 + 2*(len(tc.argsB)+len(tc.nameB)+len(tc.idB)) + len(model); cap(buf) < need {
+		grown := make([]byte, 0, need)
+		buf = grown
+	}
+	buf = append(buf, "data: "...)
+	buf = appendToolCallEventJSONBytes(buf, index, tc.idB, tc.nameB, tc.argsB, model, time.Now().Unix())
+	buf = append(buf, "\n\n"...)
+	return buf
 }
 
 // rawReasoningText extracts a reasoning delta that is a JSON string, and
