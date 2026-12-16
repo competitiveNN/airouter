@@ -125,11 +125,17 @@ func scanJSONObject(body []byte) (jsonObject, bool) {
 // otherwise pay the spans growth per object. The caller must not retain
 // the object past the next use of the same scratch.
 func scanJSONObjectScratch(body []byte, scratch []jsonSpan) (jsonObject, bool) {
+	return scanJSONObjectScratchMemo(body, scratch, nil)
+}
+
+// scanJSONObjectScratchMemo is scanJSONObjectScratch with the optional
+// chunk-boundary memo threaded into the object walk (see chunkMemo).
+func scanJSONObjectScratchMemo(body []byte, scratch []jsonSpan, memo *chunkMemo) (jsonObject, bool) {
 	i := skipJSONSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return jsonObject{}, false
 	}
-	obj, ok := scanJSONObjectAt(body, i, scratch)
+	obj, ok := scanJSONObjectAtMemo(body, i, scratch, memo)
 	if !ok {
 		return jsonObject{}, false
 	}
@@ -146,6 +152,17 @@ func scanJSONObjectScratch(body []byte, scratch []jsonSpan) (jsonObject, bool) {
 // slice growth once instead of per object; the caller must not retain the
 // returned object past the next use of the same scratch.
 func scanJSONObjectAt(body []byte, i int, scratch []jsonSpan) (jsonObject, bool) {
+	return scanJSONObjectAtMemo(body, i, scratch, nil)
+}
+
+// scanJSONObjectAtMemo is scanJSONObjectAt with the optional chunk-boundary
+// memo (see chunkMemo): a member value whose start the memo already carries
+// takes the cached end instead of re-walking the subtree, which is what the
+// Responses chunk descent (root -> choices -> choice -> delta -> tool_calls
+// -> function) pays once per ancestor level without it. A memo entry is only
+// ever produced by the same scanner on the same bytes within one event, so a
+// hit is exactly what the re-walk would return; a miss walks and records.
+func scanJSONObjectAtMemo(body []byte, i int, scratch []jsonSpan, memo *chunkMemo) (jsonObject, bool) {
 	if i >= len(body) || body[i] != '{' {
 		return jsonObject{}, false
 	}
@@ -192,8 +209,22 @@ object:
 			return jsonObject{}, false
 		}
 		i = skipJSONSpace(body, i+1)
-		valEnd, ok := scanJSONValue(body, i)
-		if !ok {
+		var valEnd int
+		var valOK bool
+		// Only the expensive shapes consult the memo: strings (the payload
+		// members: content, arguments, id, name) and containers (the
+		// descent targets). Scalars re-walk for a few structural bytes and
+		// are never recorded, so a lookup for one could only miss.
+		if memo != nil && i < len(body) && (body[i] == '"' || body[i] == '{' || body[i] == '[') {
+			if e, hit := memo.lookup(i); hit {
+				valEnd, valOK = e, true
+			} else {
+				valEnd, valOK = scanJSONValueMemo(body, i, memo)
+			}
+		} else {
+			valEnd, valOK = scanJSONValue(body, i)
+		}
+		if !valOK {
 			return jsonObject{}, false
 		}
 		obj.Spans = append(obj.Spans, jsonSpan{Key: rawKey, Start: i, End: valEnd})
@@ -362,13 +393,91 @@ func countArrayElementsCapped(body []byte, span jsonSpan, capN int) int {
 // scanJSONValue returns the offset just past the JSON value that starts at
 // body[i].
 func scanJSONValue(body []byte, i int) (int, bool) {
+	return scanJSONValueMemo(body, i, nil)
+}
+
+// chunkMemo caches the string and container boundaries one scan of a chunk
+// has already validated, so the Responses chunk descent (root -> choices ->
+// choice -> delta -> tool_calls -> function) reads cached ends instead of
+// re-walking every ancestor level's subtree. Without it each level's
+// scanJSONValue re-walked the whole nested payload: a tool-call event's
+// arguments string was boundary-walked once per ancestor (four to five
+// passes over the payload bytes) before its decode pass.
+//
+// An entry is only ever produced by the same scanner on the same bytes
+// within one event, so a hit is exactly what the re-walk would return and a
+// miss falls through to the plain walk -- verdicts never change. The table
+// records in document order and the descent reads in document order, so
+// cur (the first slot a lookup scans) makes hits O(1) amortized; an
+// out-of-order lookup misses and walks, which costs the re-walk, never
+// correctness. Recording stops at the table cap: a fuller chunk degrades
+// to the plain walk for its unrecorded tail. Offsets are chunk-scoped (an
+// SSE line caps at the 16 MiB scanner buffer), far below int32 range; the
+// record guard keeps a hypothetical body-scale caller from ever storing a
+// truncated boundary, which would be a wrong end rather than a miss.
+//
+// One memo lives on one scanRespChunkFacts frame: it is per event, because
+// the scanner's line buffer is reused across events and a stale boundary
+// from an earlier chunk would name offsets of different bytes.
+type chunkMemo struct {
+	starts [256]int32
+	ends   [256]int32
+	n      int
+	cur    int
+}
+
+const chunkMemoMaxOffset = 1<<31 - 1
+
+func (m *chunkMemo) record(start, end int) {
+	if m == nil || m.n >= len(m.starts) {
+		return
+	}
+	if start > chunkMemoMaxOffset || end > chunkMemoMaxOffset {
+		return
+	}
+	m.starts[m.n] = int32(start)
+	m.ends[m.n] = int32(end)
+	m.n++
+}
+
+func (m *chunkMemo) lookup(start int) (int, bool) {
+	if m == nil {
+		return 0, false
+	}
+	for k := m.cur; k < m.n; k++ {
+		if int(m.starts[k]) == start {
+			m.cur = k + 1
+			return int(m.ends[k]), true
+		}
+	}
+	return 0, false
+}
+
+// scanJSONValueMemo is scanJSONValue with the optional boundary memo: every
+// string and container boundary the walk validates is recorded (start ->
+// end), so a later scan of the same bytes can take the cached end. A nil
+// memo behaves exactly like scanJSONValue.
+func scanJSONValueMemo(body []byte, i int, memo *chunkMemo) (int, bool) {
 	if i >= len(body) {
 		return 0, false
 	}
 	switch body[i] {
 	case '"':
-		return scanJSONString(body, i)
+		end, ok := scanJSONString(body, i)
+		if ok {
+			memo.record(i, end)
+		}
+		return end, ok
 	case '{', '[':
+		// Depth walk, identical to scanJSONValue's, plus an open-position
+		// stack recording every nested container's boundary as its close
+		// reaches it. The stack holds the first 16 opens; opens at depth
+		// 16 and deeper go unpushed and their closes unrecorded (a missed
+		// boundary costs one re-walk, never correctness). stack[d] is
+		// valid exactly for d < 16: an open there always pushed, and
+		// closes pop in LIFO order, so a close at depth d always finds
+		// the open it belongs to.
+		var stack [16]int32
 		depth := 0
 		for j := i; j < len(body); {
 			switch body[j] {
@@ -377,14 +486,22 @@ func scanJSONValue(body []byte, i int) (int, bool) {
 				if !ok {
 					return 0, false
 				}
+				memo.record(j, end)
 				j = end
 				continue
 			case '{', '[':
+				if depth < 16 {
+					stack[depth] = int32(j)
+				}
 				depth++
 			case '}', ']':
 				depth--
 				if depth == 0 {
+					memo.record(i, j+1)
 					return j + 1, true
+				}
+				if depth < 16 {
+					memo.record(int(stack[depth]), j+1)
 				}
 			}
 			j++
@@ -392,7 +509,8 @@ func scanJSONValue(body []byte, i int) (int, bool) {
 		return 0, false
 	default:
 		// A number, true, false or null: it runs to the next structural
-		// character.
+		// character. Scalars are never recorded: a re-walk costs a few
+		// structural bytes and a lookup for one could only miss.
 		if c := body[i]; c != '-' && (c < '0' || c > '9') && c != 't' && c != 'f' && c != 'n' {
 			return 0, false
 		}

@@ -141,6 +141,28 @@ func TestScanRespChunkMatchesDecoder(t *testing.T) {
 		`{"choices":[{"delta":{"content":"hi"}}]`,
 		`[1,2]`,
 		`{"choices":[{"delta":{"content":"hi"},"tool_calls":[{"index":0}]}]}`,
+		// Round 111 memo shapes: the chunk descent reads boundaries the
+		// root scan recorded, so these pin the hit path against the
+		// decoder on the shapes the memo makes tricky -- escaped payload
+		// strings with nested JSON inside arguments, whitespace-heavy
+		// nesting with an unknown nested member, an empty container,
+		// members after the descended one, a control byte (declined by
+		// both readers), a mismatched close (declined by both), and
+		// nesting deeper than the memo's 16-open stack (the unrecorded
+		// tail re-walks to the same verdict).
+		`{"choices":[{"delta":{"content":"say \"hi\"","tool_calls":[{"index":0,"function":{"name":"f","arguments":"{\"a\":{\"b\":[1,2]}}"}}]}}]}`,
+		`{"choices": [ {"delta": {"content": "spaced", "extra": {"a": [1, {"b": null}]}}} ]}`,
+		`{"choices":[{"delta":{"content":"x","tool_calls":[]}}]}`,
+		`{"choices":[{"delta":{"content":"hi"}}],"usage":{"completion_tokens":9},"id":"z","object":"chat.completion.chunk","model":"m"}`,
+		`{"choices":[{"delta":{"content":"a\x01b"}}]}`,
+		`{"choices":[{"delta":{"content":"deep","x":` + strings.Repeat(`{"a":`, 20) + `1` + strings.Repeat(`}`, 20) + `}}]}`,
+		`{"usage":{"completion_tokens":9},"choices":[{"delta":{"content":"hi"}}]}`,
+		// Mismatched close: a ']' where the delta object's '}' belongs.
+		// The root scan absorbs it (the depth walk counts ']' and '}'
+		// alike); the delta member loop's separator check declines and
+		// the decoder's grammar declines -- the memo hit on the early
+		// delta bound must decline exactly like the re-walk would.
+		strings.Replace(`{"choices":[{"delta":{"content":"x"}}]}`, `"x"}`, `"x"]`, 1),
 	}
 	declined := 0
 	for _, raw := range cases {

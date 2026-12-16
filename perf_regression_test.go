@@ -1552,6 +1552,112 @@ func TestScanJSONStringSWAR(t *testing.T) {
 	}
 }
 
+// TestChunkMemoRecordLookupCursor pins the chunk-boundary memo's own
+// contract: record/lookup round-trips, the monotonic cursor (an
+// out-of-order lookup misses and falls through to the re-walk -- a miss
+// never trades correctness for speed), the table cap (recording stops,
+// recorded offsets still hit), and the nil memo as a never-panicking
+// no-op.
+func TestChunkMemoRecordLookupCursor(t *testing.T) {
+	var m chunkMemo
+	m.record(10, 13)
+	m.record(20, 27)
+	m.record(30, 31)
+	if e, hit := m.lookup(10); !hit || e != 13 {
+		t.Fatalf("lookup(10) = (%d,%v), want (13,true)", e, hit)
+	}
+	if e, hit := m.lookup(20); !hit || e != 27 {
+		t.Fatalf("lookup(20) = (%d,%v), want (27,true)", e, hit)
+	}
+	if _, hit := m.lookup(99); hit {
+		t.Fatal("lookup(99) hit on an unrecorded offset")
+	}
+	if _, hit := m.lookup(10); hit {
+		t.Fatal("lookup(10) hit behind the cursor")
+	}
+	var big chunkMemo
+	for i := 0; i < len(big.starts)+50; i++ {
+		big.record(i*2, i*2+1)
+	}
+	if big.n != len(big.starts) {
+		t.Fatalf("n = %d, want cap %d", big.n, len(big.starts))
+	}
+	if e, hit := big.lookup(0); !hit || e != 1 {
+		t.Fatalf("lookup(0) = (%d,%v), want (1,true)", e, hit)
+	}
+	if _, hit := big.lookup((len(big.starts) + 1) * 2); hit {
+		t.Fatal("overflowed offset recorded")
+	}
+	var nilMemo *chunkMemo
+	nilMemo.record(1, 2)
+	if _, hit := nilMemo.lookup(1); hit {
+		t.Fatal("nil memo lookup hit")
+	}
+}
+
+// TestScanJSONValueMemoParity pins scanJSONValueMemo's contract: with or
+// without the memo the verdict and end offset are byte-identical to
+// scanJSONValue, a successful walk records its top-level boundary plus
+// only real sub-spans of the value it validated, and a failed walk
+// records nothing that is not a validated sub-span (the record-on-failure
+// mutant's garbage entries -- e <= s -- are out of shape).
+func TestScanJSONValueMemoParity(t *testing.T) {
+	cases := []string{
+		`"plain"`,
+		`"esc\"aped"`,
+		`42`,
+		`true`,
+		`null`,
+		`{"a":"b","c":[1,2,{"d":"e"}]}`,
+		`{ "a" : "b" }`,
+		`[[[]]]`,
+		`{"x":{"y":{"z":{"w":"deep"}}}}`,
+		strings.Repeat(`{"a":`, 20) + `1` + strings.Repeat(`}`, 20),
+		`{"ctrl":"a` + "\x01" + `b"}`,
+		`{"unterminated":"x"`,
+		`[1,]`,
+		`{]}`,
+	}
+	for _, raw := range cases {
+		body := []byte(raw)
+		wantEnd, wantOK := scanJSONValue(body, 0)
+		var m chunkMemo
+		gotEnd, gotOK := scanJSONValueMemo(body, 0, &m)
+		if gotEnd != wantEnd || gotOK != wantOK {
+			t.Errorf("%q: memo=(%d,%v) plain=(%d,%v)", raw, gotEnd, gotOK, wantEnd, wantOK)
+			continue
+		}
+		for k := 0; k < m.n; k++ {
+			s, e := int(m.starts[k]), int(m.ends[k])
+			if s < 0 || e <= s || e > len(body) {
+				t.Errorf("%q: recorded (%d,%d) outside the value", raw, s, e)
+			}
+		}
+		if !wantOK {
+			continue
+		}
+		// Strings and containers record their top-level boundary; scalars
+		// are deliberately never recorded (a lookup for one could only
+		// miss, and a re-walk costs a few structural bytes).
+		switch body[0] {
+		case '"', '{', '[':
+			found := false
+			for k := 0; k < m.n; k++ {
+				if int(m.starts[k]) == 0 && int(m.ends[k]) == wantEnd {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("%q: top-level boundary (0,%d) not recorded (n=%d)", raw, wantEnd, m.n)
+			}
+		default:
+			if m.n != 0 {
+				t.Errorf("%q: scalar walk recorded %d boundaries", raw, m.n)
+			}
+		}
+	}
+}
+
 // TestScanJSONStringFactWindowBoundaries pins the fused pass's verdicts at
 // the window edges the general oracle does not reach: a backslash at every
 // offset past the fused window (defer -> long path), a quote exactly at
