@@ -1583,3 +1583,31 @@ func TestResponsesTextAccumulatorDoubles(t *testing.T) {
 		t.Fatalf("final cap = %d, want >= %d (a doubling past the seed)", prev, 2*seedCap)
 	}
 }
+
+// TestGrowAccumulatorSeedLands pins the chat path's seed promotion landing
+// ON the 16 KiB seed instead of ~cap past it. growAccumulator sizes the rung
+// through Builder.Grow's 2*cap+n formula (R112's fix ported from the
+// Responses path's textDelta); the plain Grow(grow-l) call the promotion used
+// to make measured 20.4 KiB where 16 was asked for (here it lands cap 18432
+// instead of 16384). A regression to that call pushes the cap past the seed.
+func TestGrowAccumulatorSeedLands(t *testing.T) {
+	var acc strings.Builder
+	// Establish a small cap, then a piece crossing the 4 KiB crossing so the
+	// promotion to the 16 KiB seed fires from a non-zero cap -- the case
+	// where Grow(grow-l) over-sizes the rung by ~2*cap.
+	seed := []byte(strings.Repeat("x", 100))
+	growAccumulator(&acc, [][]byte{seed})
+	acc.Write(seed)
+	if acc.Cap() >= 16384 {
+		t.Fatalf("seed cap = %d, want < 16384 (promotion would not fire)", acc.Cap())
+	}
+	big := []byte(strings.Repeat("a", 5000))
+	growAccumulator(&acc, [][]byte{big})
+	acc.Write(big)
+	if acc.Len() != 5100 {
+		t.Fatalf("len = %d, want 5100", acc.Len())
+	}
+	if acc.Cap() != 16384 {
+		t.Fatalf("cap = %d, want 16384 (promotion must land ON the seed, not past it)", acc.Cap())
+	}
+}
