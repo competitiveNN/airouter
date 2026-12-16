@@ -5621,7 +5621,22 @@ func growAccumulator(acc *strings.Builder, pieces [][]byte) {
 			grow = l + need
 		}
 	}
-	acc.Grow(grow - l)
+	// Builder.Grow allocates 2*cap+n, so passing (grow-l) lands the rung
+	// ~cap past the target (the seed promotion measured 20.4 KiB where 16
+	// was asked for). At or past the 16 KiB seed, size n so the rung lands
+	// on grow -- mirrors the Responses path's textDelta (R112). The sub-seed
+	// ladder keeps the plain call: its rungs are tiny, and the free space
+	// the plain call leaves is cheaper than the extra rung a doubled ladder
+	// adds on short replies.
+	if grow >= 16384 {
+		n := c - l + 1
+		if t := grow - 2*c; t > n {
+			n = t
+		}
+		acc.Grow(n)
+	} else {
+		acc.Grow(grow - l)
+	}
 }
 
 // commitAccumulate folds content, reasoning and tool calls into the replay
