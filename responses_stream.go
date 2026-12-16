@@ -1667,7 +1667,11 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 // byte-identical.
 func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int, errFacts *respRootErrFacts) (respChunkChoice, int, bool) {
 	var out respChunkChoice
-	root, ok := scanJSONObjectScratch(raw, *scratch)
+	// One boundary memo per event: the root scan records every string and
+	// container boundary the descent then reads, so the nested levels take
+	// cached ends instead of re-walking the payload once per ancestor.
+	var memo chunkMemo
+	root, ok := scanJSONObjectScratchMemo(raw, *scratch, &memo)
 	if !ok {
 		return out, 0, false
 	}
@@ -1746,7 +1750,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 	if j >= len(raw) || raw[j] != '{' {
 		return out, 0, false
 	}
-	choiceObj, ok := scanJSONObjectAt(raw, j, *scratch)
+	choiceObj, ok := scanJSONObjectAtMemo(raw, j, *scratch, &memo)
 	if !ok {
 		return out, 0, false
 	}
@@ -1781,7 +1785,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 			elemEnd = end - 1
 			continue
 		}
-		nextObj, nok := scanJSONObjectAt(raw, j, *scratch)
+		nextObj, nok := scanJSONObjectAtMemo(raw, j, *scratch, &memo)
 		if !nok {
 			return out, 0, false
 		}
@@ -1797,7 +1801,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 	if deltaSpan.Start >= len(raw) || raw[deltaSpan.Start] != '{' {
 		return out, 0, false
 	}
-	deltaObj, ok := scanJSONObjectAt(raw, deltaSpan.Start, *scratch)
+	deltaObj, ok := scanJSONObjectAtMemo(raw, deltaSpan.Start, *scratch, &memo)
 	if !ok {
 		return out, 0, false
 	}
@@ -1837,7 +1841,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 		out.Delta.ReasoningContent = s
 	}
 	if haveToolCalls {
-		if !scanRespToolCalls(raw, toolCallsSpan, scratch, esc, acc, accIndex, argsPeak) {
+		if !scanRespToolCalls(raw, toolCallsSpan, scratch, esc, acc, accIndex, argsPeak, &memo) {
 			return out, 0, false
 		}
 	}
@@ -1857,7 +1861,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 // stream's largest arguments length so far: a fresh entry's argsB
 // pre-grows to it (see translateChatSSETools), an existing entry
 // keeps geometric append.
-func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int) bool {
+func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int, memo *chunkMemo) bool {
 	if span.Start < 0 || span.End > len(raw) || span.Start >= span.End || raw[span.Start] != '[' {
 		return false
 	}
@@ -1885,7 +1889,7 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 		if raw[j] != '{' {
 			return false
 		}
-		obj, ok := scanJSONObjectAt(raw, j, *scratch)
+		obj, ok := scanJSONObjectAtMemo(raw, j, *scratch, memo)
 		if !ok {
 			return false
 		}
@@ -1950,7 +1954,7 @@ func scanRespToolCalls(raw []byte, span jsonSpan, scratch *[]jsonSpan, esc *[]by
 			}
 			// fobj reads from the same scratch: obj was already consumed
 			// above, and nothing past here needs its spans.
-			fobj, ok := scanJSONObjectAt(raw, fnSpan.Start, *scratch)
+			fobj, ok := scanJSONObjectAtMemo(raw, fnSpan.Start, *scratch, memo)
 			if !ok {
 				return false
 			}
