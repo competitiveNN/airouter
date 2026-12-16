@@ -26,6 +26,10 @@ func BenchmarkTranslateChatSSE(b *testing.B) {
 		if _, _, err := translateChatSSE(strings.NewReader(input), sw, "m", false, nil); err != nil {
 			b.Fatal(err)
 		}
+		// Production recycles the frame at the end of the attempt
+		// (streamResponsesAttempt defers sw.recycleFrame), so the bench has to
+		// too or it measures a fresh frame per iteration and hides the pool.
+		sw.recycleFrame()
 	}
 }
 
@@ -43,6 +47,7 @@ func BenchmarkTranslateChatSSEToolBearing(b *testing.B) {
 		if _, _, err := translateChatSSE(strings.NewReader(input), sw, "m", true, nil); err != nil {
 			b.Fatal(err)
 		}
+		sw.recycleFrame()
 	}
 }
 
@@ -89,6 +94,7 @@ func BenchmarkTranslateChatSSEMultiTool(b *testing.B) {
 				if _, _, err := translateChatSSE(strings.NewReader(input), sw, "m", true, nil); err != nil {
 					b.Fatal(err)
 				}
+				sw.recycleFrame()
 			}
 		})
 	}

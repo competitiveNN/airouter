@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGrowSetEqualRepeat(t *testing.T) {
@@ -1001,6 +1006,208 @@ func TestResponsesStreamWriterFrameWarm(t *testing.T) {
 	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
 	if cap(sw.frame) < 512 {
 		t.Fatalf("frame cap = %d, want >= 512 (warmed in constructor)", cap(sw.frame))
+	}
+}
+
+// TestResponsesFrameCommitBack pins the one step of the recycle that is a
+// CONTRACT and that sync.Pool cannot be asked to demonstrate: commitFrame
+// writes the writer's current frame back into its slot, so the capacity the
+// stream grew it to is what the pool retains. Going through the pool instead is
+// not an option -- Put drops a frame at random under the race detector (1 in 4,
+// sync/pool.go) and Get may ignore the pool entirely, so "the growth rode
+// along" is unobservable there. TestResponsesAttemptBufPoolKeepsCapacity rules
+// the same way for the attempt buffer; this is the frame's equivalent.
+func TestResponsesFrameCommitBack(t *testing.T) {
+	var out bytes.Buffer
+	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+	slot := sw.frameSlot
+	if slot == nil {
+		t.Fatal("constructor did not draw a frame slot from the pool")
+	}
+	sw.reserveFrame(8192)
+	grown := cap(sw.frame)
+	if grown < 8192 {
+		t.Fatalf("grown frame cap = %d, want >= 8192", grown)
+	}
+	sw.commitFrame()
+	if cap(slot.buf) < grown {
+		t.Fatalf("slot retained cap=%d, want >= %d (commitFrame dropped the growth)", cap(slot.buf), grown)
+	}
+	if len(slot.buf) != len(sw.frame) {
+		t.Fatalf("slot len = %d, want %d (commitFrame did not store the writer's frame)", len(slot.buf), len(sw.frame))
+	}
+}
+
+// TestResponsesFramePoolRecycles pins Round 107's pooling of the writer's
+// frame: a recycled frame comes back EMPTY (a recycled value must be
+// indistinguishable from a fresh one); recycling is idempotent; and the writer
+// drops its reference on the way out, so a later emit cannot write into a frame
+// another stream owns.
+//
+// That the GROWN capacity rides along is deliberately not asserted here -- see
+// TestResponsesFrameCommitBack and TestResponsesAttemptBufPoolKeepsCapacity for
+// why pool identity is a best-effort ride, not a contract.
+func TestResponsesFramePoolRecycles(t *testing.T) {
+	// The raw Get contract: a drawn frame is empty while its capacity is at
+	// least the warm 512 (the constructor immediately writes the two skeleton
+	// events into it, so the writer-level state is checked below).
+	frame, _ := responsesFrameGet()
+	if len(frame) != 0 {
+		t.Fatalf("drawn frame len = %d, want 0 (a recycled value must be empty)", len(frame))
+	}
+	if cap(frame) < 512 {
+		t.Fatalf("drawn frame cap = %d, want >= 512", cap(frame))
+	}
+
+	// The writer-level contract: recycling drops BOTH references, is
+	// idempotent, and leaves the writer unusable-but-safe (a later emit
+	// allocates fresh rather than writing into a pooled frame).
+	var out bytes.Buffer
+	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+	if sw.frameSlot == nil {
+		t.Fatal("constructor did not draw a frame slot from the pool")
+	}
+	sw.reserveFrame(8192)
+	if cap(sw.frame) < 8192 {
+		t.Fatalf("grown frame cap = %d, want >= 8192", cap(sw.frame))
+	}
+	sw.recycleFrame()
+	if sw.frame != nil || sw.frameSlot != nil {
+		t.Fatalf("recycleFrame left frame=%v slot=%v, want both nil (the writer must not keep the pooled slice)", sw.frame != nil, sw.frameSlot != nil)
+	}
+	sw.recycleFrame() // idempotent: the same slot must not reach the pool twice
+
+	// A writer that recycled its frame still emits correctly (a fresh
+	// allocation, not the pooled slice): the terminal event must be intact.
+	before := out.Len()
+	if sw.frame == nil {
+		sw.frame = sw.frame[:0]
+	}
+	sw.emitSkeleton(evResponseCompleted, "completed", nil)
+	if out.Len() <= before {
+		t.Fatal("emit after recycle wrote nothing")
+	}
+}
+
+// TestResponsesFramePutDropsOversized keeps a runaway terminal frame from
+// pinning a large buffer between requests: a frame that grew past
+// maxResponsesFrameCap is dropped rather than retained. The check draws
+// repeatedly rather than once, because a sync.Pool's per-P private slot hides
+// everything the shared queue holds -- a single Get after a single Put is not
+// evidence about the rest of the pool.
+func TestResponsesFramePutDropsOversized(t *testing.T) {
+	// Pin the goroutine to one OS thread, and so to one P: sync.Pool is
+	// per-P, so a goroutine that migrates between the Puts and the Gets reads
+	// whatever THAT processor's pool holds and the oversized frames stay
+	// invisible on the processor they were fed to.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	const huge = maxResponsesFrameCap * 4
+	for i := 0; i < 8; i++ {
+		responsesFramePut(&responsesFrame{buf: make([]byte, 0, huge)})
+	}
+	for i := 0; i < 8; i++ {
+		frame, _ := responsesFrameGet()
+		if cap(frame) > maxResponsesFrameCap {
+			t.Fatalf("oversized frame was retained: cap = %d > %d", cap(frame), maxResponsesFrameCap)
+		}
+		// Put it back so the draws keep rotating the pool's contents.
+		responsesFramePut(&responsesFrame{buf: frame})
+	}
+	responsesFramePut(nil) // a nil slot must be a no-op, not a panic
+}
+
+// TestResponsesFrameRecycleKeepsBytesIdentical pins the property the pool
+// rests on: a stream that recycles its frame emits byte-identical events to a
+// fresh writer over a fresh buffer. A pool that dropped, reordered or
+// duplicated bytes through the shared frame would be invisible to the
+// allocation profile and lethal to the client, so parity is asserted directly
+// over events that grow the frame past its warm capacity.
+//
+// Only parity is asserted, not that the second writer DREW the first writer's
+// grown capacity: which slot a Get returns is the pool's to decide (and the
+// race detector drops Puts at random), so the ride is unobservable -- the
+// contract it would rest on is pinned by TestResponsesFrameCommitBack instead.
+func TestResponsesFrameRecycleKeepsBytesIdentical(t *testing.T) {
+	input := multiToolChunkStream(6, 3)
+	var first, second bytes.Buffer
+	swA := newResponsesStreamWriter(&first, benchFlusher{}, "smart")
+	if _, _, err := translateChatSSE(strings.NewReader(input), swA, "m", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	swA.recycleFrame() // the frame now belongs to the pool
+	swB := newResponsesStreamWriter(&second, benchFlusher{}, "smart")
+	defer swB.recycleFrame()
+	if _, _, err := translateChatSSE(strings.NewReader(input), swB, "m", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Correlation ids are minted from crypto/rand per writer, so every
+	// deterministic byte -- framing, sequence numbers, event order,
+	// arguments -- must match exactly.
+	norm := func(b []byte) []byte { return idRe.ReplaceAll(b, []byte("<id>")) }
+	if !bytes.Equal(norm(first.Bytes()), norm(second.Bytes())) {
+		t.Fatalf("recycled replay differs:\nfirst:\n%s\nsecond:\n%s", norm(first.Bytes()), norm(second.Bytes()))
+	}
+}
+
+// TestResponsesFrameRecycledByTheAttempt pins the ROUND-107 WIRING at its
+// seam: streamResponsesAttempt must return the writer's frame to the pool, or
+// the pool is an object that is drawn and never fed and every request re-pays
+// the frame it was meant to remove. An allocation count cannot see this (the
+// warm-up effects of a second request swamp the frame's few hundred bytes), so
+// the observable contract is asserted directly: after one attempt the writer
+// holds no reference to a pooled frame. That nil-ing is the wiring -- it is
+// what proves the surface ran the recycle -- and unlike the capacity ride it is
+// a fact about the writer, not about what the pool happened to keep.
+func TestResponsesFrameRecycledByTheAttempt(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		fmt.Fprintf(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","+
+			"\"created\":1,\"model\":\"m2\",\"choices\":[{\"index\":0,"+
+			"\"delta\":{\"role\":\"assistant\",\"content\":%q},"+
+			"\"finish_reason\":null}]}\n\n", strings.Repeat("airouter replies ", 512))
+		flusher.Flush()
+		fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","+
+			"\"created\":1,\"model\":\"m2\",\"choices\":[{\"index\":0,"+
+			"\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		flusher.Flush()
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	t.Cleanup(backend.Close)
+
+	cfg := &Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers: map[string]ProviderConfig{
+			"direct": {URL: backend.URL, APIKeyEnv: "TEST_KEY"},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{{Provider: "direct", Model: "m2"}}},
+		},
+	}
+	t.Setenv("TEST_KEY", "sk-test")
+	proxy := NewProxy(cfg)
+	router := NewRouter(cfg, "")
+	t.Cleanup(router.Close)
+	g := NewGatewayContext(router, proxy, cfg, "", testGatewayKey, false)
+
+	ep := cfg.Models["smart"].Chain[0]
+	var sink bytes.Buffer
+	sw := newResponsesStreamWriter(&sink, benchFlusher{}, "smart")
+	if cap(sw.frame) < 512 {
+		t.Fatalf("drew cap=%d frame, want >= 512", cap(sw.frame))
+	}
+	text, tcs, err := g.streamResponsesAttempt(context.Background(),
+		[]byte(`{"model":"smart","input":"hi","stream":true}`), ep, "sess-1", sw, 5*time.Second, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("streamResponsesAttempt: %v", err)
+	}
+	if text == "" || len(tcs) != 0 {
+		t.Fatalf("attempt returned text=%q toolCalls=%d, want the reply and no calls", text, len(tcs))
+	}
+	if sw.frameSlot != nil || sw.frame != nil {
+		t.Fatalf("attempt left frame=%v slot=%v, want both nil (the surface never recycled the frame)", sw.frame != nil, sw.frameSlot != nil)
 	}
 }
 
