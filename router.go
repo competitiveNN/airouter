@@ -331,8 +331,16 @@ type Router struct {
 	// RecordLatency. The samples feed only AvgLatency/MaxLatency, which read
 	// a rolling window, so they need mutual exclusion, not the router lock.
 	// Lock order is always mu -> latencyMu, never the reverse.
-	latencyMu    sync.Mutex
-	mu           sync.RWMutex
+	latencyMu sync.Mutex
+	mu        sync.RWMutex
+	// tpsMu guards the observed-throughput state alone (tps, tpsSum,
+	// tpsSamples). RecordTPS runs on every answered request and, like
+	// RecordLatency, took the router's global write lock for it, which
+	// serialised the whole walk and blocked every concurrent selection.
+	// The samples feed only the ranking's tps factor, so they need mutual
+	// exclusion, not the router lock. Lock order is always mu -> tpsMu,
+	// never the reverse.
+	tpsMu        sync.Mutex
 	sessionsDone chan struct{}
 	sessionsWG   sync.WaitGroup
 	cooldownSave *cooldownSaveState
@@ -440,6 +448,10 @@ func (r *Router) cleanupStaleEntries() {
 			delete(r.learnedProtocol, k)
 		}
 	}
+	// The throughput state is guarded by its own lock (like the latency
+	// window below), so this sweep can hold the router lock for the rest
+	// of the sweep while pruning it.
+	r.tpsMu.Lock()
 	for k := range r.tps {
 		if !valid[k] {
 			delete(r.tps, k)
@@ -454,6 +466,7 @@ func (r *Router) cleanupStaleEntries() {
 			delete(r.tpsSum, k)
 		}
 	}
+	r.tpsMu.Unlock()
 	// The latency window is guarded by its own lock, so it is pruned under it:
 	// the router lock is held for the rest of this sweep and locking the two
 	// in a fixed order (mu then latencyMu) keeps RecordLatency, which takes
@@ -649,9 +662,11 @@ func (r *Router) loadPriorities() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.tpsMu.Lock()
 	for k, v := range priorities {
 		r.tps[k] = v
 	}
+	r.tpsMu.Unlock()
 	r.persistedPriorities = copyTPSMap(priorities)
 }
 
@@ -677,10 +692,13 @@ func (r *Router) saveCooldowns() {
 			currentCooldowns[k] = v
 		}
 	}
-	currentPriorities := copyTPSMap(r.tps)
 	previousCooldowns := r.persistedCooldowns
 	previousPriorities := r.persistedPriorities
 	r.mu.RUnlock()
+
+	r.tpsMu.Lock()
+	currentPriorities := copyTPSMap(r.tps)
+	r.tpsMu.Unlock()
 
 	diff := cooldownDiff{
 		upsertCooldowns:  make(map[string]CooldownEntry),
@@ -734,7 +752,10 @@ func (r *Router) savePriorities() {
 }
 
 func (r *Router) RecordTPS(ep ModelEndpoint, tps float64) {
-	r.mu.Lock()
+	// tpsMu, not the router lock: RecordTPS runs on every answered request
+	// and must not serialise the walk's selections (same treatment as
+	// RecordLatency; lock order is mu -> tpsMu, never the reverse).
+	r.tpsMu.Lock()
 	key := ep.Key()
 	now := time.Now()
 	samples := append(r.tpsSamples[key], tpsSample{Timestamp: now, Value: tps})
@@ -769,7 +790,7 @@ func (r *Router) RecordTPS(ep ModelEndpoint, tps float64) {
 	if len(samples) > 0 {
 		r.tps[key] = sum / float64(len(samples))
 	}
-	r.mu.Unlock()
+	r.tpsMu.Unlock()
 }
 
 // RecordLatency records a recent round-trip latency for an endpoint. It keeps
@@ -2161,10 +2182,12 @@ func (r *Router) GetAllEndpointState() []EndpointErrorState {
 			LastError:    cd.LastError,
 			Score: func() float64 {
 				now := time.Now()
+				r.tpsMu.Lock()
 				effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
 				if effectiveTPS <= 0 {
 					effectiveTPS = r.tps[key]
 				}
+				r.tpsMu.Unlock()
 				return endpointPriorityScore(eps[key], successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(eps[key]))
 			}(),
 		})

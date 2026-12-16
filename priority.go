@@ -332,10 +332,12 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 			cd = v
 		}
 		successCount, errCount := attemptWindowCounts(cd, now)
+		r.tpsMu.Lock()
 		effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[string(keyBuf)], now)
 		if effectiveTPS <= 0 {
 			effectiveTPS = r.tps[string(keyBuf)]
 		}
+		r.tpsMu.Unlock()
 		penalty, modifier := r.rankPenaltyLocked(cfg, endpoints[i].Provider)
 		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, penalty, modifier)
 	}
@@ -597,10 +599,12 @@ func (r *Router) PriorityScore(ep *ModelEndpoint) float64 {
 		cd = v
 	}
 	successCount, errCount := attemptWindowCounts(cd, now)
+	r.tpsMu.Lock()
 	effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
 	if effectiveTPS <= 0 {
 		effectiveTPS = r.tps[key]
 	}
+	r.tpsMu.Unlock()
 	hostPenalty := 1.0
 	if hk := r.hostKeyForProviderLocked(ep.Provider); hk != "" {
 		hostPenalty = r.hostPenaltyLocked(hk)
@@ -626,10 +630,12 @@ func (r *Router) ScoreBreakdown(ep *ModelEndpoint) EndpointScoreBreakdown {
 		cd = v
 	}
 	successCount, errCount := attemptWindowCounts(cd, now)
+	r.tpsMu.Lock()
 	effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
 	if effectiveTPS <= 0 {
 		effectiveTPS = r.tps[key]
 	}
+	r.tpsMu.Unlock()
 	hostPenalty := 1.0
 	if hk := r.hostKeyForProviderLocked(ep.Provider); hk != "" {
 		hostPenalty = r.hostPenaltyLocked(hk)

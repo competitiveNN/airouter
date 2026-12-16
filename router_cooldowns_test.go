@@ -1221,9 +1221,9 @@ func TestCooldownDBMigratesLegacyJSONAndPriorities(t *testing.T) {
 	} else if got.ErrorCount != 2 {
 		t.Errorf("legacy error count = %d, want 2", got.ErrorCount)
 	}
-	router.mu.RLock()
+	router.tpsMu.Lock()
 	gotTPS := router.tps[ep.Key()]
-	router.mu.RUnlock()
+	router.tpsMu.Unlock()
 	if gotTPS != 42.5 {
 		t.Errorf("legacy TPS = %v, want 42.5", gotTPS)
 	}

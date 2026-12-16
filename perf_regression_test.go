@@ -136,10 +136,10 @@ func TestRecordTPSBoundsSamples(t *testing.T) {
 	for i := 0; i < maxTPSamples*5; i++ {
 		router.RecordTPS(ep, float64(i))
 	}
-	router.mu.RLock()
+	router.tpsMu.Lock()
 	samples := router.tpsSamples[ep.Key()]
 	average := router.tps[ep.Key()]
-	router.mu.RUnlock()
+	router.tpsMu.Unlock()
 
 	if len(samples) > maxTPSamples {
 		t.Fatalf("kept %d throughput samples, want at most %d", len(samples), maxTPSamples)
@@ -174,7 +174,10 @@ func TestCleanupStaleEntriesDropsTPSSamples(t *testing.T) {
 	router := NewRouter(cfg, "")
 	ep := ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 	router.RecordTPS(ep, 12.5)
-	if len(router.tpsSamples[ep.Key()]) == 0 {
+	router.tpsMu.Lock()
+	n := len(router.tpsSamples[ep.Key()])
+	router.tpsMu.Unlock()
+	if n == 0 {
 		t.Fatal("the throughput sample was not recorded")
 	}
 
@@ -187,7 +190,10 @@ func TestCleanupStaleEntriesDropsTPSSamples(t *testing.T) {
 		},
 	})
 	router.cleanupStaleEntries()
-	if got := len(router.tpsSamples[ep.Key()]); got != 0 {
+	router.tpsMu.Lock()
+	got := len(router.tpsSamples[ep.Key()])
+	router.tpsMu.Unlock()
+	if got != 0 {
 		t.Errorf("stale endpoint kept %d throughput samples, want 0", got)
 	}
 }
