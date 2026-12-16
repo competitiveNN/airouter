@@ -1442,3 +1442,53 @@ func TestResponsesAttemptBufReplayParity(t *testing.T) {
 		t.Fatalf("recycled replay differs from the fresh one:\n%s", norm(pooled.Bytes()))
 	}
 }
+
+// TestStreamToolCallArgsGrow pins Round 108's args-accumulator growth rule:
+// below argsGrowThreshold the ladder stays at append's 2x, so a call whose
+// arguments land in 256..1024 bytes overflows once and is handed 512 rather
+// than 1024 (a uniform 4x measured +34% bytes on that shape); at and above the
+// threshold the call has proven it is large and grows 4x, which is what stops
+// the many-small-deltas-into-one-call drip from walking
+// 256->512->1024->2048->4096 for a ~2.6KB result. Bytes must survive every
+// step, and an incoming chunk larger than either growth target wins.
+func TestStreamToolCallArgsGrow(t *testing.T) {
+	grow := func(initCap int, chunks ...int) (capAfter []int, got []byte) {
+		var tc streamToolCall
+		tc.argsB = make([]byte, 0, initCap)
+		for i, n := range chunks {
+			tc.appendArgs(bytes.Repeat([]byte{byte('a' + i%26)}, n))
+			capAfter = append(capAfter, cap(tc.argsB))
+		}
+		return capAfter, tc.argsB
+	}
+	// Sub-threshold: 256 -> 512 (2x), then 512 -> 1024 (still 2x, cap < 1024).
+	caps, _ := grow(256, 300, 600)
+	if caps[0] != 512 || caps[1] != 1024 {
+		t.Fatalf("sub-threshold caps = %v, want [512 1024] (2x ladder)", caps)
+	}
+	// At the threshold: 1024 -> 4096 (4x). The chunk must actually overflow,
+	// so it has to exceed the current capacity, not merely be non-empty.
+	caps, _ = grow(1024, 1025)
+	if caps[0] != 4*1024 {
+		t.Fatalf("at-threshold cap = %d, want %d (4x)", caps[0], 4*1024)
+	}
+	// A chunk larger than either target sets the capacity itself.
+	caps, _ = grow(256, 5000)
+	if caps[0] != 5000 {
+		t.Fatalf("oversized chunk cap = %d, want 5000", caps[0])
+	}
+	// Bytes survive every step and stay in order.
+	_, got := grow(256, 300, 600)
+	if len(got) != 900 {
+		t.Fatalf("accumulated len = %d, want 900", len(got))
+	}
+	for i, b := range got {
+		want := byte('a')
+		if i >= 300 {
+			want = 'b'
+		}
+		if b != want {
+			t.Fatalf("byte %d = %q, want %q (appendArgs reordered or dropped)", i, b, want)
+		}
+	}
+}
