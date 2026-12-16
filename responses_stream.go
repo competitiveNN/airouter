@@ -1112,6 +1112,13 @@ func (s *responsesStreamWriter) SetProgressCallback(fn func()) {
 	s.onProgress = fn
 }
 
+// minTextInitCap is the floor for the reply accumulator's first growth
+// (mirrors minArgsInitCap in proxy.go): a stream whose reply lands in the
+// 256-byte class skips the 2->4->8->...->256 ladder, and larger replies
+// still ladder from there. Applied lazily on the first text delta so a
+// tool-only (text-free) stream pays nothing.
+const minTextInitCap = 256
+
 // textDelta forwards one text increment as a Responses delta event.
 // It streams the event straight into the reused frame buffer: a
 // per-event respTextDeltaEvent allocated here would box through emit's
@@ -1127,6 +1134,12 @@ func (s *responsesStreamWriter) textDelta(text string) {
 		s.onProgress = nil // only fire once
 	}
 	s.sawText = true
+	// Floor on the first growth so a short reply does not walk the
+	// 2->4->8->...->256 ladder delta by delta (the tool-bearing bench
+	// measured ~2.2 KB of ladder waste on a 600-byte reply).
+	if s.acc.Cap() < minTextInitCap {
+		s.acc.Grow(minTextInitCap - s.acc.Len())
+	}
 	// Demand-driven promotion of the reply accumulator, mirroring the chat
 	// path's growAccumulator (proxy.go): a long reply (crossing 4 KiB) pays
 	// one allocation at the 16 KiB seed instead of the doubling ladder's
