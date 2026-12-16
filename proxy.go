@@ -4840,7 +4840,32 @@ func growSet(dst, b []byte) []byte {
 	return append(dst[:0], b...)
 }
 
-func (t *streamToolCall) appendArgs(b []byte) { t.argsB = append(t.argsB, b...) }
+// argsGrowThreshold is the accumulator capacity at which appendArgs stops
+// growing at append's 2x and starts pre-growing at 4x. Below it the ladder is
+// left alone on purpose: a call whose arguments land in 256..1024 bytes
+// overflows exactly once, and 4x would hand it 1024 where 2x hands it 512
+// (R108 measured +34% bytes on that shape). At and above it the call has
+// already proven it is a large one, and the drip case -- many small deltas
+// into ONE call -- stops walking 256->512->1024->2048->4096 for a ~2.6KB
+// result.
+const argsGrowThreshold = 1024
+
+func (t *streamToolCall) appendArgs(b []byte) {
+	if need := len(t.argsB) + len(b); need > cap(t.argsB) {
+		ncap := 2 * cap(t.argsB)
+		if cap(t.argsB) >= argsGrowThreshold {
+			ncap = 4 * cap(t.argsB)
+		}
+		if ncap < need {
+			ncap = need
+		}
+		grown := make([]byte, len(t.argsB), ncap)
+		copy(grown, t.argsB)
+		t.argsB = append(grown, b...)
+		return
+	}
+	t.argsB = append(t.argsB, b...)
+}
 
 // minArgsInitCap is the floor for a fresh tool-call accumulator's first
 // allocation (Round 59): the stream-peak pre-grow sizes later slots, but
