@@ -1127,6 +1127,14 @@ func (s *responsesStreamWriter) textDelta(text string) {
 		s.onProgress = nil // only fire once
 	}
 	s.sawText = true
+	// Demand-driven promotion of the reply accumulator, mirroring the chat
+	// path's growAccumulator (proxy.go): a long reply (crossing 4 KiB) pays
+	// one allocation at the 16 KiB seed instead of the doubling ladder's
+	// repeated copies. Below the crossing the ladder stays small, so a
+	// tool-only or short reply never allocates the 16 KiB buffer.
+	if s.acc.Len()+len(text) > 4096 && s.acc.Cap() < 16384 {
+		s.acc.Grow(16384 - s.acc.Len())
+	}
 	s.acc.WriteString(text)
 	s.emitTextDelta(text)
 }

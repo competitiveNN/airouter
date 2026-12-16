@@ -1492,3 +1492,30 @@ func TestStreamToolCallArgsGrow(t *testing.T) {
 		}
 	}
 }
+
+// TestResponsesTextAccumulatorPromotesLongReply pins the demand-driven
+// promotion in responsesStreamWriter.textDelta: a reply crossing 4 KiB grows
+// the accumulator to the 16 KiB seed in one step instead of walking the
+// doubling ladder. The cap is asserted (not the pool) because Grow is our own
+// call and is deterministic -- unlike sync.Pool capacity, which is best-effort.
+func TestResponsesTextAccumulatorPromotesLongReply(t *testing.T) {
+	var out bytes.Buffer
+	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+	if sw.acc.Cap() >= 16384 {
+		t.Fatalf("fresh writer already at %d cap, test would be vacuous", sw.acc.Cap())
+	}
+	sw.textDelta(strings.Repeat("a", 5000))
+	if sw.acc.Len() != 5000 {
+		t.Fatalf("acc len = %d, want 5000", sw.acc.Len())
+	}
+	if sw.acc.Cap() < 16384 {
+		t.Fatalf("acc cap = %d, want >= 16384 after a 5 KiB reply (promotion did not fire)", sw.acc.Cap())
+	}
+	// A short reply must not pay the 16 KiB seed.
+	var out2 bytes.Buffer
+	sw2 := newResponsesStreamWriter(&out2, benchFlusher{}, "smart")
+	sw2.textDelta("short")
+	if sw2.acc.Cap() >= 16384 {
+		t.Fatalf("short reply acc cap = %d, want < 16384 (promotion fired early)", sw2.acc.Cap())
+	}
+}
