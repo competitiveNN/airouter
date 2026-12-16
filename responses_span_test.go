@@ -1518,4 +1518,9 @@ func TestResponsesTextAccumulatorPromotesLongReply(t *testing.T) {
 	if sw2.acc.Cap() >= 16384 {
 		t.Fatalf("short reply acc cap = %d, want < 16384 (promotion fired early)", sw2.acc.Cap())
 	}
+	// The first text delta pays the 256-byte floor so a short reply does
+	// not walk the 2->4->8->... ladder delta by delta.
+	if sw2.acc.Cap() < 256 {
+		t.Fatalf("short reply acc cap = %d, want >= 256 (floor did not fire)", sw2.acc.Cap())
+	}
 }
