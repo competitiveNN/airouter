@@ -1546,3 +1546,40 @@ func TestResponsesTextAccumulatorPromotesLongReply(t *testing.T) {
 		t.Fatalf("short reply acc cap = %d, want >= 256 (floor did not fire)", sw2.acc.Cap())
 	}
 }
+
+// TestResponsesTextAccumulatorDoubles pins the post-seed doubling rule the
+// chat path's growAccumulator established (rounds 63/66): past the 16 KiB
+// seed, every growth doubles the capacity instead of taking strings.Builder's
+// smooth ~1.25x steps, whose ladder allocates ~4-5x the final size on a long
+// reply. Below the seed the ladder stays smooth, as before.
+func TestResponsesTextAccumulatorDoubles(t *testing.T) {
+	var out bytes.Buffer
+	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+	fed := 0
+	// Climb to the seed with one-byte deltas: the 4 KiB crossing fires the
+	// 16 KiB promotion, which ends the sub-seed phase.
+	for sw.acc.Cap() < 16384 {
+		sw.textDelta("x")
+		fed++
+	}
+	seedCap := sw.acc.Cap()
+	// Past the seed, every observed growth must at least double the
+	// capacity; the smooth ladder's first rung (~1.25x) fails immediately.
+	prev := seedCap
+	for i := 0; i < 60000; i++ {
+		sw.textDelta("x")
+		fed++
+		if c := sw.acc.Cap(); c != prev {
+			if c < 2*prev {
+				t.Fatalf("growth %d -> %d at len %d is not doubling past the seed", prev, c, sw.acc.Len())
+			}
+			prev = c
+		}
+	}
+	if sw.acc.Len() != fed {
+		t.Fatalf("acc len = %d, want %d", sw.acc.Len(), fed)
+	}
+	if prev < 2*seedCap {
+		t.Fatalf("final cap = %d, want >= %d (a doubling past the seed)", prev, 2*seedCap)
+	}
+}

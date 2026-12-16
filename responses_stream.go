@@ -1147,6 +1147,18 @@ func (s *responsesStreamWriter) textDelta(text string) {
 	// tool-only or short reply never allocates the 16 KiB buffer.
 	if s.acc.Len()+len(text) > 4096 && s.acc.Cap() < 16384 {
 		s.acc.Grow(16384 - s.acc.Len())
+	} else if l := s.acc.Len(); l >= 16384 && l+len(text) > s.acc.Cap() {
+		// Past the seed, double instead of strings.Builder's smooth
+		// ~1.25x steps (round 66 measured the smooth ladder near 5x the
+		// final size at 1 MiB; the chat path's growAccumulator already
+		// doubles). Builder.Grow allocates 2*cap+n, so n only has to pass
+		// the free-space threshold; a delta larger than the doubled room
+		// sizes the rung to fit it exactly.
+		n := s.acc.Cap() - l + 1
+		if need := l + len(text) - 2*s.acc.Cap(); need > n {
+			n = need
+		}
+		s.acc.Grow(n)
 	}
 	s.acc.WriteString(text)
 	s.emitTextDelta(text)
