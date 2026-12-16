@@ -786,6 +786,13 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 // translator, writing into sw. It returns the accumulated text, tool calls,
 // and reasoning so a failure can carry them into the retry.
 func (g *GatewayContext) streamResponsesAttempt(ctx context.Context, body []byte, ep ModelEndpoint, sessionID string, sw *responsesStreamWriter, timeout time.Duration, onProgress func(), reasoning *strings.Builder, schemas *toolSchemaSet, ccParts *ccEnvelopeParts) (string, []streamToolCall, error) {
+	// The writer's frame is recycled here, at the one place an attempt's
+	// translation ends: every emit writes the frame out before returning and
+	// finish is the last one, so it is dead the moment translateChatSSETools
+	// returns. The caller then reads only sw.sawText and sw.usage. The defer
+	// covers every error return below, and a writer that never drew a pooled
+	// frame recycles nothing.
+	defer sw.recycleFrame()
 	providerCfg, ok := g.proxy.config.Load().Providers[ep.Provider]
 	if !ok {
 		return "", nil, fmt.Errorf("unknown provider: %s", ep.Provider)

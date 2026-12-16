@@ -70,6 +70,10 @@ type responsesStreamWriter struct {
 	// frame is the reused emit scratch: one buffer holds the framing and
 	// the payload of the next event, so a text delta costs no allocation.
 	frame []byte
+	// frameSlot is the pooled holder backing frame, so recycling commits
+	// the grown slice back without a fresh pointer. nil for a writer
+	// whose frame was never drawn from the pool (or was already returned).
+	frameSlot *responsesFrame
 	// fcIDs holds finish's minted fc ids (one per tool call) so they
 	// are reused across appended/args-done/done and the terminal
 	// frame without a per-call string copy.
@@ -152,6 +156,54 @@ func respTCIndexPut(m map[int]int) {
 	respTCIndexPool.Put(m)
 }
 
+// responsesFramePool recycles the writer's frame buffer across attempts. The
+// frame is dead the moment an emit writes it out -- every emit commits the
+// grown slice back and flushes before returning -- so a stream only needs one
+// for its whole life, and the next stream needs one of the same shape. On the
+// Responses profile that was the constructor's 512-byte warm frame plus every
+// grow it paid afterwards (measured 2026-12-16: 10.1MB, 28% of allocation
+// space), the largest single cut left on this path. The chat side has shipped
+// the same pool for its [DONE]-time frame since Round 105 (terminalFramePool).
+// newResponsesFramePool builds a frame pool. A function, and the pool a
+// pointer, so a test can swap in a fresh empty pool and still get the same New
+// behaviour: sync.Pool carries a noCopy lock, so a value pool cannot be saved
+// and restored by assignment (go vet's copylocks rejects it).
+func newResponsesFramePool() *sync.Pool {
+	return &sync.Pool{New: func() any { return &responsesFrame{buf: make([]byte, 0, 512)} }}
+}
+
+var responsesFramePool = newResponsesFramePool()
+
+// maxResponsesFrameCap bounds what the pool may retain between requests: a
+// pathological terminal frame goes back to the allocator rather than pinning
+// that capacity for the lifetime of the pool (mirrors
+// responsesAttemptBufMaxCap's reasoning).
+const maxResponsesFrameCap = 64 * 1024
+
+// responsesFrame is the pool's holder. A slot, not a bare slice, because the
+// frame grows through reserveFrame into a NEW array: the slot is where the
+// grown slice is committed back on the way out, so recycling needs no fresh
+// pointer allocation of its own.
+type responsesFrame struct{ buf []byte }
+
+// responsesFrameGet draws a frame and its slot. The frame comes back empty
+// (a recycled value must be indistinguishable from a fresh one) while its
+// capacity rides along, which is the whole point of the pool.
+func responsesFrameGet() ([]byte, *responsesFrame) {
+	h := responsesFramePool.Get().(*responsesFrame)
+	h.buf = h.buf[:0]
+	return h.buf, h
+}
+
+// responsesFramePut returns a slot. An oversized frame is dropped: cap is the
+// only thing the pool retains, so a megabyte-scale reply must not be pinned.
+func responsesFramePut(h *responsesFrame) {
+	if h == nil || cap(h.buf) == 0 || cap(h.buf) > maxResponsesFrameCap {
+		return
+	}
+	responsesFramePool.Put(h)
+}
+
 // pooledBufString views a pooled attempt buffer without copying it,
 // mirroring the zero-copy views responses_stream.go already takes of its
 // string fields. The view is valid until the buffer is written again or
@@ -171,21 +223,56 @@ func pooledBufString(b *bytes.Buffer) string {
 // construct the writer up front and must NOT open a second one per attempt,
 // or the client sees two response.created events for one response.
 func newResponsesStreamWriter(w io.Writer, flusher flushWriter, logicalModel string) *responsesStreamWriter {
+	// Warm the reused frame buffer to a delta frame's size so the
+	// per-delta append ladder does not re-double from the skeleton
+	// frames' capacity on every stream (845MB/74.7% of alloc space
+	// on the tool-bearing profile was growSlice under the emits). The
+	// buffer now rides in responsesFramePool, so a steady state keeps
+	// the capacity the last stream needed.
+	frame, slot := responsesFrameGet()
 	s := &responsesStreamWriter{
-		w:       w,
-		flusher: flusher,
-		respID:  responseIDPrefix + newCorrelationID(""),
-		model:   logicalModel,
-		created: time.Now().Unix(),
-		// Warm the reused frame buffer to a delta frame's size so the
-		// per-delta append ladder does not re-double from the skeleton
-		// frames' capacity on every stream (845MB/74.7% of alloc space
-		// on the tool-bearing profile was growSlice under the emits).
-		frame: make([]byte, 0, 512),
+		w:         w,
+		flusher:   flusher,
+		respID:    responseIDPrefix + newCorrelationID(""),
+		model:     logicalModel,
+		created:   time.Now().Unix(),
+		frame:     frame,
+		frameSlot: slot,
 	}
 	s.emitSkeleton(evResponseCreated, "in_progress", nil)
 	s.emitSkeleton(evResponseInProgress, "in_progress", nil)
 	return s
+}
+
+// recycleFrame returns the writer's frame to its pool slot and drops the
+// writer's reference. It is called once the attempt's translation is done
+// (streamResponsesAttempt defers it): every emit writes the frame out before
+// returning and finish is the last one, so nothing reads it afterwards -- the
+// caller keeps only attempt.sawText and attempt.usage. Idempotent, and a
+// writer whose frame was never pooled (a directly constructed test writer, or
+// an already recycled one) does nothing. Nil-ing the reference is load
+// bearing: a stray later emit appends into a fresh array rather than into a
+// frame another stream now owns.
+func (s *responsesStreamWriter) recycleFrame() {
+	if s.frameSlot == nil {
+		return
+	}
+	s.commitFrame()
+	responsesFramePut(s.frameSlot)
+	s.frameSlot = nil
+	s.frame = nil
+}
+
+// commitFrame writes the writer's current frame back into its slot, so the
+// capacity the stream grew it to is what the pool retains. Split out of
+// recycleFrame because it is the one step of the recycle that is a CONTRACT and
+// the one that sync.Pool cannot be asked to demonstrate: Put drops a frame at
+// random under the race detector (1 in 4) and Get is entitled to ignore the
+// pool entirely, so "the growth rode along" is unobservable through the pool --
+// see TestResponsesAttemptBufPoolKeepsCapacity for the same ruling on the
+// attempt buffer.
+func (s *responsesStreamWriter) commitFrame() {
+	s.frameSlot.buf = s.frame
 }
 
 // reserveFrame grows the reused frame to need when it is short, the single
