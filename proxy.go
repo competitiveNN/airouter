@@ -2828,7 +2828,7 @@ type idleTimeoutReader struct {
 	timeout time.Duration
 	mu      sync.Mutex
 	timer   *time.Timer
-	closed  bool
+	closed  atomic.Bool
 	resetCh chan struct{}
 	// idle records that the watchdog fired. Without it the Read that follows
 	// returns whatever closing the body produced -- an io.EOF, a bare
@@ -2891,10 +2891,7 @@ func (i *idleTimeoutReader) MarkUpstreamActivity() {
 // not evidence of client-visible output: it only proves the other side is
 // alive, which is why both entry points share it.
 func (i *idleTimeoutReader) resetWindow() {
-	i.mu.Lock()
-	closed := i.closed
-	i.mu.Unlock()
-	if closed {
+	if i.closed.Load() {
 		return
 	}
 	// Non-blocking send: if a reset is already pending, the watchdog will
@@ -2907,7 +2904,7 @@ func (i *idleTimeoutReader) resetWindow() {
 
 func (i *idleTimeoutReader) Read(p []byte) (int, error) {
 	i.mu.Lock()
-	if i.closed {
+	if i.closed.Load() {
 		timedOut := i.idle.Load()
 		i.mu.Unlock()
 		if timedOut {
@@ -2948,7 +2945,7 @@ func (i *idleTimeoutReader) watchdog() {
 			return
 		case <-i.resetCh:
 			i.mu.Lock()
-			if i.closed {
+			if i.closed.Load() {
 				i.mu.Unlock()
 				return
 			}
@@ -2968,10 +2965,9 @@ func (i *idleTimeoutReader) watchdog() {
 func (i *idleTimeoutReader) onIdle() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.closed {
+	if i.closed.Swap(true) {
 		return
 	}
-	i.closed = true
 	i.idle.Store(true)
 	if c, ok := i.r.(io.Closer); ok {
 		c.Close()
@@ -2983,11 +2979,10 @@ func (i *idleTimeoutReader) onIdle() {
 // It also signals the watchdog goroutine to exit.
 func (i *idleTimeoutReader) Close() error {
 	i.mu.Lock()
-	if i.closed {
+	if i.closed.Swap(true) {
 		i.mu.Unlock()
 		return nil
 	}
-	i.closed = true
 	if i.timer != nil {
 		i.timer.Stop()
 	}
