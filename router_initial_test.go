@@ -332,6 +332,90 @@ func TestInitialPickDedupesMultiKeysToOneSlot(t *testing.T) {
 		t.Errorf("a sibling model got zero sessions; the multi-key provider crowded the tier: %v", counts)
 	}
 }
+
+// TestInitialPickDedupesRepeatedChainEntry pins the safety net the per-
+// generation uniqueness flag must NOT remove: a hand-edited chain that repeats
+// a model is still deduped. The repeat carries the highest intelligence, so
+// without dedupe it would occupy two elite-tier slots and crowd the third
+// distinct model out entirely -- that model then receives zero sessions. The
+// flag reports the repeat-free chains as unique and skips the dedupe there; a
+// repeated chain must still run it.
+func TestInitialPickDedupesRepeatedChainEntry(t *testing.T) {
+	topK := 3
+	chain := []ModelEndpoint{
+		{Provider: "pA", Model: "mA", Intelligence: f64(50)},
+		{Provider: "pA", Model: "mA", Intelligence: f64(50)}, // the repeat
+		{Provider: "pB", Model: "mB", Intelligence: f64(40)},
+		{Provider: "pC", Model: "mC", Intelligence: f64(30)},
+	}
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"pA": {URL: "https://x", APIKeyEnv: "K"},
+			"pB": {URL: "https://x", APIKeyEnv: "K"},
+			"pC": {URL: "https://x", APIKeyEnv: "K"},
+		},
+		Preferences: &Preferences{TopKJitter: &topK},
+		Models:      map[string]ModelConfig{"work": {Chain: chain}},
+	}
+	r := NewRouter(cfg, "")
+	t.Cleanup(r.Close)
+
+	counts := map[string]int{}
+	const n = 300
+	for i := 0; i < n; i++ {
+		ep, _ := r.SelectEndpoint("work", fmt.Sprintf("s-%d", i), false, map[string]bool{})
+		if ep == nil {
+			t.Fatal("no endpoint for new session")
+		}
+		counts[ep.Key()]++
+	}
+	// With dedupe the elite tier is the three DISTINCT models and the jitter
+	// spreads over all of them. Without it the pA:mA repeat holds the second
+	// slot and pC:mC is crowded out of the tier completely.
+	if counts["pC:mC"] == 0 {
+		t.Errorf("the crowded-out distinct model got zero sessions; the repeated chain was not deduped: %v", counts)
+	}
+	if counts["pA:mA"] == 0 || counts["pB:mB"] == 0 {
+		t.Errorf("a distinct model got zero sessions: %v", counts)
+	}
+}
+
+// TestChainUniqueFlagPerGeneration pins the uniqueness flag the dedupe skip
+// leans on: a chain repeating a model is not unique (dedupe must run), a
+// repeat-free chain is unique (dedupe may be skipped), and the bit is pinned to
+// the config generation, so a hot reload recomputes instead of reading the
+// previous generation's answer.
+func TestChainUniqueFlagPerGeneration(t *testing.T) {
+	dup := []ModelEndpoint{
+		{Provider: "pA", Model: "mA"},
+		{Provider: "pA", Model: "mA"},
+	}
+	clean := []ModelEndpoint{
+		{Provider: "pA", Model: "mA"},
+		{Provider: "pB", Model: "mB"},
+	}
+	// Generation 1: "work" repeats a model -> not unique.
+	cfg1 := &Config{Models: map[string]ModelConfig{"work": {Chain: dup}}}
+	r := NewRouter(cfg1, "")
+	t.Cleanup(r.Close)
+
+	r.mu.Lock()
+	if r.chainUniqueLocked(cfg1, "work", dup) {
+		t.Error("gen1: a chain with a repeated (provider, model) was reported unique")
+	}
+	r.mu.Unlock()
+
+	// Generation 2 (hot reload): "work" is now repeat-free -> must recompute to
+	// unique, not read generation 1's cached false.
+	cfg2 := &Config{Models: map[string]ModelConfig{"work": {Chain: clean}}}
+	r.mu.Lock()
+	r.config.Store(cfg2)
+	if !r.chainUniqueLocked(cfg2, "work", clean) {
+		t.Error("gen2: a repeat-free chain was reported non-unique (stale generation bit)")
+	}
+	r.mu.Unlock()
+}
+
 func assertAllDepthsUsed(t *testing.T, counts map[int]int, total int, depths ...int) {
 	t.Helper()
 	for _, d := range depths {
