@@ -97,6 +97,33 @@ func TestFallbackSkipsDemotedHeadToReachTail(t *testing.T) {
 	}
 }
 
+// TestFallbackWalkFollowsRankedOrderNotConfiguredOrder pins that the fallback
+// walk traverses the LIVE ranked order, not the configured order: an endpoint
+// demoted by an earlier request's failure but NOT tried in this request must
+// sink below a healthier deeper endpoint, and the walk must pick the healthy
+// one. A walk that iterates the configured (or expanded) chain instead of the
+// ranked list would return the demoted endpoint here.
+func TestFallbackWalkFollowsRankedOrderNotConfiguredOrder(t *testing.T) {
+	chain := rrChain(3)
+	r := rrRouter(t, chain, 1)
+	sessionID := "ranked-walk"
+	pinSession(r, sessionID, chain[0])
+
+	// The head failed in this request (tried), and the second endpoint was
+	// demoted by an EARLIER request's failure: it is not in this request's
+	// tried set, so only the live ranking can sink it below the healthy tail.
+	tried := map[string]bool{chain[0].Key(): true}
+	demote(r, &chain[1])
+
+	ep, _ := r.SelectEndpoint("work", sessionID, false, tried)
+	if ep == nil {
+		t.Fatal("no endpoint on the chain")
+	}
+	if ep.Key() != chain[2].Key() {
+		t.Fatalf("expected the healthy deeper model %s, got %s -- the fallback walk must follow the live ranking, not the configured order", chain[2].Key(), ep.Key())
+	}
+}
+
 // TestSelectEndpointFailsFastAfterAllEndpointsTried pins the
 // one-attempt-per-model policy: a session pinned to the LAST model in the
 // chain, having tried every endpoint, gets nil (no cycle-back) instead of
