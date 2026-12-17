@@ -301,15 +301,22 @@ func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps fl
 	return b
 }
 
-// rankEndpointsLocked sorts endpoints by descending priority score. The sort is
-// stable, so endpoints with equal scores keep their configured order and the
-// retry walk stays deterministic. Callers hold r.mu.
+// rankEndpointsLocked sorts endpoints by descending priority score and returns
+// the ranked list. The sort is stable, so endpoints with equal scores keep
+// their configured order and the retry walk stays deterministic. Callers hold
+// r.mu.
+//
+// The ranked list is written into the router's own buffer instead of sorting
+// the input in place: the input is either the config's chain (the initial pick
+// ranks the raw chain) or the expansion buffer, and sorting either in place
+// would reorder state other requests read. Returning the ranked copy also
+// drops the copy-back the in-place version needed after every pass.
 //
 // The scores are computed once per endpoint and the sort runs over an index
 // permutation: the comparator used to call ModelEndpoint.Key() (a string
 // build) on both sides of every comparison, and this runs under the router's
 // global lock on every selection of every request.
-func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
+func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) []ModelEndpoint {
 	now := time.Now()
 	cfg := r.config.Load()
 	n := len(endpoints)
@@ -354,28 +361,45 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	// the bit covers the whole chain.
 	skipStaticResolution := len(r.hostCooldowns) == 0 && r.providerCache(cfg).allModifiersNeutral
 	for i := range endpoints {
-		// The key is built into a reusable buffer and used straight in the
-		// map lookups: a map read with a string(bytes) conversion does not
-		// allocate, and this runs once per endpoint of the chain on every
-		// selection of every request.
-		keyBuf = appendEndpointKey(keyBuf[:0], &endpoints[i])
+		ep := &endpoints[i]
 		var successEvents, errorEvents []attemptEvent
-		if v, ok := r.cooldowns[string(keyBuf)]; ok {
-			successEvents, errorEvents = v.SuccessEvents, v.ErrorEvents
-		}
-		successCount, errCount := attemptWindowCounts(successEvents, errorEvents, now)
-		effectiveTPS := 0.0
-		if !noTpsState {
-			effectiveTPS = effectiveTPSFromSamples(r.tpsSamples[string(keyBuf)], now)
-			if effectiveTPS <= 0 {
-				effectiveTPS = r.tps[string(keyBuf)]
+		var effectiveTPS float64
+		if ep.key != "" && ep.keyIdx == ep.APIKeyIndex {
+			// A prepared endpoint carries its key precomputed (the config
+			// loader and the key expansion both fill it in), and that key is
+			// exactly what appendEndpointKey would build. Read it instead of
+			// rebuilding the same string for every lookup of every pass.
+			key := ep.key
+			if v, ok := r.cooldowns[key]; ok {
+				successEvents, errorEvents = v.SuccessEvents, v.ErrorEvents
+			}
+			if !noTpsState {
+				effectiveTPS = effectiveTPSFromSamples(r.tpsSamples[key], now)
+				if effectiveTPS <= 0 {
+					effectiveTPS = r.tps[key]
+				}
+			}
+		} else {
+			// An endpoint built outside the config loader has no cached key:
+			// build it into the reusable buffer. The map reads use
+			// string(bytes) so they do not allocate.
+			keyBuf = appendEndpointKey(keyBuf[:0], ep)
+			if v, ok := r.cooldowns[string(keyBuf)]; ok {
+				successEvents, errorEvents = v.SuccessEvents, v.ErrorEvents
+			}
+			if !noTpsState {
+				effectiveTPS = effectiveTPSFromSamples(r.tpsSamples[string(keyBuf)], now)
+				if effectiveTPS <= 0 {
+					effectiveTPS = r.tps[string(keyBuf)]
+				}
 			}
 		}
+		successCount, errCount := attemptWindowCounts(successEvents, errorEvents, now)
 		penalty, modifier := 1.0, 1.0
 		if !skipStaticResolution {
-			penalty, modifier = r.rankPenaltyLocked(cfg, endpoints[i].Provider)
+			penalty, modifier = r.rankPenaltyLocked(cfg, ep.Provider)
 		}
-		scores[i] = endpointPriorityScore(&endpoints[i], successCount, errCount, effectiveTPS, penalty, modifier)
+		scores[i] = endpointPriorityScore(ep, successCount, errCount, effectiveTPS, penalty, modifier)
 	}
 	r.tpsMu.Unlock()
 	r.rankKeyBuf = keyBuf
@@ -403,7 +427,10 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 		}
 	})
 	if len(order) < 2 {
-		return
+		// Zero or one endpoint: the ranked order is the identity, so the
+		// input IS the ranked list. Returning an empty buffer here would
+		// hand the caller a one-endpoint chain with nothing in it.
+		return endpoints
 	}
 	sorted := r.rankSorted
 	if cap(sorted) < n {
@@ -414,7 +441,7 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	for i, idx := range order {
 		sorted[i] = endpoints[idx]
 	}
-	copy(endpoints, sorted)
+	return sorted
 }
 
 // rankPenaltyLocked resolves one provider's (host penalty, priority

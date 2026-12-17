@@ -1182,13 +1182,14 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 		// ratio, host-penalized) so the fallback walk always reaches
 		// for the best currently-scoring model. The sort is stable, so equal
 		// scores keep configured order and multi-key providers keep their
-		// key-index grouping.
-		r.rankEndpointsLocked(endpoints)
+		// key-index grouping. The ranked list comes back in its own buffer;
+		// the expansion is left in place for the next chain.
+		ranked := r.rankEndpointsLocked(endpoints)
 
 		// Walk this chain in ranked order, skipping everything the config, the
 		// live error counts, or this request's own walk has ruled out.
-		for i := range endpoints {
-			next := endpoints[i]
+		for i := range ranked {
+			next := ranked[i]
 			if r.isEligibleLocked(&next, requireVision) && contextFits(&next, floor) && !tried[next.Key()] {
 				if capabilityFallback {
 					log.Printf("[debug] session=%s model=%s -> fallback (no vision) %s/%s -> %s/%s", sessionID, logicalModel, se.ep.Provider, se.ep.Model, next.Provider, next.Model)
@@ -1743,20 +1744,25 @@ func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *Mo
 	// request's images, and able to hold its prompt.
 	eligible := r.initialEligible[:0]
 	for i := range endpoints {
-		ep := endpoints[i]
-		if r.visionEligible(&ep, requireVision) && contextFits(&ep, promptTokens) {
-			// A multi-key provider always starts on its first key; the
-			// remaining keys are reached by the fallback walk.
-			ep.setKeyIndex(0)
-			eligible = append(eligible, ep)
+		ep := &endpoints[i]
+		if !r.visionEligible(ep, requireVision) || !contextFits(ep, promptTokens) {
+			continue
 		}
+		// A multi-key provider always starts on its first key; the remaining
+		// keys are reached by the fallback walk. The endpoint is copied into
+		// the buffer first: the chain belongs to the config, and the key
+		// retarget must not touch it.
+		eligible = append(eligible, *ep)
+		eligible[len(eligible)-1].setKeyIndex(0)
 	}
 	if len(eligible) == 0 {
 		return nil
 	}
 	r.initialEligible = eligible
 
-	r.rankEndpointsLocked(eligible)
+	// The ranking writes its result into its own buffer: the input is the
+	// copy above, and the caller reads the ranked order from the result.
+	ranked := r.rankEndpointsLocked(eligible)
 	// One entry per MODEL, key index 0. The raw chain is already one entry per
 	// (provider, model) for any config that went through prepareEndpoints, so
 	// the dedupe is a no-op there; it is the safety net for a hand-edited chain
@@ -1765,11 +1771,12 @@ func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *Mo
 	// chain is still repeat-free -- while a chain that DOES repeat a model keeps
 	// the dedupe, so the elite tier can never be filled with duplicates of one
 	// model hiding the spread.
+	candidates := ranked
 	if !r.chainUniqueLocked(r.config.Load(), logicalModel, chain.Chain) {
-		eligible = r.dedupeByModelLocked(eligible)
+		candidates = r.dedupeByModelLocked(ranked)
 	}
 	k := r.config.Load().Preferences.TopKJitterValue()
-	ep := pickTopKJitteredLocked(eligible, logicalModel, sessionID, k)
+	ep := pickTopKJitteredLocked(candidates, logicalModel, sessionID, k)
 	if ep == nil {
 		return nil
 	}
