@@ -319,6 +319,37 @@ func TestTranslateChatSSESpanParity(t *testing.T) {
 	}
 }
 
+// TestTranslateChatSSEHeterogeneousStreamGolden pins the accumulated output
+// of a stream whose events share structural prefixes but differ in value
+// lengths. Every delta object starts at the same payload offset; their ends
+// do not. scanRespChunkFacts resets the boundary memo (n/cur) per event, so
+// a boundary recorded for one event is never read for the next -- a memo
+// that survived across events would hand the descent of event 2 the stale
+// end of event 1's delta. A stream of identical events (buildChunkStream)
+// cannot catch that: every stale boundary then matches its live twin.
+func TestTranslateChatSSEHeterogeneousStreamGolden(t *testing.T) {
+	input := "data: {\"choices\":[{\"delta\":{\"content\":\"ab\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"0123456789abcdefghij\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"y\",\"reasoning_content\":\"think\"}}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"completion_tokens\":3}}\n\n" +
+		"data: [DONE]\n\n"
+	var out bytes.Buffer
+	sw := newResponsesStreamWriter(&out, benchFlusher{}, "smart")
+	text, _, err := translateChatSSE(strings.NewReader(input), sw, "m", true, nil)
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	if text != "ab0123456789abcdefghijy" {
+		t.Errorf("text = %q, want %q", text, "ab0123456789abcdefghijy")
+	}
+	// The third event's reasoning must survive too: its delta starts where
+	// the first two did, so a stale memo end from event 1 would truncate it
+	// before reasoning_content.
+	if sw.reasoning.String() != "think" {
+		t.Errorf("reasoning = %q, want %q", sw.reasoning.String(), "think")
+	}
+}
+
 // TestAppendJSONStringMatchesEncoder pins the hand encoder to
 // encoding/json with HTML escaping off over adversarial strings: every
 // control byte, both escapes, the HTML-sensitive trio, DEL, multi-byte
@@ -1348,7 +1379,8 @@ func TestParseSSEErrorGateMatchesScratch(t *testing.T) {
 		var acc []streamToolCall
 		accIndex := make(map[int]int)
 		var facts respRootErrFacts
-		scanRespChunkFacts([]byte(raw), &scratch, &esc, &acc, &accIndex, nil, &facts)
+		var memo chunkMemo
+		scanRespChunkFacts([]byte(raw), &scratch, &esc, &acc, &accIndex, nil, &facts, &memo)
 		var gateScratch []jsonSpan
 		gcode, gmsg, gok := parseSSEErrorGate([]byte(raw), &gateScratch, facts)
 		var wantScratch []jsonSpan
