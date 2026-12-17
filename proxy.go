@@ -1547,18 +1547,29 @@ func ccPartsForBody(body []byte, bs *bodyScan) (*ccEnvelopeParts, error) {
 }
 
 func (p *Proxy) buildRequestOpts(ctx context.Context, body []byte, endpoint ModelEndpoint, providerCfg *ProviderConfig, stream bool, sessionID string, bs *bodyScan, ccParts *ccEnvelopeParts) (*http.Request, error) {
-	backendBody, err := ReplaceModelNameScanned(body, endpoint.Model, bs)
-	if err != nil {
-		return nil, fmt.Errorf("replace model name: %w", err)
-	}
-	backendBody = sanitizeRequestBody(backendBody, endpoint.Provider)
-
 	// Upstream protocol. `chat` is the historical default and every provider
 	// understands it; `responses` addresses a model that speaks the Responses
 	// API instead. The translation happens here, at the edge, so the router,
 	// the fallback loop and the cooldown classifier keep speaking the one
 	// canonical shape regardless of what the provider speaks.
 	proto := p.effectiveProtocol(&endpoint)
+
+	// The Command Code path replaces the body wholesale with the assembled
+	// /v1/generate envelope, whose params.model is stamped with the
+	// endpoint's model, so the model-name substitution and the gemini-only
+	// sanitization are dead there.
+	var backendBody []byte
+	if proto != protocolCommandCode {
+		var err error
+		backendBody, err = ReplaceModelNameScanned(body, endpoint.Model, bs)
+		if err != nil {
+			return nil, fmt.Errorf("replace model name: %w", err)
+		}
+		backendBody = sanitizeRequestBody(backendBody, endpoint.Provider)
+	} else {
+		backendBody = body
+	}
+
 	path := proto.upstreamPath()
 	if proto == protocolResponses {
 		translated, terr := chatBodyToResponses(backendBody, endpoint.Model)
@@ -1580,9 +1591,9 @@ func (p *Proxy) buildRequestOpts(ctx context.Context, body []byte, endpoint Mode
 	// attempt body is prepared here as before. params.model names the
 	// endpoint's model, and the session id is derived from the request
 	// content so one logical conversation pins to one upstream thread
-	// (prompt-cache affinity). The model-name substitution above is
-	// redundant on this path (the preparer reads req.Model itself and
-	// the assembly takes endpoint.Model) but harmless: backendBody is
+	// (prompt-cache affinity). The model-name substitution is
+	// skipped on this path (the preparer reads req.Model itself and
+	// the assembly takes endpoint.Model), and backendBody is
 	// replaced wholesale by the envelope.
 	var ccSessionID string
 	apiKey := providerCfg.APIKeyAt(endpoint.APIKeyIndex)
