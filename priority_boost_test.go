@@ -45,13 +45,13 @@ func TestPriorityBoostAddsToTheScore(t *testing.T) {
 	plain := boostEP(cfg, "pa", "ma")
 	boosted := boostEP(cfg, "pb", "mb")
 	boosted.PriorityBoost = 7.5
-	baseWAN := endpointPriorityScore(plain, 10, 0, 40, 1.0, 1.0)
-	got := endpointPriorityScore(boosted, 10, 0, 40, 1.0, 1.0)
+	baseWAN := endpointPriorityScore(&plain, 10, 0, 40, 1.0, 1.0)
+	got := endpointPriorityScore(&boosted, 10, 0, 40, 1.0, 1.0)
 	if got != baseWAN+7.5 {
 		t.Fatalf("score with boost = %v, want dynamic %v + 7.5", got, baseWAN)
 	}
 	boosted.PriorityBoost = -3
-	if got := endpointPriorityScore(boosted, 10, 0, 40, 1.0, 1.0); got != baseWAN-3 {
+	if got := endpointPriorityScore(&boosted, 10, 0, 40, 1.0, 1.0); got != baseWAN-3 {
 		t.Fatalf("negative boost score = %v, want %v", got, baseWAN-3)
 	}
 	// The breakdown publishes the same offset the selector added.

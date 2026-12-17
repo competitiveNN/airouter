@@ -124,8 +124,8 @@ func TestPriorityModifierUnsetIsNeutral(t *testing.T) {
 	r := NewRouter(modifierConfig(0), "")
 	defer r.Close()
 	ep := modifierEP("pmod")
-	want := endpointPriorityScore(*ep, 3, 1, defaultTPS, 0.8, 1.0)
-	if got := endpointPriorityScore(*ep, 3, 1, defaultTPS, 0.8, 0); got != want {
+	want := endpointPriorityScore(ep, 3, 1, defaultTPS, 0.8, 1.0)
+	if got := endpointPriorityScore(ep, 3, 1, defaultTPS, 0.8, 0); got != want {
 		t.Fatalf("score with modifier 0 = %v, want neutral %v", got, want)
 	}
 	for i := 0; i < 3; i++ {
@@ -134,7 +134,7 @@ func TestPriorityModifierUnsetIsNeutral(t *testing.T) {
 	r.RecordSuccess(ep)
 	r.RecordSuccess(ep)
 	r.RecordSuccess(ep)
-	if got := r.PriorityScore(ep); got != endpointPriorityScore(*ep, 3, 3, defaultTPS, 1.0, 1.0) {
+	if got := r.PriorityScore(ep); got != endpointPriorityScore(ep, 3, 3, defaultTPS, 1.0, 1.0) {
 		t.Fatalf("live score = %v, want the unmodified arithmetic", got)
 	}
 }
@@ -235,6 +235,93 @@ func TestProviderStaticCacheMergedResolution(t *testing.T) {
 	// The old generation's cache must still answer from its own pointer.
 	if host, mod := static(r, old, "pmod"); host != "host:https://upstage.invalid/api" || mod != 2.5 {
 		t.Fatalf("old generation: (%q, %v), want (host, 2.5)", host, mod)
+	}
+}
+
+// The steady-state ranking skips the per-provider modifier resolution when
+// EVERY provider resolves to the neutral 1.0, so the bit that says so must be
+// exactly right: unset, zero, negative and non-finite modifiers all resolve
+// neutrally, any real modifier clears the bit, and a config reload rebuilds
+// it. A provider absent from the config resolves neutrally too, so the bit
+// speaks for the whole chain.
+func TestRankStaticsNeutralBit(t *testing.T) {
+	neutralCfg := func(mods map[string]float64) *Config {
+		providers := map[string]ProviderConfig{}
+		for name, m := range mods {
+			providers[name] = ProviderConfig{URL: "https://" + name, PriorityModifier: m}
+		}
+		return &Config{Providers: providers, Models: map[string]ModelConfig{}}
+	}
+	for _, tc := range []struct {
+		name string
+		mods map[string]float64
+		want bool
+	}{
+		{"all unset", map[string]float64{"a": 0}, true},
+		{"explicit neutral", map[string]float64{"a": 1}, true},
+		{"negative is unresolved", map[string]float64{"a": -2}, true},
+		{"nan is unresolved", map[string]float64{"a": math.NaN()}, true},
+		{"infinite is unresolved", map[string]float64{"a": math.Inf(1)}, true},
+		{"no providers at all", map[string]float64{}, true},
+		{"promoted", map[string]float64{"a": 2}, false},
+		{"demoted", map[string]float64{"a": 0.5}, false},
+		{"one of many", map[string]float64{"a": 1, "b": 3}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRouter(neutralCfg(tc.mods), "")
+			defer r.Close()
+			if got := r.providerCache(r.config.Load()).allModifiersNeutral; got != tc.want {
+				t.Fatalf("allModifiersNeutral = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// Per-generation rebuild: swapping the config pointer recomputes the bit,
+	// so a promoted provider in the new generation is never read as neutral
+	// (and a demoted one is never read as promoted).
+	r := NewRouter(neutralCfg(map[string]float64{"a": 0}), "")
+	defer r.Close()
+	if !r.providerCache(r.config.Load()).allModifiersNeutral {
+		t.Fatal("all-neutral config did not set the neutral bit")
+	}
+	promoted := neutralCfg(map[string]float64{"a": 4})
+	r.config.Store(promoted)
+	if r.providerCache(r.config.Load()).allModifiersNeutral {
+		t.Fatal("a promoted provider in the new generation still reads as neutral")
+	}
+}
+
+// The ranking's steady state resolves each provider's static modifier once
+// per pass. When every provider resolves to the neutral 1.0 the pass skips
+// that resolution entirely -- but only when the bit that says so is right.
+// This pins the observable consequence: a promoted provider still wins the
+// first pick against an equal-intelligence peer, and a demoted one still
+// loses.
+func TestRankNeutralBitKeepsTheModifierApplied(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mod  float64
+		want string
+	}{
+		{"promoted peer wins", 2, "pmod"},
+		{"demoted peer loses", 0.5, "pplain"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := modifierConfig(tc.mod)
+			cfg.Preferences = &Preferences{TopKJitter: intPtr(1)}
+			r := NewRouter(cfg, "")
+			defer r.Close()
+			if r.providerCache(r.config.Load()).allModifiersNeutral {
+				t.Fatalf("a %v modifier must not read as neutral", tc.mod)
+			}
+			ep, _ := r.SelectEndpoint("work", "brand-new-session", false, map[string]bool{})
+			if ep == nil {
+				t.Fatal("selection returned nil")
+			}
+			if ep.Provider != tc.want {
+				t.Fatalf("first pick = %v, want %v (modifier %v)", ep.Provider, tc.want, tc.mod)
+			}
+		})
 	}
 }
 
