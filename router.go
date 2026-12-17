@@ -282,11 +282,10 @@ type Router struct {
 	// Selection scratch buffers. The expanded chain and the eligible list are
 	// rebuilt on every selection; allocating them per call put ~18 KB of
 	// garbage through the collector on every attempt of a long chain. The
-	// initial-pick buffers are separate because the initial pick runs INSIDE
-	// a selection and must not overwrite the caller's chain.
-	expandBuf        []ModelEndpoint
-	initialExpandBuf []ModelEndpoint
-	initialEligible  []ModelEndpoint
+	// initial pick's eligible buffer is separate because it runs INSIDE a
+	// selection and must not overwrite the caller's expanded chain.
+	expandBuf       []ModelEndpoint
+	initialEligible []ModelEndpoint
 	// chainOrderBuf backs chainOrderLocked's single-element answer under the
 	// write lock, so the hot selection path does not allocate a fresh slice
 	// per request. Read-lock callers pass their own stack buffer instead.
@@ -1668,11 +1667,17 @@ type modelPair struct {
 }
 
 func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *ModelConfig, requireVision bool, promptTokens int) *ModelEndpoint {
-	// This runs INSIDE a selection, so it uses its own buffers: the caller's
-	// expanded chain must survive this call.
-	cfgInit := r.config.Load()
-	r.initialExpandBuf = r.expandedChainLocked(cfgInit, logicalModel, chain.Chain, r.initialExpandBuf)
-	endpoints := r.initialExpandBuf
+	// The initial pick only ever starts a session on key index 0 (a
+	// multi-key provider's remaining keys are reached by the fallback walk),
+	// so rank the RAW chain — one entry per (provider, model) — instead of
+	// expanding to every key and collapsing the identical key-0 copies back
+	// in dedupe. The expansion produced N entries for M distinct models, every
+	// key copy of a model scoring identically (the rank key is
+	// provider:model at index 0) and then being deduped away. Same candidate
+	// keys, same scores, same stable order — but the ranking and dedupe passes
+	// now do M's worth of work instead of N's. The eligible buffer is owned by
+	// this call; the caller's expanded chain must survive it.
+	endpoints := chain.Chain
 
 	// eligible is the tier's filter: usable right now, able to accept the
 	// request's images, and able to hold its prompt.
@@ -1692,9 +1697,10 @@ func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *Mo
 	r.initialEligible = eligible
 
 	r.rankEndpointsLocked(eligible)
-	// One entry per MODEL, key index 0: a multi-key provider emits the same
-	// model on every key, so without this the whole elite tier could be three
-	// keys of one model and the spread would be invisible to the client.
+	// One entry per MODEL, key index 0. The raw chain is already one entry per
+	// (provider, model), so this is a no-op for a well-formed chain; it stays
+	// as the guarantee that a hand-edited chain repeating a model cannot fill
+	// the elite tier with duplicates of it and hide the spread.
 	eligible = r.dedupeByModelLocked(eligible)
 	k := r.config.Load().Preferences.TopKJitterValue()
 	ep := pickTopKJitteredLocked(eligible, logicalModel, sessionID, k)
