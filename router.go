@@ -1354,14 +1354,18 @@ func (r *Router) providerCache(cfg *Config) *hostKeyCache {
 	// every provider; the host key only for one with a resolvable URL, so an
 	// empty-URL provider keeps a neutral host key and its configured modifier.
 	statics := make(map[string]providerStatics, len(cfg.Providers))
+	neutral := true
 	for name, pc := range cfg.Providers {
 		st := providerStatics{modifier: ProviderPriorityModifier(cfg, name)}
+		if st.modifier != 1.0 {
+			neutral = false
+		}
 		if url := normalizeUpstreamURL(pc.URL); url != "" {
 			st.hostKey = "host:" + url
 		}
 		statics[name] = st
 	}
-	c = &hostKeyCache{cfg: cfg, statics: statics}
+	c = &hostKeyCache{cfg: cfg, statics: statics, allModifiersNeutral: neutral}
 	r.hostKeys.Store(c)
 	return c
 }
@@ -1371,6 +1375,12 @@ func (r *Router) providerCache(cfg *Config) *hostKeyCache {
 type hostKeyCache struct {
 	cfg     *Config
 	statics map[string]providerStatics
+	// allModifiersNeutral is true when EVERY configured provider resolves to
+	// the neutral modifier 1.0 (unset, zero, negative and non-finite values
+	// all resolve to 1.0). A provider absent from the config resolves
+	// neutrally as well, so the bit speaks for the whole chain: the ranking's
+	// steady state needs no per-provider modifier lookup at all.
+	allModifiersNeutral bool
 }
 
 // providerStatics bundles the two config-generation-static per-provider values
@@ -2251,7 +2261,7 @@ func (r *Router) GetAllEndpointState() []EndpointErrorState {
 				hostPenalty = r.hostPenaltyLocked(hk)
 			}
 		}
-		successCount, errCount := attemptWindowCounts(cd, time.Now())
+		successCount, errCount := attemptWindowCounts(cd.SuccessEvents, cd.ErrorEvents, time.Now())
 		out = append(out, EndpointErrorState{
 			ModelKey:     key,
 			ErrorCount:   cd.ErrorCount,
@@ -2266,7 +2276,8 @@ func (r *Router) GetAllEndpointState() []EndpointErrorState {
 					effectiveTPS = r.tps[key]
 				}
 				r.tpsMu.Unlock()
-				return endpointPriorityScore(eps[key], successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(eps[key]))
+				auditEP := eps[key]
+				return endpointPriorityScore(&auditEP, successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(auditEP))
 			}(),
 		})
 	}

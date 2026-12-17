@@ -68,6 +68,34 @@ func TestSuccessRateIsNotPinnedAtHalfByTheEventCap(t *testing.T) {
 	}
 }
 
+// The empty-history fast path must agree with the window search it
+// replaces: no retained events means no successes and no failures, one
+// populated side is still counted when the other is empty, and events that
+// aged out of the 24h window count on neither side.
+func TestAttemptWindowCountsEmptyHistory(t *testing.T) {
+	now := time.Now()
+	if s, f := attemptWindowCounts(nil, nil, now); s != 0 || f != 0 {
+		t.Fatalf("no history = (%d, %d), want (0, 0)", s, f)
+	}
+	if s, f := attemptWindowCounts([]attemptEvent{}, []attemptEvent{}, now); s != 0 || f != 0 {
+		t.Fatalf("empty slices = (%d, %d), want (0, 0)", s, f)
+	}
+	fresh := []attemptEvent{{Timestamp: now.Add(-time.Hour)}}
+	if s, f := attemptWindowCounts(fresh, nil, now); s != 1 || f != 0 {
+		t.Fatalf("successes only = (%d, %d), want (1, 0)", s, f)
+	}
+	if s, f := attemptWindowCounts(nil, fresh, now); s != 0 || f != 1 {
+		t.Fatalf("failures only = (%d, %d), want (0, 1)", s, f)
+	}
+	stale := []attemptEvent{{Timestamp: now.Add(-25 * time.Hour)}}
+	if s, f := attemptWindowCounts(stale, stale, now); s != 0 || f != 0 {
+		t.Fatalf("stale only = (%d, %d), want (0, 0)", s, f)
+	}
+	if s, f := attemptWindowCounts(fresh, stale, now); s != 1 || f != 0 {
+		t.Fatalf("fresh successes + stale failures = (%d, %d), want (1, 0)", s, f)
+	}
+}
+
 // The bound survives: the retained attempt history stays capped, so a busy
 // endpoint cannot grow it without limit.
 func TestAttemptHistoryStaysBounded(t *testing.T) {
@@ -90,7 +118,7 @@ func TestAttemptHistoryStaysBounded(t *testing.T) {
 	}
 	// The retained sample is the most recent attempts, not the oldest of each
 	// side, so it must still hold today's traffic.
-	successes, failures := attemptWindowCounts(cd, time.Now())
+	successes, failures := attemptWindowCounts(cd.SuccessEvents, cd.ErrorEvents, time.Now())
 	if successes+failures < total {
 		t.Fatalf("only %d of the %d retained events are inside the 24h window",
 			successes+failures, total)

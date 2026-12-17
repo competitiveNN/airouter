@@ -98,7 +98,16 @@ type rankPenaltyPair struct {
 // attemptWindowCounts counts the successes and failures still inside the
 // rolling window. Both kinds age out symmetrically, so the ratio is a 24-hour
 // success rate rather than a lifetime one.
-func attemptWindowCounts(cd CooldownEntry, now time.Time) (successes, failures int) {
+//
+// The events are passed as slices, not as the CooldownEntry: the ranking pass
+// reads this once per endpoint of the chain on every selection, and copying
+// the whole entry (two slices plus the diagnostic fields) into the call was
+// pure overhead. An endpoint with no retained history -- the common case for
+// a healthy chain -- returns without setting up the window search at all.
+func attemptWindowCounts(successEvents, errorEvents []attemptEvent, now time.Time) (successes, failures int) {
+	if len(successEvents) == 0 && len(errorEvents) == 0 {
+		return 0, 0
+	}
 	cutoff := now.Add(-errorDecayWindow)
 	// Events are appended in time order and only ever dropped from the
 	// front (trimAttemptEvents), so each list is sorted ascending: the
@@ -111,8 +120,8 @@ func attemptWindowCounts(cd CooldownEntry, now time.Time) (successes, failures i
 		})
 		return len(events) - i
 	}
-	successes = suffix(cd.SuccessEvents)
-	failures = suffix(cd.ErrorEvents)
+	successes = suffix(successEvents)
+	failures = suffix(errorEvents)
 	return successes, failures
 }
 
@@ -196,7 +205,11 @@ func (r *Router) priorityModifierOf(ep ModelEndpoint) float64 {
 // the operator prefers above its equal-intelligence peers. A value <= 0 is
 // neutral here; callers pass the resolved value from
 // ProviderPriorityModifier, which already maps unset to 1.0.
-func endpointPriorityScore(ep ModelEndpoint, successCount, errCount int, tps float64, hostPenalty, priorityModifier float64) float64 {
+//
+// The endpoint is passed by pointer: the ranking pass scores every endpoint
+// of the chain on every selection, and copying the whole struct into the
+// call to read two fields of it was a measurable part of that pass.
+func endpointPriorityScore(ep *ModelEndpoint, successCount, errCount int, tps float64, hostPenalty, priorityModifier float64) float64 {
 	intelligence := 0.0
 	if ep.Intelligence != nil {
 		intelligence = *ep.Intelligence
@@ -284,7 +297,7 @@ func endpointScoreBreakdown(ep ModelEndpoint, successCount, errCount int, tps fl
 	}
 	b.SuccessRatio = successRatio(successCount, errCount)
 	b.Base = b.Intelligence * intelligenceWeight * (1.0 + b.EffectiveTPS*tpsWeight)
-	b.Score = endpointPriorityScore(ep, successCount, errCount, tps, hostPenalty, priorityModifier)
+	b.Score = endpointPriorityScore(&ep, successCount, errCount, tps, hostPenalty, priorityModifier)
 	return b
 }
 
@@ -333,17 +346,24 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 	// reads entirely: endpointPriorityScore falls back to defaultTPS for a
 	// non-positive TPS, so an empty sample state scores identically.
 	noTpsState := len(r.tpsSamples) == 0 && len(r.tps) == 0
+	// Steady state with every provider modifier-neutral: the (host penalty,
+	// priority modifier) pair is (1.0, 1.0) for EVERY endpoint, so resolving
+	// it per endpoint out of the provider cache is provably wasted work. One
+	// check per pass replaces one map lookup per endpoint. A provider absent
+	// from the config resolves neutrally too (ProviderPriorityModifier), so
+	// the bit covers the whole chain.
+	skipStaticResolution := len(r.hostCooldowns) == 0 && r.providerCache(cfg).allModifiersNeutral
 	for i := range endpoints {
 		// The key is built into a reusable buffer and used straight in the
 		// map lookups: a map read with a string(bytes) conversion does not
 		// allocate, and this runs once per endpoint of the chain on every
 		// selection of every request.
 		keyBuf = appendEndpointKey(keyBuf[:0], &endpoints[i])
-		var cd CooldownEntry
+		var successEvents, errorEvents []attemptEvent
 		if v, ok := r.cooldowns[string(keyBuf)]; ok {
-			cd = v
+			successEvents, errorEvents = v.SuccessEvents, v.ErrorEvents
 		}
-		successCount, errCount := attemptWindowCounts(cd, now)
+		successCount, errCount := attemptWindowCounts(successEvents, errorEvents, now)
 		effectiveTPS := 0.0
 		if !noTpsState {
 			effectiveTPS = effectiveTPSFromSamples(r.tpsSamples[string(keyBuf)], now)
@@ -351,8 +371,11 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 				effectiveTPS = r.tps[string(keyBuf)]
 			}
 		}
-		penalty, modifier := r.rankPenaltyLocked(cfg, endpoints[i].Provider)
-		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, penalty, modifier)
+		penalty, modifier := 1.0, 1.0
+		if !skipStaticResolution {
+			penalty, modifier = r.rankPenaltyLocked(cfg, endpoints[i].Provider)
+		}
+		scores[i] = endpointPriorityScore(&endpoints[i], successCount, errCount, effectiveTPS, penalty, modifier)
 	}
 	r.tpsMu.Unlock()
 	r.rankKeyBuf = keyBuf
@@ -621,11 +644,11 @@ func (r *Router) PriorityScore(ep *ModelEndpoint) float64 {
 	defer r.mu.RUnlock()
 	key := ep.Key()
 	now := time.Now()
-	var cd CooldownEntry
+	var successEvents, errorEvents []attemptEvent
 	if v, ok := r.cooldowns[key]; ok {
-		cd = v
+		successEvents, errorEvents = v.SuccessEvents, v.ErrorEvents
 	}
-	successCount, errCount := attemptWindowCounts(cd, now)
+	successCount, errCount := attemptWindowCounts(successEvents, errorEvents, now)
 	r.tpsMu.Lock()
 	effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
 	if effectiveTPS <= 0 {
@@ -636,7 +659,7 @@ func (r *Router) PriorityScore(ep *ModelEndpoint) float64 {
 	if hk := r.hostKeyForProviderLocked(ep.Provider); hk != "" {
 		hostPenalty = r.hostPenaltyLocked(hk)
 	}
-	return endpointPriorityScore(*ep, successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(*ep))
+	return endpointPriorityScore(ep, successCount, errCount, effectiveTPS, hostPenalty, r.priorityModifierOf(*ep))
 }
 
 // ScoreBreakdown reports the live priority score of an endpoint together with
@@ -652,11 +675,11 @@ func (r *Router) ScoreBreakdown(ep *ModelEndpoint) EndpointScoreBreakdown {
 	defer r.mu.RUnlock()
 	key := ep.Key()
 	now := time.Now()
-	var cd CooldownEntry
+	var successEvents, errorEvents []attemptEvent
 	if v, ok := r.cooldowns[key]; ok {
-		cd = v
+		successEvents, errorEvents = v.SuccessEvents, v.ErrorEvents
 	}
-	successCount, errCount := attemptWindowCounts(cd, now)
+	successCount, errCount := attemptWindowCounts(successEvents, errorEvents, now)
 	r.tpsMu.Lock()
 	effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[key], now)
 	if effectiveTPS <= 0 {

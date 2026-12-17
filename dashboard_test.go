@@ -490,7 +490,7 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	if b.Score != wantScore {
 		t.Fatalf("breakdown score = %v, want %v", b.Score, wantScore)
 	}
-	if b.Score != endpointPriorityScore(*ep1, b.SuccessCount, b.ErrorCount, defaultTPS, 1.0, 1.0) {
+	if b.Score != endpointPriorityScore(ep1, b.SuccessCount, b.ErrorCount, defaultTPS, 1.0, 1.0) {
 		t.Fatal("breakdown score must equal the score the selector ranks by")
 	}
 	if !b.KnownIntelligence || b.Intelligence != 900 {
