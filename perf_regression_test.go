@@ -198,6 +198,37 @@ func TestCleanupStaleEntriesDropsTPSSamples(t *testing.T) {
 	}
 }
 
+// TestTPSSamplesDriveSelection pins the throughput-to-selection path: with
+// deterministic jitter (top_k_jitter=1) the first pick is strictly the
+// best-ranked endpoint, so an endpoint carrying observed tokens-per-second
+// must be picked over an identical one that was never measured. The two
+// differ only in their TPS samples, so this fails if the ranking pass ever
+// stops reading them (or starts reading them under the wrong lock).
+func TestTPSSamplesDriveSelection(t *testing.T) {
+	intel := 5.0
+	router := NewRouter(&Config{
+		Preferences: &Preferences{TopKJitter: intPtr(1)},
+		Providers: map[string]ProviderConfig{
+			"p": {URL: "https://example.invalid"},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "p", Model: "unmeasured", Intelligence: floatPtr(intel)},
+				{Provider: "p", Model: "measured", Intelligence: floatPtr(intel)},
+			}},
+		},
+	}, "")
+	router.RecordTPS(ModelEndpoint{Provider: "p", Model: "measured", Intelligence: floatPtr(intel)}, 100.0)
+
+	ep, _ := router.SelectEndpoint("smart", "sess-tps", false, nil)
+	if ep == nil {
+		t.Fatal("no endpoint selected")
+	}
+	if ep.Model != "measured" {
+		t.Errorf("selected %q, want the TPS-measured endpoint ranked first", ep.Model)
+	}
+}
+
 // TestEvictOverCapTrimsSessionsInBatches: the session map is capped, and the
 // LRU trim runs in batches so a new conversation does not pay an O(n log n)
 // sort over every live session (under the router's write lock) every time the

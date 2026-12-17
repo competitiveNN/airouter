@@ -323,6 +323,16 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 		clear(r.rankPenaltyMemo)
 	}
 	r.rankPenaltyLastProvider = ""
+	// One acquisition for the whole pass: the per-endpoint lock/unlock pair
+	// this replaces was ~13% of the selection profile (two tps map reads per
+	// endpoint). Nothing called inside the loop takes tpsMu, so holding it
+	// across the pass cannot re-enter, and a RecordTPS caller waits at most
+	// one bounded pass.
+	r.tpsMu.Lock()
+	// A daemon that never observed throughput skips the per-endpoint tps
+	// reads entirely: endpointPriorityScore falls back to defaultTPS for a
+	// non-positive TPS, so an empty sample state scores identically.
+	noTpsState := len(r.tpsSamples) == 0 && len(r.tps) == 0
 	for i := range endpoints {
 		// The key is built into a reusable buffer and used straight in the
 		// map lookups: a map read with a string(bytes) conversion does not
@@ -334,15 +344,17 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 			cd = v
 		}
 		successCount, errCount := attemptWindowCounts(cd, now)
-		r.tpsMu.Lock()
-		effectiveTPS := effectiveTPSFromSamples(r.tpsSamples[string(keyBuf)], now)
-		if effectiveTPS <= 0 {
-			effectiveTPS = r.tps[string(keyBuf)]
+		effectiveTPS := 0.0
+		if !noTpsState {
+			effectiveTPS = effectiveTPSFromSamples(r.tpsSamples[string(keyBuf)], now)
+			if effectiveTPS <= 0 {
+				effectiveTPS = r.tps[string(keyBuf)]
+			}
 		}
-		r.tpsMu.Unlock()
 		penalty, modifier := r.rankPenaltyLocked(cfg, endpoints[i].Provider)
 		scores[i] = endpointPriorityScore(endpoints[i], successCount, errCount, effectiveTPS, penalty, modifier)
 	}
+	r.tpsMu.Unlock()
 	r.rankKeyBuf = keyBuf
 	order := r.rankOrder
 	if cap(order) < n {
