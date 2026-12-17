@@ -1416,6 +1416,12 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 	// unescape scratch follows the same rule (see spanStringValueScratch).
 	var spanScratch []jsonSpan
 	var escScratch []byte
+	// The boundary memo follows the same one-per-stream rule as the span
+	// scratch: scanRespChunkFacts resets n/cur per event, and its record/
+	// lookup only ever touch [:n], so the reused storage holds no boundary
+	// of an earlier event. The 2 KiB frame zeroing it replaces was paid
+	// per event (the dominant share of a small chunk's scan).
+	var memo chunkMemo
 	// tcIndex maps a tool-call index to its slot in tcs, so the span
 	// path's byte-native fold is O(1) per delta (accumulateResponsesToolCall
 	// linear-scans for the decoder path, which has no index map). It is
@@ -1524,7 +1530,7 @@ func translateChatSSETools(r io.Reader, sw *responsesStreamWriter, upstreamModel
 		// completion_tokens that is not a plain non-negative integer,
 		// or trailing bytes after the top-level object.
 		var errFacts respRootErrFacts
-		choice, usage, spanOK := scanRespChunkFacts(raw, &spanScratch, &escScratch, &tcs, &tcIndex, &argsPeak, &errFacts)
+		choice, usage, spanOK := scanRespChunkFacts(raw, &spanScratch, &escScratch, &tcs, &tcIndex, &argsPeak, &errFacts, &memo)
 		// The error gate (Round 67): an upstream SSE error event aborts the
 		// attempt so the caller falls back -- judging it here, after the
 		// rewrites, from the root facts the chunk scan folded, instead of a
@@ -1665,7 +1671,8 @@ type respChunk struct {
 // carries no tool_calls: out.Delta.ToolCalls is always empty on this
 // path and the caller must read tool calls from acc.
 func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int) (respChunkChoice, int, bool) {
-	return scanRespChunkFacts(raw, scratch, esc, acc, accIndex, argsPeak, nil)
+	var memo chunkMemo
+	return scanRespChunkFacts(raw, scratch, esc, acc, accIndex, argsPeak, nil, &memo)
 }
 
 // scanRespChunkFacts is scanRespChunkScratch plus the folded error-gate facts
@@ -1677,13 +1684,18 @@ func scanRespChunkScratch(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]s
 // pay before this scan ran (Round 67); the caller still judges admission
 // with parseSSEErrorGate, whose pre-filter superset keeps every admission
 // byte-identical.
-func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int, errFacts *respRootErrFacts) (respChunkChoice, int, bool) {
+func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]streamToolCall, accIndex *map[int]int, argsPeak *int, errFacts *respRootErrFacts, memo *chunkMemo) (respChunkChoice, int, bool) {
 	var out respChunkChoice
 	// One boundary memo per event: the root scan records every string and
 	// container boundary the descent then reads, so the nested levels take
-	// cached ends instead of re-walking the payload once per ancestor.
-	var memo chunkMemo
-	root, ok := scanJSONObjectScratchMemo(raw, *scratch, &memo)
+	// cached ends instead of re-walking the payload once per ancestor. The
+	// storage is caller-owned (a per-call local in the stream loop, like the
+	// span scratch) and only n/cur are reset: record writes starts[n] before
+	// advancing n and lookup reads k < n, so stale bytes past n can never be
+	// read and the 2 KiB frame zeroing per event is gone.
+	memo.n = 0
+	memo.cur = 0
+	root, ok := scanJSONObjectScratchMemo(raw, *scratch, memo)
 	if !ok {
 		return out, 0, false
 	}
@@ -1762,7 +1774,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 	if j >= len(raw) || raw[j] != '{' {
 		return out, 0, false
 	}
-	choiceObj, ok := scanJSONObjectAtMemo(raw, j, *scratch, &memo)
+	choiceObj, ok := scanJSONObjectAtMemo(raw, j, *scratch, memo)
 	if !ok {
 		return out, 0, false
 	}
@@ -1797,7 +1809,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 			elemEnd = end - 1
 			continue
 		}
-		nextObj, nok := scanJSONObjectAtMemo(raw, j, *scratch, &memo)
+		nextObj, nok := scanJSONObjectAtMemo(raw, j, *scratch, memo)
 		if !nok {
 			return out, 0, false
 		}
@@ -1813,7 +1825,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 	if deltaSpan.Start >= len(raw) || raw[deltaSpan.Start] != '{' {
 		return out, 0, false
 	}
-	deltaObj, ok := scanJSONObjectAtMemo(raw, deltaSpan.Start, *scratch, &memo)
+	deltaObj, ok := scanJSONObjectAtMemo(raw, deltaSpan.Start, *scratch, memo)
 	if !ok {
 		return out, 0, false
 	}
@@ -1853,7 +1865,7 @@ func scanRespChunkFacts(raw []byte, scratch *[]jsonSpan, esc *[]byte, acc *[]str
 		out.Delta.ReasoningContent = s
 	}
 	if haveToolCalls {
-		if !scanRespToolCalls(raw, toolCallsSpan, scratch, esc, acc, accIndex, argsPeak, &memo) {
+		if !scanRespToolCalls(raw, toolCallsSpan, scratch, esc, acc, accIndex, argsPeak, memo) {
 			return out, 0, false
 		}
 	}

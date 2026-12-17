@@ -416,9 +416,13 @@ func scanJSONValue(body []byte, i int) (int, bool) {
 // record guard keeps a hypothetical body-scale caller from ever storing a
 // truncated boundary, which would be a wrong end rather than a miss.
 //
-// One memo lives on one scanRespChunkFacts frame: it is per event, because
-// the scanner's line buffer is reused across events and a stale boundary
-// from an earlier chunk would name offsets of different bytes.
+// The memo is semantically per event, because the scanner's line buffer is
+// reused across events and a stale boundary from an earlier chunk would name
+// offsets of different bytes. The storage itself is caller-owned (the stream
+// loop holds one for the whole attempt, like the span scratch) and scanResp-
+// ChunkFacts resets n/cur per event: record writes starts[n] before advancing
+// n and lookup reads k < n, so the reused storage never exposes a stale
+// boundary, and the 2 KiB frame zeroing a per-event var paid is gone.
 type chunkMemo struct {
 	starts [256]int32
 	ends   [256]int32
