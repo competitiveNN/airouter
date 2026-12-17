@@ -128,3 +128,61 @@ func TestRouterPenalizeHostBacksOffTheWholeUpstream(t *testing.T) {
 		t.Fatalf("a success on the host must clear its backoff, got %q", got)
 	}
 }
+
+// TestRankPenaltySteadyAndIncidentStates pins rankPenaltyLocked's two paths. In
+// the steady state (no host errors) every provider resolves to (1.0, its static
+// modifier) and the per-pass memo is bypassed entirely, so a repeated provider
+// is stable. In the incident case (a penalized host) every provider on that host
+// carries the penalty and resolves identically, other hosts stay neutral, and
+// the static modifier still rides through.
+func TestRankPenaltySteadyAndIncidentStates(t *testing.T) {
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"nv1":   {URL: "https://integrate.api.nvidia.com/v1", PriorityModifier: 1.5},
+			"nv2":   {URL: "https://integrate.api.nvidia.com/v1/", PriorityModifier: 1.5},
+			"other": {URL: "https://api.kilo.ai/v1"},
+		},
+		Models: map[string]ModelConfig{"work": {Chain: []ModelEndpoint{
+			{Provider: "nv1", Model: "a"}, {Provider: "nv2", Model: "b"}, {Provider: "other", Model: "c"},
+		}}},
+	}
+	r := NewRouter(cfg, "")
+	t.Cleanup(r.Close)
+
+	rank := func(provider string) (float64, float64) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.rankPenaltyLocked(r.config.Load(), provider)
+	}
+
+	// Steady state: no host errors. Penalties neutral, modifiers from config.
+	if p, m := rank("nv1"); p != 1.0 || m != 1.5 {
+		t.Errorf("steady nv1 = (%v, %v), want (1, 1.5)", p, m)
+	}
+	if p, m := rank("nv2"); p != 1.0 || m != 1.5 {
+		t.Errorf("steady nv2 = (%v, %v), want (1, 1.5)", p, m)
+	}
+	if p, m := rank("other"); p != 1.0 || m != 1.0 {
+		t.Errorf("steady other = (%v, %v), want (1, 1)", p, m)
+	}
+
+	// Incident case: penalize the nvidia host. PenalizeHost takes the lock
+	// itself, so it runs outside the rank helper.
+	r.PenalizeHost(ModelEndpoint{Provider: "nv1", Model: "a"}, "i/o timeout")
+
+	p1, m1 := rank("nv1")
+	p2, m2 := rank("nv2")
+	po, _ := rank("other")
+	if p1 >= 1.0 || p2 >= 1.0 {
+		t.Errorf("incident: nvidia-host penalties = (%v, %v), want < 1", p1, p2)
+	}
+	if p1 != p2 {
+		t.Errorf("incident: same-host providers diverged (%v vs %v)", p1, p2)
+	}
+	if po != 1.0 {
+		t.Errorf("incident: other-host penalty = %v, want 1", po)
+	}
+	if m1 != 1.5 || m2 != 1.5 {
+		t.Errorf("incident: modifiers = (%v, %v), want (1.5, 1.5)", m1, m2)
+	}
+}

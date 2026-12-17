@@ -399,6 +399,19 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 // provider repeated across keys and models pays one lookup per pass.
 // Caller holds r.mu; the memo is reset at the top of every pass.
 func (r *Router) rankPenaltyLocked(cfg *Config, provider string) (penalty, modifier float64) {
+	// Steady state: no host carries errors, so every host penalty is 1.0 and
+	// there is no per-provider live value to memoize. The static modifier comes
+	// from the per-generation cache in one lookup; the memo (and its per-pass
+	// probe + insert) is pure overhead here. hostCooldowns is only mutated under
+	// r.mu and never during a ranking pass, so this holds for every endpoint of
+	// the pass.
+	if len(r.hostCooldowns) == 0 {
+		_, modifier := r.providerStaticLocked(cfg, provider)
+		return 1.0, modifier
+	}
+	// Incident case: some host is penalized. Memoize the (penalty, modifier)
+	// pair per provider so a provider repeated across keys and models pays one
+	// probe per pass instead of re-resolving the live penalty.
 	if provider == r.rankPenaltyLastProvider {
 		return r.rankPenaltyLast.penalty, r.rankPenaltyLast.modifier
 	}
@@ -409,10 +422,7 @@ func (r *Router) rankPenaltyLocked(cfg *Config, provider string) (penalty, modif
 	}
 	hk, modifier := r.providerStaticLocked(cfg, provider)
 	penalty = 1.0
-	// The host penalty only bites while some host carries errors. With an
-	// empty hostCooldowns — the steady state — every host penalty is 1.0, so
-	// the map probe inside hostPenaltyLocked is skipped for every endpoint.
-	if hk != "" && len(r.hostCooldowns) > 0 {
+	if hk != "" {
 		penalty = r.hostPenaltyLocked(hk)
 	}
 	if r.rankPenaltyMemo == nil {
