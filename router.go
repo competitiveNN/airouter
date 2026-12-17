@@ -287,8 +287,12 @@ type Router struct {
 	expandBuf        []ModelEndpoint
 	initialExpandBuf []ModelEndpoint
 	initialEligible  []ModelEndpoint
-	dedupeSeen       map[modelPair]bool
-	evictionItems    []sessionEvictItem
+	// chainOrderBuf backs chainOrderLocked's single-element answer under the
+	// write lock, so the hot selection path does not allocate a fresh slice
+	// per request. Read-lock callers pass their own stack buffer instead.
+	chainOrderBuf []string
+	dedupeSeen    map[modelPair]bool
+	evictionItems []sessionEvictItem
 	// expandCache memoizes config-generation-scoped API-key expansions. The
 	// cached slices are never handed out: callers receive a copy in their own
 	// scratch buffer, because ranking sorts the slice in place.
@@ -1099,7 +1103,8 @@ func (r *Router) SelectEndpointForTokens(logicalModel, sessionID string, require
 
 	// The chain this selection may consult: the one the client asked for. A
 	// request is never served from another profile's chain.
-	chains := r.chainOrderLocked(cfg, logicalModel)
+	chains := r.chainOrderLocked(cfg, logicalModel, r.chainOrderBuf)
+	r.chainOrderBuf = chains
 
 	for _, chainName := range chains {
 		nextChain, hasChain := cfg.Models[chainName]
@@ -1394,7 +1399,8 @@ func (r *Router) ContextCapacity(logicalModel string, promptTokens int) (fits bo
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	cfg := r.config.Load()
-	for _, name := range r.chainOrderLocked(cfg, logicalModel) {
+	var order [1]string
+	for _, name := range r.chainOrderLocked(cfg, logicalModel, order[:0]) {
 		chain, ok := cfg.Models[name]
 		if !ok {
 			continue
@@ -1412,18 +1418,27 @@ func (r *Router) ContextCapacity(logicalModel string, promptTokens int) (fits bo
 	return fits, largest
 }
 
-// chainOrderLocked returns the ordered chains a selection for logicalModel
-// should consult. It always returns exactly one chain: the one the client
-// requested. The client request is never switched to a different profile — a
-// smart session keeps walking the smart chain, cycling it when a pass runs
-// dry, until one of its models answers.
+// chainOrderLocked returns the chains a selection may consult: the requested
+// profile alone. A request is never switched to another profile — a smart
+// session keeps walking the smart chain, cycling it when a pass runs dry,
+// until one of its models answers.
+//
+// dst is a caller-owned buffer of at least one element (the write-lock
+// callers share r.chainOrderBuf; read-lock callers pass a stack array, since
+// concurrent readers must not share one buffer); the answer is written into
+// it so the path allocates nothing once warm.
 //
 // The caller must hold r.mu.
-func (r *Router) chainOrderLocked(cfg *Config, logicalModel string) []string {
+func (r *Router) chainOrderLocked(cfg *Config, logicalModel string, dst []string) []string {
 	if _, ok := cfg.Models[logicalModel]; !ok {
 		return nil
 	}
-	return []string{logicalModel}
+	if cap(dst) < 1 {
+		dst = make([]string, 1)
+	}
+	dst = dst[:1]
+	dst[0] = logicalModel
+	return dst
 }
 
 // ContextEligible reports how many chain members can carry a request of the
@@ -1446,7 +1461,8 @@ func (r *Router) ContextEligible(logicalModel string, promptTokens int) (eligibl
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	cfg := r.config.Load()
-	for _, name := range r.chainOrderLocked(cfg, logicalModel) {
+	var order [1]string
+	for _, name := range r.chainOrderLocked(cfg, logicalModel, order[:0]) {
 		chain, ok := cfg.Models[name]
 		if !ok {
 			continue
@@ -1503,7 +1519,7 @@ func (r *Router) clampPromptFloorLocked(cfg *Config, logicalModel string, floor 
 		return 0
 	}
 	largest := 0
-	for _, name := range r.chainOrderLocked(cfg, logicalModel) {
+	for _, name := range r.chainOrderLocked(cfg, logicalModel, r.chainOrderBuf) {
 		chain, ok := cfg.Models[name]
 		if !ok {
 			continue

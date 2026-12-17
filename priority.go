@@ -316,9 +316,11 @@ func (r *Router) rankEndpointsLocked(endpoints []ModelEndpoint) {
 		r.rankPenaltyMemo = make(map[string]rankPenaltyPair, 16)
 		r.rankProviderMemoCfg = cfg
 	} else {
-		for k := range r.rankPenaltyMemo {
-			delete(r.rankPenaltyMemo, k)
-		}
+		// The builtin clear, not a per-key delete loop: the memo is reset
+		// every pass (the live host penalty must be re-resolved, never
+		// cached across passes), and clear drops whole bucket groups in
+		// the runtime instead of re-hashing each key.
+		clear(r.rankPenaltyMemo)
 	}
 	r.rankPenaltyLastProvider = ""
 	for i := range endpoints {
