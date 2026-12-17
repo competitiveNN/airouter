@@ -1315,23 +1315,22 @@ func (r *Router) hostKeyLocked(cfg *Config, provider string) string {
 }
 
 // providerStaticLocked resolves a provider's two config-generation-static
-// values — its upstream host key and its priority modifier — in one map
+// values — its upstream host key and its priority modifier — in ONE map
 // lookup. Both are pure functions of the loaded config, so they are resolved
-// once per generation into an immutable cache published atomically; the
-// ranking pass used to pay a cfg.Providers lookup for the modifier plus a
-// cache lookup for the host key per distinct provider per pass. A provider
-// absent from the config (or a nil config) reads as ("", 1.0), matching
-// ProviderPriorityModifier's neutral resolution.
+// once per generation into an immutable cache published atomically; they ride
+// in a single map[string]providerStatics, so a lookup pays one string hash and
+// one map probe instead of the two this used to cost (a modifiers map plus a
+// byProvider map). A provider absent from the config (or a nil config) reads
+// as ("", 1.0), matching ProviderPriorityModifier's neutral resolution.
 func (r *Router) providerStaticLocked(cfg *Config, provider string) (string, float64) {
 	if cfg == nil {
 		return "", 1.0
 	}
-	c := r.providerCache(cfg)
-	modifier, ok := c.modifiers[provider]
+	st, ok := r.providerCache(cfg).statics[provider]
 	if !ok {
-		modifier = 1.0
+		return "", 1.0
 	}
-	return c.byProvider[provider], modifier
+	return st.hostKey, st.modifier
 }
 
 // providerCache returns the statics cache for cfg, building and publishing
@@ -1343,29 +1342,37 @@ func (r *Router) providerCache(cfg *Config) *hostKeyCache {
 	}
 	// The cache belongs to the config that was loaded when it was built.
 	// A reload swaps the config pointer, so the mapping is rebuilt and
-	// published atomically: the maps are immutable once stored, so readers
-	// under the read lock never see a half-built one.
-	byProvider := make(map[string]string, len(cfg.Providers))
-	modifiers := make(map[string]float64, len(cfg.Providers))
+	// published atomically: the map is immutable once stored, so readers
+	// under the read lock never see a half-built one. The modifier is set for
+	// every provider; the host key only for one with a resolvable URL, so an
+	// empty-URL provider keeps a neutral host key and its configured modifier.
+	statics := make(map[string]providerStatics, len(cfg.Providers))
 	for name, pc := range cfg.Providers {
-		modifiers[name] = ProviderPriorityModifier(cfg, name)
-		url := normalizeUpstreamURL(pc.URL)
-		if url == "" {
-			continue
+		st := providerStatics{modifier: ProviderPriorityModifier(cfg, name)}
+		if url := normalizeUpstreamURL(pc.URL); url != "" {
+			st.hostKey = "host:" + url
 		}
-		byProvider[name] = "host:" + url
+		statics[name] = st
 	}
-	c = &hostKeyCache{cfg: cfg, byProvider: byProvider, modifiers: modifiers}
+	c = &hostKeyCache{cfg: cfg, statics: statics}
 	r.hostKeys.Store(c)
 	return c
 }
 
-// hostKeyCache is the provider -> host key / priority-modifier mapping of one
-// config version. Both maps are immutable once published.
+// hostKeyCache is the provider -> (upstream host key, priority modifier)
+// mapping of one config version. The map is immutable once published.
 type hostKeyCache struct {
-	cfg        *Config
-	byProvider map[string]string
-	modifiers  map[string]float64
+	cfg     *Config
+	statics map[string]providerStatics
+}
+
+// providerStatics bundles the two config-generation-static per-provider values
+// the ranking needs: the upstream host key (the host-penalty unit) and the
+// static priority modifier. They always resolve together, so they live in one
+// map entry and cost one lookup.
+type providerStatics struct {
+	hostKey  string
+	modifier float64
 }
 
 // normalizeUpstreamURL reduces a provider URL to the thing two providers share
