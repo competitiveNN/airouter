@@ -70,6 +70,20 @@ type responsesStreamWriter struct {
 	// frame is the reused emit scratch: one buffer holds the framing and
 	// the payload of the next event, so a text delta costs no allocation.
 	frame []byte
+	// textPrefix holds the constant half of a text-delta frame: the
+	// whole frame up to (but excluding) the varying sequence number,
+	// plus everything from the sequence number's terminator through the
+	// "delta": label. emitTextDelta copies textPrefix[:cut], appends the
+	// sequence number digits, then appends textPrefix[cut:], so the
+	// per-delta frame rebuild appends one constant run instead of
+	// re-encoding the "event:"/"data:"/"type" literals and the
+	// (stream-stable) item_id on every delta. The sequence number digits
+	// and the JSON-encoded delta text are the only per-delta bytes.
+	// Built lazily on the first text delta, after itemID has minted
+	// msgID, so it is in lockstep with the writer's lifetime (the
+	// writer is per-attempt and single-goroutine).
+	textPrefix []byte
+	textCut    int
 	// frameSlot is the pooled holder backing frame, so recycling commits
 	// the grown slice back without a fresh pointer. nil for a writer
 	// whose frame was never drawn from the pool (or was already returned).
@@ -1174,18 +1188,14 @@ func (s *responsesStreamWriter) textDelta(text string) {
 func (s *responsesStreamWriter) text() string { return s.acc.String() }
 
 func (s *responsesStreamWriter) emitTextDelta(text string) {
+	if s.textPrefix == nil {
+		s.ensureTextDeltaPrefixes()
+	}
 	frame := s.frame[:0]
-	frame = append(frame, "event: "...)
-	frame = append(frame, evOutputTextDelta...)
-	frame = append(frame, "\ndata: "...)
-	frame = append(frame, `{"type":`...)
-	frame = appendJSONString(frame, evOutputTextDelta)
-	frame = append(frame, `,"sequence_number":`...)
+	frame = append(frame, s.textPrefix[:s.textCut]...)
 	frame = strconv.AppendInt(frame, int64(s.seq), 10)
 	s.seq++
-	frame = append(frame, `,"item_id":`...)
-	frame = appendJSONString(frame, s.itemID())
-	frame = append(frame, `,"delta":`...)
+	frame = append(frame, s.textPrefix[s.textCut:]...)
 	frame = appendJSONEncoded(frame, unsafe.Slice(unsafe.StringData(text), len(text)))
 	frame = append(frame, '}', '\n', '\n')
 	s.frame = frame
@@ -1193,6 +1203,30 @@ func (s *responsesStreamWriter) emitTextDelta(text string) {
 		return
 	}
 	s.flusher.Flush()
+}
+
+// ensureTextDeltaPrefixes materializes the constant part of a text-delta
+// frame as one buffer: everything from the start through the
+// "sequence_number": label, plus everything from the sequence number's
+// terminator through the "delta": label. emitTextDelta splices the
+// (varying) sequence number digits between them (cut marks the end of
+// the first part) and appends the JSON-encoded delta text.
+func (s *responsesStreamWriter) ensureTextDeltaPrefixes() {
+	id := s.itemID()
+	// One allocation for the constant prefix: the frame's constant part
+	// (~150B) fits the pre-sized capacity, so it never grows.
+	buf := make([]byte, 0, 256)
+	buf = append(buf, "event: "...)
+	buf = append(buf, evOutputTextDelta...)
+	buf = append(buf, "\ndata: "...)
+	buf = append(buf, `{"type":`...)
+	buf = appendJSONString(buf, evOutputTextDelta)
+	buf = append(buf, `,"sequence_number":`...)
+	s.textCut = len(buf)
+	buf = append(buf, `,"item_id":`...)
+	buf = appendJSONString(buf, id)
+	buf = append(buf, `,"delta":`...)
+	s.textPrefix = buf
 }
 
 // itemID returns the id of the open message item. It is stable for the life
