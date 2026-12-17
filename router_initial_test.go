@@ -290,7 +290,48 @@ func TestInitialPickDefaultTopKWhenUnset(t *testing.T) {
 	}
 }
 
-// assertAllDepthsUsed fails if any of the given depths was never selected.
+// TestInitialPickDedupesMultiKeysToOneSlot pins the invariant the raw-chain
+// initial pick leans on: a multi-key provider occupies ONE slot in the elite
+// tier, not one per API key. Every key of a model is the same endpoint at key
+// index 0 (Key() is provider:model), so if the tier were filled with that
+// provider's keys, every new session would land on that one model and the
+// jitter would spread nothing. The multi-key provider is the head of the tie
+// group, so a tier full of its keys crowds both siblings out.
+func TestInitialPickDedupesMultiKeysToOneSlot(t *testing.T) {
+	topK := 3
+	chain := []ModelEndpoint{
+		{Provider: "heavy", Model: "mk", Intelligence: f64(40)},
+		{Provider: "p0", Model: "m", Intelligence: f64(40)},
+		{Provider: "p1", Model: "m", Intelligence: f64(40)},
+	}
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"heavy": {URL: "https://x", APIKeyEnvs: []string{"K0", "K1", "K2"}},
+			"p0":    {URL: "https://x", APIKeyEnv: "K"},
+			"p1":    {URL: "https://x", APIKeyEnv: "K"},
+		},
+		Preferences: &Preferences{TopKJitter: &topK},
+		Models:      map[string]ModelConfig{"work": {Chain: chain}},
+	}
+	r := NewRouter(cfg, "")
+	t.Cleanup(r.Close)
+
+	counts := map[string]int{}
+	const n = 300
+	for i := 0; i < n; i++ {
+		ep, _ := r.SelectEndpoint("work", fmt.Sprintf("s-%d", i), false, map[string]bool{})
+		if ep == nil {
+			t.Fatal("no endpoint for new session")
+		}
+		counts[ep.Key()]++
+	}
+	if counts["heavy:mk"] == 0 {
+		t.Error("the multi-key head of the tie group never received a session")
+	}
+	if counts["p0:m"] == 0 || counts["p1:m"] == 0 {
+		t.Errorf("a sibling model got zero sessions; the multi-key provider crowded the tier: %v", counts)
+	}
+}
 func assertAllDepthsUsed(t *testing.T, counts map[int]int, total int, depths ...int) {
 	t.Helper()
 	for _, d := range depths {
