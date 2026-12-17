@@ -297,6 +297,13 @@ type Router struct {
 	// scratch buffer, because ranking sorts the slice in place.
 	expandCache    map[string][]ModelEndpoint
 	expandCacheCfg *Config
+	// chainUnique memoizes, per config generation, whether a logical model's
+	// raw chain is free of repeated (provider, model) pairs, so the initial
+	// pick can skip the dedupe pass for a repeat-free chain (chainUniqueLocked).
+	// A repeat-free chain's eligible subset is repeat-free too, so the dedupe --
+	// a safety net for a hand-edited chain that repeats a model -- is a no-op.
+	chainUnique    map[string]bool
+	chainUniqueCfg *Config
 	// hostKeys caches the provider -> upstream host key mapping for the
 	// config currently loaded. The ranking asks for it once per endpoint,
 	// and building the key allocated a string every time.
@@ -1667,6 +1674,42 @@ func (r *Router) dedupeByModelLocked(endpoints []ModelEndpoint) []ModelEndpoint 
 	return out
 }
 
+// chainUniqueLocked reports whether the named logical model's raw chain is free
+// of repeated (provider, model) pairs, memoized per config generation. The
+// initial pick only needs dedupeByModelLocked as a safety net for a hand-edited
+// chain that repeats a model; a chain with no repeats needs none, and a filtered
+// subset of a repeat-free chain is still repeat-free. Walking the chain once per
+// generation turns that question into a cached bit instead of a map pass on
+// every selection. The check reuses the dedupe's seen buffer: the two never run
+// at the same instant (this decides WHETHER dedupe runs) and both are under the
+// router's write lock. Caller holds r.mu.
+func (r *Router) chainUniqueLocked(cfg *Config, name string, chain []ModelEndpoint) bool {
+	if r.chainUniqueCfg != cfg {
+		r.chainUnique = make(map[string]bool)
+		r.chainUniqueCfg = cfg
+	}
+	if u, ok := r.chainUnique[name]; ok {
+		return u
+	}
+	seen := r.dedupeSeen
+	if seen == nil {
+		seen = make(map[modelPair]bool, len(chain))
+		r.dedupeSeen = seen
+	}
+	clear(seen)
+	u := true
+	for i := range chain {
+		p := modelPair{provider: chain[i].Provider, model: chain[i].Model}
+		if seen[p] {
+			u = false
+			break
+		}
+		seen[p] = true
+	}
+	r.chainUnique[name] = u
+	return u
+}
+
 // modelPair identifies a model within a chain without building a key string.
 type modelPair struct {
 	provider string
@@ -1705,10 +1748,16 @@ func (r *Router) selectInitialEndpoint(logicalModel, sessionID string, chain *Mo
 
 	r.rankEndpointsLocked(eligible)
 	// One entry per MODEL, key index 0. The raw chain is already one entry per
-	// (provider, model), so this is a no-op for a well-formed chain; it stays
-	// as the guarantee that a hand-edited chain repeating a model cannot fill
-	// the elite tier with duplicates of it and hide the spread.
-	eligible = r.dedupeByModelLocked(eligible)
+	// (provider, model) for any config that went through prepareEndpoints, so
+	// the dedupe is a no-op there; it is the safety net for a hand-edited chain
+	// that repeats a model. The per-generation uniqueness flag lets a repeat-free
+	// chain skip the map pass entirely -- a filtered subset of a repeat-free
+	// chain is still repeat-free -- while a chain that DOES repeat a model keeps
+	// the dedupe, so the elite tier can never be filled with duplicates of one
+	// model hiding the spread.
+	if !r.chainUniqueLocked(r.config.Load(), logicalModel, chain.Chain) {
+		eligible = r.dedupeByModelLocked(eligible)
+	}
 	k := r.config.Load().Preferences.TopKJitterValue()
 	ep := pickTopKJitteredLocked(eligible, logicalModel, sessionID, k)
 	if ep == nil {
