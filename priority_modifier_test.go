@@ -173,6 +173,71 @@ func TestProviderPriorityModifierResolution(t *testing.T) {
 	}
 }
 
+// TestProviderStaticCacheMergedResolution pins the merged per-provider static
+// cache: the host key and the priority modifier ride in ONE map entry, so a
+// lookup must return exactly the pair the two-map cache used to produce. Every
+// provider shape must resolve identically -- URL + modifier, EMPTY url +
+// modifier (neutral host key, configured modifier kept), URL with no modifier
+// (neutral 1.0), a provider absent from the config, and a nil config. It also
+// pins URL normalization and the per-generation rebuild: a config swap must not
+// read the previous generation's modifier.
+func TestProviderStaticCacheMergedResolution(t *testing.T) {
+	static := func(r *Router, cfg *Config, provider string) (string, float64) {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		return r.providerStaticLocked(cfg, provider)
+	}
+
+	// URL normalization: scheme/host/path, trailing slash and case folded.
+	cfg := &Config{Providers: map[string]ProviderConfig{
+		"pmod":   {URL: "https://Upstage.invalid/API/", APIKeyEnv: "K", PriorityModifier: 2.5},
+		"pempty": {URL: "", APIKeyEnv: "K", PriorityModifier: 0.5},
+		"pnomod": {URL: "https://plain", APIKeyEnv: "K"},
+	}}
+	r := NewRouter(cfg, "")
+	defer r.Close()
+
+	type want struct {
+		host string
+		mod  float64
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  *Config
+		prov string
+		w    want
+	}{
+		{"url + modifier", cfg, "pmod", want{"host:https://upstage.invalid/api", 2.5}},
+		{"empty url keeps modifier", cfg, "pempty", want{"", 0.5}},
+		{"url without modifier is neutral", cfg, "pnomod", want{"host:https://plain", 1.0}},
+		{"absent provider", cfg, "nope", want{"", 1.0}},
+		{"nil config", nil, "pmod", want{"", 1.0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host, mod := static(r, tc.cfg, tc.prov)
+			if host != tc.w.host || mod != tc.w.mod {
+				t.Fatalf("providerStaticLocked(%q) = (%q, %v), want (%q, %v)",
+					tc.prov, host, mod, tc.w.host, tc.w.mod)
+			}
+		})
+	}
+
+	// Per-generation rebuild: swapping the config pointer must not read the
+	// previous generation's modifier.
+	old := cfg
+	reloaded := &Config{Providers: map[string]ProviderConfig{
+		"pmod": {URL: "https://upstage.invalid/api", APIKeyEnv: "K", PriorityModifier: 7.0},
+	}}
+	r.config.Store(reloaded)
+	if host, mod := static(r, reloaded, "pmod"); host != "host:https://upstage.invalid/api" || mod != 7.0 {
+		t.Fatalf("after reload: (%q, %v), want (host, 7): stale generation read", host, mod)
+	}
+	// The old generation's cache must still answer from its own pointer.
+	if host, mod := static(r, old, "pmod"); host != "host:https://upstage.invalid/api" || mod != 2.5 {
+		t.Fatalf("old generation: (%q, %v), want (host, 2.5)", host, mod)
+	}
+}
+
 func TestPriorityModifierValidation(t *testing.T) {
 	base := func(mod float64) *Config {
 		return &Config{

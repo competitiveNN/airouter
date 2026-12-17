@@ -409,7 +409,10 @@ func (r *Router) rankPenaltyLocked(cfg *Config, provider string) (penalty, modif
 	}
 	hk, modifier := r.providerStaticLocked(cfg, provider)
 	penalty = 1.0
-	if hk != "" {
+	// The host penalty only bites while some host carries errors. With an
+	// empty hostCooldowns — the steady state — every host penalty is 1.0, so
+	// the map probe inside hostPenaltyLocked is skipped for every endpoint.
+	if hk != "" && len(r.hostCooldowns) > 0 {
 		penalty = r.hostPenaltyLocked(hk)
 	}
 	if r.rankPenaltyMemo == nil {
