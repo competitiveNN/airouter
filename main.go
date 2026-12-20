@@ -119,6 +119,7 @@ func main() {
 	mux.HandleFunc("/chat/completions", gateway.HandleWebChatCompletions)
 	mux.HandleFunc("/chat/responses", gateway.HandleWebChatResponses)
 	mux.HandleFunc("/chat/models", gateway.HandleWebChatModels)
+	mux.HandleFunc("/chat/discover", gateway.HandleWebChatDiscover)
 	mux.HandleFunc("/v1/models", gateway.HandleModels)
 	mux.HandleFunc("/v1/chat/completions", gateway.HandleChatCompletions)
 	mux.HandleFunc("/v1/responses", gateway.HandleResponses)

@@ -35,14 +35,18 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -273,6 +277,351 @@ func (g *GatewayContext) HandleWebChatModels(w http.ResponseWriter, r *http.Requ
 	}
 	w.WriteHeader(chatProxyStatus(resp.StatusCode))
 	w.Write(upstreamBody)
+}
+
+// ---- local endpoint discovery -----------------------------------------
+
+// Discovery is an on-demand liveness scan of this host's loopback
+// listeners, not an upstream model attempt. Its per-probe and overall
+// budgets are therefore detector timeouts in the same category as the
+// stream idle watchdog: a slow or silent candidate is simply omitted,
+// the deadline never reaches a chat client as "context deadline
+// exceeded", and no healthy generation is killed. The real proxy path
+// (chatHTTPClient and the 30s self-derived deadline floor) is untouched.
+// The short budget also bounds the goroutines and sockets held against a
+// blackhole listener, so a scan cannot park resources for minutes.
+const (
+	discoveryProbeTimeout = 3 * time.Second
+	discoveryScanBudget   = 15 * time.Second
+	discoveryConcurrency  = 64
+)
+
+// discoverProcFiles are the Linux listener tables. /proc/net/tcp[6] is
+// network-namespace-wide and world-readable, so no root or per-process
+// inode matching is needed to enumerate every listening socket.
+var discoverProcFiles = []string{"/proc/net/tcp", "/proc/net/tcp6"}
+
+// discoverFallbackPorts are probed only when procfs enumeration yields
+// nothing (non-Linux or an unreadable /proc). On Linux the authoritative
+// listener set already covers arbitrary ports, so closed fallback ports
+// are not scanned.
+var discoverFallbackPorts = []int{
+	11434, // Ollama
+	1234,  // LM Studio
+	8080,  // llama.cpp / LocalAI / generic
+	8000,  // vLLM / FastChat / generic
+	8001,
+	5000, // text-generation-webui API
+	5001, // KoboldCpp / text-generation-webui
+	7860, // text-generation-webui Gradio (usually not OpenAI; skipped if so)
+	9997, // Xinference
+	1337, // Jan
+	4891, // GPT4All
+	8081,
+	8082,
+	18080,
+}
+
+// chatDiscoverClient probes loopback candidates. It is separate from
+// chatHTTPClient so discovery traffic never shares the floored proxy
+// transport budgets; the per-request context bounds every probe.
+var chatDiscoverClient = &http.Client{
+	Transport: &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	},
+}
+
+type discoveredEndpoint struct {
+	URL    string   `json:"url"`
+	Name   string   `json:"name"`
+	Models []string `json:"models"`
+	Port   int      `json:"port"`
+}
+
+type discoverResponse struct {
+	Discovered   []discoveredEndpoint `json:"discovered"`
+	ScannedPorts int                  `json:"scanned_ports"`
+	TookMS       int64                `json:"took_ms"`
+}
+
+// HandleWebChatDiscover scans this machine for local OpenAI-compatible
+// servers so the chat UI can offer them without the user typing a port.
+// It is authenticated like the other /chat surfaces and is read-only:
+// it never mutates router/cooldown state and never forwards the gateway
+// key to a probed host.
+func (g *GatewayContext) HandleWebChatDiscover(w http.ResponseWriter, r *http.Request) {
+	if !g.checkAuth(r) {
+		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeAPIError(w, 405, "Method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+
+	// The request carries no required body; cap and discard it so the
+	// connection is handled consistently with the other chat proxies.
+	r.Body = http.MaxBytesReader(w, r.Body, chatMaxRequestBytes)
+	if _, err := io.ReadAll(r.Body); err != nil {
+		writeAPIError(w, 413, "Request body too large", "invalid_request_error", "request_too_large")
+		return
+	}
+
+	ports := []int{}
+	if g.discoverPorts != nil {
+		ports = g.discoverPorts()
+	} else {
+		ports = listeningLocalPorts()
+	}
+	selfPort := discoverSelfPort(r.Host)
+
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), discoveryScanBudget)
+	defer cancel()
+	found := discoverLocalEndpoints(ctx, ports, selfPort)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(discoverResponse{
+		Discovered:   found,
+		ScannedPorts: len(ports),
+		TookMS:       time.Since(started).Milliseconds(),
+	})
+}
+
+// listeningLocalPorts returns the unique, sorted set of TCP ports this
+// host is listening on, merged with the fallback list only when procfs
+// enumeration produced nothing.
+func listeningLocalPorts() []int {
+	seen := make(map[int]struct{})
+	ports := make([]int, 0)
+	add := func(p int) {
+		if p <= 0 || p > 65535 {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		ports = append(ports, p)
+	}
+
+	for _, path := range discoverProcFiles {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		for _, p := range parseProcListeningPorts(f) {
+			add(p)
+		}
+		_ = f.Close()
+	}
+
+	if len(ports) == 0 {
+		for _, p := range discoverFallbackPorts {
+			add(p)
+		}
+	}
+
+	sort.Ints(ports)
+	return ports
+}
+
+// parseProcListeningPorts decodes LISTEN (state 0A) ports from one
+// /proc/net/tcp[6] stream. The local address field is IPHEX:PORTHEX,
+// with the port after the final colon; malformed lines are skipped.
+func parseProcListeningPorts(r io.Reader) []int {
+	ports := make([]int, 0)
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 4 || fields[3] != "0A" {
+			continue
+		}
+		local := fields[1]
+		idx := strings.LastIndex(local, ":")
+		if idx < 0 || idx+1 >= len(local) {
+			continue
+		}
+		port64, err := strconv.ParseUint(local[idx+1:], 16, 16)
+		if err != nil || port64 == 0 {
+			continue
+		}
+		ports = append(ports, int(port64))
+	}
+	return ports
+}
+
+// discoverSelfPort returns the loopback port the client used to reach
+// this gateway, so a same-host scan does not probe the gateway itself.
+// It returns 0 when the Host has no loopback port (remote access or a
+// bare hostname); in that case the gateway's own auth 401 keeps it out of
+// the keyless results.
+func discoverSelfPort(host string) int {
+	if host == "" {
+		return 0
+	}
+	h, portStr, err := net.SplitHostPort(host)
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0
+	}
+	if h == "" || strings.EqualFold(h, "localhost") {
+		return port
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return port
+	}
+	return 0
+}
+
+// discoverLocalEndpoints probes the given ports concurrently, skipping
+// excludePort (the gateway's own listener), and returns the discovered
+// servers in candidate (ascending port) order.
+func discoverLocalEndpoints(ctx context.Context, ports []int, excludePort int) []discoveredEndpoint {
+	candidates := make([]int, 0, len(ports))
+	seen := make(map[int]struct{}, len(ports))
+	for _, p := range ports {
+		if p <= 0 || p > 65535 || p == excludePort {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		candidates = append(candidates, p)
+	}
+
+	sem := make(chan struct{}, discoveryConcurrency)
+	results := make([]*discoveredEndpoint, len(candidates))
+	var wg sync.WaitGroup
+
+	for i, port := range candidates {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return collectDiscovered(results)
+		}
+		wg.Add(1)
+		go func(i, port int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[i] = probeLocalEndpoint(ctx, "127.0.0.1", port)
+		}(i, port)
+	}
+	wg.Wait()
+	return collectDiscovered(results)
+}
+
+func collectDiscovered(results []*discoveredEndpoint) []discoveredEndpoint {
+	found := make([]discoveredEndpoint, 0, len(results))
+	for _, r := range results {
+		if r != nil {
+			found = append(found, *r)
+		}
+	}
+	return found
+}
+
+// probeLocalEndpoint identifies one loopback port. It tries the standard
+// OpenAI base (/v1/models) then a root-mounted /models, returning the
+// working base URL and advertised model ids. A transport error or probe
+// timeout ends probing for that port (the root path shares the host).
+// Non-200 or non-list responses simply fall through; a 401/403 server is
+// not auto-added because its key is unknown (the user adds it manually).
+func probeLocalEndpoint(parent context.Context, host string, port int) *discoveredEndpoint {
+	attempts := []struct {
+		modelsURL string
+		baseURL   string
+	}{
+		{fmt.Sprintf("http://%s:%d/v1/models", host, port), fmt.Sprintf("http://%s:%d/v1", host, port)},
+		{fmt.Sprintf("http://%s:%d/models", host, port), fmt.Sprintf("http://%s:%d", host, port)},
+	}
+
+	for _, attempt := range attempts {
+		ctx, cancel := context.WithTimeout(parent, discoveryProbeTimeout)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, attempt.modelsURL, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := chatDiscoverClient.Do(req)
+		if err != nil {
+			cancel()
+			return nil
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		cancel()
+		if readErr != nil {
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			continue
+		}
+		models, ok := parseDiscoveredModels(body)
+		if !ok {
+			continue
+		}
+		return &discoveredEndpoint{
+			URL:    attempt.baseURL,
+			Name:   discoverEndpointName(port),
+			Models: models,
+			Port:   port,
+		}
+	}
+	return nil
+}
+
+// parseDiscoveredModels leniently decodes an OpenAI model list:
+// {"data":[{"id":...}]} or {"data":["..."]}, or a bare array of either.
+// An empty data array is still a recognized (if unloaded) server. HTML or
+// an unrelated JSON object reports false so SPAs and other services are
+// not mistaken for model endpoints.
+func parseDiscoveredModels(body []byte) ([]string, bool) {
+	var object struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &object); err == nil && object.Data != nil {
+		return discoveredModelIDs(object.Data), true
+	}
+
+	var array []json.RawMessage
+	if err := json.Unmarshal(body, &array); err == nil && array != nil {
+		return discoveredModelIDs(array), true
+	}
+
+	return nil, false
+}
+
+func discoveredModelIDs(items []json.RawMessage) []string {
+	ids := make([]string, 0, len(items))
+	for _, raw := range items {
+		var s string
+		if json.Unmarshal(raw, &s) == nil && s != "" {
+			ids = append(ids, s)
+			continue
+		}
+		var m struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &m) == nil && m.ID != "" {
+			ids = append(ids, m.ID)
+		}
+	}
+	return ids
+}
+
+func discoverEndpointName(port int) string {
+	return "Local server (:" + strconv.Itoa(port) + ")"
 }
 
 // handleChatProxy is the shared proxy. It authenticates the caller,
@@ -830,6 +1179,9 @@ select, input[type=text] { background: #1b1e24; color: #e6e6e6; border: 1px soli
 .ep-row input { width: 100%; background: #1b1e24; color: #e6e6e6; border: 1px solid #333842; border-radius: 6px; padding: 6px; font: inherit; }
 .ep-actions { display: flex; gap: 8px; margin-top: 8px; }
 .hint { font-size: 12px; color: #8b93a1; margin: 8px 0; }
+.discover-bar { display: flex; gap: 8px; align-items: center; margin: 10px 0 6px; flex-wrap: wrap; }
+.discover-bar .hint { margin: 0; flex: 1; min-width: 220px; }
+.discover-models { font-size: 12px; color: #a8b2c0; margin: 2px 0; word-break: break-all; }
 .bench-table { border-collapse: collapse; font-size: 12px; margin-top: 6px; }
 .bench-table th, .bench-table td { border: 1px solid #2a2e36; padding: 3px 8px; text-align: right; white-space: nowrap; }
 .bench-table th { color: #8b93a1; font-weight: normal; }
@@ -885,6 +1237,11 @@ select, input[type=text] { background: #1b1e24; color: #e6e6e6; border: 1px soli
   <div id="modal">
     <h2>Remote API endpoints</h2>
     <div class="hint">Each endpoint is any OpenAI-compatible API (base URL including /v1). The default endpoint is this gateway, exposing the smart / work / fast / large models. Keys are stored in this browser only.</div>
+    <div class="discover-bar">
+      <button id="ep-discover" type="button">Discover local servers</button>
+      <span id="discover-status" class="hint">Scans this machine for local OpenAI-compatible servers (Ollama, llama.cpp, vLLM, LM Studio, ...) and lists them here so you can add one without typing its port.</span>
+    </div>
+    <div id="discover-results"></div>
     <div id="endpoint-list"></div>
     <button id="ep-add">Add endpoint</button>
     <div style="margin-top:12px;text-align:right"><button id="modal-close">Close</button></div>
@@ -1197,6 +1554,117 @@ function renderSettings() {
       persistUI();
     };
     box.appendChild(row);
+  });
+}
+
+// ---------- local endpoint discovery ----------
+
+var discoverRan = false;
+var lastDiscoverFound = [];
+
+function normalizeEndpointURL(u) {
+  return String(u == null ? '' : u).trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function endpointURLExists(url) {
+  var n = normalizeEndpointURL(url);
+  if (!n) return false;
+  for (var i = 0; i < endpoints.length; i++) {
+    if (normalizeEndpointURL(endpoints[i].url) === n) return true;
+  }
+  return false;
+}
+
+function renderDiscoverResults(found) {
+  var box = $('discover-results');
+  if (!box) return;
+  lastDiscoverFound = Array.isArray(found) ? found : [];
+  box.innerHTML = '';
+  if (!lastDiscoverFound.length) return;
+  lastDiscoverFound.forEach(function (d) {
+    var row = document.createElement('div');
+    row.className = 'ep-row';
+    var models = Array.isArray(d.models) ? d.models : [];
+    var shown = models.slice(0, 10).map(function (m) { return esc(m); }).join(', ');
+    if (models.length > 10) shown += ', ...';
+    if (!models.length) shown = 'no models reported; you can still add it and refresh later';
+    var title = d.name || d.url || 'Local server';
+    row.innerHTML =
+      '<div><strong>' + esc(title) + '</strong></div>' +
+      '<div class="hint" style="margin:2px 0">' + esc(d.url || '') + '</div>' +
+      '<div class="discover-models">Models: ' + shown + '</div>' +
+      '<div class="ep-actions"><button type="button" class="discover-add">Add endpoint</button></div>';
+    var addBtn = row.querySelector('.discover-add');
+    function syncAdded() {
+      if (endpointURLExists(d.url)) {
+        addBtn.textContent = 'Added';
+        addBtn.disabled = true;
+      } else {
+        addBtn.textContent = 'Add endpoint';
+        addBtn.disabled = false;
+      }
+    }
+    syncAdded();
+    addBtn.onclick = function () {
+      if (endpointURLExists(d.url)) return;
+      var ep = {
+        id: newId('ep'),
+        name: d.name || d.url,
+        url: d.url,
+        api_key: '',
+        models: models.slice()
+      };
+      endpoints.push(ep);
+      save(LS_ENDPOINTS, endpoints);
+      ui.endpointId = ep.id;
+      renderSettings();
+      renderEndpoints();
+      refreshModels();
+      persistUI();
+      renderDiscoverResults(lastDiscoverFound);
+    };
+    box.appendChild(row);
+  });
+}
+
+function discoverLocal() {
+  var btn = $('ep-discover');
+  var status = $('discover-status');
+  var results = $('discover-results');
+  if (!btn) return;
+  var label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Scanning...';
+  if (status) { status.className = 'hint'; status.textContent = 'Scanning local ports for OpenAI-compatible servers...'; }
+  if (results) results.innerHTML = '';
+  fetch(apiUrl('/chat/discover'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  }).then(function (resp) {
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return resp.json();
+  }).then(function (obj) {
+    var found = (obj && Array.isArray(obj.discovered)) ? obj.discovered : [];
+    renderDiscoverResults(found);
+    if (status) {
+      status.className = 'hint';
+      if (found.length) {
+        status.textContent = 'Found ' + found.length + ' local server' + (found.length === 1 ? '' : 's') + '.';
+      } else {
+        status.textContent = 'No local OpenAI-compatible servers found. Start Ollama, llama.cpp, vLLM or LM Studio, then Rescan.';
+      }
+    }
+    btn.textContent = 'Rescan';
+    btn.disabled = false;
+    discoverRan = true;
+  }).catch(function (err) {
+    if (status) {
+      status.className = 'bench-error';
+      status.textContent = 'Discovery failed: ' + (err && err.message ? err.message : String(err));
+    }
+    btn.textContent = label;
+    btn.disabled = false;
   });
 }
 
@@ -2160,6 +2628,7 @@ function init() {
   $('settings-btn').onclick = function () {
     renderSettings();
     $('modal-backdrop').style.display = 'flex';
+    if (!discoverRan) discoverLocal();
   };
   $('modal-close').onclick = function () {
     $('modal-backdrop').style.display = 'none';
@@ -2172,6 +2641,7 @@ function init() {
     save(LS_ENDPOINTS, endpoints);
     renderSettings();
   };
+  $('ep-discover').onclick = discoverLocal;
   updateComposer();
   $('prompt').focus();
 }
