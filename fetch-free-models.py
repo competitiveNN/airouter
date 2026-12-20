@@ -3918,6 +3918,12 @@ def benchmarks_table(models: list[dict[str, Any]], limit: int = 15) -> str:
     lines = ["model | intelligence | released"]
     for m in ranked:
         lines.append(f"{m.get('id')} | {m.get('intelligence')} | {m.get('released')}")
+    # Also show the size hint for each reference so the agent calibrates it.
+    lines.append("")
+    lines.append("size hints (B params, if known):")
+    for m in ranked[:15]:
+        p = guess_param_count(str(m.get("id", "")))
+        lines.append(f"{m.get('id')} | ~{p}B")
     return "\n".join(lines)
 
 
@@ -4088,7 +4094,8 @@ def browse_benchmarks(model_id, reference="", llm_func=None, **kw) -> str | None
         "scale as the reference models. Calibrate by size and release date: "
         "under 5B params score under 5, 5-10B under 8, 10-30B under 15, "
         "30-70B under 30, 70B+ up to 60; older models score lower than "
-        "newer ones of similar size. Reply with a single number between 0 and 100."
+        "newer ones of similar size, so a 2025 model should score below a "
+        "2026 model of the same size. Reply with a single number between 0 and 100."
     )
     try:
         return llm_func(prompt)
