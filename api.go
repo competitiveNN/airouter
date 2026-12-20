@@ -354,6 +354,11 @@ type GatewayContext struct {
 	// client still gets a usable answer instead of a degraded message.
 	lastRespMu sync.Mutex
 	lastResp   map[string]*cachedResponse
+
+	// discoverPorts, when non-nil, overrides the listening-port set used
+	// by the web-chat discovery handler. Nil in production (enumerate
+	// this host); tests inject a fixed list for a hermetic, fast scan.
+	discoverPorts func() []int
 }
 
 func NewGatewayContext(router *Router, proxy *Proxy, cfg *Config, configPath, gatewayAPIKey string, allowNoAuth ...bool) *GatewayContext {

@@ -64,18 +64,48 @@ def _fast_chain_end(text):
     return m
 
 
+def _synthetic_config():
+    """A minimal config in the shape merge_models_section both expects and
+    preserves: the canonical HEADER_COMMENT, a providers block, one models
+    section, and NO blank line before `models:` (the shipped file's shape --
+    merge rstrips the header and re-joins with a single newline).
+
+    Synthetic on purpose. These tests used to read the shipped config.yaml,
+    and the daemon's SaveConfig (comment-less YAML marshal) rewrites that file
+    without the header on every dashboard edit, so the fixtures drifted the
+    moment one such rewrite landed (2026-12-20). A test that pins the content
+    of a runtime artifact is a test that fails on the next write to it.
+    """
+    return (
+        gen.HEADER_COMMENT.strip()
+        + "\n"
+        + "providers:\n"
+        + "  test:\n"
+        + "    url: https://example.test\n"
+        + "    api_key_envs:\n"
+        + "      - TEST_API_KEY\n"
+        + "models:\n"
+        + "  smart:\n"
+        + "    chain:\n"
+        + "      - provider: test\n"
+        + "        model: m\n"
+        + "        vision: false\n"
+        + "        intelligence: 40.0\n"
+        + "        context_length: 1000\n"
+    )
+
+
 def test_models_anchor_skips_header_comment():
     """The anchor must find the real top-level key, not a comment mentioning it.
 
     This is the direct regression: the old code used find('models:') and hit
-    the "/v1/models:" text in the header comment.
+    the "/v1/models:" text in the header comment. The synthetic fixture
+    carries the same trap -- HEADER_COMMENT mentions /v1/models -- so a
+    regression lands on the comment and fails the assertions below exactly as
+    it would on the shipped file's header.
     """
-    text = CONFIG.read_text()
-    assert "/v1/models:" in text, (
-        "config.yaml no longer contains the '/v1/models:' header comment; if it "
-        "was removed this test no longer reproduces the original bug and should "
-        "be reworked to a synthetic fixture"
-    )
+    text = _synthetic_config()
+    assert "/v1/models:" in text, "fixture must carry the /v1/models: comment trap"
     start, end = gen.find_models_section(text)
     anchored = text[start:start + len("models:")]
     assert anchored == "models:", f"anchor landed on {anchored!r}, not the real key"
@@ -86,10 +116,8 @@ def test_models_anchor_skips_header_comment():
         "the preserved header is missing providers: — the generator would delete "
         "every provider definition"
     )
-    # And it must be well past the header comment region, not a sliver.
-    # The header comment block (which contains '/v1/models:') ends around
-    # 3% of the file; 10% is comfortably above that and below the real
-    # anchor, so a regression landing on the comment still fails here.
+    # And it must be well past the header comment region, not a sliver: a
+    # regression landing on the comment still fails here.
     assert len(header) > len(text) * 0.10, (
         f"preserved header is only {len(header)} of {len(text)} bytes; the anchor "
         "is matching something near the top of the file"
@@ -116,8 +144,14 @@ def test_regeneration_preserves_all_providers():
 
 
 def test_regenerated_config_is_byte_identical_on_repeat():
-    """Splicing the same models block twice must be a no-op (idempotent)."""
-    text = CONFIG.read_text()
+    """Splicing the same models block twice must be a no-op (idempotent).
+
+    Synthetic fixture (see _synthetic_config): the shipped config.yaml is
+    runtime state the daemon rewrites comment-less, and a fixture that is not
+    already in merge's fixed-point shape fails the byte-identity assertion
+    for reasons that have nothing to do with idempotency.
+    """
+    text = _synthetic_config()
     start, end = gen.find_models_section(text)
     new_models = text[start:end]
 
@@ -132,8 +166,14 @@ def test_regenerated_config_is_byte_identical_on_repeat():
 
 
 def test_header_comments_survive_regeneration():
-    """The header is documentation. Losing it is how the bug stayed invisible."""
-    text = CONFIG.read_text()
+    """The header is documentation. Losing it is how the bug stayed invisible.
+
+    Synthetic fixture (see _synthetic_config): the markers must be present in
+    the input and survive the splice. The generator's prepend path
+    (merge_models_section re-adds HEADER_COMMENT when they are missing) is
+    what restores a header the daemon's SaveConfig stripped.
+    """
+    text = _synthetic_config()
     start, _ = gen.find_models_section(text)
     header = text[:start]
 
@@ -2390,3 +2430,112 @@ def test_validate_config_priority_boost_mirrors_the_daemon(tmp_path, value, acce
     else:
         assert run.returncode == 1, run.stdout
         assert "priority_boost" in run.stdout, run.stdout
+
+
+def _inject_priority_boost_at(config_text, value, canonical=True):
+    """Return config_text with exactly one `priority_boost: <value>` on the
+    first chain entry (smart's when present), positioned as a real writer
+    puts it: canonical=True is the entry's LAST field, which is where both
+    format_chain_yaml and config.go's marshaller emit it; canonical=False is
+    directly after the model line, a position no writer produces. Any boost
+    the entry already declares is removed first, so the file carries exactly
+    one and its position is the one asked for. Everything else is
+    byte-identical."""
+    lines = config_text.splitlines(keepends=True)
+
+    def _indent_of(line):
+        return len(line) - len(line.lstrip(" "))
+
+    entry = None
+    entry_indent = 0
+    smart_at = next(
+        (i for i, ln in enumerate(lines)
+         if re.match(r"^ +smart:[ \t]*$", ln.rstrip("\n"))),
+        None,
+    )
+    for i in range(smart_at if smart_at is not None else 0, len(lines)):
+        if lines[i].lstrip().startswith("- provider:"):
+            entry, entry_indent = i, _indent_of(lines[i])
+            break
+    if entry is None and smart_at is not None:
+        for i, line in enumerate(lines):
+            if line.lstrip().startswith("- provider:"):
+                entry, entry_indent = i, _indent_of(line)
+                break
+    assert entry is not None, "fixture has no chain entry"
+    key_indent = entry_indent + 2
+
+    end = len(lines)
+    for i in range(entry + 1, len(lines)):
+        line = lines[i]
+        if not line.strip():
+            continue
+        if _indent_of(line) <= entry_indent and line.lstrip().startswith("- "):
+            end = i
+            break
+        if _indent_of(line) < key_indent:
+            end = i
+            break
+
+    for j in range(end - 1, entry - 1, -1):
+        if (_indent_of(lines[j]) == key_indent
+                and lines[j].lstrip().startswith("priority_boost:")):
+            del lines[j]
+            end -= 1
+
+    pad = " " * key_indent
+    new_line = f"{pad}priority_boost: {value}\n"
+
+    if canonical:
+        anchor = None
+        for j in range(entry, end):
+            if _indent_of(lines[j]) == key_indent and lines[j].strip():
+                anchor = j + 1
+        assert anchor is not None, "entry has no field lines to anchor on"
+    else:
+        anchor = None
+        for j in range(entry, end):
+            if (_indent_of(lines[j]) == key_indent
+                    and lines[j].lstrip().startswith("model:")):
+                anchor = j + 1
+                break
+        assert anchor is not None, "entry has no model line to anchor on"
+
+    lines.insert(anchor, new_line)
+    return "".join(lines)
+
+
+def _first_chain_entry(config_text):
+    """The first chain entry of the profile the injector targets: smart when
+    present, otherwise the first profile in file order (same fallback the
+    injector uses)."""
+    models = yaml.safe_load(config_text)["models"]
+    profile = models.get("smart") or next(iter(models.values()))
+    return profile["chain"][0]
+
+
+def test_checker_accepts_priority_boost_as_the_canonical_trailing_field():
+    """The daemon persists a dashboard boost into config.yaml via SaveConfig,
+    and the generator re-emits it as the entry's last field. The checker's
+    field-order whitelist has to know the field, or every config carrying even
+    one pinned boost fails rule7/11 even though the file is byte-for-byte what
+    the sync and the daemon write."""
+    text = _inject_priority_boost_at(CONFIG.read_text(), "7.5")
+    keys = list(_first_chain_entry(text))
+    assert keys[-1] == "priority_boost", \
+        "boost was not injected last; this would pass vacuously"
+    problems = [p for p in _checker_problems(text) if "field order" in p]
+    assert problems == [], problems
+
+
+def test_checker_rejects_priority_boost_in_a_noncanonical_position():
+    """Field order is a contract between the emitter and the checker: a boost
+    written before the quality fields (a hand edit or a stale writer) must be
+    caught, not silently accepted."""
+    text = _inject_priority_boost_at(CONFIG.read_text(), "7.5", canonical=False)
+    keys = list(_first_chain_entry(text))
+    assert keys.index("priority_boost") == 2, \
+        "boost was not injected after the model line; this would pass vacuously"
+    problems = [p for p in _checker_problems(text)
+                if "field order" in p and "priority_boost" in p]
+    assert problems, "the checker accepted a misplaced priority_boost"

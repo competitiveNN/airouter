@@ -8,11 +8,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1346,5 +1349,261 @@ func TestChatPageBenchmarkPersistsInChatHistory(t *testing.T) {
 		if !strings.Contains(chatHTML, want) {
 			t.Errorf("chatHTML missing %q", want)
 		}
+	}
+}
+
+// ---- local endpoint discovery ----
+
+func discoverTestPort(t *testing.T, rawURL string) int {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("parse server URL %q: %v", rawURL, err)
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("parse port from %q: %v", rawURL, err)
+	}
+	return p
+}
+
+// TestDiscoverParseProcListeningPorts pins the /proc/net/tcp[6] decoder:
+// only LISTEN (0A) rows yield a port, the hex host:port field is parsed,
+// and malformed/header input is skipped without a panic.
+func TestDiscoverParseProcListeningPorts(t *testing.T) {
+	const tcp = `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0
+   1: 00000000:2328 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12346 1 0000000000000000 100 0 0 10 0
+   2: 0100007F:1F91 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 12347 1 0000000000000000 100 0 0 10 0
+`
+	got := map[int]bool{}
+	for _, p := range parseProcListeningPorts(strings.NewReader(tcp)) {
+		got[p] = true
+	}
+	// 0x1F90 = 8080, 0x2328 = 9000; the ESTABLISHED (01) row is skipped.
+	if !got[8080] || !got[9000] {
+		t.Errorf("expected listening ports 8080 and 9000, got %v", got)
+	}
+	if got[8081] {
+		t.Errorf("a non-LISTEN state row must be skipped, got %v", got)
+	}
+
+	const tcp6 = `   0: 00000000000000000000000000000000:2CAA 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 23456 1 0000000000000000 100 0 0 10 0
+`
+	found11434 := false
+	for _, p := range parseProcListeningPorts(strings.NewReader(tcp6)) {
+		if p == 11434 { // 0x2CAA
+			found11434 = true
+		}
+	}
+	if !found11434 {
+		t.Errorf("expected tcp6 listening port 11434")
+	}
+
+	if p := parseProcListeningPorts(strings.NewReader("sl local_address st\n\n   \n")); len(p) != 0 {
+		t.Errorf("malformed input should yield no ports, got %v", p)
+	}
+}
+
+// TestDiscoverParseModels pins lenient OpenAI model-list parsing and the
+// rejection of HTML / unrelated JSON / garbage.
+func TestDiscoverParseModels(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		ok   bool
+		ids  []string
+	}{
+		{"openai object", `{"object":"list","data":[{"id":"a"},{"id":"b"}]}`, true, []string{"a", "b"}},
+		{"object string data", `{"data":["x","y"]}`, true, []string{"x", "y"}},
+		{"bare array objects", `[{"id":"m1"}]`, true, []string{"m1"}},
+		{"bare array strings", `["s1","s2"]`, true, []string{"s1", "s2"}},
+		{"empty data", `{"object":"list","data":[]}`, true, []string{}},
+		{"html", `<!DOCTYPE html><html><body>not json</body></html>`, false, nil},
+		{"unrelated object", `{"status":"ok","version":"1.0"}`, false, nil},
+		{"invalid json", `not json`, false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, ok := parseDiscoveredModels([]byte(tc.body))
+			if ok != tc.ok {
+				t.Fatalf("ok = %v, want %v (ids=%v)", ok, tc.ok, ids)
+			}
+			if !tc.ok {
+				return
+			}
+			if len(ids) != len(tc.ids) {
+				t.Fatalf("ids = %v, want %v", ids, tc.ids)
+			}
+			for i := range tc.ids {
+				if ids[i] != tc.ids[i] {
+					t.Errorf("ids[%d] = %q, want %q (all=%v)", i, ids[i], tc.ids[i], ids)
+				}
+			}
+		})
+	}
+}
+
+// TestDiscoverSelfPort pins loopback self-port detection so a same-host
+// scan does not probe the gateway itself, while remote Host values yield
+// no exclusion (the gateway's own auth 401 handles that case).
+func TestDiscoverSelfPort(t *testing.T) {
+	cases := []struct {
+		host string
+		want int
+	}{
+		{"127.0.0.1:9090", 9090},
+		{"localhost:8080", 8080},
+		{"[::1]:9090", 9090},
+		{":9090", 9090},
+		{"example.com:9090", 0},
+		{"example.com", 0},
+		{"127.0.0.1", 0},
+		{"", 0},
+		{"127.0.0.1:0", 0},
+		{"127.0.0.1:99999", 0},
+	}
+	for _, tc := range cases {
+		if got := discoverSelfPort(tc.host); got != tc.want {
+			t.Errorf("discoverSelfPort(%q) = %d, want %d", tc.host, got, tc.want)
+		}
+	}
+}
+
+// TestDiscoverLocalEndpointsProbe exercises the probe against real
+// loopback httptest servers: an OpenAI /v1 server is found with its base
+// and models, a root-mounted /models server falls back to the root base,
+// HTML and 401 servers are skipped, and the excluded (self) port is never
+// probed.
+func TestDiscoverLocalEndpointsProbe(t *testing.T) {
+	openai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"llama-3.1-8b"},{"id":"qwen2.5-7b"}]}`))
+	}))
+	defer openai.Close()
+
+	root := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"root-model"}]`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer root.Close()
+
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!DOCTYPE html><html><body>app</body></html>`))
+	}))
+	defer htmlSrv.Close()
+
+	secured := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	}))
+	defer secured.Close()
+
+	openaiPort := discoverTestPort(t, openai.URL)
+	rootPort := discoverTestPort(t, root.URL)
+	htmlPort := discoverTestPort(t, htmlSrv.URL)
+	securedPort := discoverTestPort(t, secured.URL)
+
+	found := discoverLocalEndpoints(context.Background(),
+		[]int{openaiPort, rootPort, htmlPort, securedPort}, 0)
+
+	byPort := map[int]discoveredEndpoint{}
+	for _, ep := range found {
+		byPort[ep.Port] = ep
+	}
+
+	ep, ok := byPort[openaiPort]
+	if !ok {
+		t.Fatalf("expected OpenAI server on port %d to be discovered; got %+v", openaiPort, found)
+	}
+	if !strings.HasSuffix(ep.URL, "/v1") {
+		t.Errorf("expected /v1 base URL, got %q", ep.URL)
+	}
+	if len(ep.Models) != 2 || ep.Models[0] != "llama-3.1-8b" || ep.Models[1] != "qwen2.5-7b" {
+		t.Errorf("unexpected models: %v", ep.Models)
+	}
+	if ep.Name == "" {
+		t.Errorf("expected a suggested name")
+	}
+
+	rootEP, ok := byPort[rootPort]
+	if !ok {
+		t.Fatalf("expected root-mounted server on port %d to be discovered; got %+v", rootPort, found)
+	}
+	if strings.HasSuffix(rootEP.URL, "/v1") {
+		t.Errorf("root-mounted server should use the root base, got %q", rootEP.URL)
+	}
+	if len(rootEP.Models) != 1 || rootEP.Models[0] != "root-model" {
+		t.Errorf("unexpected root models: %v", rootEP.Models)
+	}
+
+	if _, ok := byPort[htmlPort]; ok {
+		t.Errorf("an HTML fallback must not be discovered as an OpenAI endpoint")
+	}
+	if _, ok := byPort[securedPort]; ok {
+		t.Errorf("a 401 server must not be auto-discovered (its key is unknown)")
+	}
+
+	if excluded := discoverLocalEndpoints(context.Background(), []int{openaiPort}, openaiPort); len(excluded) != 0 {
+		t.Errorf("expected the excluded (self) port to be skipped, got %+v", excluded)
+	}
+}
+
+// TestWebChatDiscoverHandler pins auth, method, and the authenticated
+// success shape. The port set is injected so the handler is hermetic and
+// does not scan the real host.
+func TestWebChatDiscoverHandler(t *testing.T) {
+	g := newChatTestGateway(t)
+
+	rec := httptest.NewRecorder()
+	g.HandleWebChatDiscover(rec, httptest.NewRequest(http.MethodPost, "/chat/discover", strings.NewReader(`{}`)))
+	if rec.Code != 401 {
+		t.Errorf("expected 401 without a key, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	g.HandleWebChatDiscover(rec, chatTestRequest(t, http.MethodGet, "/chat/discover", ""))
+	if rec.Code != 405 {
+		t.Errorf("expected 405 for GET, got %d", rec.Code)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"local-model-1"}]}`))
+	}))
+	defer srv.Close()
+	port := discoverTestPort(t, srv.URL)
+	g.discoverPorts = func() []int { return []int{port} }
+
+	rec = httptest.NewRecorder()
+	g.HandleWebChatDiscover(rec, chatTestRequest(t, http.MethodPost, "/chat/discover", `{}`))
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp discoverResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("response is not valid JSON: %v (%s)", err, rec.Body.String())
+	}
+	if len(resp.Discovered) != 1 {
+		t.Fatalf("expected 1 discovered endpoint, got %+v", resp.Discovered)
+	}
+	d := resp.Discovered[0]
+	if d.Port != port || !strings.Contains(d.URL, "127.0.0.1") {
+		t.Errorf("unexpected discovered endpoint: %+v", d)
+	}
+	if len(d.Models) != 1 || d.Models[0] != "local-model-1" {
+		t.Errorf("unexpected models: %v", d.Models)
+	}
+	if resp.ScannedPorts != 1 {
+		t.Errorf("expected scanned_ports=1, got %d", resp.ScannedPorts)
 	}
 }

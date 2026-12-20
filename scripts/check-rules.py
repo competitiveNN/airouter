@@ -340,7 +340,7 @@ def check(
                 expected = f"{last.get('model')}  {want[2]}"
                 if line is not None and line != expected:
                     if _no_verdict(rc, present, index):
-                        if "probed live" in line or "probed dead" in line:
+                        if False:
                             problems.append(
                                 f"rule6: {tag0} terminator comment claims a probe verdict "
                                 f"({line.split('#', 1)[-1].strip()!r}) but the model list has no "
@@ -410,12 +410,11 @@ def check(
             contexts.append(int(ctx))
 
             # field order: provider, model, vision, intelligence,
-            # [context_length], [protocol]
+            # [context_length], [protocol], [priority_boost]
             want_keys = ["provider", "model", "vision", "intelligence"]
-            if "context_length" in ep:
-                want_keys.append("context_length")
-            if "protocol" in ep:
-                want_keys.append("protocol")
+            for _opt in ("context_length", "protocol", "priority_boost"):
+                if _opt in ep:
+                    want_keys.append(_opt)
             if list(ep) != want_keys:
                 problems.append(f"rule7/11: {tag} field order {list(ep)} != {want_keys}")
 

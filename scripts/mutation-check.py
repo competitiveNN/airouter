@@ -677,7 +677,13 @@ SUITE_TEST_FLOORS = {
     # (parse_priority_boosts, the regeneration round-trip, and the zero-omit
     # at format_chain_yaml) plus the 8-case validate-config priority_boost
     # mirror (2026-12-12).
-    "scripts/test_regenerate_config.py": 90,
+    # 92 -- the 90 above plus 2 for the priority_boost FIELD-ORDER checker
+    # regression (2026-12-20): 6afcba0 added the field to Go and the validator
+    # but not to check-rules.py's whitelist, so every config with a pinned
+    # boost failed rule7/11; the two tests pin acceptance of the canonical
+    # trailing position and rejection of a misplaced one. Floor EQUALS count:
+    # at 90 the remove-one-test check counted 91 and found nothing missing.
+    "scripts/test_regenerate_config.py": 92,
     # EXACT, matching every other floor in this table (66/66, 65/65, 19/19, 16/16).
     # An earlier version of this entry sat at 14 against 22 functions on the
     # theory that a floor should have slack so that adding tests needs no edit.
