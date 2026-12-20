@@ -108,10 +108,12 @@ func TestPriorityModifierDoesNotShieldFailures(t *testing.T) {
 	if r.PriorityScore(boosted) <= r.PriorityScore(plain) {
 		t.Fatal("fixture broken: a 10x modifier must outscore the plain peer")
 	}
-	for i := 0; i < 19; i++ {
+	// maxSuccessRequests failures = full success-rate weight (1.0): the rate
+	// is 0, floored to minSuccessRatio, and the promoted provider must still
+	// sink below the plain peer.
+	for i := 0; i < maxSuccessRequests; i++ {
 		r.RecordError(boosted, 500, "boom")
 	}
-	r.RecordSuccess(boosted) // 1/20 = 0.05 success ratio, the floor
 	if got, want := r.PriorityScore(boosted), r.PriorityScore(plain); got >= want {
 		t.Fatalf("boosted-but-failing score = %v, want below plain %v: "+
 			"the modifier must not shield an endpoint from its own failures", got, want)

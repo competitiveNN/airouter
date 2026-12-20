@@ -70,6 +70,21 @@ const (
 	// endpoint that never succeeded still scores above a score-zero endpoint
 	// with no intelligence, and stays in the chain as a last resort.
 	minSuccessRatio = 0.05
+
+	// minSuccessRequests / maxSuccessRequests bound the request count over
+	// which the success-rate component is phased in. Below the floor the
+	// measured rate is not trusted enough to move the ranking; above the
+	// ceiling it is trusted fully.
+	minSuccessRequests = 10
+	maxSuccessRequests = 100
+
+	// minSuccessWeight is the weight given to the success-rate factor when an
+	// endpoint has fewer than minSuccessRequests attempts: neutral (1.0)
+	// dominates so sparse traffic cannot demote or promote an endpoint on thin
+	// evidence. maxSuccessWeight is the weight at and above
+	// maxSuccessRequests: the measured rate applies in full.
+	minSuccessWeight = 0.1
+	maxSuccessWeight = 1.0
 )
 
 // attemptEvent records one upstream attempt — a failure or a success — with
@@ -125,21 +140,44 @@ func attemptWindowCounts(successEvents, errorEvents []attemptEvent, now time.Tim
 	return successes, failures
 }
 
+// successRateWeight returns the weight the priority score gives to an
+// endpoint's measured success rate, as a function of how many attempts have
+// been processed for it. Sparse evidence is blended toward neutral (1.0) so a
+// handful of attempts cannot swing the ranking; the weight rises linearly
+// between minSuccessRequests and maxSuccessRequests and is capped at
+// maxSuccessWeight above it.
+func successRateWeight(totalRequests int) float64 {
+	switch {
+	case totalRequests < minSuccessRequests:
+		return minSuccessWeight
+	case totalRequests > maxSuccessRequests:
+		return maxSuccessWeight
+	default:
+		t := float64(totalRequests-minSuccessRequests) / float64(maxSuccessRequests-minSuccessRequests)
+		return minSuccessWeight + t*(maxSuccessWeight-minSuccessWeight)
+	}
+}
+
 // successRatio is the multiplier the score applies for the endpoint's success
-// rate: successes / (successes + failures) inside the rolling window. An
-// endpoint with no recorded attempts is neutral (1.0) — no evidence is not
-// evidence of failure. The floor keeps an endpoint that never succeeded ranked
-// below every scored one without deleting it from the chain.
+// rate: successes / (successes + failures) inside the rolling window, blended
+// toward neutral (1.0) in proportion to successRateWeight(total). With few
+// attempts the factor stays near 1.0 because the measured rate is thin
+// evidence; with many attempts it converges to the measured rate. An endpoint
+// with no recorded attempts is neutral (1.0) — no evidence is not evidence of
+// failure. The floor keeps an endpoint that never succeeded ranked below every
+// scored one without deleting it from the chain.
 func successRatio(successes, failures int) float64 {
 	total := successes + failures
 	if total <= 0 {
 		return 1.0
 	}
 	ratio := float64(successes) / float64(total)
-	if ratio < minSuccessRatio {
+	w := successRateWeight(total)
+	blended := 1.0 + w*(ratio-1.0)
+	if blended < minSuccessRatio {
 		return minSuccessRatio
 	}
-	return ratio
+	return blended
 }
 
 // trimAttemptEvents bounds one endpoint's retained attempt history as a single
@@ -192,11 +230,12 @@ func (r *Router) priorityModifierOf(ep ModelEndpoint) float64 {
 // endpointPriorityScore is the live routing score for one endpoint.
 // Intelligence raises the score linearly (weight 1.0); observed TPS nudges it
 // higher (weight 0.001 per tps); the endpoint's success RATE multiplies it —
-// successes / (successes + failures) over the rolling window — so a healthier
-// endpoint ranks higher and a flaky one sinks without leaving the chain. A
-// zero intelligence (nil field) scores zero and ranks last, which keeps
-// quality-ranked models ahead of unknowns while still leaving the endpoint in
-// the chain as a fallback.
+// successes / (successes + failures) over the rolling window, phased in by
+// successRateWeight(total) so sparse traffic cannot swing the ranking — so a
+// healthier endpoint ranks higher and a flaky one sinks without leaving the
+// chain. A zero intelligence (nil field) scores zero and ranks last, which
+// keeps quality-ranked models ahead of unknowns while still leaving the
+// endpoint in the chain as a fallback.
 //
 // priorityModifier is the provider's static, operator-set multiplier
 // (ProviderConfig.PriorityModifier): like the host penalty it multiplies the
@@ -250,8 +289,10 @@ type EndpointScoreBreakdown struct {
 	TPS          float64 `json:"tps"`
 	EffectiveTPS float64 `json:"effective_tps"`
 	// SuccessCount and ErrorCount are the attempts inside the 24h rolling
-	// window. SuccessRatio is successes / (successes + ErrorCount): 1.0 with
-	// no recorded attempts, floored at minSuccessRatio.
+	// window. SuccessRatio is the success-rate factor applied to the score:
+	// successes / (successes + ErrorCount) blended toward neutral (1.0) by
+	// successRateWeight(total), so sparse traffic cannot swing the ranking.
+	// 1.0 with no recorded attempts, floored at minSuccessRatio.
 	SuccessCount int     `json:"success_count"`
 	ErrorCount   int     `json:"error_count"`
 	SuccessRatio float64 `json:"success_ratio"`

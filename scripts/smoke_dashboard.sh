@@ -536,13 +536,23 @@ for e in c["endpoints"]:
               f"disagrees with the breakdown's {p['error_count']}", file=sys.stderr)
         sys.exit(1)
     # The published ratio is the window's arithmetic: successes over the total
-    # attempts inside it, floored at the ranking minimum.
+    # attempts inside it, phased in by successRateWeight(total) so sparse
+    # traffic cannot swing the ranking (priority.go: 0.1 below 10 attempts,
+    # linear to 1.0 at 100, capped above 100), floored at minSuccessRatio.
+    def successRateWeight(total):
+        if total < 10:
+            return 0.1
+        if total > 100:
+            return 1.0
+        t = (total - 10) / (100 - 10)
+        return 0.1 + t * 0.9
     total = p["success_count"] + p["error_count"]
-    want_ratio = (p["success_count"] / total) if total else 1.0
+    raw_ratio = (p["success_count"] / total) if total else 1.0
+    want_ratio = 1.0 + successRateWeight(total) * (raw_ratio - 1.0)
     want_ratio = max(want_ratio, 0.05)
     if abs(p["success_ratio"] - want_ratio) > 1e-9:
         print(f"  FAIL {e['endpoint']} success ratio {p['success_ratio']} is not "
-              f"{p['success_count']}/({p['success_count']} + {p['error_count']})",
+              f"blended({p['success_count']}, {p['error_count']}) = {want_ratio}",
               file=sys.stderr)
         sys.exit(1)
     if abs(p["base"] - intel * (1.0 + p["effective_tps"] * 0.0025)) > 1e-9:

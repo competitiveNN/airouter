@@ -625,7 +625,9 @@ func TestRepeatedErrorsDemoteScore(t *testing.T) {
 	clean := router.PriorityScore(ep)
 	// One success first, so the failures demote a RATE rather than an endpoint
 	// nothing is known to have served: the rate is successes / (successes +
-	// failures), so one success against i failures is 1/(1+i).
+	// failures) phased in by successRateWeight(total), so one success against
+	// i failures scores clean * successRatio(1, i). With few attempts the
+	// weight is muted, so the drop is smaller than the raw 1/(1+i) fraction.
 	router.RecordSuccess(ep)
 	prev := clean
 	for i := 1; i <= 6; i++ {
@@ -634,8 +636,9 @@ func TestRepeatedErrorsDemoteScore(t *testing.T) {
 		if got >= prev {
 			t.Errorf("failure %d: score %v did not drop below %v", i, got, prev)
 		}
-		if want := clean / float64(i+1); got > want*1.001 || got < want*0.999 {
-			t.Errorf("failure %d: score %v, want %v (clean * 1/(1+failures))", i, got, want)
+		want := clean * successRatio(1, i)
+		if got > want*1.001 || got < want*0.999 {
+			t.Errorf("failure %d: score %v, want %v (clean * successRatio(1, %d))", i, got, want, i)
 		}
 		prev = got
 	}
@@ -905,14 +908,17 @@ func TestPermanentErrorsDemoteButNeverBlock(t *testing.T) {
 	ep := &ModelEndpoint{Provider: "openai", Model: "gpt-4"}
 	clean := router.PriorityScore(ep)
 
-	for i := 0; i < 10; i++ {
+	// maxSuccessRequests errors = full success-rate weight (1.0): rate 0 floored
+	// to minSuccessRatio, so the score is demoted below clean/11 but the
+	// endpoint stays ranked and selectable.
+	for i := 0; i < maxSuccessRequests; i++ {
 		router.RecordError(ep, 404, "not found")
 	}
-	if got := router.ErrorCount(ep); got != 10 {
-		t.Errorf("expected error count 10, got %d", got)
+	if got := router.ErrorCount(ep); got != maxSuccessRequests {
+		t.Errorf("expected error count %d, got %d", maxSuccessRequests, got)
 	}
 	if want := clean / 11; router.PriorityScore(ep) > want {
-		t.Errorf("expected the score demoted to ~%v after 10 errors, got %v", want, router.PriorityScore(ep))
+		t.Errorf("expected the score demoted to ~%v after %d errors, got %v", want, maxSuccessRequests, router.PriorityScore(ep))
 	}
 	// Still routed to: only a sibling can outrank it, and the chain head is
 	// the only other member left in the smart chain that is tried here.
@@ -5446,10 +5452,15 @@ func TestCooldownPersistenceAudit(t *testing.T) {
 		},
 	}
 
-	// Router A: record a failure and persist it.
+	// Router A: record failures and persist them. 50 attempts stays under the
+	// maxErrorCount event cap so no trimming happens, and the weight
+	// (successRateWeight(50) = 0.5) is already above the muted floor, so the
+	// demotion is large enough to be visible in the walk.
 	routerA := NewRouter(cfg, cooldownPath)
 	ep := &ModelEndpoint{Provider: "p", Model: "m1"}
-	routerA.RecordError(ep, 429, "rate limited")
+	for i := 0; i < 50; i++ {
+		routerA.RecordError(ep, 429, "rate limited")
+	}
 	// Force an immediate flush (the 5s batch timer would otherwise delay it).
 	routerA.saveCooldowns()
 
@@ -5474,8 +5485,8 @@ func TestCooldownPersistenceAudit(t *testing.T) {
 	// Router B: freshly constructed from the same file must load the error
 	// count. The endpoint stays selectable — demotion is not a gate.
 	routerB := NewRouter(cfg, cooldownPath)
-	if got := routerB.ErrorCount(ep); got != 1 {
-		t.Errorf("expected error count 1 for %s after restart, got %d", ep.Key(), got)
+	if got := routerB.ErrorCount(ep); got != 50 {
+		t.Errorf("expected error count 50 for %s after restart, got %d", ep.Key(), got)
 	}
 	if !routerB.IsAvailable(ep) {
 		t.Errorf("expected %s to stay selectable after restart (demotion only)", ep.Key())
@@ -5497,7 +5508,7 @@ func TestCooldownPersistenceAudit(t *testing.T) {
 	routerA.RecordSuccess(ep)
 	routerA.saveCooldowns()
 	routerC := NewRouter(cfg, cooldownPath)
-	if got := routerC.ErrorCount(ep); got != 1 {
+	if got := routerC.ErrorCount(ep); got != 50 {
 		t.Errorf("expected %s to keep its failure history after success + restart, got %d", ep.Key(), got)
 	}
 	if got := routerC.ScoreBreakdown(ep).SuccessCount; got != 1 {
@@ -5781,10 +5792,12 @@ func TestSingleMemberChainStaysReachable(t *testing.T) {
 		}
 	}
 
-	// 10 failures against the one recorded success: the rate is 1/11, so the
-	// score is 1/11 of the clean one -- still positive, still selectable.
-	if got := router.PriorityScore(ep); got > clean/11*1.001 || got < clean/11*0.999 {
-		t.Errorf("expected the score demoted to ~%v after 10 errors, got %v", clean/11, got)
+	// 10 failures against the one recorded success (11 attempts <
+	// minSuccessRequests, so the weight is muted): the score is
+	// clean * successRatio(1, 10) -- still positive, still selectable.
+	want := clean * successRatio(1, 10)
+	if got := router.PriorityScore(ep); got > want*1.001 || got < want*0.999 {
+		t.Errorf("expected the score demoted to ~%v after 10 errors, got %v", want, got)
 	}
 	if got := router.PriorityScore(ep); got <= 0 {
 		t.Errorf("a failing endpoint must keep a positive score, got %v", got)
