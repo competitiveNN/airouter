@@ -3915,9 +3915,9 @@ def benchmarks_table(models: list[dict[str, Any]], limit: int = 15) -> str:
         [m for m in models if isinstance(m.get("intelligence"), (int, float))],
         key=lambda m: -(m.get("intelligence") or 0),
     )[:limit]
-    lines = ["model | intelligence"]
+    lines = ["model | intelligence | released"]
     for m in ranked:
-        lines.append(f"{m.get('id')} | {m.get('intelligence')}")
+        lines.append(f"{m.get('id')} | {m.get('intelligence')} | {m.get('released')}")
     return "\n".join(lines)
 
 
@@ -4085,9 +4085,10 @@ def browse_benchmarks(model_id, reference="", llm_func=None, **kw) -> str | None
         f"Reference models (intelligence score):\n{reference}\n\n"
         f"Published info for '{model_id}':\n{search}\n\n"
         "Based on those benchmarks, guess its intelligence score on the same "
-        "scale as the reference models. Calibrate by size: under 5B params "
-        "score under 5, 5-10B under 8, 10-30B under 15, 30-70B under 30, "
-        "70B+ up to 60. Reply with a single number between 0 and 100."
+        "scale as the reference models. Calibrate by size and release date: "
+        "under 5B params score under 5, 5-10B under 8, 10-30B under 15, "
+        "30-70B under 30, 70B+ up to 60; older models score lower than "
+        "newer ones of similar size. Reply with a single number between 0 and 100."
     )
     try:
         return llm_func(prompt)
