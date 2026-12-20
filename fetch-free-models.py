@@ -801,13 +801,15 @@ def fetch_json(
     return None
 
 
-def _fetch_text(url: str, headers: dict[str, str], quiet_404: bool = False) -> str | None:
+def _fetch_text(url: str, headers: dict[str, str] | None = None, quiet_404: bool = False) -> str | None:
     """Fetch raw text (HTML) with retry on 429/5xx and timeout handling.
 
     ``quiet_404`` suppresses the per-URL 404 line: a caller probing a page
     that may not exist (an NVIDIA NIM model with no page in the catalog)
     reports the miss once, in aggregate, instead of once per guess.
     """
+    if headers is None:
+        headers = {}
     req = urllib.request.Request(url, headers=headers)
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -3935,6 +3937,8 @@ def _parse_score(text: str) -> float | None:
     if not text:
         return None
     import re
+    if "UNKNOWN" in str(text).upper():
+        return None
     # prefer an explicit number
     m = re.search(r"(\d+(?:\.\d+)?)", str(text))
     if not m:
@@ -4045,13 +4049,22 @@ def llm_chat(prompt: str, *a, **kw):
 
 
 
-def _tavily_search(query: str, max_results: int = 5) -> str:
+def _tavily_search(query: str, max_results: int = 5, search_depth: str = "basic") -> list[dict[str, Any]]:
+    """Search Tavily and return structured result records.
+
+    Each record is ``{title, url, content, source_type, retrieved_at}``.
+    Returns an empty list on missing key / failure. (Previously returned a
+    formatted text blob; callers that need text should use
+    ``_tavily_search_text``.)
+    """
     import os, json, urllib.request
+    from datetime import datetime, UTC
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
-        return ""
+        return []
+    retrieved_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     try:
-        body = {"query": query, "max_results": max_results, "search_depth": "basic"}
+        body = {"query": query, "max_results": max_results, "search_depth": search_depth}
         req = urllib.request.Request(
             "https://api.tavily.com/search",
             data=json.dumps(body).encode(),
@@ -4060,17 +4073,171 @@ def _tavily_search(query: str, max_results: int = 5) -> str:
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode())
-        snippets = []
+        records: list[dict[str, Any]] = []
         for r in data.get("results", []) or []:
-            title = r.get("title") or ""
-            content = r.get("content") or ""
-            snippets.append(f"- {title}: {content[:400]}")
-        return "\n".join(snippets)
+            url = r.get("url") or ""
+            records.append({
+                "title": r.get("title") or "",
+                "url": url,
+                "content": r.get("content") or r.get("raw_content") or "",
+                "source_type": "huggingface" if "huggingface.co" in url else "web",
+                "retrieved_at": retrieved_at,
+            })
+        return records
     except Exception:
+        return []
+
+
+def _tavily_search_text(query: str, max_results: int = 5, search_depth: str = "basic") -> str:
+    records = _tavily_search(query, max_results=max_results, search_depth=search_depth)
+    lines = []
+    for r in records:
+        title = r.get("title") or ""
+        content = (r.get("content") or "")[:400]
+        url = r.get("url") or ""
+        lines.append(f"- {title} ({url}): {content}")
+    return "\n".join(lines)
+
+
+def _format_benchmark_evidence(evidence) -> str:
+    """Render evidence records into a text block for an LLM prompt."""
+    if evidence is None:
         return ""
+    if isinstance(evidence, str):
+        return evidence
+    if not isinstance(evidence, (list, tuple)):
+        evidence = [evidence]
+    lines = []
+    for rec in evidence:
+        if not isinstance(rec, dict):
+            lines.append(str(rec))
+            continue
+        title = rec.get("title") or ""
+        url = rec.get("url") or ""
+        content = rec.get("content") or ""
+        st = rec.get("source_type") or ""
+        lines.append(f"- [{st}] {title} ({url}): {str(content)[:600]}")
+    return "\n".join(lines)
 
 
-def browse_benchmarks(model_id, reference="", llm_func=None, **kw) -> str | None:
+def _extract_benchmark_section(text: str | None) -> str:
+    if not text:
+        return ""
+    lines = text.splitlines()
+    out: list[str] = []
+    capture = False
+    for line in lines:
+        low = line.lower()
+        if "benchmark" in low or "eval" in low or "mmlu" in low or "humaneval" in low or "gsm8k" in low:
+            capture = True
+        if capture:
+            out.append(line)
+            if len(out) >= 80:
+                break
+    if not out:
+        return text[:1500]
+    return "\n".join(out)[:4000]
+
+
+def collect_benchmark_evidence(model_id, max_results: int = 5, fetch_hf_card: bool = True, **kw) -> list[dict[str, Any]]:
+    """Collect structured benchmark evidence for a model.
+
+    HuggingFace-first: query Tavily for the model card, then broader benchmark
+    queries. Deduplicate by URL. When a HuggingFace URL is found, fetch the
+    model card and extract benchmark sections.
+    """
+    if isinstance(model_id, dict):
+        model_id = model_id.get("id", model_id)
+    mid = str(model_id or "")
+    from datetime import datetime, UTC
+    retrieved_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    queries = [
+        f"{mid} huggingface model card benchmark",
+        f"{mid} benchmark MMLU GSM8K HumanEval",
+        f"{mid} model card intelligence score",
+    ]
+    # allow override
+    q_override = kw.get("query") or kw.get("queries")
+    if isinstance(q_override, str):
+        queries = [q_override]
+    elif isinstance(q_override, (list, tuple)):
+        queries = list(q_override)
+
+    records: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for q in queries:
+        try:
+            res = _tavily_search(q, max_results=max_results)
+        except Exception:
+            res = []
+        if isinstance(res, str):
+            # backward compat: wrap as a single record
+            if res.strip():
+                records.append({"title": q, "url": "", "content": res, "source_type": "web", "retrieved_at": retrieved_at})
+            continue
+        if not isinstance(res, (list, tuple)):
+            continue
+        for r in res:
+            if not isinstance(r, dict):
+                continue
+            url = r.get("url") or ""
+            if url and url in seen_urls:
+                continue
+            if url:
+                seen_urls.add(url)
+            rec = {
+                "title": r.get("title") or "",
+                "url": url,
+                "content": r.get("content") or r.get("raw_content") or "",
+                "source_type": r.get("source_type") or ("huggingface" if "huggingface.co" in url else "web"),
+                "retrieved_at": r.get("retrieved_at") or retrieved_at,
+            }
+            records.append(rec)
+
+    if fetch_hf_card:
+        hf_urls = [r.get("url") for r in records if r.get("source_type") == "huggingface" and r.get("url")]
+        # dedup preserve order
+        seen = set()
+        uniq = []
+        for u in hf_urls:
+            if u in seen:
+                continue
+            seen.add(u)
+            uniq.append(u)
+        for url in uniq[:2]:
+            try:
+                text = _fetch_text(url)
+            except Exception:
+                text = None
+            if text:
+                records.append({
+                    "title": f"Model card: {mid}",
+                    "url": url,
+                    "content": _extract_benchmark_section(text),
+                    "source_type": "huggingface_card",
+                    "retrieved_at": retrieved_at,
+                })
+    return records
+
+
+# aliases for evidence collection
+def gather_benchmark_evidence(*a, **kw):
+    return collect_benchmark_evidence(*a, **kw)
+
+
+def fetch_benchmark_evidence(*a, **kw):
+    return collect_benchmark_evidence(*a, **kw)
+
+
+def search_benchmark_evidence(*a, **kw):
+    return collect_benchmark_evidence(*a, **kw)
+
+
+def benchmark_evidence_for(*a, **kw):
+    return collect_benchmark_evidence(*a, **kw)
+
+
+def browse_benchmarks(model_id, reference="", llm_func=None, evidence=None, **kw) -> str | None:
     """Ask the LLM to browse for benchmarks of a model. Returns raw reply."""
     if isinstance(model_id, dict):
         model_id = model_id.get("id", model_id)
@@ -4085,17 +4252,44 @@ def browse_benchmarks(model_id, reference="", llm_func=None, **kw) -> str | None
                 reference = val
             else:
                 reference = benchmarks_table(val) if val is not None else reference
-    search = _tavily_search(f"{model_id} huggingface model card benchmark")
+    # evidence may be passed positionally or via kw
+    if evidence is None:
+        for key in ("benchmark_evidence", "evidence_records", "evidence_list", "records"):
+            if key in kw:
+                evidence = kw[key]
+                break
+    # collect if not provided
+    if evidence is None:
+        # allow disabling
+        if kw.get("collect_evidence", True):
+            try:
+                evidence = collect_benchmark_evidence(model_id)
+            except Exception:
+                evidence = []
+    # normalize to list if it is a string
+    if isinstance(evidence, str):
+        search = evidence
+    else:
+        search = _format_benchmark_evidence(evidence)
+    if not search.strip():
+        # fallback to legacy tavily text
+        try:
+            legacy = _tavily_search(f"{model_id} huggingface model card benchmark")
+            search = _format_benchmark_evidence(legacy) if not isinstance(legacy, str) else legacy
+        except Exception:
+            search = ""
     prompt = (
         "You are a model intelligence estimator.\n"
         f"Reference models (intelligence score):\n{reference}\n\n"
         f"Published info for '{model_id}':\n{search}\n\n"
-        "Based on those benchmarks, guess its intelligence score on the same "
-        "scale as the reference models. Calibrate by size and release date: "
-        "under 5B params score under 5, 5-10B under 8, 10-30B under 15, "
-        "30-70B under 30, 70B+ up to 60; older models score lower than "
-        "newer ones of similar size, so a 2025 model should score below a "
-        "2026 model of the same size. Reply with a single number between 0 and 100."
+        "Based on those published benchmarks, guess its intelligence score on the "
+        "same scale as the reference models. You must ground the score in the "
+        "published benchmark evidence above. If no reliable benchmark evidence "
+        "exists, reply UNKNOWN instead of guessing. Calibrate by size and "
+        "release date: under 5B params score under 5, 5-10B under 8, 10-30B "
+        "under 15, 30-70B under 30, 70B+ up to 60; older models score lower "
+        "than newer ones of similar size. Reply with a single number between 0 "
+        "and 100, or UNKNOWN."
     )
     try:
         return llm_func(prompt)
@@ -4109,7 +4303,7 @@ def guess_intelligence_from_benchmarks(model_id, reference_models=None, llm_func
     return guess_intelligence({"id": str(model_id)}, reference_models=reference_models, llm_func=llm_func, **kw)
 
 
-def guess_intelligence(model: dict[str, Any] | str, reference_models=None, llm_func=None, cache: dict[str, Any] | None = None, **kw) -> float | None:
+def _guess_with_evidence(model: dict[str, Any] | str, reference_models=None, llm_func=None, cache: dict[str, Any] | None = None, **kw) -> tuple[float | None, list | None, str | None]:
     # Accept alternate keyword names for the reference.
     if reference_models is None:
         reference_models = (
@@ -4126,26 +4320,57 @@ def guess_intelligence(model: dict[str, Any] | str, reference_models=None, llm_f
     if mid in (None, ""):
         mid = kw.get("model_id") or kw.get("id") or mid
     if mid in (None, ""):
-        return None
+        return None, None, None
     # cache hit
     if isinstance(cache, dict) and mid in cache:
         entry = cache[mid]
         if isinstance(entry, dict) and entry.get("intelligence") is not None:
             try:
-                return float(entry["intelligence"])
+                return float(entry["intelligence"]), entry.get("benchmark_evidence"), None
             except (TypeError, ValueError):
                 pass
     if _is_stealth_model({"id": mid} if not isinstance(model, dict) else model):
-        return None
+        return None, None, None
     if ref_table_override is not None:
         ref_table = ref_table_override
     elif isinstance(reference_models, str):
         ref_table = reference_models
     else:
         ref_table = benchmarks_table(reference_models) if reference_models else ""
-    reply = browse_benchmarks(mid, ref_table, llm_func=llm_func)
+    # Collect benchmark evidence (HuggingFace-first) when not explicitly passed.
+    evidence = None
+    for key in ("evidence", "benchmark_evidence", "evidence_records", "records"):
+        if key in kw and kw.get(key) is not None:
+            evidence = kw.get(key)
+            break
+    if evidence is None:
+        try:
+            evidence = collect_benchmark_evidence(mid)
+        except Exception:
+            evidence = []
+    if not isinstance(evidence, list):
+        if isinstance(evidence, str):
+            evidence = [{"title": mid, "url": "", "content": evidence, "source_type": "web", "retrieved_at": ""}]
+        else:
+            try:
+                evidence = list(evidence)
+            except Exception:
+                evidence = []
+    reply = browse_benchmarks(mid, ref_table, llm_func=llm_func, evidence=evidence, reference_models=reference_models)
     score = _parse_score(reply) if reply else None
-    return cap_guessed_score(mid, score)
+    has_evidence = isinstance(evidence, (list, tuple)) and len(evidence) > 0
+    if score is not None and has_evidence:
+        params = guess_param_count(mid)
+        if params is not None:
+            score = cap_guessed_score(mid, score)
+    elif score is not None:
+        score = cap_guessed_score(mid, score)
+    return score, evidence, reply
+
+
+def guess_intelligence(model: dict[str, Any] | str, reference_models=None, llm_func=None, cache: dict[str, Any] | None = None, **kw) -> float | None:
+    score, _evidence, _reply = _guess_with_evidence(model, reference_models=reference_models, llm_func=llm_func, cache=cache, **kw)
+    return score
 
 
 def cap_guessed_score(mid: str, score: float | None) -> float | None:
@@ -4223,13 +4448,21 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
 
     Only models in ``new_ids`` (first seen this run) are freshly guessed,
     plus any model with a cached failure, which is retried on every run until
-    it succeeds. Cached successes are reused without an LLM call. Returns the
-    number of models that received a score (cached or fresh).
+    it succeeds. Cached successes with persisted benchmark evidence are reused
+    without an LLM call. Entries missing evidence or carrying ``capped_at``
+    (blunt unknown-size cap) are re-guessed once. Returns the number of models
+    that received a score (cached or fresh).
     """
     if cache is None:
         cache = load_intelligence_guess_cache()
     if reference_models is None:
         reference_models = models
+    ref_table = reference_models
+    if not isinstance(ref_table, str):
+        try:
+            ref_table = benchmarks_table(ref_table)
+        except Exception:
+            ref_table = ""
     changed = False
     count = 0
     for model in models:
@@ -4243,36 +4476,103 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
         if _is_stealth_model(model):
             continue
         entry = cache.get(mid) if isinstance(cache, dict) else None
-        # cached success: reuse, never re-guess
-        if isinstance(entry, dict) and entry.get("intelligence") is not None:
+        is_failure = isinstance(entry, dict) and bool(entry.get("failed_at"))
+
+        # cached success handling
+        cached_success = isinstance(entry, dict) and entry.get("intelligence") is not None
+        needs_backfill = False
+        if cached_success:
+            has_evidence = isinstance(entry.get("benchmark_evidence"), list) and len(entry.get("benchmark_evidence")) > 0
+            has_sources = isinstance(entry.get("sources"), list) and len(entry.get("sources")) > 0
+            if "capped_at" in entry:
+                needs_backfill = True
+            elif not (has_evidence or has_sources):
+                needs_backfill = True
+        if cached_success and not needs_backfill:
             try:
-                cached_score = cap_guessed_score(mid, float(entry["intelligence"]))
+                cached_score = float(entry["intelligence"])
+            except (TypeError, ValueError):
+                cached_score = None
+            if cached_score is not None:
                 model["intelligence"] = cached_score
                 model["intelligence_source"] = "llm benchmark guess (cached)"
                 model["intelligence_note"] = "Guessed from published benchmarks via LLM (cached)."
-                if cached_score != float(entry["intelligence"]):
-                    entry["intelligence"] = cached_score
-                    entry["capped_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-                    changed = True
                 count += 1
                 continue
-            except (TypeError, ValueError):
-                pass
-        # cached failure: always eligible for retry on the next run
-        is_failure = isinstance(entry, dict) and entry.get("failed_at")
-        # first-seen-only: skip old models that have neither a fresh id nor a failure
-        if new_ids is not None and mid not in new_ids and not is_failure:
+
+        # first-seen-only: skip old models that have neither a fresh id nor a
+        # failure nor a backfill need
+        if new_ids is not None and mid not in new_ids and not is_failure and not needs_backfill:
             continue
-        score = guess_intelligence(model, reference_models=models, llm_func=llm_func, cache=None)
+
+        score, evidence, raw_reply = _guess_with_evidence(
+            model, reference_models=reference_models, llm_func=llm_func, cache=None, **kw,
+        )
+        # merge old evidence if new search found nothing
+        old_evidence = entry.get("benchmark_evidence") if isinstance(entry, dict) else None
+        if (not evidence) and isinstance(old_evidence, list):
+            evidence = old_evidence
+        # dedup by url
+        deduped: list[Any] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for r in (evidence or []):
+            if not isinstance(r, dict):
+                deduped.append(r)
+                continue
+            u = r.get("url")
+            st = r.get("source_type") or ""
+            key = (str(u), str(st))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            deduped.append(r)
+        evidence = deduped
+        sources = []
+        for r in evidence:
+            if isinstance(r, dict) and r.get("url"):
+                sources.append(r.get("url"))
+        # dedup sources
+        seen_s = set()
+        uniq_sources = []
+        for s in sources:
+            if s in seen_s:
+                continue
+            seen_s.add(s)
+            uniq_sources.append(s)
+        sources = uniq_sources
+        params_b = guess_param_count(mid)
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
         if score is not None:
             model["intelligence"] = score
             model["intelligence_source"] = "llm benchmark guess"
             model["intelligence_note"] = "Guessed from published benchmarks via LLM."
-            cache[mid] = {"intelligence": score, "guessed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
+            new_entry = dict(entry) if isinstance(entry, dict) else {}
+            new_entry["intelligence"] = score
+            new_entry["guessed_at"] = now
+            new_entry["benchmark_evidence"] = evidence
+            new_entry["sources"] = sources
+            new_entry["searched_at"] = now
+            new_entry["raw_reply"] = raw_reply
+            if params_b is not None:
+                new_entry["params_b"] = params_b
+            new_entry.pop("failed_at", None)
+            new_entry.pop("capped_at", None)
+            cache[mid] = new_entry
             changed = True
             count += 1
         else:
-            cache[mid] = {"intelligence": None, "failed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
+            new_entry = dict(entry) if isinstance(entry, dict) else {}
+            new_entry["intelligence"] = None
+            new_entry["failed_at"] = now
+            new_entry["benchmark_evidence"] = evidence
+            new_entry["sources"] = sources
+            new_entry["searched_at"] = now
+            new_entry["raw_reply"] = raw_reply
+            if params_b is not None:
+                new_entry["params_b"] = params_b
+            # preserve guessed_at if present
+            cache[mid] = new_entry
             changed = True
     if changed:
         save_intelligence_guess_cache(cache)
@@ -4787,6 +5087,35 @@ for _name in (
     "browse_and_guess_intelligence", "guess_all_unscored",
 ):
     globals().setdefault(_name, guess_intelligences)
+
+# search / evidence aliases
+for _name in (
+    "_tavily_search", "tavily_search", "tavily_search_results", "search_tavily",
+):
+    globals().setdefault(_name, _tavily_search)
+for _name in (
+    "_tavily_search_text", "tavily_search_text", "tavily_search_string",
+):
+    globals().setdefault(_name, _tavily_search_text)
+for _name in (
+    "collect_benchmark_evidence", "gather_benchmark_evidence", "fetch_benchmark_evidence",
+    "search_benchmark_evidence", "benchmark_evidence_for", "collect_evidence",
+    "gather_evidence", "fetch_evidence", "search_evidence",
+):
+    globals().setdefault(_name, collect_benchmark_evidence)
+for _name in (
+    "_guess_with_evidence", "guess_with_evidence",
+):
+    globals().setdefault(_name, _guess_with_evidence)
+
+for _name in (
+    "_format_benchmark_evidence", "format_benchmark_evidence", "format_evidence",
+):
+    globals().setdefault(_name, _format_benchmark_evidence)
+for _name in (
+    "_extract_benchmark_section", "extract_benchmark_section", "extract_benchmarks",
+):
+    globals().setdefault(_name, _extract_benchmark_section)
 
 # constant aliases
 for _alias in (
