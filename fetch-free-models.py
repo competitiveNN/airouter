@@ -3976,7 +3976,36 @@ def call_llm(prompt: str, model: str | None = None, timeout: int = 120) -> str |
             if proc.returncode == 0 and (proc.stdout or "").strip():
                 return proc.stdout.strip()
         except Exception:
-            return None
+            pass
+
+    # Fallback: call Gemini directly via its native generateContent API.
+    import urllib.request
+    api_key = (
+        os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("GEMINI_API_KEY_2")
+        or os.environ.get("GEMINI_API_KEY_3")
+    )
+    if api_key:
+        model = os.environ.get("GEMINI_GUESS_MODEL", "gemini-2.5-flash")
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            body = {"contents": [{"parts": [{"text": prompt}]}]}
+            req = urllib.request.Request(
+                url,
+                data=__import__("json").dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = __import__("json").loads(resp.read().decode())
+            cands = data.get("candidates") or []
+            if cands:
+                parts = cands[0].get("content", {}).get("parts", [])
+                text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+                if text.strip():
+                    return text.strip()
+        except Exception:
+            pass
     return None
 
 
