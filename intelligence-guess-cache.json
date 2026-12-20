@@ -1,0 +1,105 @@
+{
+  "fetched_at": "2026-12-20T17:43:49.757351Z",
+  "guesses": {
+    "flint-v1.1-free": {
+      "guessed_at": "2026-12-20T17:43:49.757244Z",
+      "intelligence": 68.5
+    },
+    "gemini-flash-lite-latest": {
+      "guessed_at": "2026-12-20T17:43:05.350861Z",
+      "intelligence": 42.0
+    },
+    "gemma-4-26b-a4b-it": {
+      "guessed_at": "2026-12-20T17:43:08.579546Z",
+      "intelligence": 12.0
+    },
+    "gemma-4-2b-it": {
+      "guessed_at": "2026-12-20T17:43:11.443071Z",
+      "intelligence": 3.5
+    },
+    "gemma-4-31b-it": {
+      "guessed_at": "2026-12-20T17:43:15.801998Z",
+      "intelligence": 25.0
+    },
+    "google/gemma-3-12b-it": {
+      "guessed_at": "2026-12-20T17:43:18.545828Z",
+      "intelligence": 12.0
+    },
+    "google/gemma-3-4b-it": {
+      "guessed_at": "2026-12-20T17:43:23.069302Z",
+      "intelligence": 3.5
+    },
+    "iceman-free": {
+      "guessed_at": "2026-12-20T17:43:42.404419Z",
+      "intelligence": 43.0
+    },
+    "kilo-auto/free": {
+      "guessed_at": "2026-12-20T17:42:41.980712Z",
+      "intelligence": 21.0
+    },
+    "liquid/lfm-3-1.7b:free": {
+      "guessed_at": "2026-12-20T17:42:56.946418Z",
+      "intelligence": 2.5
+    },
+    "minimaxai/minimax-m3.1-flash": {
+      "guessed_at": "2026-12-20T17:43:25.200545Z",
+      "intelligence": 50.0
+    },
+    "nemotron-3.5-lightning-free": {
+      "guessed_at": "2026-12-20T17:43:44.068479Z",
+      "intelligence": 67.94
+    },
+    "nvidia/nemotron-3-ultra-550b-a55b": {
+      "failed_at": "2026-12-20T17:43:26.230583Z",
+      "intelligence": null
+    },
+    "nvidia/nemotron-3-ultra-550b-a55b:free": {
+      "guessed_at": "2026-12-20T17:43:02.611958Z",
+      "intelligence": 50.0
+    },
+    "nvidia/nemotron-3.5-bolt-e4b": {
+      "guessed_at": "2026-12-20T17:43:28.569753Z",
+      "intelligence": 4.0
+    },
+    "nvidia/nemotron-3.5-decision-8b": {
+      "failed_at": "2026-12-20T17:43:29.560539Z",
+      "intelligence": null
+    },
+    "nvidia/nemotron-3.5-lightning-30b-a3b": {
+      "failed_at": "2026-12-20T17:43:30.795460Z",
+      "intelligence": null
+    },
+    "nvidia/nemotron-3.5-lightning:free": {
+      "guessed_at": "2026-12-20T17:42:59.179155Z",
+      "intelligence": 67.94
+    },
+    "perplexity-ai/pplx-decider-v1.3": {
+      "failed_at": "2026-12-20T17:43:31.880513Z",
+      "intelligence": null
+    },
+    "prime-intellect/intellect-4:free": {
+      "guessed_at": "2026-12-20T17:42:45.242936Z",
+      "intelligence": 39.0
+    },
+    "recursive/flint-v1.1:free": {
+      "guessed_at": "2026-12-20T17:42:52.169800Z",
+      "intelligence": 29.0
+    },
+    "scaledown/toolcall-fast:free": {
+      "guessed_at": "2026-12-20T17:42:46.647985Z",
+      "intelligence": 22.0
+    },
+    "scaledown/toolcall:free": {
+      "guessed_at": "2026-12-20T17:42:54.807961Z",
+      "intelligence": 18.0
+    },
+    "subq-savant-1.4-free": {
+      "guessed_at": "2026-12-20T17:43:48.404937Z",
+      "intelligence": 54.5
+    },
+    "~recursive/flint-latest:free": {
+      "guessed_at": "2026-12-20T17:42:50.736866Z",
+      "intelligence": 28.0
+    }
+  }
+}
