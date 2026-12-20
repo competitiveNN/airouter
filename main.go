@@ -85,6 +85,19 @@ func main() {
 	proxy.SetMetrics(gateway.metrics)
 	proxy.SetToolCalls(*toolCalls)
 
+	// Dashboard telemetry: advance the per-minute attempt ring, persist the
+	// journal, and keep durable daily usage rollups so the dashboard's
+	// daily/weekly/monthly analytics have real time-bucketed and historical
+	// data instead of a single never-advancing tick. StartDashboardTelemetry is
+	// idempotent; the returned stop flushes the rollup and quiesces the ticker
+	// goroutine on shutdown.
+	stateDir := filepath.Dir(*configPath)
+	if err := gateway.metrics.EnableUsageRollup(filepath.Join(stateDir, "usage-daily.json")); err != nil {
+		log.Printf("Usage rollup disabled: %v", err)
+	}
+	stopDashboardTelemetry := gateway.metrics.StartDashboardTelemetry(filepath.Join(stateDir, "dashboard-journal.jsonl"))
+	defer stopDashboardTelemetry()
+
 	// Direct API exposure: providers with api_port set get a listener on
 	// that port, serving the OpenAI-compatible direct surface.
 	directServers := directAPIServers(cfg, gateway)
@@ -115,6 +128,7 @@ func main() {
 	mux.HandleFunc("/v1/airouter/state", gateway.HandleAirouterState)
 	mux.HandleFunc("/admin/dashboard", gateway.HandleAdminDashboard)
 	mux.HandleFunc("/admin/dashboard/data", gateway.HandleAdminDashboardData)
+	mux.HandleFunc("/admin/dashboard/usage", gateway.HandleAdminUsageAnalytics)
 	mux.HandleFunc("/admin/chains", gateway.HandleAdminChains)
 	mux.HandleFunc("/admin/priority", gateway.HandleAdminPriorityBoost)
 	mux.HandleFunc("/admin/cooldowns", gateway.HandleAdminCooldowns)

@@ -145,6 +145,12 @@ type Metrics struct {
 	// started, so the dashboard can distinguish "no data yet" from "the ring
 	// is empty because nothing has been recorded".
 	attemptRingStarted bool
+	// usageRollup is the optional durable daily rollup store that backs the
+	// dashboard's weekly/monthly usage analytics beyond the 7d minute-ring
+	// retention. It is nil unless EnableUsageRollup is called; every hook into
+	// it is nil-guarded so the telemetry loop and existing tests are unchanged
+	// when rollups are disabled.
+	usageRollup *usageRollupStore
 	// proxyRequestsTotal counts requests categorized by proxy usage decision
 	// (e.g. "proxied" vs "direct_body_exceeded" vs "direct_no_proxy" vs "direct_command_code").
 	// Bounded series keyed by decision name.

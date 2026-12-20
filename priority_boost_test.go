@@ -205,9 +205,20 @@ func TestDashboardHasNoRoutingPrioritiesPage(t *testing.T) {
 		t.Fatalf("status = %d", w.Code)
 	}
 	body := w.Body.String()
-	for _, gone := range []string{"Routing Priorities", "page-4", "tab-btn-4", "switchTab(4)", "#priorities", "loadChainsEditorData", "priorityListContainer", "saveChainsChanges", "moveChainItem"} {
+	// Routing Priorities must be gone entirely (page, tab, editor scripts,
+	// containers).
+	for _, gone := range []string{"Routing Priorities", "#priorities", "loadChainsEditorData", "priorityListContainer", "saveChainsChanges", "moveChainItem"} {
 		if strings.Contains(body, gone) {
 			t.Errorf("dashboard still carries %q — the Routing Priorities page must be gone", gone)
+		}
+	}
+	// The Usage Analytics tab is the new fourth tab; its page and controls must
+	// exist. Note the dashboard is now 4 tabs, so tab-btn-4/page-4 are the
+	// Usage page, not a stale Routing Priorities page — assert them positively
+	// instead of as forbidden literals.
+	for _, wantTab := range []string{"tab-btn-4", "page-4", "switchTab(4)", "Usage Analytics", "usageProvider", "refreshUsage"} {
+		if !strings.Contains(body, wantTab) {
+			t.Errorf("dashboard missing %q — the Usage Analytics tab is absent", wantTab)
 		}
 	}
 	for _, want := range []string{"buildBoostControl", "/admin/priority", "priority_boost", "boost-apply", "splitEndpointKey"} {

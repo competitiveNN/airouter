@@ -4448,6 +4448,50 @@ func (g *GatewayContext) HandleAdminDashboardData(w http.ResponseWriter, r *http
 	json.NewEncoder(w).Encode(resp)
 }
 
+// HandleAdminUsageAnalytics serves the daily/weekly/monthly Command Code usage
+// report as JSON. It is an admin surface: authenticated, GET-only, and it
+// validates the period and provider filter rather than silently defaulting
+// unknown values. The dashboard's Usage Analytics tab fetches it.
+func (g *GatewayContext) HandleAdminUsageAnalytics(w http.ResponseWriter, r *http.Request) {
+	if !g.checkAuth(r) {
+		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeAPIError(w, 405, "Method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+	if g.metrics == nil {
+		writeAPIError(w, http.StatusInternalServerError, "Metrics not available", "server_error", "not_initialized") // admin
+		return
+	}
+
+	q := r.URL.Query()
+	period := q.Get("period")
+	provider := q.Get("provider")
+
+	// Validate before touching data. UsageAnalytics also validates, but the
+	// handler maps a bad parameter to a 400 with a clear code.
+	if _, err := UsagePeriodFor(period); err != nil {
+		writeAPIError(w, 400, err.Error(), "invalid_request_error", "invalid_period")
+		return
+	}
+	if _, err := validateUsageProvider(provider); err != nil {
+		writeAPIError(w, 400, err.Error(), "invalid_request_error", "invalid_provider")
+		return
+	}
+
+	report, err := g.metrics.UsageAnalytics(period, provider, time.Now())
+	if err != nil {
+		writeAPIError(w, 400, err.Error(), "invalid_request_error", "invalid_params")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(report)
+}
+
 func (g *GatewayContext) HandleAdminChains(w http.ResponseWriter, r *http.Request) {
 	if !g.checkAuth(r) {
 		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
