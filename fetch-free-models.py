@@ -692,10 +692,6 @@ INTELLIGENCE_OVERRIDES: dict[str, float] = {
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": 5.0,
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": 5.0,
     "big-pickle": 5.0,
-    "google/gemma-4-26b-a4b-it": 4.0,
-    "google/gemma-4-31b-it": 4.0,
-    "gemma-4-26b-a4b-it": 4.0,
-    "gemma-4-31b-it": 4.0,
 }
 
 # NVIDIA NIM release date mapping: model_id -> "YYYY-MM"
@@ -4063,7 +4059,8 @@ def browse_benchmarks(model_id, reference="", llm_func=None, **kw) -> str | None
         f"Find published benchmark scores for the model '{model_id}' "
         "(prefer its HuggingFace model card, otherwise other websites). "
         "Based on those benchmarks, guess its intelligence score on the same "
-        "scale as the reference models. Reply with a single number between 0 and 100."
+        "scale as the reference models. Small models (under ~35B parameters) "
+        "must score below 10. Reply with a single number between 0 and 100."
     )
     try:
         return llm_func(prompt)
@@ -4113,6 +4110,12 @@ def guess_intelligence(model: dict[str, Any] | str, reference_models=None, llm_f
         ref_table = benchmarks_table(reference_models) if reference_models else ""
     reply = browse_benchmarks(mid, ref_table, llm_func=llm_func)
     score = _parse_score(reply) if reply else None
+    # Small models (<35B params) are never frontier-level: cap an
+    # over-enthusiastic guess so a 26B model cannot outrank a 70B one.
+    if score is not None:
+        params = guess_param_count(mid)
+        if params is not None and params < 35.0 and score > 10.0:
+            score = 5.0
     return score
 
 
@@ -4171,8 +4174,6 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
         if not mid or mid in META_ROUTER_MODELS or mid in UNSCORED_EXCLUDE:
             continue
         if _is_stealth_model(model):
-            continue
-        if "gemma-4" in str(model.get("id", "")).lower():
             continue
         # cached success
         if mid in cache and isinstance(cache[mid], dict) and cache[mid].get("intelligence") is not None:
