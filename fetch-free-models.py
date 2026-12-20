@@ -4038,6 +4038,32 @@ def llm_chat(prompt: str, *a, **kw):
     return call_llm(prompt, *a, **kw)
 
 
+
+def _tavily_search(query: str, max_results: int = 5) -> str:
+    import os, json, urllib.request
+    api_key = os.environ.get("TAVILY_API_KEY")
+    if not api_key:
+        return ""
+    try:
+        body = {"query": query, "max_results": max_results, "search_depth": "basic"}
+        req = urllib.request.Request(
+            "https://api.tavily.com/search",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode())
+        snippets = []
+        for r in data.get("results", []) or []:
+            title = r.get("title") or ""
+            content = r.get("content") or ""
+            snippets.append(f"- {title}: {content[:400]}")
+        return "\n".join(snippets)
+    except Exception:
+        return ""
+
+
 def browse_benchmarks(model_id, reference="", llm_func=None, **kw) -> str | None:
     """Ask the LLM to browse for benchmarks of a model. Returns raw reply."""
     if isinstance(model_id, dict):
@@ -4053,14 +4079,15 @@ def browse_benchmarks(model_id, reference="", llm_func=None, **kw) -> str | None
                 reference = val
             else:
                 reference = benchmarks_table(val) if val is not None else reference
+    search = _tavily_search(f"{model_id} huggingface model card benchmark")
     prompt = (
         "You are a model intelligence estimator.\n"
         f"Reference models (intelligence score):\n{reference}\n\n"
-        f"Find published benchmark scores for the model '{model_id}' "
-        "(prefer its HuggingFace model card, otherwise other websites). "
+        f"Published info for '{model_id}':\n{search}\n\n"
         "Based on those benchmarks, guess its intelligence score on the same "
-        "scale as the reference models. Small models (under ~35B parameters) "
-        "must score below 10. Reply with a single number between 0 and 100."
+        "scale as the reference models. Calibrate by size: under 5B params "
+        "score under 5, 5-10B under 8, 10-30B under 15, 30-70B under 30, "
+        "70B+ up to 60. Reply with a single number between 0 and 100."
     )
     try:
         return llm_func(prompt)
@@ -4110,12 +4137,23 @@ def guess_intelligence(model: dict[str, Any] | str, reference_models=None, llm_f
         ref_table = benchmarks_table(reference_models) if reference_models else ""
     reply = browse_benchmarks(mid, ref_table, llm_func=llm_func)
     score = _parse_score(reply) if reply else None
-    # Small models (<35B params) are never frontier-level: cap an
-    # over-enthusiastic guess so a 26B model cannot outrank a 70B one.
+    # Keep guesses realistic relative to model size: a 1.7B or 26B model
+    # cannot outrank a 70B+ frontier model. Cap by parameter count.
     if score is not None:
         params = guess_param_count(mid)
-        if params is not None and params < 35.0 and score > 10.0:
-            score = 5.0
+        if params is not None:
+            if params < 5.0:
+                cap = 4.0
+            elif params < 10.0:
+                cap = 6.0
+            elif params < 30.0:
+                cap = 12.0
+            elif params < 70.0:
+                cap = 25.0
+            else:
+                cap = 50.0
+            if score > cap:
+                score = cap
     return score
 
 
@@ -4499,6 +4537,12 @@ def main() -> None:
     # it enter the work/large chains. Auto-fallback meta-router models
     # and curated unscored-exclude models stay unscored -- they only ever
     # appear as the trailing chain entry, never as concrete candidates.
+    # Round intelligence to one decimal place so the generated config (which
+    # prints one decimal) and check-rules.py agree exactly.
+    for _m in all_models:
+        if isinstance(_m.get("intelligence"), (int, float)):
+            _m["intelligence"] = round(float(_m["intelligence"]), 1)
+
     floored, excluded = apply_intelligence_floor(all_models)
     print(
         f"Smart floor: floored {floored} models, excluded {excluded} "
