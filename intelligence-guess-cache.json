@@ -1,89 +1,89 @@
 {
-  "fetched_at": "2026-12-20T17:45:31.949208Z",
+  "fetched_at": "2026-12-20T17:50:32.767250Z",
   "guesses": {
     "gemini-flash-lite-latest": {
-      "guessed_at": "2026-12-20T17:45:22.082809Z",
-      "intelligence": 45.0
+      "guessed_at": "2026-12-20T17:50:16.379283Z",
+      "intelligence": 35.0
     },
     "gemma-4-26b-a4b-it": {
-      "guessed_at": "2026-12-20T17:45:23.207226Z",
+      "guessed_at": "2026-12-20T17:50:17.113790Z",
       "intelligence": 12.0
     },
     "gemma-4-2b-it": {
-      "guessed_at": "2026-12-20T17:45:26.387159Z",
-      "intelligence": 3.2
+      "guessed_at": "2026-12-20T17:50:19.264293Z",
+      "intelligence": 4.0
     },
     "gemma-4-31b-it": {
-      "guessed_at": "2026-12-20T17:45:27.094719Z",
+      "guessed_at": "2026-12-20T17:50:21.787724Z",
       "intelligence": 25.0
     },
     "google/gemma-3-12b-it": {
-      "guessed_at": "2026-12-20T17:45:27.734418Z",
+      "guessed_at": "2026-12-20T17:50:25.008516Z",
       "intelligence": 12.0
     },
     "google/gemma-3-4b-it": {
-      "guessed_at": "2026-12-20T17:45:28.722932Z",
-      "intelligence": 3.5
+      "guessed_at": "2026-12-20T17:50:26.627603Z",
+      "intelligence": 3.0
     },
     "kilo-auto/free": {
-      "guessed_at": "2026-12-20T17:45:03.004217Z",
-      "intelligence": 21.0
+      "guessed_at": "2026-12-20T17:49:55.441713Z",
+      "intelligence": 22.0
     },
     "liquid/lfm-3-1.7b:free": {
-      "guessed_at": "2026-12-20T17:45:18.803504Z",
+      "guessed_at": "2026-12-20T17:50:10.604971Z",
       "intelligence": 4.0
     },
     "minimaxai/minimax-m3.1-flash": {
-      "guessed_at": "2026-12-20T17:45:29.610899Z",
-      "intelligence": 51.5
+      "guessed_at": "2026-12-20T17:50:29.284828Z",
+      "intelligence": 35.0
     },
     "nvidia/nemotron-3-ultra-550b-a55b": {
-      "failed_at": "2026-12-20T17:45:29.994342Z",
-      "intelligence": null
+      "guessed_at": "2026-12-20T17:50:31.204366Z",
+      "intelligence": 50.0
     },
     "nvidia/nemotron-3-ultra-550b-a55b:free": {
-      "guessed_at": "2026-12-20T17:45:20.832792Z",
+      "guessed_at": "2026-12-20T17:50:14.861732Z",
       "intelligence": 50.0
     },
     "nvidia/nemotron-3.5-bolt-e4b": {
-      "failed_at": "2026-12-20T17:45:30.393846Z",
+      "failed_at": "2026-12-20T17:50:31.594527Z",
       "intelligence": null
     },
     "nvidia/nemotron-3.5-decision-8b": {
-      "guessed_at": "2026-12-20T17:45:31.183773Z",
-      "intelligence": 6.0
+      "failed_at": "2026-12-20T17:50:31.982418Z",
+      "intelligence": null
     },
     "nvidia/nemotron-3.5-lightning-30b-a3b": {
-      "failed_at": "2026-12-20T17:45:31.568270Z",
+      "failed_at": "2026-12-20T17:50:32.395440Z",
       "intelligence": null
     },
     "nvidia/nemotron-3.5-lightning:free": {
-      "guessed_at": "2026-12-20T17:45:19.740909Z",
-      "intelligence": 75.5
+      "guessed_at": "2026-12-20T17:50:12.967363Z",
+      "intelligence": 24.0
     },
     "perplexity-ai/pplx-decider-v1.3": {
-      "failed_at": "2026-12-20T17:45:31.949152Z",
+      "failed_at": "2026-12-20T17:50:32.767190Z",
       "intelligence": null
     },
     "prime-intellect/intellect-4:free": {
-      "guessed_at": "2026-12-20T17:45:04.774311Z",
-      "intelligence": 38.0
+      "guessed_at": "2026-12-20T17:49:59.365268Z",
+      "intelligence": 42.0
     },
     "recursive/flint-v1.1:free": {
-      "guessed_at": "2026-12-20T17:45:12.856908Z",
-      "intelligence": 57.0
+      "guessed_at": "2026-12-20T17:50:05.684775Z",
+      "intelligence": 56.0
     },
     "scaledown/toolcall-fast:free": {
-      "guessed_at": "2026-12-20T17:45:08.630304Z",
-      "intelligence": 14.0
+      "guessed_at": "2026-12-20T17:50:00.998582Z",
+      "intelligence": 25.0
     },
     "scaledown/toolcall:free": {
-      "guessed_at": "2026-12-20T17:45:16.187461Z",
-      "intelligence": 14.0
+      "guessed_at": "2026-12-20T17:50:08.078114Z",
+      "intelligence": 22.0
     },
     "~recursive/flint-latest:free": {
-      "guessed_at": "2026-12-20T17:45:10.624902Z",
-      "intelligence": 51.5
+      "guessed_at": "2026-12-20T17:50:03.364622Z",
+      "intelligence": 54.0
     }
   }
 }
