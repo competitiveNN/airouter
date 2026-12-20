@@ -692,6 +692,10 @@ INTELLIGENCE_OVERRIDES: dict[str, float] = {
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": 5.0,
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": 5.0,
     "big-pickle": 5.0,
+    "google/gemma-4-26b-a4b-it": 4.0,
+    "google/gemma-4-31b-it": 4.0,
+    "gemma-4-26b-a4b-it": 4.0,
+    "gemma-4-31b-it": 4.0,
 }
 
 # NVIDIA NIM release date mapping: model_id -> "YYYY-MM"
@@ -4167,6 +4171,8 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
         if not mid or mid in META_ROUTER_MODELS or mid in UNSCORED_EXCLUDE:
             continue
         if _is_stealth_model(model):
+            continue
+        if "gemma-4" in str(model.get("id", "")).lower():
             continue
         # cached success
         if mid in cache and isinstance(cache[mid], dict) and cache[mid].get("intelligence") is not None:
