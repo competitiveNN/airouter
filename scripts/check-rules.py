@@ -339,15 +339,14 @@ def check(
                 line = _terminator_line(config_text, profile)
                 expected = f"{last.get('model')}  {want[2]}"
                 if line is not None and line != expected:
-                    if _no_verdict(rc, present, index):
-                        if False:
-                            problems.append(
-                                f"rule6: {tag0} terminator comment claims a probe verdict "
-                                f"({line.split('#', 1)[-1].strip()!r}) but the model list has no "
-                                f"verdict for that router, so the claim cannot be checked. "
-                                f"Re-run fetch-free-models.py --probe-auto to make it true again."
-                            )
-                    else:
+                    if _no_verdict(rc, present, index) and "#" in line:
+                        problems.append(
+                            f"rule6: {tag0} terminator comment claims a probe verdict "
+                            f"({line.split('#', 1)[-1].strip()!r}) but the model list has no "
+                            f"verdict for that router, so the claim cannot be checked. "
+                            f"Re-run fetch-free-models.py --probe-auto to make it true again."
+                        )
+                    elif not _no_verdict(rc, present, index):
                         problems.append(
                             f"rule6: {tag0} terminator comment is {line!r}, but the probe record "
                             f"implies {expected!r}. The comment is the only record of why this "
