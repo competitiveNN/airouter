@@ -93,9 +93,10 @@ func TestASSEErrorDemotesButNeverBlocks(t *testing.T) {
 	if count != 3 {
 		t.Errorf("error_count = %d, want 3", count)
 	}
-	// 1 success against 3 failures is a 1/4 rate, so the score is a quarter
-	// of the clean one -- demoted, never zero and never out of the chain.
-	if got, want := r.PriorityScore(ep), clean/4; got != want {
+	// 1 success against 3 failures (4 attempts < minSuccessRequests, so the
+	// success-rate weight is muted): the score is clean * successRatio(1, 3),
+	// demoted but not zero and never out of the chain.
+	if got, want := r.PriorityScore(ep), clean*successRatio(1, 3); got != want {
 		t.Errorf("score after 3 SSE error events = %v, want the demoted %v", got, want)
 	}
 	// Still routed to: the sibling is tried, so only the demoted endpoint is
@@ -118,7 +119,7 @@ func TestASSEErrorDemotesButNeverBlocks(t *testing.T) {
 	if !ok || cd.ErrorCount != 3 || cd.SuccessCount != 2 {
 		t.Errorf("the entry must survive the success with its whole history, got %+v", cd)
 	}
-	if got, want := r.PriorityScore(ep), clean*2/5; math.Abs(got-want) > 1e-9 {
+	if got, want := r.PriorityScore(ep), clean*successRatio(2, 3); math.Abs(got-want) > 1e-9 {
 		t.Errorf("score after the recovery success = %v, want %v (2 successes over 3 failures)", got, want)
 	}
 }
@@ -157,7 +158,7 @@ func TestATransportTimeoutIsNotAPermanentFailure(t *testing.T) {
 	if !strings.Contains(cd.LastError, "timeout awaiting response headers") {
 		t.Errorf("last_error = %q, want the transport message kept for the admin views", cd.LastError)
 	}
-	if got, want := r.PriorityScore(ep), clean/4; got != want {
+	if got, want := r.PriorityScore(ep), clean*successRatio(1, 3); got != want {
 		t.Errorf("score after 3 timeouts = %v, want the demoted %v (1 success over 3 failures)", got, want)
 	}
 	if !r.IsAvailable(ep) {

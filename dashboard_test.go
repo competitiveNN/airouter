@@ -365,8 +365,12 @@ func TestDashboardChainCardRanksByLiveScore(t *testing.T) {
 	router := NewRouter(cfg, "")
 	defer router.Close()
 	// Two failures on the best model must demote it below the middle one.
-	router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 500, "boom")
-	router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 500, "boom")
+	// With only a handful of attempts the success-rate weight is muted
+	// (successRateWeight), so record maxSuccessRequests attempts to exercise
+	// the full weight: the rate is 0, floored to minSuccessRatio.
+	for i := 0; i < maxSuccessRequests; i++ {
+		router.RecordError(&ModelEndpoint{Provider: "p2", Model: "m2"}, 500, "boom")
+	}
 
 	status := func(ep ModelEndpoint) ChainEndpointStatus {
 		ok, cd, lastErr, until := router.ProbeAvailability(&ep)
@@ -387,10 +391,10 @@ func TestDashboardChainCardRanksByLiveScore(t *testing.T) {
 	if chains[0].Operational != 3 {
 		t.Fatalf("operational = %d, want 3: a demoted endpoint stays selectable", chains[0].Operational)
 	}
-	// Live scores with the success-ratio formula
-	// (intelligence * (1 + tps*0.0025) * successes / (successes + failures)):
+	// Live scores with the success-ratio formula phased in by request count:
 	// p1: 100 * 1.05 = 105 (no attempts, ratio 1)
-	// p2: 900 * 1.05 * 0.05 = 47.25 (2 failures, no successes -> floored ratio)
+	// p2: 900 * 1.05 * minSuccessRatio = 47.25 (maxSuccessRequests failures,
+	//   full weight, rate 0 -> floored)
 	// p3: 500 * 1.05 = 525
 	// Ranking: p3 > p1 > p2
 	wantOrder := []string{"p3:m3", "p1:m1", "p2:m2"}
@@ -471,9 +475,11 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	router.RecordSuccess(ep1)
 
 	b := router.ScoreBreakdown(ep1)
-	// Two fresh successes and two fresh failures: success ratio 2/4 = 0.5.
-	if b.SuccessCount != 2 || b.ErrorCount != 2 || b.SuccessRatio != 0.5 {
-		t.Fatalf("breakdown = %+v, want 2 successes over 2 failures (ratio 0.5)", b)
+	// Two fresh successes and two fresh failures (4 attempts < minSuccessRequests,
+	// so the success-rate weight is muted to minSuccessWeight): the blended
+	// factor is successRatio(2, 2), not the raw 0.5.
+	if b.SuccessCount != 2 || b.ErrorCount != 2 || b.SuccessRatio != successRatio(2, 2) {
+		t.Fatalf("breakdown = %+v, want 2 successes over 2 failures (ratio %v)", b, successRatio(2, 2))
 	}
 	if b.TPS != 0 || b.EffectiveTPS != defaultTPS {
 		t.Fatalf("breakdown tps = %v (effective %v), want unmeasured 0 assuming defaultTPS", b.TPS, b.EffectiveTPS)
@@ -485,8 +491,9 @@ func TestRouterScoreBreakdownMatchesSelector(t *testing.T) {
 	if b.Base != 945 {
 		t.Fatalf("breakdown base = %v, want 945 (intelligence * (1 + effective tps * 0.0025))", b.Base)
 	}
-	// Score = base * successRatio = 945 * 0.5
-	wantScore := 900 * 1.05 / 2.0
+	// Score = base * successRatio = 945 * successRatio(2, 2) (weight muted
+	// because 4 attempts < minSuccessRequests).
+	wantScore := 900 * 1.05 * successRatio(2, 2)
 	if b.Score != wantScore {
 		t.Fatalf("breakdown score = %v, want %v", b.Score, wantScore)
 	}
