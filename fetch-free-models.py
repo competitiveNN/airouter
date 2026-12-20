@@ -4448,10 +4448,9 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
 
     Only models in ``new_ids`` (first seen this run) are freshly guessed,
     plus any model with a cached failure, which is retried on every run until
-    it succeeds. Cached successes with persisted benchmark evidence are reused
-    without an LLM call. Entries missing evidence or carrying ``capped_at``
-    (blunt unknown-size cap) are re-guessed once. Returns the number of models
-    that received a score (cached or fresh).
+    it succeeds. Cached successes are reused without an LLM call (including
+    entries missing evidence or carrying ``capped_at``). Returns the number
+    of models that received a score (cached or fresh).
     """
     if cache is None:
         cache = load_intelligence_guess_cache()
@@ -4478,17 +4477,9 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
         entry = cache.get(mid) if isinstance(cache, dict) else None
         is_failure = isinstance(entry, dict) and bool(entry.get("failed_at"))
 
-        # cached success handling
-        cached_success = isinstance(entry, dict) and entry.get("intelligence") is not None
-        needs_backfill = False
-        if cached_success:
-            has_evidence = isinstance(entry.get("benchmark_evidence"), list) and len(entry.get("benchmark_evidence")) > 0
-            has_sources = isinstance(entry.get("sources"), list) and len(entry.get("sources")) > 0
-            if "capped_at" in entry:
-                needs_backfill = True
-            elif not (has_evidence or has_sources):
-                needs_backfill = True
-        if cached_success and not needs_backfill:
+        # cached success: reuse, never re-guess (even if evidence missing or
+        # capped_at present). Evidence is persisted only for permitted guesses.
+        if isinstance(entry, dict) and entry.get("intelligence") is not None:
             try:
                 cached_score = float(entry["intelligence"])
             except (TypeError, ValueError):
@@ -4500,9 +4491,9 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
                 count += 1
                 continue
 
-        # first-seen-only: skip old models that have neither a fresh id nor a
-        # failure nor a backfill need
-        if new_ids is not None and mid not in new_ids and not is_failure and not needs_backfill:
+        # first-seen-only: skip old models that are neither fresh nor a
+        # cached failure (only failed_at entries retry outside new_ids).
+        if new_ids is not None and mid not in new_ids and not is_failure:
             continue
 
         score, evidence, raw_reply = _guess_with_evidence(
@@ -4562,6 +4553,17 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
             changed = True
             count += 1
         else:
+            # Preserve any prior successful score; never convert a cached
+            # success into intelligence: null / failed_at on a transient miss.
+            if isinstance(entry, dict) and entry.get("intelligence") is not None:
+                try:
+                    model["intelligence"] = float(entry["intelligence"])
+                    model["intelligence_source"] = "llm benchmark guess (cached)"
+                    model["intelligence_note"] = "Guessed from published benchmarks via LLM (cached)."
+                    count += 1
+                except (TypeError, ValueError):
+                    pass
+                continue
             new_entry = dict(entry) if isinstance(entry, dict) else {}
             new_entry["intelligence"] = None
             new_entry["failed_at"] = now
