@@ -601,6 +601,15 @@ func main() {
 	defer gateway.Close()
 	defer router.Close()
 
+	// Dashboard telemetry + durable daily usage rollups for the analytics tab.
+	// Idempotent; the stop flushes the rollup and quiesces the ticker.
+	stateDir := filepath.Dir(*configPath)
+	if err := gateway.metrics.EnableUsageRollup(filepath.Join(stateDir, "usage-daily.json")); err != nil {
+		log.Printf("Usage rollup disabled: %v", err)
+	}
+	stopDashboardTelemetry := gateway.metrics.StartDashboardTelemetry(filepath.Join(stateDir, "dashboard-journal.jsonl"))
+	defer stopDashboardTelemetry()
+
 	go watchConfig(ctx, *configPath, gateway)
 
 	ps := &providerServer{gateway: gateway}
@@ -612,6 +621,7 @@ func main() {
 	mux.HandleFunc("/metrics", gateway.HandleMetrics)
 	mux.HandleFunc("/admin/dashboard", gateway.HandleAdminDashboard)
 	mux.HandleFunc("/admin/dashboard/data", gateway.HandleAdminDashboardData)
+	mux.HandleFunc("/admin/dashboard/usage", gateway.HandleAdminUsageAnalytics)
 	mux.HandleFunc("/admin/chains", gateway.HandleAdminChains)
 	mux.HandleFunc("/admin/priority", gateway.HandleAdminPriorityBoost)
 	mux.HandleFunc("/admin/cooldowns", gateway.HandleAdminCooldowns)

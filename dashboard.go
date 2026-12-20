@@ -110,6 +110,17 @@ details.tree[open]>summary{margin-bottom:.3rem}
 @media(max-width:900px){.grid{grid-template-columns:1fr}}
 .rate{font-variant-numeric:tabular-nums;font-weight:600}
 .badge{display:inline-block;padding:.2rem .5rem;font-size:.75rem;border-radius:4px;background:#e2e8f0;color:#334155;margin-right:.4rem}
+.usage-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.75rem;margin:.6rem 0 0}
+.usage-card{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:.8rem 1rem}
+.usage-card .lbl{font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:#64748b;font-weight:600}
+.usage-card .val{font-size:1.5rem;font-weight:700;color:#0f172a;font-variant-numeric:tabular-nums;margin-top:.15rem}
+.usage-controls{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+.usage-controls input[type=text]{padding:.4rem .7rem;border:1px solid #cbd5e1;border-radius:8px;font:inherit;width:11rem}
+.usage-note{font-size:.78rem;color:#475569;background:#f1f5f9;border-left:3px solid #2563eb;padding:.5rem .75rem;border-radius:4px;margin:.4rem 0}
+.usage-note.warn{background:#fef9c3;border-left-color:#ca8a04;color:#854d0e}
+.usage-legend{display:flex;gap:1rem;font-size:.75rem;color:#475569;margin:.3rem 0;flex-wrap:wrap;align-items:center}
+.usage-legend .sw{display:inline-block;width:.7rem;height:.7rem;border-radius:2px;margin-right:.3rem;vertical-align:middle}
+#usageTrend svg{width:100%;height:auto;display:block}
 
 </style>
 </head>
@@ -126,6 +137,7 @@ details.tree[open]>summary{margin-bottom:.3rem}
   <button id="tab-btn-1" class="active" onclick="switchTab(1)">Inflight &amp; Chains</button>
   <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
   <button id="tab-btn-3" onclick="switchTab(3)">Endpoint Errors &amp; SQLite Stats</button>
+  <button id="tab-btn-4" onclick="switchTab(4)">Usage Analytics</button>
 </nav>
 <main>
 
@@ -214,6 +226,45 @@ details.tree[open]>summary{margin-bottom:.3rem}
   </div>
 </div>
 
+<!-- PAGE 4: CommandCode Usage Analytics -->
+<div id="page-4" class="page">
+  <div class="card">
+    <h2>Command Code Usage Analytics
+      <span class="usage-controls" style="float:right">
+        <span id="usagePeriodSel" class="usage-controls">
+          <button type="button" class="wsel usage-period on" data-period="daily" onclick="setUsagePeriod('daily')">Daily</button>
+          <button type="button" class="wsel usage-period" data-period="weekly" onclick="setUsagePeriod('weekly')">Weekly</button>
+          <button type="button" class="wsel usage-period" data-period="monthly" onclick="setUsagePeriod('monthly')">Monthly</button>
+        </span>
+        <input type="text" id="usageProvider" value="commandcode" placeholder="provider (blank/all = every)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter'){applyUsageProvider(this.value);}">
+        <button id="usageProviderAll" class="wsel" type="button" onclick="applyUsageProvider('')">All providers</button>
+      </span>
+    </h2>
+    <p>Daily, weekly and monthly usage for the Command Code proxy providers (<code>commandcode</code>, <code>commandcode2</code>, &hellip;). Live from the minute ring; completed days are kept in a durable daily rollup so monthly history survives restarts. Refreshes every 30&nbsp;s while this tab is open.</p>
+    <div id="usageValidation"></div>
+    <div id="usageSummary" class="usage-cards"></div>
+  </div>
+
+  <div class="card">
+    <h2>Trend</h2>
+    <div class="usage-legend">
+      <span><span class="sw" style="background:#2563eb"></span>Requests</span>
+      <span><span class="sw" style="background:#16a34a"></span>Tokens (line, independently scaled)</span>
+      <span id="usageTrendRange" class="life"></span>
+    </div>
+    <div id="usageTrend"></div>
+  </div>
+
+  <div class="card">
+    <h2>By endpoint</h2>
+    <table>
+      <thead><tr><th class="clamp">Endpoint</th><th>Requests</th><th>Failures</th><th>Tokens</th><th>Success</th><th>Avg latency</th></tr></thead>
+      <tbody id="usageEndpoints"></tbody>
+    </table>
+    <div class="pag" id="usageEndpoints-pag"></div>
+  </div>
+</div>
+
 </main>
 <script>
 const apiKey = new URLSearchParams(location.search).get('api_key') || prompt('Enter gateway API key for admin:') || '';
@@ -226,13 +277,230 @@ async function req(path, opts={}) {
 }
 
 let activeWindow='1d';
+let activeTab=1;
+let usagePeriod='daily';
+let usageData=null;
+let usageEpPage=0;
+const usageEpPageSize=10;
 function switchTab(n){
-  for(let i=1;i<=3;i++){
+  activeTab=n;
+  for(let i=1;i<=4;i++){
     const p=document.getElementById('page-'+i);
     const b=document.getElementById('tab-btn-'+i);
     if(p) p.classList.toggle('active', i===n);
     if(b) b.classList.toggle('active', i===n);
   }
+  if(n===4){ refreshUsage(); }
+}
+function setUsagePeriod(p){
+  usagePeriod=p;
+  usageEpPage=0;
+  document.querySelectorAll('.usage-period').forEach(b=>{
+    b.classList.toggle('on', b.dataset.period===p);
+  });
+  refreshUsage();
+}
+function applyUsageProvider(v){
+  const inp=document.getElementById('usageProvider');
+  if(inp){ inp.value=(v||'').trim(); }
+  usageEpPage=0;
+  refreshUsage();
+}
+function fmtInt(v){ v=Number(v)||0; return v.toLocaleString(); }
+function fmtTokens(v){
+  v=Number(v)||0;
+  if(v>=1e6) return (v/1e6).toFixed(2)+'M';
+  if(v>=1e3) return (v/1e3).toFixed(1)+'k';
+  return String(v);
+}
+function fmtPct(v){ v=Number(v)||0; return (v*100).toFixed(1)+'%'; }
+function fmtMS(v){
+  v=Number(v)||0;
+  if(v>=1000) return (v/1000).toFixed(2)+'s';
+  return Math.round(v)+'ms';
+}
+function fmtAxis(v){
+  v=Number(v)||0;
+  if(v>=1e6) return (v/1e6).toFixed(1)+'M';
+  if(v>=1e3) return (v/1e3).toFixed(0)+'k';
+  return String(Math.round(v));
+}
+async function refreshUsage(){
+  const period=usagePeriod||'daily';
+  const inp=document.getElementById('usageProvider');
+  const prov=inp?inp.value.trim():'';
+  const url='/admin/dashboard/usage?period='+encodeURIComponent(period)+'&provider='+encodeURIComponent(prov);
+  try{
+    const d=await req(url);
+    usageData=d;
+    renderUsage(d);
+  }catch(e){
+    const v=document.getElementById('usageValidation');
+    if(v){
+      v.innerHTML='';
+      v.style.display='block';
+      v.appendChild(el('div','usage-note warn','Usage analytics unavailable: '+(e && e.message ? e.message : e)));
+    }
+  }
+}
+function renderUsage(d){
+  if(!d) return;
+  document.querySelectorAll('.usage-period').forEach(b=>{
+    b.classList.toggle('on', b.dataset.period===(d.period||usagePeriod));
+  });
+  const v=document.getElementById('usageValidation');
+  if(v){
+    const notes=d.validation||[];
+    v.innerHTML='';
+    if(!notes.length){ v.style.display='none'; }
+    else{
+      v.style.display='block';
+      for(const n of notes){ v.appendChild(el('div','usage-note',n)); }
+    }
+  }
+  const s=d.summary||{};
+  const sum=document.getElementById('usageSummary');
+  if(sum){
+    sum.innerHTML='';
+    const cards=[
+      ['Requests', fmtInt(s.requests)],
+      ['Tokens', fmtTokens(s.tokens)],
+      ['Failures', fmtInt(s.failures)],
+      ['Success', fmtPct(s.success_rate)],
+      ['Avg latency', fmtMS(s.avg_latency_ms)],
+      ['Active endpoints', fmtInt(s.active_endpoints)]
+    ];
+    for(const [lbl,val] of cards){
+      const c=el('div','usage-card');
+      c.appendChild(el('div','lbl',lbl));
+      c.appendChild(el('div','val',val));
+      sum.appendChild(c);
+    }
+  }
+  const tr=document.getElementById('usageTrendRange');
+  if(tr){
+    if(d.range_start && d.range_end){
+      tr.textContent=new Date(d.range_start).toLocaleString()+' – '+new Date(d.range_end).toLocaleString();
+    } else { tr.textContent=''; }
+  }
+  renderUsageTrend(d.trend||[]);
+  renderUsageEndpoints(d.endpoints||[]);
+}
+function renderUsageEndpoints(rows){
+  const tb=document.getElementById('usageEndpoints');
+  if(!tb) return;
+  tb.innerHTML='';
+  const pag=document.getElementById('usageEndpoints-pag');
+  if(pag) pag.innerHTML='';
+  if(!rows || !rows.length){
+    const tr=document.createElement('tr');
+    const td=document.createElement('td');
+    td.colSpan=6; td.textContent='No usage data for this period.';
+    tr.appendChild(td); tb.appendChild(tr);
+    return;
+  }
+  const totalPages=Math.max(1, Math.ceil(rows.length/usageEpPageSize));
+  if(usageEpPage>=totalPages) usageEpPage=totalPages-1;
+  if(usageEpPage<0) usageEpPage=0;
+  const pageRows=rows.slice(usageEpPage*usageEpPageSize, usageEpPage*usageEpPageSize+usageEpPageSize);
+  for(const r of pageRows){
+    const tr=document.createElement('tr');
+    const td0=document.createElement('td');
+    td0.className='clamp';
+    td0.textContent=r.endpoint||'—';
+    td0.title=r.endpoint||'';
+    tr.appendChild(td0);
+    const vals=[[r.requests,fmtInt],[r.failures,fmtInt],[r.tokens,fmtTokens],[r.success_rate,fmtPct],[r.avg_latency_ms,fmtMS]];
+    for(const [val,f] of vals){
+      const td=document.createElement('td');
+      td.className='num rate';
+      td.textContent=f(val);
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+  if(pag && rows.length>usageEpPageSize){
+    const prev=el('button',null,'Prev');
+    prev.disabled=usageEpPage===0;
+    prev.onclick=()=>{ usageEpPage--; renderUsageEndpoints((usageData&&usageData.endpoints)||rows); };
+    const info=el('span',null,(usageEpPage+1)+'/'+totalPages);
+    const next=el('button',null,'Next');
+    next.disabled=usageEpPage>=totalPages-1;
+    next.onclick=()=>{ usageEpPage++; renderUsageEndpoints((usageData&&usageData.endpoints)||rows); };
+    pag.appendChild(prev); pag.appendChild(info); pag.appendChild(next);
+  }
+}
+function renderUsageTrend(trend){
+  const host=document.getElementById('usageTrend');
+  if(!host) return;
+  host.innerHTML='';
+  if(!trend || !trend.length){ host.textContent='No trend data for this period.'; return; }
+  const W=820,H=240,padL=46,padR=12,padT=12,padB=34;
+  const iw=W-padL-padR, ih=H-padT-padB;
+  const n=trend.length;
+  let maxReq=1, maxTok=1;
+  for(const p of trend){
+    if((Number(p.requests)||0)>maxReq) maxReq=Number(p.requests)||0;
+    if((Number(p.tokens)||0)>maxTok) maxTok=Number(p.tokens)||0;
+  }
+  const bw=iw/n;
+  const svgNS='http://www.w3.org/2000/svg';
+  const svg=document.createElementNS(svgNS,'svg');
+  svg.setAttribute('viewBox','0 0 '+W+' '+H);
+  svg.setAttribute('role','img');
+  const steps=4;
+  for(let i=0;i<=steps;i++){
+    const y=padT+ih-(ih*i/steps);
+    const line=document.createElementNS(svgNS,'line');
+    line.setAttribute('x1',padL); line.setAttribute('x2',W-padR);
+    line.setAttribute('y1',y); line.setAttribute('y2',y);
+    line.setAttribute('stroke','#e2e8f0'); line.setAttribute('stroke-width','1');
+    svg.appendChild(line);
+    const lbl=document.createElementNS(svgNS,'text');
+    lbl.setAttribute('x',padL-6); lbl.setAttribute('y',y+3);
+    lbl.setAttribute('text-anchor','end'); lbl.setAttribute('font-size','10'); lbl.setAttribute('fill','#94a3b8');
+    lbl.textContent=fmtAxis(maxReq*i/steps);
+    svg.appendChild(lbl);
+  }
+  for(let i=0;i<n;i++){
+    const p=trend[i];
+    const req=Number(p.requests)||0;
+    const h=ih*(req/maxReq);
+    const x=padL+i*bw+bw*0.15;
+    const y=padT+ih-h;
+    const w=Math.max(1,bw*0.7);
+    const rect=document.createElementNS(svgNS,'rect');
+    rect.setAttribute('x',x.toFixed(1)); rect.setAttribute('y',y.toFixed(1));
+    rect.setAttribute('width',w.toFixed(1)); rect.setAttribute('height',h.toFixed(1));
+    rect.setAttribute('fill','#2563eb'); rect.setAttribute('rx','1.5');
+    const title=document.createElementNS(svgNS,'title');
+    title.textContent=(p.label||'')+': '+req+' requests, '+fmtTokens(p.tokens)+' tokens, '+fmtPct(p.success_rate)+' success';
+    rect.appendChild(title);
+    svg.appendChild(rect);
+  }
+  let dPath='';
+  for(let i=0;i<n;i++){
+    const tok=Number(trend[i].tokens)||0;
+    const cx=padL+i*bw+bw/2;
+    const cy=padT+ih-ih*(tok/maxTok);
+    dPath+=(i===0?'M':'L')+cx.toFixed(1)+' '+cy.toFixed(1)+' ';
+  }
+  const path=document.createElementNS(svgNS,'path');
+  path.setAttribute('d',dPath.trim());
+  path.setAttribute('fill','none'); path.setAttribute('stroke','#16a34a');
+  path.setAttribute('stroke-width','2'); path.setAttribute('stroke-linejoin','round');
+  svg.appendChild(path);
+  const labelEvery=Math.max(1, Math.ceil(n/8));
+  for(let i=0;i<n;i++){
+    if(i%labelEvery!==0 && i!==n-1) continue;
+    const x=padL+i*bw+bw/2;
+    const t=document.createElementNS(svgNS,'text');
+    t.setAttribute('x',x.toFixed(1)); t.setAttribute('y',H-12);
+    t.setAttribute('text-anchor','middle'); t.setAttribute('font-size','10'); t.setAttribute('fill','#64748b');
+    t.textContent=trend[i].label||'';
+    svg.appendChild(t);
+  }
+  host.appendChild(svg);
 }
 function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!==undefined)e.textContent=text; return e; }
 function renderWindowSel(){
@@ -1013,6 +1281,7 @@ async function refresh(){
     if(ecEl) ecEl.textContent = errCount + ' error' + (errCount===1 ? '' : 's') + (searchQuery.trim() ? ' matching' : '');
     document.getElementById('status').textContent='Updated '+new Date(d.generated).toLocaleTimeString();
     if(typeof d.is_proxy !== 'undefined') setProxyTitle(d.is_proxy);
+    if(activeTab===4){ refreshUsage(); }
   }catch(e){ document.getElementById('status').textContent='Error: '+e; }
 }
 

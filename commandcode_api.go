@@ -513,7 +513,7 @@ func (s *CommandCodeShim) stream(w http.ResponseWriter, r *http.Request, body []
 			opts.AllowLongPrefill = true
 			opts.KeepaliveInterval = prefillKeepalive
 		}
-		partial, _, _, err := s.gateway.proxy.StreamToClient(
+		partial, _, completionTokens, err := s.gateway.proxy.StreamToClient(
 			r.Context(), tracker, flusher, body, ep, timeout, sessionID, opts,
 		)
 		if err == nil {
@@ -522,6 +522,13 @@ func (s *CommandCodeShim) stream(w http.ResponseWriter, r *http.Request, body []
 			doneSent = true
 			s.gateway.router.RecordSuccess(&ep)
 			s.gateway.recordAttempt(&ep, time.Since(attemptStart), true)
+			// The shim's stream path is a separate surface from the gateway's
+			// chat loop, which records tokens itself; without this the
+			// Command Code proxy's usage would have attempts but no tokens on
+			// the dashboard analytics.
+			if completionTokens > 0 && s.gateway.metrics != nil {
+				s.gateway.metrics.RecordDashboardTokens(ep.Key(), int64(completionTokens))
+			}
 			return
 		}
 		s.gateway.recordAttempt(&ep, time.Since(attemptStart), false)
@@ -574,6 +581,7 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 		if !s.gateway.router.IsAvailable(&ep) {
 			continue
 		}
+		attemptStart := time.Now()
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		resp, fwdCancel, err := s.gateway.proxy.Forward(ctx, body, ep, sessionID, nil)
 		if err != nil {
@@ -584,6 +592,7 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 			log.Printf("[commandcode] session=%s model=%s provider=%s: forward failed: %v",
 				sessionID, model, ep.Provider, err)
 			s.penalize(&ep, err, 0, sessionID)
+			s.gateway.recordAttempt(&ep, time.Since(attemptStart), false)
 			continue
 		}
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamBodyBytes+1))
@@ -593,12 +602,14 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 		if readErr != nil {
 			lastErr = readErr
 			s.penalize(&ep, readErr, 0, sessionID)
+			s.gateway.recordAttempt(&ep, time.Since(attemptStart), false)
 			continue
 		}
 		if len(respBody) > maxUpstreamBodyBytes {
 			readErr = fmt.Errorf("upstream response body exceeds %d bytes", maxUpstreamBodyBytes)
 			lastErr = readErr
 			s.penalize(&ep, readErr, 0, sessionID)
+			s.gateway.recordAttempt(&ep, time.Since(attemptStart), false)
 			continue
 		}
 
@@ -612,6 +623,7 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 			}
 			lastStatus, lastBody = status, payload
 			s.penalize(&ep, nil, status, sessionID)
+			s.gateway.recordAttempt(&ep, time.Since(attemptStart), false)
 			continue
 		}
 
@@ -624,10 +636,23 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 			log.Printf("[commandcode] session=%s model=%s provider=%s: aggregation failed: %v",
 				sessionID, model, ep.Provider, cerr)
 			s.penalize(&ep, cerr, 0, sessionID)
+			s.gateway.recordAttempt(&ep, time.Since(attemptStart), false)
 			continue
 		}
 
 		s.gateway.router.RecordSuccess(&ep)
+		s.gateway.recordAttempt(&ep, time.Since(attemptStart), true)
+		// Best-effort token recording for the non-streaming fold. The
+		// aggregated body is an OpenAI-shaped completion; if its usage cannot
+		// be parsed the request still succeeded, so tokens are simply omitted.
+		var ccUsage struct {
+			Usage struct {
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal(out, &ccUsage) == nil && ccUsage.Usage.CompletionTokens > 0 && s.gateway.metrics != nil {
+			s.gateway.metrics.RecordDashboardTokens(ep.Key(), int64(ccUsage.Usage.CompletionTokens))
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		if _, err := w.Write(out); err != nil {

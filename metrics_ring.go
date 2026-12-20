@@ -178,6 +178,18 @@ func (m *Metrics) restoreDashboardJournalLocked(path string) (int, error) {
 		m.attemptRing[slot] = line.attemptTick()
 	}
 	m.attemptRingNow = journalSlot(nowMinute)
+	// Fold the restored journal into the durable daily rollup, overwriting
+	// exactly the days the journal retains (the last dashboardRingLen minutes).
+	// This is a replace, not an add, so a restart that replayed the same
+	// minutes cannot double-count them; days older than the journal keep their
+	// persisted rollup history.
+	if m.usageRollup != nil && len(lines) > 0 {
+		ticks := make([]*attemptTick, 0, len(lines))
+		for _, line := range lines {
+			ticks = append(ticks, line.attemptTick())
+		}
+		m.usageRollup.replaceDaysFromTicks(ticks)
+	}
 	return len(lines), nil
 }
 
@@ -218,6 +230,14 @@ func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 	}
 	m.mu.Unlock()
 
+	// Persist the rollup after the restore-fold so recent daily totals survive
+	// a restart even before the next minute tick completes.
+	if m.usageRollup != nil {
+		if err := m.usageRollup.save(); err != nil {
+			log.Printf("[dashboard] usage rollup save after restore failed: %v", err)
+		}
+	}
+
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -249,15 +269,36 @@ func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 				completed := m.attemptRing[m.attemptRingNow]
 				m.advanceRingTickLocked()
 				m.mu.Unlock()
-				if completed != nil && journalPath != "" {
-					if err := appendDashboardJournal(journalPath, completed); err != nil {
-						log.Printf("[dashboard] journal append: %v", err)
+				if completed != nil {
+					if journalPath != "" {
+						if err := appendDashboardJournal(journalPath, completed); err != nil {
+							log.Printf("[dashboard] journal append: %v", err)
+						}
+					}
+					// Fold the just-completed minute into today's durable daily
+					// bucket and persist. The fold is outside m.mu: completed
+					// ticks are immutable and the rollup has its own lock.
+					if m.usageRollup != nil {
+						m.usageRollup.foldTick(completed)
+						if err := m.usageRollup.save(); err != nil {
+							log.Printf("[dashboard] usage rollup save: %v", err)
+						}
 					}
 				}
 			}
 		}
 	}()
-	return func() { close(stop); wg.Wait() }
+	return func() {
+		close(stop)
+		wg.Wait()
+		// Final flush so the last completed minute's rollup is durable even if
+		// the process shuts down before the next periodic save.
+		if m.usageRollup != nil {
+			if err := m.usageRollup.save(); err != nil {
+				log.Printf("[dashboard] usage rollup final save: %v", err)
+			}
+		}
+	}
 }
 
 // RecordDashboardTokens records completion tokens for an endpoint in the
