@@ -4155,7 +4155,17 @@ func ccMapError(status int, body []byte) *ProviderError {
 	if status == 429 {
 		retryAfter = 30 * time.Second
 	}
-	return &ProviderError{StatusCode: mappedStatus, Body: out, RetryAfter: retryAfter}
+	pe := &ProviderError{StatusCode: mappedStatus, Body: out, RetryAfter: retryAfter}
+	// Carry the parsed quota refusal (window + reset) on the error: the rebuilt
+	// client body above drops the rateLimit object, but the Command Code shim
+	// needs it to track which key is windowed-out and until when. Parsing from
+	// the RAW status+body here is what gives the streaming path (which only ever
+	// sees this mapped error) full quota fidelity. Headers are not available to
+	// ccMapError; x-should-retry is recovered from the insufficient_quota code.
+	if r := parseCCQuotaRefusal(status, body, nil, time.Now()); r != nil && r.IsQuota {
+		pe.QuotaRefusal = r
+	}
+	return pe
 }
 
 // ccStatusMap is the proxy's CC_STATUS_MAP: an upstream status

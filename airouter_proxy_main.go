@@ -622,6 +622,7 @@ func main() {
 	mux.HandleFunc("/admin/dashboard", gateway.HandleAdminDashboard)
 	mux.HandleFunc("/admin/dashboard/data", gateway.HandleAdminDashboardData)
 	mux.HandleFunc("/admin/dashboard/usage", gateway.HandleAdminUsageAnalytics)
+	mux.HandleFunc("/admin/commandcode/quota", gateway.HandleAdminCCQuota)
 	mux.HandleFunc("/admin/chains", gateway.HandleAdminChains)
 	mux.HandleFunc("/admin/priority", gateway.HandleAdminPriorityBoost)
 	mux.HandleFunc("/admin/cooldowns", gateway.HandleAdminCooldowns)
