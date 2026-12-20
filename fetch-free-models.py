@@ -4145,24 +4145,40 @@ def guess_intelligence(model: dict[str, Any] | str, reference_models=None, llm_f
         ref_table = benchmarks_table(reference_models) if reference_models else ""
     reply = browse_benchmarks(mid, ref_table, llm_func=llm_func)
     score = _parse_score(reply) if reply else None
-    # Keep guesses realistic relative to model size: a 1.7B or 26B model
-    # cannot outrank a 70B+ frontier model. Cap by parameter count.
-    if score is not None:
-        params = guess_param_count(mid)
-        if params is not None:
-            if params < 5.0:
-                cap = 4.0
-            elif params < 10.0:
-                cap = 6.0
-            elif params < 30.0:
-                cap = 12.0
-            elif params < 70.0:
-                cap = 25.0
-            else:
-                cap = 50.0
-            if score > cap:
-                score = cap
-    return score
+    return cap_guessed_score(mid, score)
+
+
+def cap_guessed_score(mid: str, score: float | None) -> float | None:
+    """Keep an LLM-guessed score realistic relative to model size/type.
+
+    A 1.7B or 26B model cannot outrank a 70B+ frontier model. Mangled
+    free-tier ids (:free, ~provider/, missing size token) hide the parameter
+    count, so unknown-size free models are capped conservatively too.
+    """
+    if score is None:
+        return None
+    params = guess_param_count(mid)
+    if params is not None:
+        if params < 5.0:
+            cap = 4.0
+        elif params < 10.0:
+            cap = 6.0
+        elif params < 30.0:
+            cap = 12.0
+        elif params < 70.0:
+            cap = 25.0
+        else:
+            cap = 50.0
+    else:
+        low_name = str(mid).lower()
+        if any(w in low_name for w in (
+            "lite", "mini", "nano", "small", "fast", "flash-lite",
+            "toolcall", "tool-call", "auto", "router", "savant",
+        )):
+            cap = 10.0
+        else:
+            cap = 15.0
+    return min(float(score), cap)
 
 
 def guess_intelligence_score(*a, **kw):
@@ -4230,9 +4246,14 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
         # cached success: reuse, never re-guess
         if isinstance(entry, dict) and entry.get("intelligence") is not None:
             try:
-                model["intelligence"] = float(entry["intelligence"])
+                cached_score = cap_guessed_score(mid, float(entry["intelligence"]))
+                model["intelligence"] = cached_score
                 model["intelligence_source"] = "llm benchmark guess (cached)"
                 model["intelligence_note"] = "Guessed from published benchmarks via LLM (cached)."
+                if cached_score != float(entry["intelligence"]):
+                    entry["intelligence"] = cached_score
+                    entry["capped_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+                    changed = True
                 count += 1
                 continue
             except (TypeError, ValueError):
