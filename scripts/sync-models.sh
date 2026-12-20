@@ -90,7 +90,7 @@ echo "[sync] fetching free model list..."
 # config.yaml through regenerate_config.py below (rule 11 checks them against
 # the model list).
 ENABLE_OPENCODE_PROBE=1 "$PYTHON" "$PROJECT_DIR/fetch-free-models.py" --json --probe-auto \
-    --refresh-nim-specs --save "$MODELS_JSON"
+    --refresh-nim-specs --guess-intelligence --save "$MODELS_JSON"
 
 # Multi-backup rotation: maintain config.yaml.bak and config.yaml.bak2
 # Only create backups if config.yaml content differs from existing backups
