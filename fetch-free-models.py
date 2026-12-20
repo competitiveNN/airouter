@@ -4202,13 +4202,18 @@ def guess_intelligence_with_cache(model, cache=None, reference_models=None, llm_
     return score, False
 
 
-def guess_intelligences(models, cache=None, reference_models=None, llm_func=None, **kw):
-    """Guess for all unscored non-stealth models. Returns count guessed."""
+def guess_intelligences(models, cache=None, reference_models=None, llm_func=None, new_ids=None, **kw):
+    """Guess intelligence for unscored non-stealth models.
+
+    Only models in ``new_ids`` (first seen this run) are freshly guessed,
+    plus any model with a cached failure, which is retried on every run until
+    it succeeds. Cached successes are reused without an LLM call. Returns the
+    number of models that received a score (cached or fresh).
+    """
     if cache is None:
         cache = load_intelligence_guess_cache()
     if reference_models is None:
         reference_models = models
-    ref_table = benchmarks_table(reference_models)
     changed = False
     count = 0
     for model in models:
@@ -4221,24 +4226,22 @@ def guess_intelligences(models, cache=None, reference_models=None, llm_func=None
             continue
         if _is_stealth_model(model):
             continue
-        # cached success
-        if mid in cache and isinstance(cache[mid], dict) and cache[mid].get("intelligence") is not None:
+        entry = cache.get(mid) if isinstance(cache, dict) else None
+        # cached success: reuse, never re-guess
+        if isinstance(entry, dict) and entry.get("intelligence") is not None:
             try:
-                model["intelligence"] = float(cache[mid]["intelligence"])
+                model["intelligence"] = float(entry["intelligence"])
                 model["intelligence_source"] = "llm benchmark guess (cached)"
                 model["intelligence_note"] = "Guessed from published benchmarks via LLM (cached)."
                 count += 1
                 continue
             except (TypeError, ValueError):
                 pass
-        # cached failure retry gate (retry next day)
-        if mid in cache and isinstance(cache[mid], dict) and cache[mid].get("failed_at"):
-            try:
-                failed = datetime.fromisoformat(cache[mid]["failed_at"].replace("Z", "+00:00"))
-                if (datetime.now(UTC) - failed).total_seconds() < 24 * 3600:
-                    continue
-            except Exception:
-                pass
+        # cached failure: always eligible for retry on the next run
+        is_failure = isinstance(entry, dict) and entry.get("failed_at")
+        # first-seen-only: skip old models that have neither a fresh id nor a failure
+        if new_ids is not None and mid not in new_ids and not is_failure:
+            continue
         score = guess_intelligence(model, reference_models=models, llm_func=llm_func, cache=None)
         if score is not None:
             model["intelligence"] = score
@@ -4535,7 +4538,13 @@ def main() -> None:
     )
     if _do_guess:
         try:
-            _guessed = guess_intelligences(all_models)
+            # First-seen-only: a model is eligible for a fresh guess only if
+            # it is not in the first-seen cache yet, OR it has a cached failure
+            # (retried every run). Cached successes are reused without an LLM
+            # call. The first-seen cache itself is updated later in main.
+            _first_seen_before = load_first_seen_state()[0]
+            _new_ids = set(census) - set(_first_seen_before) - META_ROUTER_MODELS
+            _guessed = guess_intelligences(all_models, new_ids=_new_ids)
             print(f"LLM guess: guessed {_guessed} model intelligence scores", file=sys.stderr)
         except Exception as _e:
             print(f"LLM guess: failed ({_e})", file=sys.stderr)
