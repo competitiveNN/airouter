@@ -366,6 +366,7 @@ function renderUsage(d){
       ['Requests', fmtInt(s.requests)],
       ['Tokens', fmtTokens(s.tokens)],
       ['Failures', fmtInt(s.failures)],
+      ['Quota refusals', fmtInt(s.quota_refusals)],
       ['Success', fmtPct(s.success_rate)],
       ['Avg latency', fmtMS(s.avg_latency_ms)],
       ['Active endpoints', fmtInt(s.active_endpoints)]
@@ -395,7 +396,7 @@ function renderUsageEndpoints(rows){
   if(!rows || !rows.length){
     const tr=document.createElement('tr');
     const td=document.createElement('td');
-    td.colSpan=6; td.textContent='No usage data for this period.';
+    td.colSpan=7; td.textContent='No usage data for this period.';
     tr.appendChild(td); tb.appendChild(tr);
     return;
   }
@@ -410,7 +411,7 @@ function renderUsageEndpoints(rows){
     td0.textContent=r.endpoint||'—';
     td0.title=r.endpoint||'';
     tr.appendChild(td0);
-    const vals=[[r.requests,fmtInt],[r.failures,fmtInt],[r.tokens,fmtTokens],[r.success_rate,fmtPct],[r.avg_latency_ms,fmtMS]];
+    const vals=[[r.requests,fmtInt],[r.failures,fmtInt],[r.quota_refusals,fmtInt],[r.tokens,fmtTokens],[r.success_rate,fmtPct],[r.avg_latency_ms,fmtMS]];
     for(const [val,f] of vals){
       const td=document.createElement('td');
       td.className='num rate';
@@ -474,7 +475,7 @@ function renderUsageTrend(trend){
     rect.setAttribute('width',w.toFixed(1)); rect.setAttribute('height',h.toFixed(1));
     rect.setAttribute('fill','#2563eb'); rect.setAttribute('rx','1.5');
     const title=document.createElementNS(svgNS,'title');
-    title.textContent=(p.label||'')+': '+req+' requests, '+fmtTokens(p.tokens)+' tokens, '+fmtPct(p.success_rate)+' success';
+    title.textContent=(p.label||'')+': '+req+' requests, '+fmtTokens(p.tokens)+' tokens, '+fmtInt(p.quota_refusals||0)+' quota refusals, '+fmtPct(p.success_rate)+' success';
     rect.appendChild(title);
     svg.appendChild(rect);
   }

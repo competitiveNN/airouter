@@ -32,12 +32,13 @@ import (
 // are keyed by labelKey and would require a reverse lookup to render).
 // The bucket boundaries are attemptLatencyBounds; the last slot is +Inf.
 type attemptTick struct {
-	attempts    map[labelKey]int64
-	failures    map[labelKey]int64
-	latencyNS   map[labelKey]int64
-	tokens      map[labelKey]int64
-	activeTicks map[labelKey]int64
-	hist        map[labelKey][]int64
+	attempts      map[labelKey]int64
+	failures      map[labelKey]int64
+	latencyNS     map[labelKey]int64
+	tokens        map[labelKey]int64
+	activeTicks   map[labelKey]int64
+	hist          map[labelKey][]int64
+	quotaRefusals map[labelKey]int64
 	// endpoints maps a key to the raw endpoint string (e.g. "provider:model")
 	// the dashboard renders. The cumulative maps store the endpoint under the
 	// endpoint= label; the ring keeps the raw string alongside so the
@@ -56,13 +57,14 @@ type attemptTick struct {
 // minutes that actually receive a request reach this function.
 func newAttemptTick() *attemptTick {
 	return &attemptTick{
-		attempts:    make(map[labelKey]int64),
-		failures:    make(map[labelKey]int64),
-		latencyNS:   make(map[labelKey]int64),
-		tokens:      make(map[labelKey]int64),
-		activeTicks: make(map[labelKey]int64),
-		hist:        make(map[labelKey][]int64),
-		endpoints:   make(map[labelKey]string),
+		attempts:      make(map[labelKey]int64),
+		failures:      make(map[labelKey]int64),
+		latencyNS:     make(map[labelKey]int64),
+		tokens:        make(map[labelKey]int64),
+		activeTicks:   make(map[labelKey]int64),
+		hist:          make(map[labelKey][]int64),
+		quotaRefusals: make(map[labelKey]int64),
+		endpoints:     make(map[labelKey]string),
 	}
 }
 
@@ -84,6 +86,36 @@ func (m *Metrics) attemptTickForLocked() *attemptTick {
 		m.attemptRing[m.attemptRingNow] = t
 	}
 	return t
+}
+
+// recordQuotaRefusalCountLocked folds one quota-window refusal into the
+// current minute tick. Caller must hold m.mu.
+func (m *Metrics) recordQuotaRefusalCountLocked(endpoint string) {
+	if endpoint == "" {
+		return
+	}
+	key := m.boundedAttemptKeyLocked(singleLabelKey("endpoint", endpoint))
+	t := m.attemptTickForLocked()
+	t.quotaRefusals[key] = t.quotaRefusals[key] + 1
+	if _, exists := t.endpoints[key]; !exists {
+		t.endpoints[key] = endpoint
+	}
+}
+
+// recordQuotaRefusalCount records n quota-window refusals for an endpoint in
+// the current minute tick. It does not change the attempt counters: the
+// endpoint was still tried and its attempt is counted by recordAttempt, this
+// only adds the pressure gauge on top so the rollup can show quota refusals
+// per endpoint per day.
+func (m *Metrics) recordQuotaRefusalCount(endpoint string, n int64) {
+	if m == nil || endpoint == "" || n <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := int64(0); i < n; i++ {
+		m.recordQuotaRefusalCountLocked(endpoint)
+	}
 }
 
 // recordRingAttemptLocked folds one attempt observation into the current tick

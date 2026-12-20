@@ -34,24 +34,26 @@ const (
 // UsageTrendPoint is one bucket (an hour for daily, a day for weekly/monthly) of
 // the trend chart.
 type UsageTrendPoint struct {
-	Label       string    `json:"label"`
-	Start       time.Time `json:"start"`
-	Requests    int64     `json:"requests"`
-	Failures    int64     `json:"failures"`
-	Tokens      int64     `json:"tokens"`
-	SuccessRate float64   `json:"success_rate"`
+	Label         string    `json:"label"`
+	Start         time.Time `json:"start"`
+	Requests      int64     `json:"requests"`
+	Failures      int64     `json:"failures"`
+	Tokens        int64     `json:"tokens"`
+	QuotaRefusals int64     `json:"quota_refusals"`
+	SuccessRate   float64   `json:"success_rate"`
 }
 
 // UsageEndpointRow is one endpoint's usage over the period.
 type UsageEndpointRow struct {
-	Endpoint     string  `json:"endpoint"`
-	Provider     string  `json:"provider"`
-	Model        string  `json:"model"`
-	Requests     int64   `json:"requests"`
-	Failures     int64   `json:"failures"`
-	Tokens       int64   `json:"tokens"`
-	SuccessRate  float64 `json:"success_rate"`
-	AvgLatencyMS float64 `json:"avg_latency_ms"`
+	Endpoint      string  `json:"endpoint"`
+	Provider      string  `json:"provider"`
+	Model         string  `json:"model"`
+	Requests      int64   `json:"requests"`
+	Failures      int64   `json:"failures"`
+	Tokens        int64   `json:"tokens"`
+	QuotaRefusals int64   `json:"quota_refusals"`
+	SuccessRate   float64 `json:"success_rate"`
+	AvgLatencyMS  float64 `json:"avg_latency_ms"`
 }
 
 // UsageSummary is the headline totals for the period.
@@ -59,6 +61,7 @@ type UsageSummary struct {
 	Requests        int64   `json:"requests"`
 	Failures        int64   `json:"failures"`
 	Tokens          int64   `json:"tokens"`
+	QuotaRefusals   int64   `json:"quota_refusals"`
 	SuccessRate     float64 `json:"success_rate"`
 	AvgLatencyMS    float64 `json:"avg_latency_ms"`
 	ActiveEndpoints int     `json:"active_endpoints"`
@@ -184,7 +187,7 @@ func (m *Metrics) snapshotUsageTicks(n int) []*attemptTick {
 // if a token count were ever recorded without a matching attempt.
 func tickEndpointKeys(t *attemptTick) []labelKey {
 	seen := make(map[labelKey]struct{})
-	for _, m := range []map[labelKey]int64{t.attempts, t.failures, t.tokens, t.latencyNS, t.activeTicks} {
+	for _, m := range []map[labelKey]int64{t.attempts, t.failures, t.tokens, t.latencyNS, t.activeTicks, t.quotaRefusals} {
 		for k := range m {
 			seen[k] = struct{}{}
 		}
@@ -198,11 +201,12 @@ func tickEndpointKeys(t *attemptTick) []labelKey {
 
 func tickCounters(t *attemptTick, k labelKey) usageCounters {
 	return usageCounters{
-		Attempts:    t.attempts[k],
-		Failures:    t.failures[k],
-		Tokens:      t.tokens[k],
-		LatencyNS:   t.latencyNS[k],
-		ActiveTicks: t.activeTicks[k],
+		Attempts:      t.attempts[k],
+		Failures:      t.failures[k],
+		Tokens:        t.tokens[k],
+		LatencyNS:     t.latencyNS[k],
+		ActiveTicks:   t.activeTicks[k],
+		QuotaRefusals: t.quotaRefusals[k],
 	}
 }
 
@@ -255,12 +259,14 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 		e.Attempts += c.Attempts
 		e.Failures += c.Failures
 		e.Tokens += c.Tokens
+		e.QuotaRefusals += c.QuotaRefusals
 		e.LatencyNS += c.LatencyNS
 		e.ActiveTicks += c.ActiveTicks
 
 		summary.Attempts += c.Attempts
 		summary.Failures += c.Failures
 		summary.Tokens += c.Tokens
+		summary.QuotaRefusals += c.QuotaRefusals
 		summary.LatencyNS += c.LatencyNS
 		summary.ActiveTicks += c.ActiveTicks
 
@@ -269,6 +275,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 			tr.Requests += c.Attempts
 			tr.Failures += c.Failures
 			tr.Tokens += c.Tokens
+			tr.QuotaRefusals += c.QuotaRefusals
 		}
 	}
 
@@ -412,12 +419,13 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 	for ep, c := range endpoints {
 		prov, model := splitModelKey(ep)
 		row := UsageEndpointRow{
-			Endpoint: ep,
-			Provider: prov,
-			Model:    model,
-			Requests: c.Attempts,
-			Failures: c.Failures,
-			Tokens:   c.Tokens,
+			Endpoint:      ep,
+			Provider:      prov,
+			Model:         model,
+			Requests:      c.Attempts,
+			Failures:      c.Failures,
+			Tokens:        c.Tokens,
+			QuotaRefusals: c.QuotaRefusals,
 		}
 		if c.Attempts > 0 {
 			row.SuccessRate = clampUsageRate(float64(c.Attempts-c.Failures) / float64(c.Attempts))
@@ -440,6 +448,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 		Requests:        summary.Attempts,
 		Failures:        summary.Failures,
 		Tokens:          summary.Tokens,
+		QuotaRefusals:   summary.QuotaRefusals,
 		ActiveEndpoints: len(endpoints),
 	}
 	if summary.Attempts > 0 {
