@@ -26,6 +26,13 @@ type usageCounters struct {
 	Tokens      int64 `json:"tokens"`
 	LatencyNS   int64 `json:"latency_ns"`
 	ActiveTicks int64 `json:"active_ticks"`
+	// QuotaRefusals counts Command Code quota-window refusals (429 rate-limited
+	// window, insufficient_quota monthly, or the free-model daily cap) that were
+	// observed while an endpoint was being tried. A windowed key is not parked --
+	// it is tried last and still gets its share of attempts -- so this is a
+	// pressure gauge, not a failure count, and it folds with the daily rollup
+	// exactly like every other counter.
+	QuotaRefusals int64 `json:"quota_refusals"`
 }
 
 // usageRollupStore keeps durable per-day, per-endpoint usage totals. It is the
@@ -142,6 +149,9 @@ func sanitizeUsageCounters(c usageCounters) *usageCounters {
 	if c.ActiveTicks < 0 {
 		c.ActiveTicks = 0
 	}
+	if c.QuotaRefusals < 0 {
+		c.QuotaRefusals = 0
+	}
 	if c.Failures > c.Attempts && c.Attempts > 0 {
 		// Failures are a subset of attempts; an inconsistent file should not
 		// yield a >100% failure rate. Clamp rather than fabricate.
@@ -257,6 +267,7 @@ func (s *usageRollupStore) foldLocked(day time.Time, t *attemptTick) {
 	accum(t.tokens, func(c *usageCounters) *int64 { return &c.Tokens })
 	accum(t.latencyNS, func(c *usageCounters) *int64 { return &c.LatencyNS })
 	accum(t.activeTicks, func(c *usageCounters) *int64 { return &c.ActiveTicks })
+	accum(t.quotaRefusals, func(c *usageCounters) *int64 { return &c.QuotaRefusals })
 }
 
 // replaceDaysFromTicks overwrites, rather than adds, the rollup days covered by

@@ -334,6 +334,16 @@ func (s *CommandCodeShim) recordQuota(ep *ModelEndpoint, r *ccQuotaRefusal) {
 	s.gateway.ccQuota.Record(ep.Provider, r, time.Now())
 }
 
+// quotaRefusalFromError extracts the parsed Command Code quota refusal
+// carried on a (possibly wrapped) ProviderError, or nil.
+func quotaRefusalFromError(err error) *ccQuotaRefusal {
+	var pErr *ProviderError
+	if err != nil && errors.As(err, &pErr) {
+		return pErr.QuotaRefusal
+	}
+	return nil
+}
+
 // recordQuotaFromError extracts a Command Code quota refusal carried on a
 // (possibly wrapped) ProviderError and records it. The streaming path only ever
 // sees the mapped error, whose QuotaRefusal ccMapError populated from the raw
@@ -593,6 +603,7 @@ func (s *CommandCodeShim) stream(w http.ResponseWriter, r *http.Request, body []
 		// streaming path never sees the raw body), so the key is ordered last on
 		// the next failover and surfaced to operators.
 		s.recordQuotaFromError(&ep, err)
+		s.gateway.recordQuotaRefusal(&ep, quotaRefusalFromError(err))
 		if partial != "" {
 			// Bytes are already on the wire; the client owns this stream.
 			// Terminate it cleanly (deferred sendDone) rather than leaving
@@ -685,6 +696,7 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 				// key is ordered last on the next failover and surfaced to
 				// operators via the admin quota endpoint.
 				s.recordQuota(&ep, mapped.QuotaRefusal)
+				s.gateway.recordQuotaRefusal(&ep, mapped.QuotaRefusal)
 			}
 			lastStatus, lastBody = status, payload
 			s.penalize(&ep, nil, status, sessionID)

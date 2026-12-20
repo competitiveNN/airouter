@@ -754,6 +754,29 @@ func (g *GatewayContext) recordAttempt(ep *ModelEndpoint, d time.Duration, ok bo
 	}
 }
 
+// recordQuotaRefusal folds a Command Code quota-window refusal observed on one
+// attempt into the metrics/rollup counters, so the dashboard shows quota
+// pressure per endpoint per day. A nil or non-quota refusal is a no-op; a
+// gateway without metrics is a no-op (the Command Code shim's own tracker and
+// admin endpoint do not depend on this).
+//
+// It records against the KEY's API scope the way the routing reorder does: a
+// per-model refusal (rateLimit.model set, the free-model daily cap) only
+// pressures that model; an account-level refusal pressures every model on the
+// key. It never parks anything and never demotes in the ranking -- the quota
+// tracker does that through its own ordering, kept separate from the health
+// score.
+func (g *GatewayContext) recordQuotaRefusal(ep *ModelEndpoint, r *ccQuotaRefusal) {
+	if g == nil || g.metrics == nil || ep == nil || r == nil || !r.IsQuota {
+		return
+	}
+	scope := ep.Key()
+	if r.Model != "" {
+		scope = ep.Key() + "/" + r.Model
+	}
+	g.metrics.recordQuotaRefusalCount(scope, 1)
+}
+
 // skipSameHostOnTransportFailure retires, for THIS request only, every endpoint
 // behind the same upstream as the one that just failed without an HTTP
 // response.

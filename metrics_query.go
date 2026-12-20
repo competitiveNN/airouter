@@ -283,13 +283,14 @@ func (t *attemptTick) clone() *attemptTick {
 		return nil
 	}
 	c := &attemptTick{
-		attempts:    cloneInt64Map(t.attempts),
-		failures:    cloneInt64Map(t.failures),
-		latencyNS:   cloneInt64Map(t.latencyNS),
-		tokens:      cloneInt64Map(t.tokens),
-		activeTicks: cloneInt64Map(t.activeTicks),
-		endpoints:   make(map[labelKey]string, len(t.endpoints)),
-		start:       t.start,
+		attempts:      cloneInt64Map(t.attempts),
+		failures:      cloneInt64Map(t.failures),
+		latencyNS:     cloneInt64Map(t.latencyNS),
+		tokens:        cloneInt64Map(t.tokens),
+		activeTicks:   cloneInt64Map(t.activeTicks),
+		quotaRefusals: cloneInt64Map(t.quotaRefusals),
+		endpoints:     make(map[labelKey]string, len(t.endpoints)),
+		start:         t.start,
 	}
 	for k, v := range t.endpoints {
 		c.endpoints[k] = v
