@@ -1,105 +1,89 @@
 {
-  "fetched_at": "2026-12-20T17:43:49.757351Z",
+  "fetched_at": "2026-12-20T17:45:31.949208Z",
   "guesses": {
-    "flint-v1.1-free": {
-      "guessed_at": "2026-12-20T17:43:49.757244Z",
-      "intelligence": 68.5
-    },
     "gemini-flash-lite-latest": {
-      "guessed_at": "2026-12-20T17:43:05.350861Z",
-      "intelligence": 42.0
+      "guessed_at": "2026-12-20T17:45:22.082809Z",
+      "intelligence": 45.0
     },
     "gemma-4-26b-a4b-it": {
-      "guessed_at": "2026-12-20T17:43:08.579546Z",
+      "guessed_at": "2026-12-20T17:45:23.207226Z",
       "intelligence": 12.0
     },
     "gemma-4-2b-it": {
-      "guessed_at": "2026-12-20T17:43:11.443071Z",
-      "intelligence": 3.5
+      "guessed_at": "2026-12-20T17:45:26.387159Z",
+      "intelligence": 3.2
     },
     "gemma-4-31b-it": {
-      "guessed_at": "2026-12-20T17:43:15.801998Z",
+      "guessed_at": "2026-12-20T17:45:27.094719Z",
       "intelligence": 25.0
     },
     "google/gemma-3-12b-it": {
-      "guessed_at": "2026-12-20T17:43:18.545828Z",
+      "guessed_at": "2026-12-20T17:45:27.734418Z",
       "intelligence": 12.0
     },
     "google/gemma-3-4b-it": {
-      "guessed_at": "2026-12-20T17:43:23.069302Z",
+      "guessed_at": "2026-12-20T17:45:28.722932Z",
       "intelligence": 3.5
     },
-    "iceman-free": {
-      "guessed_at": "2026-12-20T17:43:42.404419Z",
-      "intelligence": 43.0
-    },
     "kilo-auto/free": {
-      "guessed_at": "2026-12-20T17:42:41.980712Z",
+      "guessed_at": "2026-12-20T17:45:03.004217Z",
       "intelligence": 21.0
     },
     "liquid/lfm-3-1.7b:free": {
-      "guessed_at": "2026-12-20T17:42:56.946418Z",
-      "intelligence": 2.5
+      "guessed_at": "2026-12-20T17:45:18.803504Z",
+      "intelligence": 4.0
     },
     "minimaxai/minimax-m3.1-flash": {
-      "guessed_at": "2026-12-20T17:43:25.200545Z",
-      "intelligence": 50.0
-    },
-    "nemotron-3.5-lightning-free": {
-      "guessed_at": "2026-12-20T17:43:44.068479Z",
-      "intelligence": 67.94
+      "guessed_at": "2026-12-20T17:45:29.610899Z",
+      "intelligence": 51.5
     },
     "nvidia/nemotron-3-ultra-550b-a55b": {
-      "failed_at": "2026-12-20T17:43:26.230583Z",
+      "failed_at": "2026-12-20T17:45:29.994342Z",
       "intelligence": null
     },
     "nvidia/nemotron-3-ultra-550b-a55b:free": {
-      "guessed_at": "2026-12-20T17:43:02.611958Z",
+      "guessed_at": "2026-12-20T17:45:20.832792Z",
       "intelligence": 50.0
     },
     "nvidia/nemotron-3.5-bolt-e4b": {
-      "guessed_at": "2026-12-20T17:43:28.569753Z",
-      "intelligence": 4.0
-    },
-    "nvidia/nemotron-3.5-decision-8b": {
-      "failed_at": "2026-12-20T17:43:29.560539Z",
+      "failed_at": "2026-12-20T17:45:30.393846Z",
       "intelligence": null
     },
+    "nvidia/nemotron-3.5-decision-8b": {
+      "guessed_at": "2026-12-20T17:45:31.183773Z",
+      "intelligence": 6.0
+    },
     "nvidia/nemotron-3.5-lightning-30b-a3b": {
-      "failed_at": "2026-12-20T17:43:30.795460Z",
+      "failed_at": "2026-12-20T17:45:31.568270Z",
       "intelligence": null
     },
     "nvidia/nemotron-3.5-lightning:free": {
-      "guessed_at": "2026-12-20T17:42:59.179155Z",
-      "intelligence": 67.94
+      "guessed_at": "2026-12-20T17:45:19.740909Z",
+      "intelligence": 75.5
     },
     "perplexity-ai/pplx-decider-v1.3": {
-      "failed_at": "2026-12-20T17:43:31.880513Z",
+      "failed_at": "2026-12-20T17:45:31.949152Z",
       "intelligence": null
     },
     "prime-intellect/intellect-4:free": {
-      "guessed_at": "2026-12-20T17:42:45.242936Z",
-      "intelligence": 39.0
+      "guessed_at": "2026-12-20T17:45:04.774311Z",
+      "intelligence": 38.0
     },
     "recursive/flint-v1.1:free": {
-      "guessed_at": "2026-12-20T17:42:52.169800Z",
-      "intelligence": 29.0
+      "guessed_at": "2026-12-20T17:45:12.856908Z",
+      "intelligence": 57.0
     },
     "scaledown/toolcall-fast:free": {
-      "guessed_at": "2026-12-20T17:42:46.647985Z",
-      "intelligence": 22.0
+      "guessed_at": "2026-12-20T17:45:08.630304Z",
+      "intelligence": 14.0
     },
     "scaledown/toolcall:free": {
-      "guessed_at": "2026-12-20T17:42:54.807961Z",
-      "intelligence": 18.0
-    },
-    "subq-savant-1.4-free": {
-      "guessed_at": "2026-12-20T17:43:48.404937Z",
-      "intelligence": 54.5
+      "guessed_at": "2026-12-20T17:45:16.187461Z",
+      "intelligence": 14.0
     },
     "~recursive/flint-latest:free": {
-      "guessed_at": "2026-12-20T17:42:50.736866Z",
-      "intelligence": 28.0
+      "guessed_at": "2026-12-20T17:45:10.624902Z",
+      "intelligence": 51.5
     }
   }
 }
