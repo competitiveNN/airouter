@@ -508,6 +508,71 @@ is_blacklisted = is_blacklisted_model
 is_blacklisted_regex = is_blacklisted_model
 is_hidden_model_regex = is_blacklisted_model
 
+
+# ── Metadata-based specialized-model blacklist ───────────────────────────────
+# Some non-generalist task models do not give themselves away in the id/name,
+# but the upstream API metadata distinguishes them. ScaleDown's toolcall CDMs
+# are constrained decoders that only emit a tool call and never free text:
+# their entire `supported_parameters` surface is the two tool-selection knobs,
+# whereas every generalist chat model also exposes sampling/generation params
+# (temperature, max_tokens, top_p, ...).
+TOOL_ONLY_REQUEST_PARAMS = frozenset({"tools", "tool_choice"})
+
+# Tight self-descriptions of a constrained / tool-only decoder. Matched
+# case-insensitively against the upstream description. Phrases are specific
+# enough that an ordinary "supports function calling" blurb does not match.
+CONSTRAINED_TOOL_DECODER_PHRASES: tuple[str, ...] = (
+    "constrained decoding model",
+    "constrained to the tools",
+    "only returns the tool",
+    "never generates text",
+    "does not generate text or content",
+)
+
+
+def _record_upstream(model: dict[str, Any]) -> dict[str, Any]:
+    """The raw upstream object for a normalized record, or the record itself."""
+    raw = model.get("raw")
+    return raw if isinstance(raw, dict) else model
+
+
+def is_constrained_tool_only_model(model: dict[str, Any]) -> bool:
+    """True for non-generalist tool decoders identified from API metadata.
+
+    Two independent signals, either sufficient:
+
+    1. Structural — the upstream ``supported_parameters`` is a non-empty list
+       that advertises tool support and has NO generation/sampling parameter:
+       the model can only be configured to choose tools, so it is a
+       constrained decoder/router rather than a generalist LLM (e.g.
+       ``scaledown/toolcall-fast:free`` reports exactly
+       ``["tool_choice", "tools"]``).
+
+    2. Textual — the description explicitly identifies a constrained decoding
+       model that only returns tool calls and never free text.
+
+    Missing/empty metadata never matches (fail open): an opaque record is left
+    to the score/hide filters, never assumed specialized.
+    """
+    if not isinstance(model, dict):
+        return False
+    raw = _record_upstream(model)
+
+    supported = raw.get("supported_parameters")
+    if isinstance(supported, list) and supported:
+        params = {str(p).strip().lower() for p in supported if p}
+        if params and (params & TOOL_ONLY_REQUEST_PARAMS) and params <= TOOL_ONLY_REQUEST_PARAMS:
+            return True
+
+    description = raw.get("description") or model.get("description") or ""
+    name = raw.get("name") or model.get("name") or ""
+    haystack = f"{description}\n{name}".lower()
+    if haystack.strip() and any(phrase in haystack for phrase in CONSTRAINED_TOOL_DECODER_PHRASES):
+        return True
+
+    return False
+
+
 TIMEOUT = 30
 MAX_RETRIES = 3
 BACKOFF_BASE = 2
@@ -4916,6 +4981,23 @@ def main() -> None:
         print(
             f"Blacklist (regex): filtered "
             f"{before_blacklist_regex - len(all_models)} models",
+            file=sys.stderr,
+        )
+
+    # Metadata blacklist: drop constrained/tool-only task models detected from
+    # upstream API metadata (ScaleDown toolcall CDMs). Generalizes the
+    # scaledown/toolcall-fast removal to any future non-generalist decoder that
+    # advertises a tool-only parameter surface or describes itself as
+    # constrained to the supplied tools. Fails open on missing metadata.
+    before_meta_blacklist = len(all_models)
+    all_models = [
+        m for m in all_models
+        if not is_constrained_tool_only_model(m)
+    ]
+    if len(all_models) < before_meta_blacklist:
+        print(
+            f"Blacklist (metadata): filtered "
+            f"{before_meta_blacklist - len(all_models)} constrained/tool-only model(s)",
             file=sys.stderr,
         )
 

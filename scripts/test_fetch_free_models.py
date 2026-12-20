@@ -146,6 +146,115 @@ def test_video_generation_families_do_not_swallow_lm_names():
         assert not ff.is_blacklisted_model(model_id), model_id
 
 
+# ScaleDown toolcall CDMs as the kilocode normalizer emits them: the upstream
+# object is preserved under `raw`, and its entire parameter surface is the two
+# tool-selection knobs. Captured from the live kilocode listing 2026-12-20.
+_SCALEDOWN_TOOLCALL_FAST = {
+    "id": "scaledown/toolcall-fast:free",
+    "name": "ScaleDown: Toolcall Fast (free)",
+    "provider": "kilocode",
+    "raw": {
+        "id": "scaledown/toolcall-fast:free",
+        "name": "ScaleDown: Toolcall Fast (free)",
+        "supported_parameters": ["tool_choice", "tools"],
+        "description": (
+            "Toolcall-Fast is the same Constrained Decoding Model (CDM) as "
+            "ScaleDown Toolcall, with input capped at 100k tokens so it "
+            "responds with lower latency. It is constrained to the tools you "
+            "supply and only returns the tool call."
+        ),
+    },
+}
+
+_SCALEDOWN_TOOLCALL = {
+    "id": "scaledown/toolcall:free",
+    "name": "ScaleDown: Toolcall (free)",
+    "provider": "kilocode",
+    "raw": {
+        "id": "scaledown/toolcall:free",
+        "name": "ScaleDown: Toolcall (free)",
+        "supported_parameters": ["tool_choice", "tools"],
+        "description": (
+            "Toolcall is a Constrained Decoding Model (CDM) from ScaleDown. "
+            "ScaleDown Toolcall is constrained to the tools you supply, so it "
+            "never generates text or content: it only returns the tool call."
+        ),
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _SCALEDOWN_TOOLCALL_FAST,
+        _SCALEDOWN_TOOLCALL,
+        # Structural signal alone: tool-only parameter surface, no CDM wording.
+        {"id": "x/tool-router:free", "raw": {
+            "supported_parameters": ["tools", "tool_choice"],
+            "description": "Routes the request to a supplied tool.",
+        }},
+        # Textual signal alone: broad parameter surface but an explicit CDM blurb.
+        {"id": "x/cdm-with-params", "raw": {
+            "supported_parameters": ["temperature", "max_tokens", "tools", "tool_choice"],
+            "description": "A Constrained Decoding Model that only returns the tool choice.",
+        }},
+    ],
+)
+def test_constrained_tool_only_models_are_metadata_blacklisted(record):
+    """Tool-only constrained decoders are not routable generalist LLMs.
+
+    ScaleDown toolcall-fast/toolcall advertise supported_parameters of exactly
+    tools+tool_choice and describe themselves as constrained decoding models
+    that never emit free text. The metadata blacklist must catch the real
+    records and generalise to the structural/textual class.
+    """
+    assert ff.is_constrained_tool_only_model(record), record.get("id")
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        # Generalist function-calling model: tools alongside sampling params.
+        {"id": "nvidia/nemotron:free", "raw": {
+            "supported_parameters": ["max_tokens", "temperature", "tools",
+                                      "tool_choice", "top_p", "reasoning"],
+            "description": "A capable assistant that supports function calling.",
+        }},
+        # Tools advertised with ordinary wording; no constrained/CDM phrase.
+        {"id": "some/agent-model", "raw": {
+            "supported_parameters": ["temperature", "tools", "tool_choice"],
+            "description": "Supports tool use and function calling for agents.",
+        }},
+        # opencode-style record: raw carries only the id, no metadata -> fail open.
+        {"id": "big-pickle", "raw": {"id": "big-pickle"}},
+        # Empty / missing supported_parameters with an ordinary description.
+        {"id": "opaque/model", "raw": {"description": "A general chat model."}},
+        {"id": "no-params/model", "raw": {
+            "supported_parameters": [], "description": "A general chat model."}},
+        # No raw wrapper at all; fields sit on the record itself.
+        {"id": "plain-record", "name": "Plain Model",
+         "description": "Just an id/name record."},
+    ],
+)
+def test_generalist_models_are_not_metadata_blacklisted(record):
+    """The metadata blacklist must not swallow real generalist chat models."""
+    assert not ff.is_constrained_tool_only_model(record), record.get("id")
+
+
+def test_metadata_blacklist_filter_stage_drops_scaledown_only():
+    """The fetch filter comprehension removes the CDMs, keeps generalists."""
+    models = [
+        _SCALEDOWN_TOOLCALL_FAST,
+        _SCALEDOWN_TOOLCALL,
+        {"id": "nvidia/nemotron:free", "name": "Nemotron", "raw": {
+            "supported_parameters": ["temperature", "max_tokens", "tools", "tool_choice"],
+            "description": "Generalist function-calling LLM.",
+        }},
+    ]
+    kept = [m for m in models if not ff.is_constrained_tool_only_model(m)]
+    assert [m["id"] for m in kept] == ["nvidia/nemotron:free"]
+
+
 @pytest.mark.parametrize(
     "model",
     [
