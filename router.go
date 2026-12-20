@@ -2300,13 +2300,6 @@ type ProviderError struct {
 	Err        error
 	RetryAfter time.Duration
 	Proxy      *ProxyInfo
-	// QuotaRefusal is set by ccMapError for a Command Code quota/credit
-	// exhaustion (429 RATE_LIMITED window, insufficient_quota monthly, or a
-	// 400/402/422 credit refusal). It carries the parsed window + reset that
-	// ccMapError's rebuilt client body drops, so the Command Code shim can
-	// track which key is windowed-out and until when. Nil for every other
-	// provider and for non-quota Command Code errors.
-	QuotaRefusal *ccQuotaRefusal
 }
 
 func (e *ProviderError) Error() string {

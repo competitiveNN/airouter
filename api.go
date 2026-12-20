@@ -359,11 +359,6 @@ type GatewayContext struct {
 	// by the web-chat discovery handler. Nil in production (enumerate
 	// this host); tests inject a fixed list for a hermetic, fast scan.
 	discoverPorts func() []int
-
-	// ccQuota tracks Command Code quota-window exhaustion (5-hour/weekly/
-	// monthly/daily) observed from 429 refusals. The shim records into it and
-	// orders failover by it; the admin quota endpoint publishes it.
-	ccQuota *ccQuotaTracker
 }
 
 func NewGatewayContext(router *Router, proxy *Proxy, cfg *Config, configPath, gatewayAPIKey string, allowNoAuth ...bool) *GatewayContext {
@@ -380,7 +375,6 @@ func NewGatewayContextWithProxy(router *Router, proxy *Proxy, cfg *Config, confi
 		inflight:      newInflightTracker(),
 		lastResp:      make(map[string]*cachedResponse),
 		isProxy:       isProxy,
-		ccQuota:       newCCQuotaTracker(),
 	}
 	if len(allowNoAuth) > 0 {
 		g.allowNoAuth = allowNoAuth[0]
@@ -4501,33 +4495,6 @@ func (g *GatewayContext) HandleAdminUsageAnalytics(w http.ResponseWriter, r *htt
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(report)
-}
-
-// HandleAdminCCQuota publishes the Command Code quota-window state observed
-// from 429 refusals: which keys are windowed-out, on which window (5-hour /
-// daily / weekly / monthly), and when each reopens. The Command Code Provider
-// API has no billing/usage surface, so this is the only place an operator can
-// see quota pressure; it is derived entirely from refusal bodies the shim
-// parsed. Authenticated and GET-only, like the other admin surfaces.
-func (g *GatewayContext) HandleAdminCCQuota(w http.ResponseWriter, r *http.Request) {
-	if !g.checkAuth(r) {
-		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
-		return
-	}
-	if r.Method != http.MethodGet {
-		writeAPIError(w, 405, "Method not allowed", "invalid_request_error", "method_not_allowed")
-		return
-	}
-	views := g.ccQuota.Snapshot(time.Now())
-	if views == nil {
-		views = []ccQuotaView{}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(map[string]any{
-		"quota": views,
-		"count": len(views),
-	})
 }
 
 func (g *GatewayContext) HandleAdminChains(w http.ResponseWriter, r *http.Request) {

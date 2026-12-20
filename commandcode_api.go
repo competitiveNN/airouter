@@ -280,69 +280,13 @@ func (s *CommandCodeShim) endpoints(model, sessionID string) []ModelEndpoint {
 	// on. The rotation is only over the start position; the walk below still
 	// falls through to the next key on failure.
 	start := sessionIndex(sessionID, len(eps))
-	if start != 0 {
-		rotated := make([]ModelEndpoint, 0, len(eps))
-		rotated = append(rotated, eps[start:]...)
-		rotated = append(rotated, eps[:start]...)
-		eps = rotated
-	}
-	// Finally, push any key whose quota window is currently exhausted to the end
-	// of the failover order, so a healthy key answers first. This is a reorder,
-	// not a park: a windowed-out key is still tried if every healthy key fails.
-	return s.reorderQuotaWindowed(eps, model)
-}
-
-// reorderQuotaWindowed stable-partitions eps so keys whose Command Code quota
-// window is currently exhausted (a 429 reset still in the future) come last.
-// The relative order within each group is preserved, so session stickiness and
-// the configured key order are kept among healthy keys. A windowed-out key is
-// never removed — it remains the last-resort candidate, honouring the
-// "nothing is time-parked, the chain always cycles" invariant.
-func (s *CommandCodeShim) reorderQuotaWindowed(eps []ModelEndpoint, model string) []ModelEndpoint {
-	if s == nil || s.gateway == nil || s.gateway.ccQuota == nil {
+	if start == 0 {
 		return eps
 	}
-	now := time.Now()
-	healthy := make([]ModelEndpoint, 0, len(eps))
-	windowed := make([]ModelEndpoint, 0, len(eps))
-	for _, ep := range eps {
-		if s.gateway.ccQuota.WindowActive(ep.Provider, model, now) {
-			windowed = append(windowed, ep)
-		} else {
-			healthy = append(healthy, ep)
-		}
-	}
-	if len(windowed) == 0 {
-		return eps
-	}
-	out := make([]ModelEndpoint, 0, len(eps))
-	out = append(out, healthy...)
-	out = append(out, windowed...)
-	return out
-}
-
-// recordQuota folds a parsed Command Code quota refusal into the shared quota
-// tracker, keyed by the endpoint's provider (the API key). A nil or non-quota
-// refusal is a no-op.
-func (s *CommandCodeShim) recordQuota(ep *ModelEndpoint, r *ccQuotaRefusal) {
-	if s == nil || s.gateway == nil || s.gateway.ccQuota == nil {
-		return
-	}
-	if r == nil || !r.IsQuota {
-		return
-	}
-	s.gateway.ccQuota.Record(ep.Provider, r, time.Now())
-}
-
-// recordQuotaFromError extracts a Command Code quota refusal carried on a
-// (possibly wrapped) ProviderError and records it. The streaming path only ever
-// sees the mapped error, whose QuotaRefusal ccMapError populated from the raw
-// upstream body.
-func (s *CommandCodeShim) recordQuotaFromError(ep *ModelEndpoint, err error) {
-	var pErr *ProviderError
-	if err != nil && errors.As(err, &pErr) {
-		s.recordQuota(ep, pErr.QuotaRefusal)
-	}
+	ordered := make([]ModelEndpoint, 0, len(eps))
+	ordered = append(ordered, eps[start:]...)
+	ordered = append(ordered, eps[:start]...)
+	return ordered
 }
 
 // sessionIndex hashes a session id into [0, n). An empty session id and a
@@ -589,10 +533,6 @@ func (s *CommandCodeShim) stream(w http.ResponseWriter, r *http.Request, body []
 		}
 		s.gateway.recordAttempt(&ep, time.Since(attemptStart), false)
 		lastErr = err
-		// Record a Command Code quota refusal carried on the mapped error (the
-		// streaming path never sees the raw body), so the key is ordered last on
-		// the next failover and surfaced to operators.
-		s.recordQuotaFromError(&ep, err)
 		if partial != "" {
 			// Bytes are already on the wire; the client owns this stream.
 			// Terminate it cleanly (deferred sendDone) rather than leaving
@@ -680,11 +620,6 @@ func (s *CommandCodeShim) complete(w http.ResponseWriter, r *http.Request, body 
 			// retryable, unlisted -> 502).
 			if mapped := ccMapError(resp.StatusCode, respBody); mapped != nil {
 				status, payload = mapped.StatusCode, mapped.Body
-				// Record a quota-window exhaustion (parsed from the raw body by
-				// ccMapError; the rebuilt client payload drops rateLimit) so the
-				// key is ordered last on the next failover and surfaced to
-				// operators via the admin quota endpoint.
-				s.recordQuota(&ep, mapped.QuotaRefusal)
 			}
 			lastStatus, lastBody = status, payload
 			s.penalize(&ep, nil, status, sessionID)
