@@ -99,7 +99,8 @@ func (t *inflightTracker) Track(sessionID, model, endpoint string) {
 }
 
 // TrackWithPreview marks a session alive and optionally stores preview
-// snippets and topic tags.
+// snippets and topic tags. model is the requested logical profile; tracking
+// an existing session re-keys its dashboard group to that profile.
 func (t *inflightTracker) TrackWithPreview(sessionID, model, endpoint, first30, last30 string, tags []string) {
 	if t == nil || sessionID == "" || model == "" {
 		return
@@ -166,22 +167,6 @@ func (t *inflightTracker) UpdateEndpoint(sessionID, endpoint string) {
 	defer t.mu.Unlock()
 	if s, ok := t.sessions[sessionID]; ok {
 		s.endpoint = endpoint
-		s.lastUsed = time.Now()
-	}
-}
-
-// UpdateServingModel re-keys a live session under the model (logical
-// profile) that is actually serving it right now. The session entry keeps the
-// client-requested logical model; without this the inflight panel would show
-// an impossible pair like `smart` + gemini-flash-lite-latest.
-func (t *inflightTracker) UpdateServingModel(sessionID, model string) {
-	if t == nil || sessionID == "" || model == "" {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if s, ok := t.sessions[sessionID]; ok {
-		s.model = model
 		s.lastUsed = time.Now()
 	}
 }

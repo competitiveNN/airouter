@@ -475,41 +475,39 @@ func TestDashboardPageReadsTheErrorFieldsThePayloadEmits(t *testing.T) {
 	}
 }
 
-// TestInflightTrackerUpdateServingModelRekeysOnEndpointChange pins the bug
-// where a session served by an endpoint outside its requested logical model
-// (e.g. smart) stayed grouped under the requested model in the dashboard
-// inflight panel. That produced impossible rows like
-// "smart / gemini:gemini-flash-lite-latest" when gemini-flash-lite-latest
-// only exists in the large chain.
-func TestInflightTrackerUpdateServingModelRekeysOnEndpointChange(t *testing.T) {
+// TestInflightTrackReassertsRequestedModel pins that a new request for a
+// reused session re-keys the inflight row to the profile the client asked
+// for. A stale router binding can carry another profile, but the requested
+// chain is authoritative; endpoint updates only change the endpoint.
+func TestInflightTrackReassertsRequestedModel(t *testing.T) {
 	tr := newInflightTracker()
 	defer tr.Stop()
 
-	tr.Track("s1", "smart", "gemini:gemini-flash-lite-latest")
+	tr.TrackWithPreview("s1", "large", "shared:flash", "old first", "old last", []string{"old"})
 	tr.MarkOutput("s1")
-	tr.UpdateServingModel("s1", "large")
+
+	tr.TrackWithPreview("s1", "work", "", "new first", "new last", []string{"new"})
+	tr.UpdateEndpoint("s1", "shared:flash")
 
 	snap := tr.Snapshot()
 	if len(snap) != 1 {
 		t.Fatalf("snapshot rows = %d, want 1: %+v", len(snap), snap)
 	}
-	if snap[0].Model != "large" {
-		t.Fatalf("model = %q, want large (re-keyed serving chain)", snap[0].Model)
+	if snap[0].Model != "work" {
+		t.Fatalf("model = %q, want work (requested profile reasserted)", snap[0].Model)
 	}
 	if snap[0].Sessions != 1 {
 		t.Fatalf("sessions = %d, want 1", snap[0].Sessions)
 	}
-	if len(snap[0].Endpoints) != 1 || snap[0].Endpoints[0].Endpoint != "gemini:gemini-flash-lite-latest" {
-		t.Fatalf("endpoints = %+v, want gemini:gemini-flash-lite-latest", snap[0].Endpoints)
+	if len(snap[0].Endpoints) != 1 || snap[0].Endpoints[0].Endpoint != "shared:flash" {
+		t.Fatalf("endpoints = %+v, want shared:flash", snap[0].Endpoints)
 	}
 
-	// No-op / safety: unknown session and empty args must not panic or create rows.
-	tr.UpdateServingModel("missing", "smart")
-	tr.UpdateServingModel("s1", "")
-	tr.UpdateServingModel("", "large")
+	tr.TrackWithPreview("missing", "", "shared:flash", "", "", nil)
+	tr.TrackWithPreview("", "work", "shared:flash", "", "", nil)
 	snap = tr.Snapshot()
-	if len(snap) != 1 || snap[0].Model != "large" {
-		t.Fatalf("after no-op updates: %+v", snap)
+	if len(snap) != 1 || snap[0].Model != "work" {
+		t.Fatalf("after invalid tracks: %+v", snap)
 	}
 }
 

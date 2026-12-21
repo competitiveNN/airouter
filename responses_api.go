@@ -129,12 +129,8 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 
 	// The session is inflight for the lifetime of the request, mirroring
 	// handleCompletion: the deferred untrack covers every exit path.
-	servingModel := g.router.ServingChain(sessionID)
-	if servingModel == "" {
-		servingModel = req.Model
-	}
 	f30, l30, tags := previewSnippetsScanned(body, bs)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
+	g.inflight.TrackWithPreview(sessionID, req.Model, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
 	needsVision := requestHasVisionScanned(body, bs)
@@ -212,12 +208,9 @@ func (g *GatewayContext) handleResponsesCompletion(w http.ResponseWriter, r *htt
 			}
 		}
 
-		// Refresh which endpoint is generating for this session before
-		// the upstream call, so a mid-request fallback shows the
-		// correct endpoint in the dashboard's inflight panel. Re-key under the
-		// serving chain so the fallback is reflected correctly.
+		// Refresh the upstream endpoint without moving the requested
+		// profile group; an endpoint can be shared by several profiles.
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
-		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
 		// attemptStart times this single upstream call; `start` above is the
 		// request-level clock every recordRequest below measures against.
@@ -509,12 +502,8 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 
 	// The session is inflight for the lifetime of the request, mirroring
 	// the chat streaming path. The deferred untrack covers every exit,
-	servingModel := g.router.ServingChain(sessionID)
-	if servingModel == "" {
-		servingModel = req.Model
-	}
 	f30, l30, tags := previewSnippetsScanned(body, bs)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
+	g.inflight.TrackWithPreview(sessionID, req.Model, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
 	needsVision := requestHasVisionScanned(body, bs)
@@ -614,11 +603,9 @@ func (g *GatewayContext) handleResponsesStream(w http.ResponseWriter, r *http.Re
 		// Instead we translate into an in-memory buffer first: if the
 		// attempt fails before producing anything, nothing has been sent and
 		// we can fall back cleanly.
-		// Refresh which endpoint is generating for this session before
-		// the attempt, mirroring the completion path. Re-key under the
-		// serving chain so the fallback is reflected correctly.
+		// Refresh the upstream endpoint without moving the requested
+		// profile group; an endpoint can be shared by several profiles.
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
-		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
 		buf.Reset()
 		var attempt *responsesStreamWriter
