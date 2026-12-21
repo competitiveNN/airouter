@@ -4002,23 +4002,52 @@ def _parse_score(text: str) -> float | None:
     if not text:
         return None
     import re
-    if "UNKNOWN" in str(text).upper():
-        return None
-    # prefer an explicit number
-    m = re.search(r"(\d+(?:\.\d+)?)", str(text))
-    if not m:
-        return None
-    try:
-        val = float(m.group(1))
-    except ValueError:
-        return None
-    if val < 0 or val > 100:
-        # allow 0-1000? clamp
-        if val > 100 and val <= 1000:
-            val = val / 10.0
-        else:
+    s = str(text)
+
+    def _coerce(val: Any) -> float | None:
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
             return None
-    return val
+        if 0 <= f <= 100:
+            return f
+        # tolerate 0-1000 scale replies
+        if 100 < f <= 1000:
+            return f / 10.0
+        return None
+
+    # Prefer the explicit final marker the prompt asks for. This stops the
+    # first digit in an explanatory reply being parsed from a model id such
+    # as the "4" in gemma-4-26b-a4b-it.
+    marker = re.findall(r"(?i)\bSCORE\s*[:=]\s*(\d+(?:\.\d+)?)", s)
+    if marker:
+        val = _coerce(marker[-1])
+        if val is not None:
+            return val
+
+    patterns = (
+        r"(?i)(?:final|estimated?|intelligence)\s+score\s*[:=]?\s*(\d+(?:\.\d+)?)",
+        r"(?i)\bestimate\s*[:=]\s*(\d+(?:\.\d+)?)",
+        r"(\d+(?:\.\d+)?)\s*/\s*100",
+    )
+    for pat in patterns:
+        matches = re.findall(pat, s)
+        if matches:
+            val = _coerce(matches[-1])
+            if val is not None:
+                return val
+
+    if "UNKNOWN" in s.upper():
+        return None
+
+    # Fallback: standalone numbers only; ignore digits embedded in hyphenated
+    # or alphanumeric model-id tokens.
+    nums = re.findall(r"(?<![A-Za-z0-9._-])(\d+(?:\.\d+)?)(?![A-Za-z0-9._-])", s)
+    for n in reversed(nums):
+        val = _coerce(n)
+        if val is not None:
+            return val
+    return None
 
 
 def call_llm(prompt: str, model: str | None = None, timeout: int = 120) -> str | None:
@@ -4353,8 +4382,9 @@ def browse_benchmarks(model_id, reference="", llm_func=None, evidence=None, **kw
         "exists, reply UNKNOWN instead of guessing. Calibrate by size and "
         "release date: under 5B params score under 5, 5-10B under 8, 10-30B "
         "under 15, 30-70B under 30, 70B+ up to 60; older models score lower "
-        "than newer ones of similar size. Reply with a single number between 0 "
-        "and 100, or UNKNOWN."
+        "than newer ones of similar size. You may explain briefly, but end "
+        "with exactly one final line: `SCORE: <number>` (0-100) or "
+        "`SCORE: UNKNOWN`."
     )
     try:
         return llm_func(prompt)
