@@ -2933,12 +2933,8 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 	// covers every exit path below — success, upstream error,
 	// client disconnect — so a session can
 	// never linger in the inflight set after its request is
-	servingModel := g.router.ServingChain(sessionID)
-	if servingModel == "" {
-		servingModel = req.Model
-	}
 	f30, l30, tags := previewSnippetsScanned(body, bs)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
+	g.inflight.TrackWithPreview(sessionID, req.Model, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 
 	for {
@@ -3053,14 +3049,9 @@ func (g *GatewayContext) handleCompletion(w http.ResponseWriter, r *http.Request
 			}
 		}
 
-		// Which upstream endpoint is generating for this
-		// session right now. A mid-request fallback moves the
-		// session to the next endpoint in the chain, and the
-		// dashboard should show where it is being served now,
-		// not where it started. Re-key under the serving chain so
-		// a fallback never appears as an impossible model/endpoint pair.
+		// Refresh the upstream endpoint without moving the requested
+		// profile group; an endpoint can be shared by several profiles.
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
-		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
 		// The provider's own interruption ceiling bounds how much silence
 		// this endpoint may put in front of the client. It is the smaller of
@@ -3565,12 +3556,8 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 	// see the matching comment in handleCompletion. The deferred
 	// untrack covers every exit path, including the mid-stream
 	// failure path that replays partial output and falls back.
-	servingModel := g.router.ServingChain(sessionID)
-	if servingModel == "" {
-		servingModel = req.Model
-	}
 	f30, l30, tags := previewSnippetsScanned(body, bs)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
+	g.inflight.TrackWithPreview(sessionID, req.Model, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 
 	sendDone := func() {
@@ -3695,12 +3682,9 @@ func (g *GatewayContext) handleStream(w http.ResponseWriter, r *http.Request, bo
 			}
 		}
 
-		// See the matching comment in handleCompletion: refresh
-		// which endpoint is generating for this session before
-		// the upstream call that may fall back mid-stream. Re-key under the
-		// serving chain so the fallback is reflected in the dashboard.
+		// Refresh the upstream endpoint without moving the requested
+		// profile group; an endpoint can be shared by several profiles.
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
-		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
 		// StreamToClient buffers the start of the stream and only flushes to the
 		// client once the first content token (or tool call) arrives, so an early

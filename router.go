@@ -2167,20 +2167,6 @@ func (r *Router) GetAllSessions() map[string]ModelEndpoint {
 	return result
 }
 
-// ServingChain returns the logical model (profile) a session is bound to —
-// the profile the client requested. The inflight panel must show that profile,
-// so an operator never sees an impossible pairing like "smart" serving a
-// work-chain endpoint.
-func (r *Router) ServingChain(sessionID string) string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	se, ok := r.sessions[sessionID]
-	if !ok {
-		return ""
-	}
-	return se.model
-}
-
 func (r *Router) GetAllCooldowns() map[string]CooldownEntry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

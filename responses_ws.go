@@ -193,12 +193,8 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 	}
 	tried := map[string]bool{}
 
-	servingModel := g.router.ServingChain(sessionID)
-	if servingModel == "" {
-		servingModel = model
-	}
 	f30, l30, tags := previewSnippetsScanned(body, bs)
-	g.inflight.TrackWithPreview(sessionID, servingModel, "", f30, l30, tags)
+	g.inflight.TrackWithPreview(sessionID, model, "", f30, l30, tags)
 	defer g.inflight.Untrack(sessionID)
 	// One vision scan per request, not per attempt (see handleCompletion).
 	needsVision := requestHasVisionScanned(body, bs)
@@ -282,7 +278,6 @@ func (g *GatewayContext) serveResponsesWSTurn(conn *websocket.Conn, r *http.Requ
 		}
 
 		g.inflight.UpdateEndpoint(sessionID, ep.Key())
-		g.inflight.UpdateServingModel(sessionID, g.router.ServingChain(sessionID))
 
 		// Buffer this attempt: if it fails before producing output, nothing has
 		// reached the client and the turn can still fail over cleanly.
