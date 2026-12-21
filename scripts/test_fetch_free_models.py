@@ -1869,6 +1869,38 @@ def test_aa_enrichment_slash_to_hyphen_matcher_for_arena():
     assert ff.fuzzy_match_slug("reflection/beam-free", aa) is None  # raw slash breaks unless dedupe in main
 ""
 
+
+def test_parse_score_ignores_digits_embedded_in_model_ids():
+    reply = (
+        "Looking at google/gemma-4-26b-a4b-it, MMLU Pro is 85.2 and "
+        "LiveCodeBench is 80.0; I estimate 22.5.\nSCORE: 22.5"
+    )
+    assert ff._parse_score(reply) == 22.5
+
+
+def test_parse_score_prefers_final_marker_over_model_id_digits():
+    reply = (
+        "gemma-4-31b-it is capable; the reference gemini-2.5-pro is 60. "
+        "SCORE: 18"
+    )
+    assert ff._parse_score(reply) == 18.0
+
+
+def test_parse_score_fallback_skips_embedded_id_digits():
+    reply = "For gemma-4-26b-a4b-it and gemma-4-31b-it, estimate 19.0"
+    assert ff._parse_score(reply) == 19.0
+
+
+def test_parse_score_unknown_abstains():
+    assert ff._parse_score("No reliable benchmarks found. SCORE: UNKNOWN") is None
+    assert ff._parse_score("UNKNOWN") is None
+
+
+def test_parse_score_plain_number_still_works():
+    assert ff._parse_score("42") == 42.0
+    assert ff._parse_score("12.5") == 12.5
+
+
 # --------------------------------------------------------------------------
 # Artificial Analysis V2 migration (2026-11-04): the legacy /api/v2/data/*
 # endpoints now return 410 Gone. Regression coverage for the replacement
