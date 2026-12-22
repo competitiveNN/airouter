@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2026-12-21T05:05:20.604626Z",
+  "fetched_at": "2026-12-22T05:01:22.304146Z",
   "first_seen": {
     "beam-free": "2026-10-16",
     "deepseek-v4.1-flash-free": "2026-11-06",
@@ -69,6 +69,7 @@
     "seedance-2.5": "2026-12-11",
     "seedance-2.5-flash": "2026-12-11",
     "seedream-5.5": "2026-12-11",
+    "stealth/crux-alpha:free": "2026-12-22",
     "stealth/tinsel-alpha:free": "2026-12-09",
     "subquadratic/subq-savant-1.4:free": "2026-12-18",
     "tidepool-alpha-free": "2026-11-25",
