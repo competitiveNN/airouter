@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2026-12-20T18:06:11.697362Z",
+  "fetched_at": "2026-12-23T05:13:28.888485Z",
   "guesses": {
     "fail/model": {
       "failed_at": "2026-12-20T18:01:54.839043Z",
@@ -34,6 +34,143 @@
       "capped_at": "2026-12-20T18:06:11.697344Z",
       "guessed_at": "2026-12-20T18:02:18.110684Z",
       "intelligence": 15.0
+    },
+    "particle-ai/particle-1:free": {
+      "benchmark_evidence": [
+        {
+          "content": "# What Is Particle-1? A Research Guide to the Token-Efficient Coding Model\n## Particle-1 at a glance\n| Question | Evidence-led answer |\n|---|---|\n| What efficiency did the developer report? | Across four selected benchmarks, 28.4%\u201352.2% fewer output tokens and 34.4%\u201351.6% lower average task cost than its base model, under stated evaluation assumptions. |\n| How is it accessed? | Particle says it is available through its API; OpenRouter lists `particle-ai/particle-1`. Check each service for current access and terms. | [...] \n## What the benchmark results show\nParticle evaluates four distinct task families in its announcement:\n| Benchmark | What it measures, as described by Particle | Practical relevance |\n|---|---|---|\n| Terminal-Bench 2.1 | Terminal tasks such as compiling, debugging, and system configuration | Command-driven workflows |\n| ReactBench | Building and fixing React applications, including functionality, performance, and accessibility | Front-end changes | [...] \n| ADE Bench | Analytics and data-engineering work using dbt projects and databases | Data transformations |\n| DeepSWE 1.1 | Longer tasks involving codebase understanding, changes, and verification | Repository-scale coding |",
+          "retrieved_at": "2026-12-23T05:13:24.779455Z",
+          "source_type": "huggingface",
+          "title": "What Is Particle-1? A Research Guide to the Token-Efficient Coding Model",
+          "url": "https://huggingface.co/blog/01router/what-is-particle-1"
+        },
+        {
+          "content": "# particle-ai: Particle-1\n`particle-ai/particle-1`\n\nTry Particle-1 for free in your browser, and add it to your app for free with Puter.js AI API.\n\nTry it free\n\nAdd to your app\n\n## Model Card\n\nParticle-1 is a chat model from Particle, post-trained from DeepSeek V4.1 Flash with reinforcement learning that rewards solving a task in fewer tokens. Particle says it uses about 45% fewer tokens on average, and this first release targets software engineering. [...] In Particle's own tests on Terminal-Bench 2.1, ReactBench, ADE Bench and DeepSWE 1.1, it produced 28.4% to 52.2% fewer output tokens and cost 34.4% to 51.6% less per task than DeepSeek V4.1 Flash, with pass@1 within the base model's confidence intervals. Its general benchmark scores stay close to the base model, such as 90.40% on GPQA Diamond (base 90.91%) and 86.08% on MMLU (base 85.98%).",
+          "retrieved_at": "2026-12-23T05:13:24.779455Z",
+          "source_type": "web",
+          "title": "Particle-1 - API, Specs, Playground & Pricing - Puter Developer",
+          "url": "https://developer.puter.com/ai/particle-ai/particle-1"
+        },
+        {
+          "content": "# Free Models Router vs Particle-1\n## Free Models Router or Particle-1: which to pick\nNo benchmark has tested both yet. Free Models Router has none yet; Particle-1 on GameBench 2. Compare them on price and context instead.\n\n## Which one for your work\n\nEach card is decided by one number both models carry. Where only one has it, the card says so and makes no call.\n- ### Coding\nVibe Coding Index, six public coding benchmarks\n  \n  No call\n  \n  Neither has a coding score yet.\n  \n  One side not measured\n- ### Long documents [...] \n## Specification differences\nThe leading value in a row is marked; a row with a missing value names no leader. Our two rows are marked in red.\n| Specification | Free Models Router | Particle AI Particle-1 |\n|---|---|---|\n| Maker | OpenRouter | Particle AI |\n| Weights | No public weights listed | No public weights listed |\n| Released | February 1, 2026 | October 28, 2026 |\n| Context window | 200K | 1.05M |\n| Input $/Mtok | Free | $0.07 | [...] \n| Output $/Mtok | Free | $0.50 |\n| Coding index | Not benchmarked | Not benchmarked |\n| Independent measurements behind it | 0 | 0 |\n| Cost per solved task | Not computable | Not computable |\n| Source | OpenRouter listing | OpenRouter listing |",
+          "retrieved_at": "2026-12-23T05:13:24.779455Z",
+          "source_type": "web",
+          "title": "Free Models Router vs Particle-1: Benchmarks & Pricing",
+          "url": "https://llmbenchmark.ai/compare/openrouter-free-vs-particle-ai-particle-1"
+        },
+        {
+          "content": "# Introducing Particle-1\nThis first release focuses on software engineering. We plan to bring Particle to other domains in future releases.\n\n## Fewer tokens with comparable accuracy\n\n### Cost\n\nUSD per task\n\n### Mean tokens\n\nOutput per task\n\n### Accuracy\n\nTask pass rate\n- Particle-1\n- DeepSeek V4.1 Flash\n- GLM 5.3 Flash\nOur reward function incentivizes the model to solve tasks successfully while using fewer tokens for reasoning and tool calls. We evaluated Particle-1 on four benchmarksa: [...] \n- Terminal-Bench 2.1 tests terminal workflows such as compiling software, debugging code, and configuring systems.\n- ReactBench tests agents on building and fixing React applications, including functionality, performance, and accessibility.\n- ADE Bench evaluates analytics and data engineering tasks using real dbt projects and databases.\n- DeepSWE 1.1 evaluates longer software engineering tasks that require understanding codebases, implementing changes, and verifying solutions. [...] \nAcross these benchmarks, Particle-1 uses 28.4%\u201352.2% fewer output tokens and achieves 34.4%\u201351.6% lower average cost per taskb than DeepSeek V4.1 Flash. Pass@1 rates are within the confidence intervals of the base model.\n\nOn general benchmarks outside our training domains, Particle-1\u2019s accuracy stays close to base DeepSeek V4.1 Flash: GPQA Diamond 90.40% (base 90.91%), Tau Airlines 86.00% (base 88.00%), Standard MMLU 86.08% (base 85.98%), and BabyVision with tools 89.18% (base 89.60%).",
+          "retrieved_at": "2026-12-23T05:13:24.779455Z",
+          "source_type": "web",
+          "title": "Introducing Particle-1 \u2014 Particle",
+          "url": "https://particle.ai/blog/introducing-particle-1"
+        },
+        {
+          "content": "# Introducing Particle-1\n## Fewer tokens with comparable accuracy\n### Mean tokens\nOutput per task\n1. 59,580\n2. 83,2461.4x\n3. 98,1551.6x\n### Accuracy\n\nTask pass rate\n1. 72.57%\n2. 71.15%\n3. 66.82%\n* Particle-1\n* DeepSeek V4.1 Flash\n* GLM 5.3 Flash\nOur reward function incentivizes the model to solve tasks successfully while using fewer tokens for reasoning and tool calls. We evaluated Particle-1 on four benchmarksa: [...] \n* Terminal-Bench 2.1 tests terminal workflows such as compiling software, debugging code, and configuring systems.\n* ReactBench tests agents on building and fixing React applications, including functionality, performance, and accessibility.\n* ADE Bench evaluates analytics and data engineering tasks using real dbt projects and databases.\n* DeepSWE 1.1 evaluates longer software engineering tasks that require understanding codebases, implementing changes, and verifying solutions.",
+          "retrieved_at": "2026-12-23T05:13:24.779455Z",
+          "source_type": "web",
+          "title": "Introducing Particle-1 \u2014 Particle",
+          "url": "https://particle.ai/blog/introducing-particle-1?_bhlid=2f23844454f0cc30b4d880440047196793cc9149"
+        },
+        {
+          "content": "inputPrice: 0.05\n\noutputPrice: 0.5\n\nbenchmarkMmlu: 78\n\nbenchmarkHumanEval: 78\n\nbenchmarkMath: 74\n\nbenchmarkGpqa: 60\n\nreasoningScore: 67\n\ncodingScore: 78\n\nHome/LLM Pulse/Particle AI: Particle-1\n\nP\n\n# Particle AI: Particle-1\n\nparticle-ai\ud83d\udd12 Proprietary\n\n7.6\n\nLLM Stats Scores\n\n67.0\n\nReasoning\n\n78.0\n\nCoding\n\n\ud83c\udfaf\n\n60.0%GPQA Diamond \u2014 graduate-level science accuracy\n\nQuality Score\n\n73.0\n\nOverall (0\u2013100)\n\nSpeed\n\n80 c/s\n\ncharacters/second\n\nLatency (TTFT)\n\n0.50s\n\nto first token\n\nInput Price\n\n$0.05 [...] \n\nper 1M tokens\n\nOutput Price\n\n$0.5\n\nper 1M tokens\n\nContext Window\n\n1M\n\ntokens\n\nRelease Date\n\n2026-10-28\n\n### 30-Day Rank History\n\n### \ud83d\udcca Benchmark Scores\n\nReported scores \u00b7 % accuracy\n\n0%25%50%75%100%GPQA \u25c6MMLUHumanEvalMATH\n\nWhat do these benchmarks test?\n\n\ud83c\udfaf\n\nGPQA Diamond60.0%Below avg\n\nDesigned so that even PhD-level human experts average ~65\u201370%. A score above 80% signals near-expert scientific reasoning that goes far beyond memorisation.\n\n\ud83e\udde0\n\nMMLU78.0%Solid [...] \n\nThe classic academic breadth benchmark. Top frontier models now score above 85%, so it best distinguishes mid-tier from strong generalist models.\n\n\ud83d\udcbb\n\nHumanEval78.0%Solid\n\nMeasures whether a model writes functionally correct code \u2014 not just plausible-looking syntax. Strong scores (&gt;85%) indicate reliable day-to-day coding assistance.\n\n\u2211\n\nMATH Benchmark74.0%Solid",
+          "retrieved_at": "2026-12-23T05:13:25.651184Z",
+          "source_type": "web",
+          "title": "Particle AI Particle-1: Pricing & Benchmarks | LLM Pulse",
+          "url": "https://teachaitools.blog/llm-pulse/model/particle-ai-particle-1"
+        },
+        {
+          "content": "# Particle-1 vs Qwen2 72B Instruct\n## FAQ\n### How does Particle-1 compare to Qwen2 72B Instruct in benchmarks?\nParticle-1 scores GPQA: 90.4%, BabyVision: 89.2%, MMLU: 86.1%. Qwen2 72B Instruct scores GSM8k: 91.1%, CMMLU: 90.1%, HellaSwag: 87.6%, HumanEval: 86.0%, Winogrande: 85.1%.",
+          "retrieved_at": "2026-12-23T05:13:25.651184Z",
+          "source_type": "web",
+          "title": "Particle-1 vs Qwen2 72B Instruct: Benchmarks, Pricing & Which Is Better in 2026",
+          "url": "https://llm-stats.com/models/compare/particle-1-vs-qwen2-72b-instruct"
+        },
+        {
+          "content": "# Gemma 3 27B vs Particle-1\n## FAQ\n### How does Gemma 3 27B compare to Particle-1 in benchmarks?\nGemma 3 27B scores GSM8k: 95.9%, IFEval: 90.4%, MATH: 89.0%, HumanEval: 87.8%, BIG-Bench Hard: 87.6%. Particle-1 scores GPQA: 90.4%, BabyVision: 89.2%, MMLU: 86.1%.\n\n### Is Gemma 3 27B cheaper than Particle-1?\n\nGemma 3 27B is 3.1x cheaper for input tokens. Gemma 3 27B costs $0.08/M input and $0.16/M output via deepinfra. Particle-1 costs $0.25/M input and $1.00/M output via particle-ai.",
+          "retrieved_at": "2026-12-23T05:13:25.651184Z",
+          "source_type": "web",
+          "title": "Gemma 3 27B vs Particle-1: Benchmarks, Pricing & Which Is Better in 2026",
+          "url": "https://llm-stats.com/models/compare/gemma-3-27b-it-vs-particle-1"
+        },
+        {
+          "content": "# Kimi K2 Instruct vs Particle-1\n## FAQ\n### How does Kimi K2 Instruct compare to Particle-1 in benchmarks?\nKimi K2 Instruct scores MATH-500: 97.4%, GSM8k: 97.3%, CBNSL: 95.6%, HumanEval: 93.3%, MMLU-Redux: 92.7%. Particle-1 scores GPQA: 90.4%, BabyVision: 89.2%, MMLU: 86.1%.\n\n### Is Kimi K2 Instruct cheaper than Particle-1?\n\nParticle-1 is 2.0x cheaper for input tokens. Kimi K2 Instruct costs $0.50/M input and $0.50/M output via fireworks. Particle-1 costs $0.25/M input and $1.00/M output via particle-ai.",
+          "retrieved_at": "2026-12-23T05:13:25.651184Z",
+          "source_type": "web",
+          "title": "Kimi K2 Instruct vs Particle-1: Benchmarks, Pricing & Which Is Better in 2026",
+          "url": "https://llm-stats.com/models/compare/kimi-k2-instruct-vs-particle-1"
+        },
+        {
+          "content": "# LLM Benchmarks \u2014 MMLU, HumanEval, HellaSwag & Real-World Evaluation\n## Major LLM benchmarks and what they measure\n| Benchmark | Measures | Format | Human baseline | GPT-4 score |\n|---|---|---|---|---|\n| MMLU | Knowledge across 57 subjects (law, medicine, CS, history) | Multiple choice, 4 options | ~88% | ~87% |\n| HumanEval | Python code generation correctness | Complete function from docstring | N/A | ~67% pass@1 |\n| GSM8K | Grade school math word problems | Free-form reasoning + answer | ~98% | ~92% |\n| MATH | Competition mathematics (AMC, AIME level) | Multi-step problem solving | ~40% | ~42% | [...] \n## Benchmark scores by model \u2014 the comparison table\n| Model (checkpoint) | MMLU | HumanEval | GSM8K | GPQA Diamond |\n|---|---|---|---|---|\n| GPT-4o (Aug 2024) | 88.7 | 90.2 | \u2014 (MGSM \u224890) | 53.1 |\n| Claude 3.5 Sonnet (Jun 2024) | 88.7 | 92.0 | 96.4 | 59.4 |\n| Llama 3.1 405B Instruct | 88.6 (0-shot CoT) | 89.0 | 96.8 | 50.7 |\n| Mistral Large 2 (Jul 2024) | 84.0 | 92.0 | 93.0 | \u2014 | [...] \n| DeepSeek-V3 (Dec 2024) | 88.5 | 82.6 (multi-lang) | 89.3 (base) | 59.1 |\n| Qwen2.5-7B-Instruct (Sep 2024) | 74.2 (base) | 84.8 | 91.6 | \u2014 |\n| Gemini 2.0 Flash (Dec 2024) | \u2014 (MMLU-Pro 76.4) | \u2014 | \u2014 (MATH 89.7) | 62.1 |",
+          "retrieved_at": "2026-12-23T05:13:25.651184Z",
+          "source_type": "web",
+          "title": "LLM Benchmark Scores: MMLU, HumanEval, GSM8K by Model | LumiChats",
+          "url": "https://lumichats.com/glossary/llm-benchmarks-evaluation"
+        },
+        {
+          "content": "# particle-ai\n## Provider Catalog\nSort:\n| \\# | Model | Score |\n|---|---|---|\n| 232 | Particle-1 | 40 |\n| 233 | Particle-1 (free) | 40 | [...] \n## Scoreboard\n| Rank | Model | Score |\n|---|---|---|\n| #232 | Particle-1 | 40 |\n| #233 | Particle-1 (free) | 40 | [...] \nFrequently Asked Questions\n\nparticle-ai currently offers 2 AI models on our platform, with an average quality score of 40/100.\n\nThe highest-rated particle-ai model is Particle-1, ranked #232 overall with a composite score of 40/100.\n\nYes, particle-ai offers 1 free model that you can use at no cost.\n\nparticle-ai models have an average score of 40/100. Their best model, Particle-1, is ranked #232 globally. Visit our provider comparison page for detailed analysis.",
+          "retrieved_at": "2026-12-23T05:13:26.438866Z",
+          "source_type": "web",
+          "title": "particle-ai Models - Rankings, Pricing & Benchmarks (2026) | LM Market Cap",
+          "url": "https://lmmarketcap.com/providers/particle-ai"
+        },
+        {
+          "content": "High confidence\n\nParticle-1 is a token-efficient agentic coding model from Particle AI, post-trained on DeepSeek V4.1 Flash. It is suited for software engineering work such as terminal workflows, codebase changes, and data...\n\nThis model is free to use - no API costs\n\n40\n\nScore Trend\n\n14-day history\n\nAPI Pricing\n\nFree\n\nContext Window\n\n1.0M\n\n943.7K max output\n\n#234range #210-#258Top 50%\n\n#1#467 [...] \n# Frequently Asked Questions\nParticle-1 (free) by particle-ai excels in the Coding category, where it ranks #234 with a composite score of 40/100. Particle-1 is a token-efficient agentic coding model from Particle AI, post-trained on DeepSeek V4.1 Flash. It is suited for software engineering work such as terminal workflows, codebase changes, and data... [...] Particle-1 (free) has been evaluated across 5 different signals. Its strongest areas include Capabilities (83/100), Pricing (100/100), Context Window (91/100). These scores are derived from industry-standard benchmarks, community ratings, and real-world performance metrics. The composite score of 40/100 reflects a weighted combination of all tracked signals.",
+          "retrieved_at": "2026-12-23T05:13:26.438866Z",
+          "source_type": "web",
+          "title": "particle-ai Particle-1 (free) - Pricing & Benchmarks 2026 | LM Market Cap",
+          "url": "https://lmmarketcap.com/model/particle-ai-particle-1-free"
+        },
+        {
+          "content": "Agents & tools\n\nAgentsTool callingInstruction followingFull-stack appsMobile apps\n\nSpeed & price\n\nFastestLowest latencyCheapestFreeSmall & fast\n\nContext & data\n\nLongest contextRAGSQL & analysis\n\nOpen & local\n\nOpen sourceRun locally\n\nnokeepPrivate AI.Private, uncensored AI. Chat, characters, images and video.25 messages a day free \u00b7 from the same teamStart free\u2192\n\nrankings/particle-ai/free\n\n# Free Particle AI Models\n\n1 ranked by intelligence \u00b7 updated December 2026 [...] All Particle AI models ranked \u2192\n\nParticle-1 is the most capable free Particle AI model, callable at no per-token cost via OpenRouter.\n\nData checked Dec 10, 02:05 UTC \u00b7 order last changed 7d ago (Dec 3, 2026) \u00b7 Methodology\u2014Intelligence98 t/sSpeedFreeInput /M1.0MContext\n1. 1P [...] \nParticle-1 (free)\n   \n   \u2014Intelligence\n   \n   Top intelligence on this board, fastest in the ranking, cheapest in the ranking.\n   \n   Fastest\n   \n   $/M in / out\n   \n   Free\n   \n   Tok/s\n   \n   98\n   \n   Context\n   \n   1.0M\n   \n   View model\n\n#ModelIntelligence\n1. 1PParticle-1 (free)particle-ai/particle-1:freeFastestReasoningToolsJSON+198 t/s \u00b7 6.8s ttft \u00b7 1.0M ctx\u2014",
+          "retrieved_at": "2026-12-23T05:13:26.438866Z",
+          "source_type": "web",
+          "title": "Best Free Particle AI Model (Dec 2026): Particle-1 \u00b7 modelgrep",
+          "url": "https://modelgrep.com/best/free/particle-ai"
+        },
+        {
+          "content": "# Particle AI: Particle-1 (free)particle-ai\n## Specs & Performance\n|  |  |\n|---|---|\n| Context Length | 1.0M |\n| Max Output | 944K |\n| Intelligence | \u2014 |\n| Coding | \u2014 |\n| Math | \u2014 |\n| Speed | \u2014 |\n| TTFT | \u2014 |\n| CPS Grade | \u2014 |\n| Input / Output Modalities | text, image \u2192 text | [...] \n## FAQ\n### What is the context window of Particle AI: Particle-1 (free)?\nParticle AI: Particle-1 (free) supports a 1.0M token context window with up to 944K output tokens.\n\n### Is Particle AI: Particle-1 (free) worth it?\n\nParticle AI: Particle-1 (free) has a CPS grade of \u2014 (score \u2014), intelligence index \u2014, coding index \u2014. Use the compare page to benchmark against rivals.",
+          "retrieved_at": "2026-12-23T05:13:26.438866Z",
+          "source_type": "web",
+          "title": "Particle AI: Particle-1 (free) API Pricing & Specs (particle-ai) | TokenDealHub",
+          "url": "https://www.tokendealhub.com/en/models/particle-ai/particle-1-free"
+        },
+        {
+          "content": "# How does Particle-1 score on benchmarks?\nThese are the scores Particle AI published. They were not re-run here, and makers choose which tests to report.\n| Particle-1 benchmark scores reported by its maker |  |  |  |\n|---|---|---|---|\n| Output tokens versus DeepSeek V4.1 Flash | 28.4%-52.2% fewer | Four coding and data-engineering benchmarks (Terminal-Bench 2.1, ReactBench, ADE Bench, DeepSWE 1.1); 512k-token limit, temperature 1, top\\_p 0.95, max reasoning; 16 rollouts per task; compared with DeepSeek V4.1 Flash | particle.ai | [...] \n| Standard MMLU | 86.08% | Outside the training domains; the post does not state sampling settings for these; base DeepSeek V4.1 Flash 85.98% | particle.ai | [...] \n| BabyVision with tools | 89.18% | Outside the training domains; the post does not state sampling settings for these; base DeepSeek V4.1 Flash 89.60% | particle.ai |",
+          "retrieved_at": "2026-12-23T05:13:26.438866Z",
+          "source_type": "web",
+          "title": "Particle-1 free on OpenRouter (Dec 2026)",
+          "url": "https://freemodelboard.com/models/particle-ai-particle-1"
+        },
+        {
+          "content": "\t\t\t\t\tOctober 29, 2026</span><!--]--> <!--[-1--><!--]--></div></div> <!--[-1--><!--]--></div><!----> <div class=\"not-prose mb-6 font-sans xl:hidden\"><div class=\"SVELTE_HYDRATER contents\" data-target=\"UpvoteControl\" data-props=\"{&quot;modalClassNames&quot;:&quot;not-prose&quot;,&quot;maxShown&quot;:6,&quot;apiUrlPrefix&quot;:&quot;/api/blog/01router/what-is-particle-1&quot;,&quot;postLoginRedirectUrl&quot;:&quot;/blog/01router/what-is-particle-1&quot;,&quot;size&quot;:&quot;sm&quot;,&quot;style&quot;:&quot;horizontal&quot;,&quot;color&quot;:&quot;gray&quot;,&quot;upvotedColor&quot;:&quot;orange&quot;,&quot;upvoted&quot;:false,&quot;upvoters&quot;:[],&quot;upvotes&quot;:0}\"><div class=\"flex flex-wrap items-center gap-2.5 pt-1  z-1 lg:sticky lg:top-8\"><!--[0--><a href=\"/login?next=%2Fblog%2F01router%2Fwhat-is-particle-1\" class=\"self-start\"><!--[0--><!----><div role=\"checkbox\" class=\"shadow-alternate group flex h-9 cursor-pointer select-none items-center gap-2 rounded-lg border pl-3 pr-3.5 border-gray-300 bg-white dark:bg-gray-850 \"><input disabled=\"\" type=\"checkbox\" class=\"peer hidden\"/> <svg class=\"text-xs text-gray-500 peer-checked:text-gray-500 group-hover:text-orange-500\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" aria-hidden=\"true\" role=\"img\" width=\"1em\" height=\"1em\" preserveAspectRatio=\"xMidYMid meet\" viewBox=\"0 0 12 12\"><path fill=\"currentColor\" d=\"M5.19 2.67a.94.94 0 0 1 1.62 0l3.31 5.72a.94.94 0 0 1-.82 1.4H2.7a.94.94 0 0 1-.82-1.4l3.31-5.7v-.02Z\"></path></svg><!----> Upvote <div class=\"font-semibold text-orange-500\">-</div><!----></div><!----><!--]--> <!--[-1--><!--]--><!----></a><!--]--> <!--[-1--><!--]--></div> <!--[-1--><!--]--> <dialog class=\"shadow-alternate z-40 mx-4 my-auto h-fit select-text overflow-hidden rounded-xl bg-white max-sm:max-w-[calc(100dvw-2rem)] sm:mx-auto lg:mt-26 md:portrait:mt-30 xl:mt-30 2xl:mt-32 w-full sm:w-96 max-w-[calc(100%-4rem)] text-base not-prose \"><div tabindex=\"-1\" class=\"outline-none focus:ring-0 focus-visible:ring-0\"><!--[-1--><!--]--></div></dialog><!----><!----></div></div> <div class=\"not-prose\"><div class=\"SVELTE_HYDRATER contents\" data-target=\"BlogAuthorsByline\" data-props=\"{&quot;authors&quot;:[{&quot;author&quot;:{&quot;_id&quot;:&quot;6a87f8abaf9c29abc034d376&quot;,&quot;avatarUrl&quot;:&quot;/avatars/6a87f8abaf9c29abc034d376.svg&quot;,&quot;fullname&quot;:&quot;api router&quot;,&quot;name&quot;:&quot;01router&quot;,&quot;type&quot;:&quot;user&quot;,&quot;isPro&quot;:false,&quot;isHf&quot;:false,&quot;isHfAdmin&quot;:false,&quot;isMod&quot;:false,&quot;isUserFollowing&quot;:false}}],&quot;translators&quot;:[],&quot;proofreaders&quot;:[],&quot;lang&quot;:&quot;en&quot;}\"><div class=\"not-prose\"><div class=\"mb-12 grid grid-cols-[repeat(auto-fill,minmax(13rem,1fr))] gap-x-5 gap-y-3.5\"><!--[--><div class=\"flex min-w-0 items-center font-sans leading-tight\"><span class=\"inline-block flex-none\"><span class=\"contents\"><a href=\"/01router\"><img class=\"rounded-full! m-0 mr-2.5 size-9 sm:mr-3 sm:size-12\" alt=\"api router's avatar\" src=\"/avatars/6a87f8abaf9c29abc034d376.svg\"/></a><!----><!----></span> <!--[-1--><!--]--></span><!----> <div class=\"min-w-0 text-gray-900 dark:text-gray-300\"><a href=\"/01router\"><span class=\"fullname block truncate font-sans font-semibold max-sm:text-sm\" title=\"api router\">api router</span> <div class=\"my-0.5 flex items-center gap-x-2\"><span class=\"inline-block min-w-0\"><span class=\"contents\"><span class=\"leading-tight! block truncate font-mono text-xs underline\">01router</span><!----><!----></span> <!--[-1--><!--]--></span><!---->  <div role=\"button\" tabindex=\"0\"><!--[0--><div class=\"relative flex items-center gap-1.5  \"><!--[0--><button class=\"flex items-center justify-center rounded-full border-[1.5px] transition-colors duration-200   w-18 h-[20px] text-xs  border-transparent bg-black text-white dark:bg-white dark:text-black\" type=\"button\"><div class=\"flex h-full flex-1 items-center justify-center rounded-full\"><!--[-1-->Foll",
+          "retrieved_at": "2026-12-23T05:13:24.779442Z",
+          "source_type": "huggingface_card",
+          "title": "Model card: particle-ai/particle-1:free",
+          "url": "https://huggingface.co/blog/01router/what-is-particle-1"
+        }
+      ],
+      "guessed_at": "2026-12-23T05:13:28.888365Z",
+      "intelligence": 39.5,
+      "raw_reply": "Based on the provided information, **Particle-1** is a token-efficient agentic coding model post-trained from **DeepSeek V4.1 Flash** (which has a reference intelligence score of 38.0). It matches or slightly improves task pass rates on software engineering benchmarks while being optimized for token efficiency. On external aggregators and index boards, its composite quality score is listed around 40, and LM Market Cap places it right around index rank #232\u2013234 with a score of 40. Given that it is built on top of DeepSeek V4.1 Flash (score 38.0) with specialized post-training, its intelligence sits just slightly above its base model.\n\nSCORE: 39.5",
+      "searched_at": "2026-12-23T05:13:28.888365Z",
+      "sources": [
+        "https://huggingface.co/blog/01router/what-is-particle-1",
+        "https://developer.puter.com/ai/particle-ai/particle-1",
+        "https://llmbenchmark.ai/compare/openrouter-free-vs-particle-ai-particle-1",
+        "https://particle.ai/blog/introducing-particle-1",
+        "https://particle.ai/blog/introducing-particle-1?_bhlid=2f23844454f0cc30b4d880440047196793cc9149",
+        "https://teachaitools.blog/llm-pulse/model/particle-ai-particle-1",
+        "https://llm-stats.com/models/compare/particle-1-vs-qwen2-72b-instruct",
+        "https://llm-stats.com/models/compare/gemma-3-27b-it-vs-particle-1",
+        "https://llm-stats.com/models/compare/kimi-k2-instruct-vs-particle-1",
+        "https://lumichats.com/glossary/llm-benchmarks-evaluation",
+        "https://lmmarketcap.com/providers/particle-ai",
+        "https://lmmarketcap.com/model/particle-ai-particle-1-free",
+        "https://modelgrep.com/best/free/particle-ai",
+        "https://www.tokendealhub.com/en/models/particle-ai/particle-1-free",
+        "https://freemodelboard.com/models/particle-ai-particle-1"
+      ]
     },
     "prime-intellect/intellect-4:free": {
       "capped_at": "2026-12-20T18:06:11.697320Z",
