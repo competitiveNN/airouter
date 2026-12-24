@@ -135,9 +135,9 @@ details.tree[open]>summary{margin-bottom:.3rem}
 </header>
 <nav class="tabs">
   <button id="tab-btn-1" class="active" onclick="switchTab(1)">Inflight &amp; Chains</button>
-  <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
-  <button id="tab-btn-3" onclick="switchTab(3)">Endpoint Errors &amp; SQLite Stats</button>
   <button id="tab-btn-4" onclick="switchTab(4)">Usage Analytics</button>
+  <button id="tab-btn-3" onclick="switchTab(3)">Endpoint Errors &amp; SQLite Stats</button>
+  <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
 </nav>
 <main>
 
@@ -1266,8 +1266,20 @@ async function refresh(){
     renderBoard('speed', d.speed||[], [[r=>r.rate,v=>v.toFixed(1)],[r=>r.tokens,v=>v],[r=>r.latency_percentiles?r.latency_percentiles.p50_ms:null,v=>v===null?'—':v.toFixed(1)+'ms'],[r=>r.latency_percentiles?r.latency_percentiles.p95_ms:null,v=>v===null?'—':v.toFixed(1)+'ms'],[r=>r.latency_percentiles?r.latency_percentiles.p99_ms:null,v=>v===null?'—':v.toFixed(1)+'ms']]);
     renderBoard('volume', d.volume||[], [[r=>r.rate,v=>v.toFixed(3)],[r=>r.attempts,v=>v]]);
     renderBoard('failures', d.failures||[], [[r=>r.rate,v=>(v*100).toFixed(1)+'%'],[r=>r.failures,v=>v]]);
-    const sessRows=[];
-    for(const m of (d.inflight||[])){ for(const e of (m.endpoints||[])){ sessRows.push({endpoint:e.endpoint, sessions:e.sessions||0}); } }
+    const sessMap={};
+    for(const m of (d.inflight||[])){
+      for(const e of (m.endpoints||[])){
+        // Collapse a provider's per-key virtual endpoints
+        // ("gemini:m", "gemini:m:1", ...) into one model row, summing the
+        // live sessions across keys. The page-1 Inflight panel keeps the
+        // per-endpoint detail; this only shapes the Most sessions board.
+        const p=splitEndpointKey(e.endpoint||'');
+        const gk=p.provider+':'+p.model;
+        if(!sessMap[gk]) sessMap[gk]={endpoint:gk, sessions:0};
+        sessMap[gk].sessions += (e.sessions||0);
+      }
+    }
+    const sessRows=Object.values(sessMap);
     sessRows.sort((a,b)=>b.sessions-a.sessions);
     renderBoard('sessions', sessRows, [[r=>r.sessions,v=>v]]);
     renderCooldowns(d);
