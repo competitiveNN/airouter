@@ -22,8 +22,9 @@ package main
 // t/s, decode t/s) are measured here where the upstream clock is
 // authoritative:
 //   - streaming: the SSE stream is scanned line-by-line and passed
-//     through live; after the stream ends the proxy appends one
-//     `airouter.stats` SSE event carrying the measurements.
+//     through live; the proxy appends periodic `airouter.stats` SSE
+//     events (final:false) with a running decode speed, then a final
+//     event (final:true) with the complete totals.
 //   - non-streaming: the same numbers travel as X-Chat-* response
 //     headers (headers cannot be sent after the body starts, so the
 //     streaming path cannot use them).
@@ -101,12 +102,35 @@ var chatHTTPClient = &http.Client{
 
 // chatStats is the measurement payload, both as the airouter.stats
 // SSE event body and (field-by-field) as response headers.
+//
+// Live mode is the DEFAULT: the proxy appends an airouter.stats event
+// roughly every chatStatsLiveInterval while a stream is flowing (and once
+// more after it ends), so the UI shows a running decode speed instead of
+// waiting for the last chunk. Earlier events are cumulative, so the UI can
+// either render them live or average them; the final event is the complete
+// answer and carries the same fields, with elapsed_ms/generation_ms total.
 type chatStats struct {
 	ContextTokens int     `json:"context_tokens"`
 	TTFTMs        int64   `json:"ttft_ms"`
 	ElapsedMs     int64   `json:"elapsed_ms"`
 	PrefillTPS    float64 `json:"prefill_tokens_per_sec,omitempty"`
-	DecodeTPS     float64 `json:"decode_tokens_per_sec,omitempty"`
+	// DecodeTPS is the completion tokens per second measured so far:
+	// total output tokens over the window since the first content
+	// token. It is cumulative, not a short-window delta, so it is
+	// comparable between live events and the final one.
+	DecodeTPS float64 `json:"decode_tokens_per_sec,omitempty"`
+	// Progress lets the UI drop non-terminal events: live events
+	// carry "final": false and the last event "final": true. A client
+	// that ignores the field still gets the same numbers from the last
+	// event it saw.
+	Final        bool  `json:"final"`
+	GenerationMs int64 `json:"generation_ms,omitempty"`
+	// OutputTokens is the number of output tokens counted so far: the
+	// cumulative completion_tokens when the upstream reported usage
+	// (it arrives only with the final chunk, so live events fall back
+	// to counting the text deltas until then), and the real total in
+	// the final event.
+	OutputTokens int `json:"output_tokens"`
 }
 
 // chatStreamEvent parses one SSE data payload from either streaming
@@ -737,31 +761,15 @@ func (g *GatewayContext) handleChatProxy(w http.ResponseWriter, r *http.Request,
 		// 503 the client can do nothing about.
 		flusher, _ := w.(http.Flusher)
 		w.WriteHeader(chatProxyStatus(resp.StatusCode))
-		res := chatPumpStream(w, flusher, resp.Body)
-		if !okStatus {
-			if res.scanErr != nil && !isClientDisconnect(res.scanErr) {
-				log.Printf("[debug] chat proxy stream scan error (%s %s): %v", protocol, upstreamURL, res.scanErr)
-			}
-			return
-		}
-		elapsed := time.Since(t0)
-		ttft := res.firstContent.Sub(t0)
-		if res.firstContent.IsZero() {
-			ttft = elapsed
-		}
-		contextTokens := res.usage.promptTokens()
-		if contextTokens <= 0 {
-			contextTokens = estimateChatTokens(forwarded)
-		}
-		stats := chatComputeStats(contextTokens, res.usage.completionTokens(), ttft, elapsed)
-		blob, _ := json.Marshal(stats)
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", chatStatsEvent, blob)
-		if flusher != nil {
-			flusher.Flush()
-		}
+		contextEstimate := estimateChatTokens(forwarded)
+		res := chatPumpStream(w, flusher, resp.Body, t0, contextEstimate, okStatus)
 		if res.scanErr != nil && !isClientDisconnect(res.scanErr) {
 			log.Printf("[debug] chat proxy stream scan error (%s %s): %v", protocol, upstreamURL, res.scanErr)
 		}
+		// Error streams and streams whose pump already emitted the
+		// terminal stats event (the pump owns live + final emission) end
+		// here. The pump wrote the final event so the UI never has to
+		// infer completion from a missing sentinel.
 		return
 	}
 
@@ -832,6 +840,13 @@ func chatSplitEndpoint(body []byte) (map[string]json.RawMessage, *chatEndpointRe
 	return fields, ep, stream, nil
 }
 
+// resCtxTokens is the context estimate used when the upstream reports no
+// usage: the same fallback the non-streaming path uses, computed from the
+// forwarded request so a live prefill figure is never blank.
+func resCtxTokens(forwarded []byte) int {
+	return estimateChatTokens(forwarded)
+}
+
 // chatScanResult collects what the stream scan learned while the bytes
 // were flowing past to the client.
 type chatScanResult struct {
@@ -840,12 +855,124 @@ type chatScanResult struct {
 	scanErr      error
 }
 
+// chatLiveStatsInterval bounds how often the proxy writes a live
+// airouter.stats event while a stream is flowing, so the UI shows a
+// running decode speed. A chat has no reason to need a faster cadence
+// than this (the tokens themselves reach the UI on every chunk); the
+// value is a floor on write traffic, not on freshness of tokens.
+const chatLiveStatsInterval = 250 * time.Millisecond
+
+// chatStreamStats accumulates the numbers a live airouter.stats event
+// reports, so the interval timer and the terminal event share one
+// accounting pass and cannot disagree about the token count.
+type chatStreamStats struct {
+	firstContent time.Time
+	usage        chatUsage
+	usageSeen    bool
+	// countedOutput is the number of output tokens the proxy has seen
+	// itself: one per text/reasoning delta. It is only used before the
+	// upstream reports usage, which arrives once, late, so a stream
+	// whose upstream reports no usage still shows a live decode speed.
+	countedOutput int
+	// firstTokenAt is the time of the first content-bearing chunk,
+	// which opens the decode window. It is kept separate from
+	// firstContent so a caller can pass a clock at render time.
+	firstTokenAt time.Time
+	// lastEventAt gates the interval timer: it is the last time a stats
+	// event was written, not the last token.
+	lastEventAt time.Time
+	// contextEstimate is the request size used when the upstream
+	// reports no usage: a live prefill figure needs *some* context
+	// count, and inventing zero would show a blank prefill.
+	contextEstimate int
+}
+
+// newChatStreamStats starts the tally for one proxied stream. t0 is the
+// time the upstream request was sent, so a TTFT that covers a fallback
+// chain's silent retry is the one the stats mean.
+func newChatStreamStats(t0 time.Time) chatStreamStats {
+	return chatStreamStats{lastEventAt: t0}
+}
+
+// chatStreamStatsFor renders the current cumulative tally at now. Callers
+// pass the wall clock so a test can pin the arithmetic without sleeping.
+//
+// Every event reports the same two windows: prefill = context tokens over
+// the time to the first content token, decode = output tokens over the
+// time since it. Both are cumulative, so a live event never shows a
+// figure a later event retracts, and the final event is the last (and,
+// with the real usage, the most exact) one.
+func (st *chatStreamStats) chatStreamStatsFor(now time.Time, t0 time.Time) chatStats {
+	return st.renderStats(now, t0, false)
+}
+
+// renderStats is the single arithmetic behind every airouter.stats event.
+// Prefill is context tokens over the time to the first content token.
+// Decode is output tokens over the time since the first content token.
+// Both are cumulative, so a live event never contradicts a later one.
+func (st *chatStreamStats) renderStats(now time.Time, t0 time.Time, final bool) chatStats {
+	contextTokens := st.usage.promptTokens()
+	if contextTokens <= 0 {
+		contextTokens = st.contextEstimate
+	}
+	out := st.countedOutput
+	if st.usageSeen {
+		if u := st.usage.completionTokens(); u > 0 {
+			out = u
+		}
+	}
+	stats := chatStats{
+		ContextTokens: contextTokens,
+		OutputTokens:  out,
+		Final:         final,
+		ElapsedMs:     now.Sub(t0).Milliseconds(),
+	}
+	if stats.ElapsedMs < 0 {
+		stats.ElapsedMs = 0
+	}
+	if st.firstTokenAt.IsZero() {
+		// No content yet: TTFT is the wait so far, no decode window.
+		stats.TTFTMs = stats.ElapsedMs
+		return stats
+	}
+	ttft := st.firstTokenAt.Sub(t0)
+	if ttft < time.Millisecond {
+		ttft = time.Millisecond
+	}
+	gen := now.Sub(st.firstTokenAt)
+	if gen < 0 {
+		gen = 0
+	}
+	stats.TTFTMs = ttft.Milliseconds()
+	stats.GenerationMs = gen.Milliseconds()
+	if contextTokens > 0 {
+		stats.PrefillTPS = float64(contextTokens) / ttft.Seconds()
+	}
+	if out > 0 && gen > 0 {
+		stats.DecodeTPS = float64(out) / gen.Seconds()
+	}
+	return stats
+}
+
+// chatTerminalStats renders the final event from the tally.
+func (st *chatStreamStats) chatTerminalStats(now time.Time, t0 time.Time) chatStats {
+	return st.renderStats(now, t0, true)
+}
+
 // chatPumpStream forwards an SSE stream line-by-line (so the UI renders
-// tokens live), timing the first content-bearing chunk and capturing
-// the final usage payload. Every line is preserved, including blank
-// event separators; [DONE] passes through like any other line.
-func chatPumpStream(w http.ResponseWriter, flusher http.Flusher, body io.Reader) chatScanResult {
+// tokens live), timing the first content-bearing chunk, counting the
+// output tokens, capturing the final usage payload and appending live
+// airouter.stats events while the stream flows.
+//
+// Every line is preserved, including blank event separators; [DONE]
+// passes through like any other line. The stats events are appended after
+// the stream's own events, never in front of them, so a client that
+// concatenates sees the upstream stream exactly as before followed by the
+// measurements.
+func chatPumpStream(w http.ResponseWriter, flusher http.Flusher, body io.Reader, t0 time.Time, contextEstimate int, emitStats bool) chatScanResult {
 	var res chatScanResult
+	st := newChatStreamStats(t0)
+	st.contextEstimate = contextEstimate
 	scanner := bufio.NewScanner(body)
 	// A single SSE line can be huge: the Responses
 	// API's response.completed event carries the
@@ -855,15 +982,64 @@ func chatPumpStream(w http.ResponseWriter, flusher http.Flusher, body io.Reader)
 	// read cap; a smaller one would truncate such
 	// a stream mid-line.
 	scanner.Buffer(make([]byte, 64*1024), 64<<20)
+	// The stats write has to be flushed on its own: the writer is the
+	// http.ResponseWriter, and the stream's chunks are flushed per line,
+	// so a stats event is complete once its trailing newline is out.
+	writeStats := func(final bool) {
+		if !emitStats {
+			return
+		}
+		now := time.Now()
+		var stats chatStats
+		if final {
+			stats = st.chatTerminalStats(now, t0)
+		} else {
+			stats = st.chatStreamStatsFor(now, t0)
+		}
+		blob, _ := json.Marshal(stats)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", chatStatsEvent, blob)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		st.lastEventAt = now
+	}
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		payload := sseDataPayload(line)
 		if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
-			if res.firstContent.IsZero() && chatEventText(payload) != "" {
-				res.firstContent = time.Now()
-			}
+
 			if u := chatEventUsage(payload); u != nil {
 				res.usage = *u
+				st.usage = *u
+				st.usageSeen = true
+			}
+			// Count one output token per text/reasoning delta. A chunk
+			// can carry several deltas' worth of text in a single string
+			// (a synthesized non-stream answer is one chunk), which the
+			// final event corrects with the real usage; live figures
+			// stay a lower bound in that case.
+			if text := chatEventText(payload); text != "" {
+				now := time.Now()
+				if st.firstTokenAt.IsZero() {
+					st.firstTokenAt = now
+					res.firstContent = now
+				}
+				// Approximate token count from text length. The real
+				// completion_tokens (when the upstream reports usage)
+				// replaces this in the final event; live events use this
+				// so a reasoning/content delta stream shows decode speed
+				// before usage arrives.
+				n := len([]rune(text))
+				if n <= 0 {
+					n = 1
+				}
+				// Heuristic: ~4 chars per token for Latin/code; count
+				// runes as a cheap upper-bound proxy but clamp to >=1.
+				tok := (n + 3) / 4
+				if tok < 1 {
+					tok = 1
+				}
+				st.countedOutput += tok
 			}
 		}
 		if _, err := w.Write(line); err != nil {
@@ -877,10 +1053,22 @@ func chatPumpStream(w http.ResponseWriter, flusher http.Flusher, body io.Reader)
 		if flusher != nil {
 			flusher.Flush()
 		}
+		// Live stats: a bounded cadence while tokens flow. Requires a
+		// flusher; without one the final event is still written at the
+		// end of the buffered response.
+		if flusher != nil && emitStats && time.Since(st.lastEventAt) >= chatLiveStatsInterval {
+			writeStats(false)
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		res.scanErr = err
 	}
+	// Terminal event: the complete answer, and the one the UI relies on
+	// when it has been showing live figures. It is written even if the
+	// stream ended without any content.
+	res.firstContent = st.firstTokenAt
+	res.usage = st.usage
+	writeStats(true)
 	return res
 }
 
@@ -940,6 +1128,7 @@ func chatWriteSynthesizedStream(w http.ResponseWriter, protocol string, body []b
 		}
 	}
 
+	stats.Final = true
 	blob, _ := json.Marshal(stats)
 	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", chatStatsEvent, blob)
 	if flusher != nil {
@@ -1059,6 +1248,8 @@ func chatComputeStats(contextTokens, completionTokens int, ttft, elapsed time.Du
 		ContextTokens: contextTokens,
 		TTFTMs:        ttft.Milliseconds(),
 		ElapsedMs:     elapsed.Milliseconds(),
+		Final:         true,
+		OutputTokens:  completionTokens,
 	}
 	if contextTokens > 0 {
 		d := ttft
@@ -1072,6 +1263,7 @@ func chatComputeStats(contextTokens, completionTokens int, ttft, elapsed time.Du
 		if d < time.Millisecond {
 			d = time.Millisecond
 		}
+		stats.GenerationMs = d.Milliseconds()
 		stats.DecodeTPS = float64(completionTokens) / d.Seconds()
 	}
 	return stats
@@ -1811,7 +2003,16 @@ function statsText(s) {
   var parts = ['ctx ' + fmtInt(s.context_tokens) + ' tok'];
   if (s.ttft_ms) parts.push('ttft ' + s.ttft_ms + ' ms');
   if (s.prefill_tokens_per_sec) parts.push('prefill ' + Math.round(s.prefill_tokens_per_sec) + ' t/s');
-  if (s.decode_tokens_per_sec) parts.push('decode ' + Math.round(s.decode_tokens_per_sec) + ' t/s');
+  if (s.output_tokens) parts.push('out ' + fmtInt(s.output_tokens) + ' tok');
+  if (s.decode_tokens_per_sec) {
+    var label = s.final === false ? 'decode (live)' : 'decode';
+    parts.push(label + ' ' + Math.round(s.decode_tokens_per_sec) + ' t/s');
+  } else if (s.final === false && s.output_tokens) {
+    parts.push('decode ...');
+  }
+  if (s.final === false && !s.decode_tokens_per_sec && !s.output_tokens && s.context_tokens) {
+    parts.push('waiting for first token...');
+  }
   return parts.join(' · ');
 }
 
@@ -2493,6 +2694,19 @@ function runBenchmark() {
         function () {},
         function (s) {
           if (!s) return;
+          // Live events update the row in place; only the final event
+          // counts as the sample for the aggregate.
+          if (s.final === false) {
+            if (s.context_tokens) cells[1].textContent = fmtInt(s.context_tokens || 0);
+            if (s.ttft_ms) cells[2].textContent = fmtInt(Math.round(s.ttft_ms)) + ' ms';
+            if (s.prefill_tokens_per_sec) cells[3].textContent = Math.round(s.prefill_tokens_per_sec) + ' t/s';
+            if (s.decode_tokens_per_sec) {
+              cells[4].textContent = Math.round(s.decode_tokens_per_sec) + ' t/s (live)';
+            } else if (s.output_tokens) {
+              cells[4].textContent = fmtInt(s.output_tokens) + ' tok…';
+            }
+            return;
+          }
           samples.push(s);
         },
         function () {},

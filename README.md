@@ -60,7 +60,7 @@ invisible to the client, so:
 | `GET /health`, `GET /metrics` | Liveness; Prometheus metrics (authenticated) |
 | `GET /v1/airouter/state` | Snapshot of every endpoint's recorded error count and last error (`{"endpoints": [...], "count": n}`) |
 | `GET /chat` | Web chat UI (open-webui substitute), authenticated like `/admin` |
-| `POST /chat/completions`, `POST /chat/responses` | The chat UI's proxy: forwards to any remote OpenAI-compatible endpoint named in the request's `endpoint` object, and reports context tokens, TTFT, prefill t/s and decode t/s (as `X-Chat-*` headers, or an `airouter.stats` SSE event when streaming) |
+| `POST /chat/completions`, `POST /chat/responses` | The chat UI's proxy: forwards to any remote OpenAI-compatible endpoint named in the request's `endpoint` object, and reports context tokens, TTFT, prefill t/s and decode t/s (as `X-Chat-*` headers, or `airouter.stats` SSE events while streaming: live cumulative updates plus a final total) |
 | `POST /chat/models` | The chat UI's roster fetch: proxies `GET <endpoint.url>/models` so the model dropdown is populated from what the endpoint actually serves |
 | `/admin/*` | Authenticated: config (GET/POST), sessions, endpoint error state (`/admin/cooldowns`, also DELETE), providers, and an HTML dashboard at `/admin/` |
 

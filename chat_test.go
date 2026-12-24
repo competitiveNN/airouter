@@ -198,6 +198,40 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func chatStatsEvents(body string) []chatStats {
+	var out []chatStats
+	const marker = "event: " + chatStatsEvent
+	rest := body
+	for {
+		idx := strings.Index(rest, marker)
+		if idx < 0 {
+			break
+		}
+		rest = rest[idx+len(marker):]
+		dataIdx := strings.Index(rest, "data: ")
+		if dataIdx < 0 {
+			break
+		}
+		line := rest[dataIdx+len("data: "):]
+		if nl := strings.Index(line, "\n"); nl >= 0 {
+			line = line[:nl]
+		}
+		var st chatStats
+		if err := json.Unmarshal([]byte(line), &st); err == nil {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+func lastChatStatsEvent(body string) (chatStats, bool) {
+	evs := chatStatsEvents(body)
+	if len(evs) == 0 {
+		return chatStats{}, false
+	}
+	return evs[len(evs)-1], true
+}
+
 // TestChatProxyCompletionsStreamingMetrics is the core
 // correctness property of the streaming measurement: the
 // client sees the upstream stream unmodified, followed by one
@@ -240,21 +274,12 @@ func TestChatProxyCompletionsStreamingMetrics(t *testing.T) {
 	if !strings.Contains(body, "data: [DONE]") {
 		t.Errorf("expected the [DONE] sentinel to pass through")
 	}
-	idx := strings.Index(body, "event: "+chatStatsEvent)
-	if idx < 0 {
+	stats, ok := lastChatStatsEvent(body)
+	if !ok {
 		t.Fatalf("expected an %s event appended to the stream, got: %s", chatStatsEvent, body)
 	}
-	dataIdx := strings.Index(body[idx:], "data: ")
-	if dataIdx < 0 {
-		t.Fatalf("stats event has no data line: %s", body[idx:])
-	}
-	dataLine := body[idx+dataIdx+len("data: "):]
-	if nl := strings.Index(dataLine, "\n"); nl >= 0 {
-		dataLine = dataLine[:nl]
-	}
-	var stats chatStats
-	if err := json.Unmarshal([]byte(dataLine), &stats); err != nil {
-		t.Fatalf("stats event is not valid JSON (%v): %s", err, dataLine)
+	if !stats.Final {
+		t.Errorf("expected final stats event, got %+v", stats)
 	}
 	if stats.ContextTokens != 100 {
 		t.Errorf("expected context tokens 100 from the usage chunk, got %d", stats.ContextTokens)
@@ -270,6 +295,17 @@ func TestChatProxyCompletionsStreamingMetrics(t *testing.T) {
 	}
 	if stats.ElapsedMs < stats.TTFTMs {
 		t.Errorf("elapsed (%dms) must not precede TTFT (%dms)", stats.ElapsedMs, stats.TTFTMs)
+	}
+	if stats.OutputTokens <= 0 {
+		t.Errorf("expected output_tokens in final stats, got %+v", stats)
+	}
+	evs := chatStatsEvents(body)
+	if len(evs) < 1 {
+		t.Fatalf("expected at least one stats event")
+	}
+	last := evs[len(evs)-1]
+	if !last.Final {
+		t.Errorf("last stats event must be final: %+v", last)
 	}
 }
 
@@ -308,18 +344,9 @@ func TestChatProxyTimesFromRequestStart(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
-	idx := strings.Index(rec.Body.String(), "event: "+chatStatsEvent)
-	if idx < 0 {
+	stats, ok := lastChatStatsEvent(rec.Body.String())
+	if !ok {
 		t.Fatalf("expected an %s event, got: %s", chatStatsEvent, rec.Body.String())
-	}
-	dataIdx := strings.Index(rec.Body.String()[idx:], "data: ")
-	dataLine := rec.Body.String()[idx+dataIdx+len("data: "):]
-	if nl := strings.Index(dataLine, "\n"); nl >= 0 {
-		dataLine = dataLine[:nl]
-	}
-	var stats chatStats
-	if err := json.Unmarshal([]byte(dataLine), &stats); err != nil {
-		t.Fatalf("stats event is not valid JSON (%v): %s", err, dataLine)
 	}
 	// Both sleeps (40ms before headers, 30ms before
 	// the first token) plus scheduling slack. A clock
@@ -333,6 +360,128 @@ func TestChatProxyTimesFromRequestStart(t *testing.T) {
 	}
 	if stats.PrefillTPS <= 0 {
 		t.Errorf("expected a positive prefill t/s, got %f", stats.PrefillTPS)
+	}
+	if !stats.Final {
+		t.Errorf("expected final stats event, got %+v", stats)
+	}
+}
+
+// TestChatProxyStreamingLiveStats proves live decode stats are emitted while
+// the stream is still flowing (not only after it ends): the proxy appends
+// periodic airouter.stats events with final=false and a running decode speed,
+// then a final=true event carrying the complete totals.
+func TestChatProxyStreamingLiveStats(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		flusher := w.(http.Flusher)
+		// First token starts the TTFT/decode clock.
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n")
+		flusher.Flush()
+		// Sleep longer than the live-stats interval so the proxy emits
+		// at least one live event before the stream ends.
+		time.Sleep(350 * time.Millisecond)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\" world there\"}}]}\n\n")
+		flusher.Flush()
+		time.Sleep(350 * time.Millisecond)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\" friend\"}}]}\n\n")
+		flusher.Flush()
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":6}}\n\n")
+		flusher.Flush()
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	g := newChatTestGateway(t)
+	payload := `{"endpoint":{"url":"` + upstream.URL + `/v1"},"model":"smart","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	g.HandleWebChatCompletions(rec, chatTestRequest(t, http.MethodPost, "/chat/completions", payload))
+
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	evs := chatStatsEvents(body)
+	if len(evs) < 2 {
+		t.Fatalf("expected >=2 stats events (live + final), got %d: %s", len(evs), body)
+	}
+	last := evs[len(evs)-1]
+	if !last.Final {
+		t.Errorf("last stats event must be final: %+v", last)
+	}
+	if last.ContextTokens != 80 {
+		t.Errorf("final context_tokens=%d want 80", last.ContextTokens)
+	}
+	if last.OutputTokens != 6 {
+		t.Errorf("final output_tokens=%d want 6 (from usage)", last.OutputTokens)
+	}
+	if last.DecodeTPS <= 0 {
+		t.Errorf("final decode t/s must be positive, got %f", last.DecodeTPS)
+	}
+	// At least one live (non-final) event must have been emitted with
+	// a running decode speed, proving the UI can show stats mid-stream.
+	sawLive := false
+	for _, ev := range evs[:len(evs)-1] {
+		if ev.Final {
+			t.Errorf("non-terminal stats event marked final: %+v", ev)
+		}
+		if ev.DecodeTPS > 0 && ev.OutputTokens > 0 {
+			sawLive = true
+		}
+	}
+	if !sawLive {
+		t.Errorf("expected a live non-final stats event with decode speed/output tokens, got: %+v", evs)
+	}
+}
+
+// TestChatProxyStreamingLiveStatsNoUsage proves live decode stats still work
+// when the upstream never reports usage: the proxy counts output from text
+// deltas so the UI shows a running speed instead of waiting forever.
+func TestChatProxyStreamingLiveStatsNoUsage(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		flusher := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"one two three four\"}}]}\n\n")
+		flusher.Flush()
+		time.Sleep(350 * time.Millisecond)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\" five six seven eight\"}}]}\n\n")
+		flusher.Flush()
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	g := newChatTestGateway(t)
+	payload := `{"endpoint":{"url":"` + upstream.URL + `/v1"},"model":"smart","stream":true,"messages":[{"role":"user","content":"hello world"}]}`
+	rec := httptest.NewRecorder()
+	g.HandleWebChatCompletions(rec, chatTestRequest(t, http.MethodPost, "/chat/completions", payload))
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	evs := chatStatsEvents(rec.Body.String())
+	if len(evs) < 2 {
+		t.Fatalf("expected live+final stats events, got %d: %+v", len(evs), evs)
+	}
+	last := evs[len(evs)-1]
+	if !last.Final {
+		t.Errorf("last event not final: %+v", last)
+	}
+	if last.OutputTokens <= 0 {
+		t.Errorf("expected estimated output_tokens without usage, got %+v", last)
+	}
+	if last.DecodeTPS <= 0 {
+		t.Errorf("expected decode t/s without usage, got %+v", last)
+	}
+	sawLive := false
+	for _, ev := range evs[:len(evs)-1] {
+		if ev.DecodeTPS > 0 {
+			sawLive = true
+		}
+	}
+	if !sawLive {
+		t.Errorf("expected live decode event without usage, got %+v", evs)
 	}
 }
 
@@ -366,24 +515,18 @@ func TestChatProxyResponsesStreamingMetrics(t *testing.T) {
 	if !strings.Contains(body, "Hi") || !strings.Contains(body, " there") {
 		t.Fatalf("expected the responses stream content to pass through, got: %s", body)
 	}
-	idx := strings.Index(body, "event: "+chatStatsEvent)
-	if idx < 0 {
+	stats, ok := lastChatStatsEvent(body)
+	if !ok {
 		t.Fatalf("expected an %s event appended to the stream, got: %s", chatStatsEvent, body)
-	}
-	start := strings.Index(body[idx:], "data: ") + idx + len("data: ")
-	dataLine := body[start:]
-	if nl := strings.Index(dataLine, "\n"); nl >= 0 {
-		dataLine = dataLine[:nl]
-	}
-	var stats chatStats
-	if err := json.Unmarshal([]byte(dataLine), &stats); err != nil {
-		t.Fatalf("stats event is not valid JSON (%v): %s", err, dataLine)
 	}
 	if stats.ContextTokens != 50 {
 		t.Errorf("expected context tokens 50 from response.completed, got %d", stats.ContextTokens)
 	}
 	if stats.PrefillTPS <= 0 || stats.DecodeTPS <= 0 {
 		t.Errorf("expected positive speeds, got prefill=%f decode=%f", stats.PrefillTPS, stats.DecodeTPS)
+	}
+	if !stats.Final {
+		t.Errorf("expected final stats event, got %+v", stats)
 	}
 }
 
@@ -432,18 +575,9 @@ func TestChatProxyReasoningStream(t *testing.T) {
 			t.Fatalf("expected the reasoning and answer to pass through verbatim (missing %q): %s", want, body)
 		}
 	}
-	idx := strings.Index(body, "event: "+chatStatsEvent)
-	if idx < 0 {
+	stats, ok := lastChatStatsEvent(body)
+	if !ok {
 		t.Fatalf("expected an %s event appended to the stream, got: %s", chatStatsEvent, body)
-	}
-	start := strings.Index(body[idx:], "data: ") + idx + len("data: ")
-	dataLine := body[start:]
-	if nl := strings.Index(dataLine, "\n"); nl >= 0 {
-		dataLine = dataLine[:nl]
-	}
-	var stats chatStats
-	if err := json.Unmarshal([]byte(dataLine), &stats); err != nil {
-		t.Fatalf("stats event is not valid JSON (%v): %s", err, dataLine)
 	}
 	if stats.ContextTokens != 100 {
 		t.Errorf("expected context tokens 100 from the usage chunk, got %d", stats.ContextTokens)
@@ -455,6 +589,9 @@ func TestChatProxyReasoningStream(t *testing.T) {
 	}
 	if stats.PrefillTPS <= 0 || stats.DecodeTPS <= 0 {
 		t.Errorf("expected positive speeds, got prefill=%f decode=%f", stats.PrefillTPS, stats.DecodeTPS)
+	}
+	if !stats.Final {
+		t.Errorf("expected final stats event, got %+v", stats)
 	}
 }
 
