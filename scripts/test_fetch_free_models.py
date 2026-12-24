@@ -1740,6 +1740,93 @@ def test_non_forced_aa_fetch_uses_the_fresh_cache(tmp_path, monkeypatch):
     assert "cached-slug" in data
 
 
+def test_forced_aa_fetch_reports_and_replaces_drifted_scores(tmp_path, monkeypatch, capsys):
+    """When AA re-adjusts scores, the forced refresh must replace the whole
+    cached snapshot with current provider values and report the drift."""
+    monkeypatch.setattr(ff, "CACHE_FILE", tmp_path / "aa.json")
+    monkeypatch.setenv("ARTIFICIAL_ANALYSIS_API_KEY", "test-key")
+    ff.save_cache({
+        "model-a": {"intelligence": 50.0, "released": "2026-01-01"},
+        "model-b": {"intelligence": 30.0, "released": "2026-01-01"},
+        "model-c": {"intelligence": 20.0, "released": "2026-01-01"},
+    })
+
+    def _fake_urlopen(req, timeout=None):
+        class _Resp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return json.dumps({"data": [
+                    {"slug": "model-a", "evaluations": {"artificial_analysis_intelligence_index": 45.0}, "released": "2026-01-01"},
+                    {"slug": "model-b", "evaluations": {"artificial_analysis_intelligence_index": 30.0}, "released": "2026-01-01"},
+                    {"slug": "model-c", "evaluations": {"artificial_analysis_intelligence_index": 22.0}, "released": "2026-01-01"},
+                ]}).encode()
+        return _Resp()
+
+    monkeypatch.setattr(ff.urllib.request, "urlopen", _fake_urlopen)
+    data = ff.fetch_artificial_analysis_data(force=True)
+    # All current provider values win, including unchanged ones.
+    assert data["model-a"]["intelligence"] == 45.0
+    assert data["model-b"]["intelligence"] == 30.0
+    assert data["model-c"]["intelligence"] == 22.0
+    cached = ff.load_cache() or {}
+    assert cached["model-a"]["intelligence"] == 45.0
+    assert cached["model-c"]["intelligence"] == 22.0
+    err = capsys.readouterr().err
+    assert "model-a" in err
+    assert "down" in err
+    assert "45.0" in err or "45" in err
+
+
+def test_forced_arena_fetch_refreshes_cache_and_reports_drift(tmp_path, monkeypatch, capsys):
+    """Arena ELO re-adjustments must replace the cached snapshot on force."""
+    monkeypatch.setattr(ff, "ARENA_CACHE_FILE", tmp_path / "arena.json")
+    # Seed an old cache
+    ff.save_arena_cache({
+        "model-x": {"elo": 1500.0, "votes": 1, "ci": 0, "rank": 1},
+        "model-y": {"elo": 1400.0, "votes": 1, "ci": 0, "rank": 2},
+    })
+
+    def fake_fetch_json(url):
+        if "latest" in url:
+            return {"date": "2026-12-24"}
+        if "git/trees" in url:
+            return {"tree": [{"path": "data/2026-12-24/code.json"}]}
+        if "code.json" in url:
+            return {"models": [
+                {"model": "model-x", "score": 1450.0, "votes": 2, "ci": 0, "rank": 1},
+                {"model": "model-y", "score": 1400.0, "votes": 2, "ci": 0, "rank": 2},
+            ]}
+        return None
+
+    monkeypatch.setattr(ff, "fetch_json", fake_fetch_json)
+    data = ff.fetch_arena_code_data(force=True)
+    assert data["model-x"]["elo"] == 1450.0
+    # Cache replaced with current values.
+    cached = json.loads((tmp_path / "arena.json").read_text())["enrichment"]
+    assert cached["model-x"]["elo"] == 1450.0
+    err = capsys.readouterr().err
+    assert "model-x" in err
+    assert "down" in err
+
+
+def test_forced_arena_fetch_falls_back_to_stale_cache_on_failure(tmp_path, monkeypatch):
+    """A forced arena refresh that cannot reach upstream keeps the last snapshot."""
+    monkeypatch.setattr(ff, "ARENA_CACHE_FILE", tmp_path / "arena.json")
+    ff.save_arena_cache({"old": {"elo": 1500.0, "votes": 1, "ci": 0, "rank": 1}})
+    # Make it stale so normal load would miss, but force path should use stale fallback.
+    stale = json.loads((tmp_path / "arena.json").read_text())
+    stale["fetched_at"] = "2020-01-01T00:00:00Z"
+    (tmp_path / "arena.json").write_text(json.dumps(stale))
+
+    monkeypatch.setattr(ff, "fetch_json", lambda url: None)
+    data = ff.fetch_arena_code_data(force=True)
+    assert "old" in data
+
+
+
 def test_forced_aa_refetch_without_a_key_keeps_the_last_snapshot(tmp_path, monkeypatch):
     """A forced refresh with no API key must fall back to the cache, never
     empty the enrichment (which would floor every model at 25.0)."""
