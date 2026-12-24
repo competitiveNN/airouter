@@ -232,6 +232,36 @@ func lastChatStatsEvent(body string) (chatStats, bool) {
 	return evs[len(evs)-1], true
 }
 
+// sseTestBlock is one blank-line-delimited SSE event, parsed the way the
+// browser's readStream/handleSSE parses it: an optional "event:" name and
+// the "data:" lines joined with newlines. Splitting on event boundaries is
+// what the naive chatStatsEvents string search cannot do, so it catches a
+// stats event injected into the middle of an upstream event (merged data).
+type sseTestBlock struct {
+	eventName string
+	data      string
+}
+
+func parseSSEBlocks(body string) []sseTestBlock {
+	var blocks []sseTestBlock
+	for _, raw := range strings.Split(body, "\n\n") {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		var eventName string
+		var dataLines []string
+		for _, line := range strings.Split(raw, "\n") {
+			if strings.HasPrefix(line, "event:") {
+				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			} else if strings.HasPrefix(line, "data:") {
+				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			}
+		}
+		blocks = append(blocks, sseTestBlock{eventName: eventName, data: strings.Join(dataLines, "\n")})
+	}
+	return blocks
+}
+
 // TestChatProxyCompletionsStreamingMetrics is the core
 // correctness property of the streaming measurement: the
 // client sees the upstream stream unmodified, followed by one
@@ -482,6 +512,103 @@ func TestChatProxyStreamingLiveStatsNoUsage(t *testing.T) {
 	}
 	if !sawLive {
 		t.Errorf("expected live decode event without usage, got %+v", evs)
+	}
+}
+
+// TestChatProxyLiveStatsCleanFramingDuringReasoning is the regression test
+// for "decode tok/s does not update while the model is thinking". Live
+// airouter.stats events must be injected at SSE event boundaries (after the
+// upstream event's blank separator), never between a data line and its
+// terminating blank line: the latter merges the upstream delta and the
+// stats event into one browser-visible event whose data is two concatenated
+// JSON objects, so JSON.parse fails and the browser drops both the stats
+// and the delta. Reasoning streams are the worst affected because they run
+// long with no final event.
+func TestChatProxyLiveStatsCleanFramingDuringReasoning(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		flusher := w.(http.Flusher)
+		// Reasoning-only deltas ("thinking"), spaced wider than the live
+		// stats interval so a live event is emitted mid-thinking.
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Hello\"}}]}\n\n")
+		flusher.Flush()
+		time.Sleep(350 * time.Millisecond)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" world\"}}]}\n\n")
+		flusher.Flush()
+		time.Sleep(350 * time.Millisecond)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" from thinking\"}}]}\n\n")
+		flusher.Flush()
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":70,\"completion_tokens\":10}}\n\n")
+		flusher.Flush()
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	g := newChatTestGateway(t)
+	payload := `{"endpoint":{"url":"` + upstream.URL + `/v1"},"model":"smart","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	g.HandleWebChatCompletions(rec, chatTestRequest(t, http.MethodPost, "/chat/completions", payload))
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+
+	blocks := parseSSEBlocks(body)
+	var stats []chatStats
+	reasoningDeltas := 0
+	for _, b := range blocks {
+		if b.eventName == chatStatsEvent {
+			// The merged-framing bug makes b.data two concatenated JSON
+			// objects here; Unmarshal then fails and the browser drops it.
+			var st chatStats
+			if err := json.Unmarshal([]byte(b.data), &st); err != nil {
+				t.Fatalf("airouter.stats event is not a clean standalone SSE event (merged with upstream data): %v\ndata=%q\nbody=%s", err, b.data, body)
+			}
+			stats = append(stats, st)
+			continue
+		}
+		d := strings.TrimSpace(b.data)
+		if d == "" || d == "[DONE]" || strings.HasPrefix(d, ":") {
+			continue
+		}
+		// Every non-stats block must be its own valid upstream chunk; a
+		// merged block would have been claimed by the stats event above.
+		var ev chatStreamEvent
+		if err := json.Unmarshal([]byte(d), &ev); err != nil {
+			t.Errorf("upstream SSE event is corrupt/merged: %v\ndata=%q", err, d)
+			continue
+		}
+		if chatEventText([]byte(d)) != "" {
+			reasoningDeltas++
+		}
+	}
+
+	if reasoningDeltas < 3 {
+		t.Errorf("expected all 3 reasoning deltas to survive as standalone events, got %d; body=%s", reasoningDeltas, body)
+	}
+	if len(stats) < 2 {
+		t.Fatalf("expected live + final stats events, got %d: %+v", len(stats), stats)
+	}
+	var sawLiveThinking bool
+	for _, st := range stats[:len(stats)-1] {
+		if st.Final {
+			t.Errorf("non-terminal stats event marked final: %+v", st)
+		}
+		if st.DecodeTPS > 0 && st.OutputTokens > 0 {
+			sawLiveThinking = true
+		}
+	}
+	if !sawLiveThinking {
+		t.Errorf("expected a live decode speed while the model is still thinking, got: %+v", stats)
+	}
+	last := stats[len(stats)-1]
+	if !last.Final {
+		t.Errorf("last stats event must be final: %+v", last)
+	}
+	if last.ContextTokens != 70 || last.OutputTokens != 10 {
+		t.Errorf("final stats wrong: context=%d output=%d, want 70/10", last.ContextTokens, last.OutputTokens)
 	}
 }
 

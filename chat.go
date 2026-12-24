@@ -964,13 +964,6 @@ func chatSplitEndpoint(body []byte) (map[string]json.RawMessage, *chatEndpointRe
 	return fields, ep, stream, nil
 }
 
-// resCtxTokens is the context estimate used when the upstream reports no
-// usage: the same fallback the non-streaming path uses, computed from the
-// forwarded request so a live prefill figure is never blank.
-func resCtxTokens(forwarded []byte) int {
-	return estimateChatTokens(forwarded)
-}
-
 // chatScanResult collects what the stream scan learned while the bytes
 // were flowing past to the client.
 type chatScanResult struct {
@@ -1127,8 +1120,16 @@ func chatPumpStream(w http.ResponseWriter, flusher http.Flusher, body io.Reader,
 		}
 		st.lastEventAt = now
 	}
+	// inEvent tracks whether the last forwarded upstream line was inside
+	// an unterminated SSE event (non-blank since the last blank separator).
+	// It lets us close a missing trailing blank before the terminal stats
+	// event so the two are never merged.
+	var inEvent bool
 	for scanner.Scan() {
 		line := scanner.Bytes()
+		// A blank line is the SSE event boundary: it terminates the event
+		// whose data/comment lines preceded it.
+		isBoundary := len(bytes.TrimSpace(line)) == 0
 		payload := sseDataPayload(line)
 		if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
 
@@ -1177,15 +1178,36 @@ func chatPumpStream(w http.ResponseWriter, flusher http.Flusher, body io.Reader,
 		if flusher != nil {
 			flusher.Flush()
 		}
-		// Live stats: a bounded cadence while tokens flow. Requires a
-		// flusher; without one the final event is still written at the
-		// end of the buffered response.
-		if flusher != nil && emitStats && time.Since(st.lastEventAt) >= chatLiveStatsInterval {
-			writeStats(false)
+		if isBoundary {
+			inEvent = false
+			// Live stats are injected ONLY at an event boundary, after the
+			// upstream event's terminating blank separator has been
+			// forwarded. Injecting after a data line would merge the stats
+			// event into the upstream event: the browser would see one
+			// airouter.stats event whose data is two concatenated JSON
+			// objects, fail to parse it, and drop both the stats and the
+			// delta. The cadence timer still bounds write traffic.
+			if flusher != nil && emitStats && time.Since(st.lastEventAt) >= chatLiveStatsInterval {
+				writeStats(false)
+			}
+		} else {
+			inEvent = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		res.scanErr = err
+	}
+	// If the upstream ended without terminating its last event (no trailing
+	// blank line), close it so the terminal stats event is framed as its
+	// own SSE event rather than merged into the final upstream chunk.
+	if emitStats && inEvent {
+		if _, err := fmt.Fprint(w, "\n"); err != nil && res.scanErr == nil {
+			res.scanErr = err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		inEvent = false
 	}
 	// Terminal event: the complete answer, and the one the UI relies on
 	// when it has been showing live figures. It is written even if the

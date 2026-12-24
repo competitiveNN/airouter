@@ -244,7 +244,24 @@ function mkEl(tag) {
   let inner = '';
   Object.defineProperty(e, 'innerHTML', {
     get() { return inner; },
-    set(v) { inner = v; if (v === '') { e.children = []; e.cells = []; } },
+    set(v) {
+      inner = v;
+      // Setting innerHTML replaces all children. The mock does not parse a
+      // real DOM, but the page wires up elements it just injected via
+      // innerHTML (e.g. row.querySelector('.ep-save').onclick). Create a
+      // lightweight child stub for every class attribute so those lookups
+      // resolve instead of returning null and crashing an async callback.
+      e.children = [];
+      e.cells = [];
+      const html = String(v || '');
+      const re = /class="([^"]*)"/g;
+      let mm;
+      while ((mm = re.exec(html)) !== null) {
+        const child = mkEl('div');
+        child.className = mm[1];
+        e.children.push(child);
+      }
+    },
   });
   return e;
 }
