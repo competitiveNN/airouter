@@ -1489,6 +1489,39 @@ func TestChatPageBenchmarkPersistsInChatHistory(t *testing.T) {
 	}
 }
 
+// TestChatPageBenchmarkDownload pins the benchmark download: once all
+// four context depths have completed (not stopped), the benchmark box
+// offers a download that produces a properly formatted markdown report
+// with the model, depths, status and a result table.
+func TestChatPageBenchmarkDownload(t *testing.T) {
+	for _, want := range []string{
+		"function benchMarkdown(result)",
+		"function benchDownload(result)",
+		"function benchDownloadName(result)",
+		"function benchAddDownload(bubble, result)",
+		"Download results",
+		"benchmark-",
+		".md",
+		"text/markdown;charset=utf-8",
+		"| Depth | Context (tokens) | TTFT | Prefill | Decode |",
+		"|------:|-----------------:|-----:|--------:|-------:|",
+		"benchAddDownload(bubble, result);",
+		"benchAddDownload(benchBubble, benchResult);",
+	} {
+		if !strings.Contains(chatHTML, want) {
+			t.Errorf("chatHTML missing %q", want)
+		}
+	}
+	// Download is only offered for a completed run, not a stopped one.
+	if !strings.Contains(chatHTML, "if (!bubble || !result || result.stopped) return;") {
+		t.Errorf("download must not be offered for a stopped benchmark")
+	}
+	// Download is only offered once every depth is measured (ok/error), not mid-run.
+	if !strings.Contains(chatHTML, "if (!r || (r.state !== 'ok' && r.state !== 'error')) { complete = false; break; }") {
+		t.Errorf("download must wait until all benchmark depths are completed")
+	}
+}
+
 // ---- local endpoint discovery ----
 
 func discoverTestPort(t *testing.T, rawURL string) int {
@@ -1742,5 +1775,117 @@ func TestWebChatDiscoverHandler(t *testing.T) {
 	}
 	if resp.ScannedPorts != 1 {
 		t.Errorf("expected scanned_ports=1, got %d", resp.ScannedPorts)
+	}
+}
+
+// TestWebChatCheckLiveness verifies the batch liveness endpoint: a 200
+// /models response is live, a transport failure is inactive, and the
+// results come back in request order with the right URLs.
+func TestWebChatCheckLiveness(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("expected /v1/models, got %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer k" {
+			t.Errorf("expected bearer auth, got %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"object":"list","data":[{"id":"m"}]}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	g := newChatTestGateway(t)
+	body := fmt.Sprintf(`{"endpoints":[{"url":%q,"api_key":"k"},{"url":"http://127.0.0.1:1/v1","api_key":""}]}`,
+		upstream.URL+"/v1/")
+	rec := httptest.NewRecorder()
+	g.HandleWebChatCheck(rec, chatTestRequest(t, http.MethodPost, "/chat/check", body))
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp chatCheckResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Results) != 2 {
+		t.Fatalf("expected 2 results, got %d: %+v", len(resp.Results), resp)
+	}
+	if !resp.Results[0].Live || resp.Results[0].Status != 200 {
+		t.Errorf("expected live 200 for reachable endpoint, got %+v", resp.Results[0])
+	}
+	if resp.Results[0].URL != upstream.URL+"/v1/" {
+		t.Errorf("expected URL echoed, got %q", resp.Results[0].URL)
+	}
+	if resp.Results[1].Live {
+		t.Errorf("expected unreachable endpoint to be inactive, got %+v", resp.Results[1])
+	}
+}
+
+// TestWebChatCheckErrors covers auth, method, and malformed body.
+func TestWebChatCheckErrors(t *testing.T) {
+	g := newChatTestGateway(t)
+
+	rec := httptest.NewRecorder()
+	g.HandleWebChatCheck(rec, httptest.NewRequest(http.MethodPost, "/chat/check", strings.NewReader(`{}`)))
+	if rec.Code != 401 {
+		t.Errorf("expected 401 without key, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	g.HandleWebChatCheck(rec, chatTestRequest(t, http.MethodGet, "/chat/check", ""))
+	if rec.Code != 405 {
+		t.Errorf("expected 405 for GET, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	g.HandleWebChatCheck(rec, chatTestRequest(t, http.MethodPost, "/chat/check", `not json`))
+	if rec.Code != 400 {
+		t.Errorf("expected 400 for bad json, got %d", rec.Code)
+	}
+}
+
+// TestWebChatCheckEmptyEndpoint marks an entry with no URL as inactive.
+func TestWebChatCheckEmptyEndpoint(t *testing.T) {
+	g := newChatTestGateway(t)
+	rec := httptest.NewRecorder()
+	g.HandleWebChatCheck(rec, chatTestRequest(t, http.MethodPost, "/chat/check", `{"endpoints":[{"url":"","api_key":""}]}`))
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp chatCheckResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].Live {
+		t.Errorf("expected one inactive result, got %+v", resp)
+	}
+}
+
+// TestChatPageEndpointLivenessUI pins the liveness UX: the popup and the
+// dropdown render live endpoints with a green dot, gray inactive ones,
+// and sort live-first. The probe goes through /chat/check.
+func TestChatPageEndpointLivenessUI(t *testing.T) {
+	for _, want := range []string{
+		`function checkAllEndpoints`,
+		`apiUrl('/chat/check')`,
+		`function endpointKey`,
+		`liveMap`,
+		`class="live-dot"`,
+		`class="ep-inactive"`,
+		`ep-status-live`,
+		`checkAllEndpoints(function () { renderEndpoints(); renderSettings(); });`,
+		`if ($('modal-backdrop').style.display !== 'none') renderSettings();`,
+	} {
+		if !strings.Contains(chatHTML, want) {
+			t.Errorf("chatHTML missing %q", want)
+		}
+	}
+	// Sorting: live-first comparator present.
+	for _, want := range []string{
+		`var order = endpoints.slice().sort(function (a, b) {`,
+		`return la ? -1 : 1;`,
+	} {
+		if !strings.Contains(chatHTML, want) {
+			t.Errorf("chatHTML missing sort %q", want)
+		}
 	}
 }
