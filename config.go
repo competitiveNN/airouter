@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -215,6 +216,22 @@ var opencodeProviderPrefixes = []string{"opencode", "opencode-go", "opencode-zen
 func isOpencodeProvider(provider string) bool {
 	for _, p := range opencodeProviderPrefixes {
 		if p == provider {
+			return true
+		}
+	}
+	return false
+}
+
+// isOpencodeProxyProvider reports whether provider names an OpenCode gateway
+// for proxy-config warnings, including numbered key-group members such as
+// "opencode2". Client attribution headers deliberately use the exact
+// isOpencodeProvider match (so near-misses like "my-opencode" stay anonymous);
+// warning matching folds a trailing run of digits because opencode2/3/4 are
+// the same free-tier key group.
+func isOpencodeProxyProvider(provider string) bool {
+	base := strings.TrimRight(provider, "0123456789")
+	for _, p := range opencodeProviderPrefixes {
+		if base == p {
 			return true
 		}
 	}
@@ -1517,6 +1534,9 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	prepareEndpoints(&cfg)
+	for _, w := range cfg.opencodeProxyWarnings() {
+		log.Printf("[config] WARNING: %s", w)
+	}
 	return &cfg, nil
 }
 
@@ -1867,4 +1887,55 @@ func proxyEnabled(cfg *Config) bool {
 		}
 	}
 	return false
+}
+
+// opencodeProxyAdvisory is the operator-facing explanation shared by the
+// load-time and Python validator warnings. The gateway does not rewrite or
+// ignore proxy settings, but proxy/Tor egress for the opencode free tier is
+// unsupported and may be refused.
+const opencodeProxyAdvisory = "the opencode free tier does not support proxy, datacenter or Tor exit egress and may refuse those requests; prefer a direct connection or rotate keys with api_key_envs"
+
+// opencodeProxyWarnings returns one warning per opencode-family provider or
+// chain endpoint that configures proxy routing. The config is NOT refused or
+// rewritten: proxy/Tor settings remain active, but the operator is warned that
+// opencode free-tier egress through them is unsupported. Warnings are logged
+// from LoadConfig (startup, file watch and admin reload).
+func (c *Config) opencodeProxyWarnings() []string {
+	if c == nil {
+		return nil
+	}
+	var warnings []string
+
+	providerNames := make([]string, 0, len(c.Providers))
+	for name := range c.Providers {
+		providerNames = append(providerNames, name)
+	}
+	sort.Strings(providerNames)
+	for _, name := range providerNames {
+		p := c.Providers[name]
+		if !isOpencodeProxyProvider(name) {
+			continue
+		}
+		if p.Proxies.Retries > 0 || p.Proxies.MandatoryIndex > 0 {
+			warnings = append(warnings, fmt.Sprintf(
+				"providers.%s: proxies.retries=%d mandatory_index=%d: %s",
+				name, p.Proxies.Retries, p.Proxies.MandatoryIndex, opencodeProxyAdvisory))
+		}
+	}
+
+	modelNames := make([]string, 0, len(c.Models))
+	for name := range c.Models {
+		modelNames = append(modelNames, name)
+	}
+	sort.Strings(modelNames)
+	for _, mn := range modelNames {
+		for i, ep := range c.Models[mn].Chain {
+			if ep.Proxy > 0 && isOpencodeProxyProvider(ep.Provider) {
+				warnings = append(warnings, fmt.Sprintf(
+					"models.%s.chain[%d] (%s/%s): proxy=%d: %s",
+					mn, i, ep.Provider, ep.Model, ep.Proxy, opencodeProxyAdvisory))
+			}
+		}
+	}
+	return warnings
 }

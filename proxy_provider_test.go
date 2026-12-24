@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -202,5 +203,100 @@ models:
 
 	if !proxyEnabled(&cfg) {
 		t.Error("proxyEnabled = false, want true")
+	}
+}
+
+// isOpencodeProxyProvider folds numbered key-group members (opencode2/3/4)
+// into the opencode family for proxy-config warnings, while attribution stays exact.
+func TestIsOpencodeProxyProviderFamily(t *testing.T) {
+	cases := []struct {
+		provider string
+		want     bool
+	}{
+		{"opencode", true},
+		{"opencode2", true},
+		{"opencode3", true},
+		{"opencode-go", true},
+		{"opencode-zen", true},
+		{"opencode-zen4", true},
+		{"kilocode", false},
+		{"nvidia", false},
+		{"my-opencode", false},
+		{"opencode-router", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isOpencodeProxyProvider(tc.provider); got != tc.want {
+			t.Errorf("isOpencodeProxyProvider(%q) = %v, want %v", tc.provider, got, tc.want)
+		}
+	}
+	// Attribution matching is deliberately exact and must not fold digits.
+	if isOpencodeProvider("opencode2") {
+		t.Error("isOpencodeProvider(\"opencode2\") = true; attribution must stay exact-match")
+	}
+	if !isOpencodeProvider("opencode") {
+		t.Error("isOpencodeProvider(\"opencode\") = false, want true")
+	}
+}
+
+// Config load warns (non-fatally) about unsupported opencode proxy/Tor
+// settings, and says nothing for a direct opencode or a legitimately proxied provider.
+func TestOpencodeProxyWarnings(t *testing.T) {
+	cfg := &Config{
+		Providers: map[string]ProviderConfig{
+			"opencode":  {Proxies: ProxyConfig{Retries: 3, MandatoryIndex: 2}},
+			"opencode2": {Proxies: ProxyConfig{MandatoryIndex: 1}},
+			"kilocode":  {Proxies: ProxyConfig{Retries: 3}},
+			"nvidia":    {},
+		},
+		Models: map[string]ModelConfig{
+			"smart": {Chain: []ModelEndpoint{
+				{Provider: "opencode", Model: "m1"},
+				{Provider: "opencode", Model: "m2", Proxy: 4},
+				{Provider: "kilocode", Model: "k", Proxy: 2},
+			}},
+		},
+	}
+	warnings := cfg.opencodeProxyWarnings()
+	joined := strings.Join(warnings, "\n")
+
+	if len(warnings) != 3 {
+		t.Fatalf("got %d warnings, want 3:\n%s", len(warnings), joined)
+	}
+	if !strings.Contains(joined, "providers.opencode:") || !strings.Contains(joined, "retries=3") {
+		t.Errorf("missing opencode provider warning:\n%s", joined)
+	}
+	if !strings.Contains(joined, "providers.opencode2:") {
+		t.Errorf("missing opencode2 family provider warning:\n%s", joined)
+	}
+	if !strings.Contains(joined, "models.smart.chain[1]") || !strings.Contains(joined, "proxy=4") {
+		t.Errorf("missing opencode endpoint override warning:\n%s", joined)
+	}
+	if strings.Contains(joined, "kilocode") || strings.Contains(joined, "nvidia") {
+		t.Errorf("warning leaked to a non-opencode provider:\n%s", joined)
+	}
+	for _, w := range warnings {
+		if !strings.Contains(w, "does not support proxy, datacenter or Tor exit egress") {
+			t.Errorf("warning missing reason: %q", w)
+		}
+	}
+
+	clean := &Config{
+		Providers: map[string]ProviderConfig{
+			"opencode": {URL: "https://opencode.ai/v1", APIKeyEnvs: []string{"K"}},
+			"kilocode": {Proxies: ProxyConfig{Retries: 3}},
+		},
+		Models: map[string]ModelConfig{"smart": {Chain: []ModelEndpoint{
+			{Provider: "opencode", Model: "m"},
+			{Provider: "kilocode", Model: "k"},
+		}}},
+	}
+	if got := clean.opencodeProxyWarnings(); len(got) != 0 {
+		t.Errorf("clean config produced warnings: %v", got)
+	}
+
+	var nilCfg *Config
+	if got := nilCfg.opencodeProxyWarnings(); got != nil {
+		t.Errorf("nil config warnings = %v, want nil", got)
 	}
 }

@@ -120,16 +120,17 @@ providers:
     url: https://ollama.com/v1
     api_key_env: OLLAMA_API_KEY        # set this in .envrc
 
-  # Example: OpenCode gateway with mandatory proxy from second key
+  # Example: OpenCode gateway. The opencode free tier cannot be reliably used
+  # from proxy, datacenter or Tor exit IPs; proxy/Tor egress is unsupported and
+  # may be refused. Prefer a direct connection and rotate keys via
+  # api_key_envs. `proxies:`, `mandatory_index` and per-endpoint `proxy:` are
+  # still parsed, but load/config validation emits a [config] WARNING.
   # opencode:
   #   url: https://opencode.ai/inference/openai/v1
   #   api_key_envs:
   #     - OPENCODE_API_KEY
   #     - OPENCODE_API_KEY_2
   #     - OPENCODE_API_KEY_3
-  #   proxies:
-  #     mandatory_index: 2
-  #     retries: 2
 
   # Example: OpenCode gateway
   opencode:

@@ -46,6 +46,7 @@ def main() -> int:
     providers = cfg.get("providers", {})
     models = cfg.get("models", {})
     problems: list[str] = []
+    warnings: list[str] = []
 
     if not providers:
         problems.append("no providers configured")
@@ -339,6 +340,46 @@ def main() -> int:
                 f"providers.{pname}.priority_modifier {pm!r} exceeds the "
                 f"maximum {MAX_PRIORITY_MODIFIER}"
             )
+
+    # Opencode free-tier proxy/Tor warning. The gateway does not rewrite or
+    # ignore proxy settings, but proxy/Tor egress for opencode-family providers
+    # is unsupported and may be refused. Emit a non-fatal WARN so validation
+    # surfaces the risky configuration without blocking a reload or sync.
+    # Keep the family fold in sync with isOpencodeProxyProvider in config.go.
+    OPENCODE_PROXY_PREFIXES = ("opencode", "opencode-go", "opencode-zen")
+
+    def _is_opencode_proxy_provider(name) -> bool:
+        return str(name).rstrip("0123456789") in OPENCODE_PROXY_PREFIXES
+
+    for pname, p in providers.items():
+        if not _is_opencode_proxy_provider(pname):
+            continue
+        pr = (p or {}).get("proxies") or {}
+        retries = pr.get("retries") or 0
+        mandatory = pr.get("mandatory_index") or 0
+        r_on = isinstance(retries, (int, float)) and not isinstance(retries, bool) and retries > 0
+        m_on = isinstance(mandatory, (int, float)) and not isinstance(mandatory, bool) and mandatory > 0
+        if r_on or m_on:
+            warnings.append(
+                f"providers.{pname}: opencode free-tier proxy/Tor egress is "
+                f"unsupported and may be refused; proxies.retries={retries} "
+                f"mandatory_index={mandatory} (prefer direct or api_key_envs key rotation)"
+            )
+
+    for name, mc in models.items():
+        for i, ep in enumerate((mc or {}).get("chain") or []):
+            if not _is_opencode_proxy_provider(ep.get("provider", "")):
+                continue
+            proxy = ep.get("proxy") or 0
+            if isinstance(proxy, (int, float)) and not isinstance(proxy, bool) and proxy > 0:
+                warnings.append(
+                    f"models.{name}.chain[{i}]: opencode/{ep.get('model')} sets "
+                    f"proxy={proxy}; free-tier proxy/Tor egress is unsupported "
+                    f"and may be refused (prefer direct or api_key_envs key rotation)"
+                )
+
+    for w in warnings:
+        print(f"WARN: {w}")
 
     if problems:
         for p in problems:
