@@ -89,8 +89,12 @@ echo "[sync] fetching free model list..."
 # pages say today. The refreshed values land in
 # config.yaml through regenerate_config.py below (rule 11 checks them against
 # the model list).
+# --refresh-scores bypasses the 24h AA / arena intelligence caches so a score
+# that was re-adjusted upstream (benchmarks get harder, leaderboards recalibrated)
+# is picked up on this run instead of lingering until the cache expires. A failed
+# refresh falls back to the last valid snapshot; it never empties the enrichment.
 ENABLE_OPENCODE_PROBE=1 "$PYTHON" "$PROJECT_DIR/fetch-free-models.py" --json --probe-auto \
-    --refresh-nim-specs --guess-intelligence --save "$MODELS_JSON"
+    --refresh-nim-specs --refresh-scores --guess-intelligence --save "$MODELS_JSON"
 
 # Multi-backup rotation: maintain config.yaml.bak and config.yaml.bak2
 # Only create backups if config.yaml content differs from existing backups

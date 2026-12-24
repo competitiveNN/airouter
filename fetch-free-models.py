@@ -587,7 +587,7 @@ GOOGLE_AI_STUDIO_FREE_PREFIXES: tuple[str, ...] = (
     # Flash experimental/preview - keep *-latest only (filtered in fetch function)
     # NOTE: gemini-flash-latest is blacklisted (see GOOGLE_AI_STUDIO_FREE_MODELS)
     "gemini-flash-lite-latest",
-    "gemini-4-hydrogen",
+    "gemini-helium",
 )
 
 # *-latest aliases are opaque to the AA index and must never be matched by
@@ -688,7 +688,7 @@ def opencode_is_free_candidate(model: dict[str, Any]) -> bool:
 
 GOOGLE_AI_STUDIO_FREE_MODELS_CTX: dict[str, int] = {
     "gemini-flash-lite-latest":   1_048_576,
-    "gemini-4-hydrogen":          1_048_576,
+    "gemini-helium":              1_048_576,
     "gemma-4-31b-it":             262_144,
     "gemma-4-26b-a4b-it":         262_144,
     "gemma-4-9b-it":              262_144,
@@ -699,7 +699,7 @@ GOOGLE_AI_STUDIO_FREE_MODELS_CTX: dict[str, int] = {
 GOOGLE_AI_STUDIO_FREE_MODELS: set[str] = {
     # gemini-flash-latest is BLACKLISTED (intentionally excluded)
     "gemini-flash-lite-latest",
-    "gemini-4-hydrogen",
+    "gemini-helium",
     "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
     "gemma-4-9b-it",
@@ -3481,6 +3481,26 @@ def enrich_capabilities(
             model["context_source"] = "registry"
 
 
+def _report_score_drift(provider: str, previous: dict[str, dict[str, Any]], current: dict[str, dict[str, Any]]) -> None:
+    """Log provider score changes so re-adjustments (usually downward) are visible."""
+    prev_scores = {k: v.get("intelligence") for k, v in previous.items() if isinstance(v, dict) and v.get("intelligence") is not None}
+    cur_scores = {k: v.get("intelligence") for k, v in current.items() if isinstance(v, dict) and v.get("intelligence") is not None}
+    changed = []
+    for slug, old in prev_scores.items():
+        new = cur_scores.get(slug)
+        if new is None or new == old:
+            continue
+        changed.append((slug, old, new, new - old))
+    if not changed:
+        print(f"{provider}: no intelligence score changes detected ({len(cur_scores)} scored)", file=sys.stderr)
+        return
+    changed.sort(key=lambda x: (x[3], x[0]))
+    print(f"{provider}: {len(changed)} intelligence score(s) changed; replacing cached scores with current provider values:", file=sys.stderr)
+    for slug, old, new, delta in changed:
+        direction = "down" if delta < 0 else "up"
+        print(f"  {slug}: {old} -> {new} ({direction} {abs(delta):g})", file=sys.stderr)
+
+
 def fetch_artificial_analysis_data(force: bool = False) -> dict[str, dict[str, Any]]:
     """Fetch intelligence scores and release dates from Artificial Analysis API.
 
@@ -3574,8 +3594,9 @@ def fetch_artificial_analysis_data(force: bool = False) -> dict[str, dict[str, A
         if any("intelligence" in v for v in previous.values()):
             print("Artificial Analysis: no scored models in response; keeping previous snapshot", file=sys.stderr)
             return previous
-    save_cache(result)
-    return result
+    previous = load_cache() or {}
+    if previous:
+        _report_score_drift("Artificial Analysis", previous, result)
     save_cache(result)
     return result
 
@@ -3657,16 +3678,29 @@ def normalize_elo_to_intelligence(elo: float) -> float:
     return round(max(elo - ELO_BASE, 0.0) * ELO_TO_INTELLIGENCE, 1)
 
 
-def fetch_arena_code_data() -> dict[str, dict[str, Any]]:
+def fetch_arena_code_data(force: bool = False) -> dict[str, dict[str, Any]]:
     """Fetch ELO scores from the arena.ai code leaderboard snapshot.
 
     Returns a dict mapping arena model names to
     {"elo": float, "votes": int, "ci": float, "rank": int}.
+
+    ``force=True`` bypasses the 24h cache so the scheduled sync always
+    re-reads the provider's current scores. A forced refresh that cannot
+    fetch a fresh snapshot falls back to the last valid cache rather than
+    dropping the signal.
     """
-    cached = load_arena_cache()
+    cached = load_arena_cache() if not force else None
     if cached is not None:
         print(f"Arena code: using cached ELO data ({len(cached)} models)", file=sys.stderr)
         return cached
+    stale = None
+    if force and ARENA_CACHE_FILE.exists():
+        try:
+            _raw = json.loads(ARENA_CACHE_FILE.read_text())
+            _en = _raw.get("enrichment", {}) if isinstance(_raw, dict) else {}
+            stale = _en if isinstance(_en, dict) and _en else None
+        except (json.JSONDecodeError, OSError):
+            stale = None
 
     latest = fetch_json(ARENA_CODE_LATEST_URL)
     latest_date = None
@@ -3692,6 +3726,9 @@ def fetch_arena_code_data() -> dict[str, dict[str, Any]]:
         chosen = latest_date
     else:
         print("Arena code: could not resolve a snapshot with code.json", file=sys.stderr)
+        if stale:
+            print(f"Arena code: using stale cached ELO data as fallback ({len(stale)} models)", file=sys.stderr)
+            return stale
         return {}
 
     def load_for(date: str) -> dict[str, dict[str, Any]] | None:
@@ -3706,6 +3743,9 @@ def fetch_arena_code_data() -> dict[str, dict[str, Any]]:
             f"Arena code: no data or unexpected format ({chosen})",
             file=sys.stderr,
         )
+        if stale:
+            print(f"Arena code: using stale cached ELO data as fallback ({len(stale)} models)", file=sys.stderr)
+            return stale
         return {}
 
     result: dict[str, dict[str, Any]] = {}
@@ -3721,6 +3761,11 @@ def fetch_arena_code_data() -> dict[str, dict[str, Any]]:
             "rank": int(m.get("rank") or 0),
         }
     print(f"Arena code: found {len(result)} models with ELO", file=sys.stderr)
+    previous = load_arena_cache()
+    if previous:
+        prev_scores = {k: {"intelligence": normalize_elo_to_intelligence(v["elo"])} for k, v in previous.items() if isinstance(v, dict) and v.get("elo") is not None}
+        cur_scores = {k: {"intelligence": normalize_elo_to_intelligence(v["elo"])} for k, v in result.items() if v.get("elo") is not None}
+        _report_score_drift("Arena code", prev_scores, cur_scores)
     save_arena_cache(result)
     return result
 
@@ -4717,6 +4762,17 @@ def main() -> None:
              "day and the sync runs once a day, so a cached snapshot would be "
              "a day stale at best.",
     )
+    parser.add_argument(
+        "--refresh-scores",
+        action="store_true",
+        help="Re-fetch intelligence scores from every provider (Artificial "
+             "Analysis, arena.ai code ELO) instead of reusing the cached "
+             "snapshots. The scheduled sync sets this so a score re-adjusted "
+             "upstream (typically downward as benchmarks get harder) is picked "
+             "up the same day and the previous cached score does not linger "
+             "for 24h. A forced refresh that fails falls back to the last "
+             "valid snapshot rather than emptying the enrichment.",
+    )
     parser.add_argument("--commandcode-only", action="store_true", help="Only fetch from CommandCode API")
     parser.add_argument(
         "--guess-intelligence",
@@ -4850,7 +4906,12 @@ def main() -> None:
     # census id forces a live pull (falling back to the cache if the key is
     # unset or the fetch fails) so the newcomer is scored from Artificial
     # Analysis rather than floored at the deterministic 25.0.
-    force_aa_refresh = _first_seen_grew(census, load_first_seen_state()[0])
+    # --refresh-scores also forces a live pull so a score re-adjusted
+    # upstream (benchmarks getting harder, etc.) is picked up immediately
+    # instead of being shadowed by the 24h cache for the rest of the day.
+    force_aa_refresh = args.refresh_scores or _first_seen_grew(census, load_first_seen_state()[0])
+    if args.refresh_scores:
+        print("Artificial Analysis: --refresh-scores set, bypassing cache to pick up re-adjusted scores", file=sys.stderr)
     aa_data = fetch_artificial_analysis_data(force=force_aa_refresh)
     if aa_data:
         for model in all_models:
@@ -4909,7 +4970,10 @@ def main() -> None:
     # arena.ai/leaderboard/code ELO is used ONLY when Artificial Analysis has no
     # intelligence score for the model; it is normalized onto the AA scale so
     # the existing best-first ordering and thresholds keep working.
-    arena_data = fetch_arena_code_data()
+    # --refresh-scores bypasses the 24h arena cache for the same reason as AA.
+    if args.refresh_scores:
+        print("Arena code: --refresh-scores set, bypassing cache to pick up re-adjusted scores", file=sys.stderr)
+    arena_data = fetch_arena_code_data(force=args.refresh_scores)
     if arena_data:
         matched = 0
         for model in all_models:

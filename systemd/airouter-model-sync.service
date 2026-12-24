@@ -6,6 +6,10 @@ After=network.target
 [Service]
 Type=oneshot
 WorkingDirectory=%h/dev/airouter
+# The sync script refreshes model metadata and intelligence scores from the
+# upstream provider APIs (Artificial Analysis and arena.ai code leaderboard),
+# so a score re-adjusted upstream (typically downward as benchmarks get harder)
+# is picked up the same day instead of lingering in the 24h cache.
 # The sync script refreshes model metadata from the upstream provider APIs,
 # so it needs the same credentials as the daemon. Load them the same way the
 # daemon does: source the .envrc next to the binary. systemd's EnvironmentFile=
