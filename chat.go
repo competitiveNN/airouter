@@ -2157,6 +2157,12 @@ function renderMessages() {
       appendMessage(m.role, m.content, m.stats, m.thinking);
     }
   });
+  // A running benchmark's bubble is appended live (not stored in the
+  // chat until it finishes), so a re-render (e.g. switching chats back)
+  // would drop it. Re-attach the live bubble when viewing the run's chat.
+  if (benchRunning && benchWrap && benchChat && currentChatId === benchChat.id) {
+    box.appendChild(benchWrap);
+  }
   box.scrollTop = box.scrollHeight;
 }
 
@@ -2610,6 +2616,7 @@ var benchRunning = false;
 var benchStopping = false;
 var benchFinished = false;
 var benchBubble = null;
+var benchWrap = null;
 var benchResult = null;
 var benchChat = null;
 var benchAbortCtrl = null;
@@ -2681,6 +2688,7 @@ function benchFinishNote(stopped) {
       benchAddDownload(benchBubble, benchResult);
     }
     benchBubble = null;
+    benchWrap = null;
   }
   benchSave(stopped);
 }
@@ -2901,6 +2909,7 @@ function runBenchmark() {
   benchFinished = false;
   benchAbortCtrls = [];
   benchBubble = bubble;
+  benchWrap = col;
   $('benchmark').textContent = 'Stop';
   $('bench-stop').style.display = '';
 
