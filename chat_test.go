@@ -1489,6 +1489,24 @@ func TestChatPageBenchmarkPersistsInChatHistory(t *testing.T) {
 	}
 }
 
+// TestChatPageBenchmarkLiveRerender pins that a running benchmark's
+// live bubble survives chat switches: the bubble is appended live (not
+// stored until finish), so renderMessages() must re-attach the active
+// benchmark wrapper when the user returns to the benchmark's chat.
+func TestChatPageBenchmarkLiveRerender(t *testing.T) {
+	for _, want := range []string{
+		"var benchWrap = null;",
+		"benchWrap = col;",
+		"benchWrap = null;",
+		"if (benchRunning && benchWrap && benchChat && currentChatId === benchChat.id) {",
+		"box.appendChild(benchWrap);",
+	} {
+		if !strings.Contains(chatHTML, want) {
+			t.Errorf("chatHTML missing %q", want)
+		}
+	}
+}
+
 // TestChatPageBenchmarkDownload pins the benchmark download: once all
 // four context depths have completed (not stopped), the benchmark box
 // offers a download that produces a properly formatted markdown report
