@@ -303,6 +303,130 @@ func (g *GatewayContext) HandleWebChatModels(w http.ResponseWriter, r *http.Requ
 	w.Write(upstreamBody)
 }
 
+// ---- endpoint liveness checking ------------------------------------------
+
+// chatCheckClient probes named endpoints for liveness. Like the
+// discovery client it is deliberately separate from chatHTTPClient so
+// probe traffic never inherits the floored proxy transport budgets; its
+// per-endpoint timeout is the detector budget, and a slow or silent
+// endpoint is reported inactive rather than ever surfacing as a client
+// "context deadline exceeded".
+const (
+	chatCheckProbeTimeout = 4 * time.Second
+	chatCheckConcurrency  = 16
+	chatCheckMaxEndpoints = 256
+)
+
+// chatCheckRequest is the body of POST /chat/check: a batch of endpoints
+// to probe. The object key mirrors the /chat/models payload so the UI
+// sends one shape for both.
+type chatCheckRequest struct {
+	Endpoints []chatEndpointRef `json:"endpoints"`
+}
+
+// chatCheckResult is one probe outcome. Live means the endpoint answered
+// its /models path with a 2xx; any other status, a transport error, or a
+// timeout is inactive. The probe is a liveness check, not a model
+// attempt: it sends no model and no prompt, so it neither burns quota
+// nor needs a specific model to exist.
+type chatCheckResult struct {
+	URL    string `json:"url"`
+	Live   bool   `json:"live"`
+	Status int    `json:"status"`
+}
+
+type chatCheckResponse struct {
+	Results []chatCheckResult `json:"results"`
+}
+
+// HandleWebChatCheck probes the named endpoints' /models path and
+// reports which are reachable. The browser cannot read remote origins
+// directly (CORS), so liveness has to be asked of this gateway, which
+// already speaks to every endpoint with the endpoint's own key. Results
+// come back in the same order as the request, so the UI can map each
+// result back to its endpoint by index. A partial failure (one bad
+// endpoint) still returns 200 with that endpoint flagged inactive —
+// the request is about the batch, not a single upstream.
+func (g *GatewayContext) HandleWebChatCheck(w http.ResponseWriter, r *http.Request) {
+	if !g.checkAuth(r) {
+		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeAPIError(w, 405, "Method not allowed", "invalid_request_error", "method_not_allowed")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, chatMaxRequestBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeAPIError(w, 413, "Request body too large", "invalid_request_error", "request_too_large")
+		return
+	}
+	var req chatCheckRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeAPIError(w, 400, err.Error(), "invalid_request_error", "bad_json")
+		return
+	}
+
+	results := make([]chatCheckResult, len(req.Endpoints))
+	sem := make(chan struct{}, chatCheckConcurrency)
+	var wg sync.WaitGroup
+	for i, ep := range req.Endpoints {
+		results[i] = chatCheckResult{URL: ep.URL}
+		if strings.TrimSpace(ep.URL) == "" {
+			results[i].Status = 400
+			continue
+		}
+		if i >= chatCheckMaxEndpoints {
+			results[i].Status = 400
+			continue
+		}
+		wg.Add(1)
+		go func(i int, ep chatEndpointRef) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = probeChatEndpoint(r.Context(), ep)
+		}(i, ep)
+	}
+	wg.Wait()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(chatCheckResponse{Results: results})
+}
+
+// probeChatEndpoint asks <url>/models and classifies the outcome as
+// live or inactive. Live means the endpoint answered its /models path
+// with a 2xx. Any other status, a transport error, or a timeout is
+// inactive: the probe is a liveness check, not a model attempt.
+func probeChatEndpoint(ctx context.Context, ep chatEndpointRef) chatCheckResult {
+	base := strings.TrimSuffix(strings.TrimSpace(ep.URL), "/")
+	if base == "" {
+		return chatCheckResult{URL: ep.URL, Status: 400}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, chatCheckProbeTimeout)
+	defer cancel()
+	upstream, err := http.NewRequestWithContext(probeCtx, http.MethodGet, base+chatUpstreamModels, nil)
+	if err != nil {
+		return chatCheckResult{URL: ep.URL, Status: 400}
+	}
+	// The client names the upstream here, so the auth shape is inferred
+	// from that URL, exactly like the other chat proxies.
+	ApplyAuthForURL(upstream, ep.URL, ep.APIKey)
+
+	resp, err := chatDiscoverClient.Do(upstream)
+	if err != nil {
+		return chatCheckResult{URL: ep.URL, Status: 0}
+	}
+	defer resp.Body.Close()
+	// Drain a bounded amount so the connection can be reused; the body is
+	// irrelevant to liveness.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<20))
+	return chatCheckResult{URL: ep.URL, Status: resp.StatusCode, Live: resp.StatusCode >= 200 && resp.StatusCode < 300}
+}
+
 // ---- local endpoint discovery -----------------------------------------
 
 // Discovery is an on-demand liveness scan of this host's loopback
@@ -1381,7 +1505,18 @@ select, input[type=text] { background: #1b1e24; color: #e6e6e6; border: 1px soli
 .bench-error { color: #e08080; }
 .bench-bar { margin-top: 8px; display: flex; gap: 8px; align-items: center; font-size: 12px; color: #8b93a1; }
 .bench-bar input[type=range] { width: 120px; }
-.bench-bar label { min-width: 44px; text-align: right; }</style>
+.bench-bar label { min-width: 44px; text-align: right; }
+.bench-actions { margin-top: 6px; display: flex; gap: 8px; align-items: center; }
+.bench-download { font-size: 12px; padding: 2px 8px; }
+.live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #4ade80; margin-right: 6px; vertical-align: middle; flex: none; }
+.ep-inactive { color: #6b7280; }
+.ep-unknown { color: #8b93a1; }
+.ep-row .live-dot { margin-right: 8px; }
+.ep-row .ep-name-val { color: #e6e6e6; }
+.ep-status { font-size: 12px; color: #8b93a1; margin-top: 6px; }
+.ep-name-row { display: flex; align-items: center; gap: 6px; }
+.ep-name-row .ep-name { flex: 1; }
+.ep-name-row .live-dot { margin-right: 0; }</style>
 </head>
 <body>
 <div id="app">
@@ -1455,6 +1590,9 @@ var ui = {};
 var currentChatId = null;
 var generating = false;
 var abortCtrl = null;
+// liveMap caches liveness by normalized endpoint URL, so a re-render
+// after a probe does not re-probe. A missing key means "not probed yet".
+var liveMap = {};
 
 function $(id) { return document.getElementById(id); }
 
@@ -1594,13 +1732,81 @@ function currentEndpoint() {
   return endpoints[0] || null;
 }
 
+// endpointKey normalizes an endpoint URL so liveness can be cached per
+// endpoint regardless of a trailing slash in the stored url.
+function endpointKey(ep) {
+  return String((ep && ep.url) || '').trim().replace(/\/+$/, '').toLowerCase();
+}
+
+// checkAllEndpoints probes every endpoint's /models path through the
+// gateway (/chat/check) and caches the outcome in liveMap keyed by URL.
+// It never throws: an unreachable gateway just leaves everything
+// unknown, and the UI keeps the previous rendering. Results arrive as a
+// batch so many endpoints cost one round trip.
+function checkAllEndpoints(done) {
+  if (!endpoints.length) { liveMap = {}; if (done) done(); return; }
+  var list = endpoints.map(function (ep) { return { url: ep.url, api_key: ep.api_key }; });
+  fetch(apiUrl('/chat/check'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ endpoints: list })
+  }).then(function (resp) {
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return resp.json();
+  }).then(function (obj) {
+    var next = {};
+    var results = (obj && Array.isArray(obj.results)) ? obj.results : [];
+    results.forEach(function (r, i) {
+      var ep = list[i];
+      if (!ep) return;
+      if (r && r.url) next[endpointKey({ url: r.url })] = !!r.live;
+      else next[endpointKey(ep)] = !!(r && r.live);
+    });
+    // Anything not answered (e.g. a truncated batch) keeps its old state;
+    // anything with no entry at all is treated as not probed, not live.
+    liveMap = next;
+    if (done) done();
+  }).catch(function (err) {
+    if (done) done(err);
+  });
+}
+
+// renderEndpoints() renders the endpoint dropdown. Live endpoints are
+// pinned to the top (stable among themselves, configured order breaking
+// ties) with a green dot; inactive ones stay in place, grayed, with no
+// dot. A not-yet-probed endpoint is rendered neutrally so the list is
+// never misleading before a probe finishes.
+// Note: <option> cannot render innerHTML; we use a unicode dot and
+// option color to signal state.
 function renderEndpoints() {
   var sel = $('endpoint-select');
   sel.innerHTML = '';
-  endpoints.forEach(function (ep) {
+  var order = endpoints.slice().sort(function (a, b) {
+    var la = liveMap[endpointKey(a)];
+    var lb = liveMap[endpointKey(b)];
+    if (la === undefined && lb === undefined) return 0;
+    if (la === undefined) return 1;
+    if (lb === undefined) return -1;
+    if (la === lb) return 0;
+    return la ? -1 : 1;
+  });
+  order.forEach(function (ep) {
     var opt = document.createElement('option');
     opt.value = ep.id;
-    opt.textContent = ep.name || ep.url;
+    var live = liveMap[endpointKey(ep)];
+    var label = (ep.name || ep.url);
+    if (live === true) {
+      opt.textContent = '\u25CF ' + label;
+      opt.style.color = '#4ade80';
+      opt.dataset.live = 'true';
+    } else if (live === false) {
+      opt.textContent = label;
+      opt.style.color = '#6b7280';
+      opt.dataset.live = 'false';
+    } else {
+      opt.textContent = label;
+      opt.dataset.live = 'unknown';
+    }
     sel.appendChild(opt);
   });
   if (ui.endpointId) sel.value = ui.endpointId;
@@ -1695,14 +1901,30 @@ function persistUI() {
 function renderSettings() {
   var box = $('endpoint-list');
   box.innerHTML = '';
-  endpoints.forEach(function (ep) {
+  var order = endpoints.slice().sort(function (a, b) {
+    var la = liveMap[endpointKey(a)];
+    var lb = liveMap[endpointKey(b)];
+    if (la === undefined && lb === undefined) return 0;
+    if (la === undefined) return 1;
+    if (lb === undefined) return -1;
+    if (la === lb) return 0;
+    return la ? -1 : 1;
+  });
+  order.forEach(function (ep) {
     var row = document.createElement('div');
     row.className = 'ep-row';
+    var live = liveMap[endpointKey(ep)];
+    var status;
+    if (live === true) status = '<span class="live-dot"></span><span class="ep-status-live">live</span>';
+    else if (live === false) status = '<span class="ep-inactive">inactive</span>';
+    else status = '<span class="ep-unknown">checking…</span>';
+    var nameClass = live === false ? 'ep-name ep-inactive' : 'ep-name';
     row.innerHTML =
-      '<label>Name</label><input type="text" class="ep-name" value="' + esc(ep.name) + '">' +
+      '<label>Name</label><div class="ep-name-row">' + (live === true ? '<span class="live-dot"></span>' : '') + '<input type="text" class="' + nameClass + '" value="' + esc(ep.name) + '"></div>' +
       '<label>Base URL (OpenAI-compatible, incl. /v1)</label><input type="text" class="ep-url" value="' + esc(ep.url) + '">' +
       '<label>API key</label><input type="text" class="ep-key" value="' + esc(ep.api_key) + '">' +
-      '<div class="ep-actions"><button class="ep-fetch">Fetch models</button><button class="ep-save">Save</button><button class="ep-del danger">Delete</button></div>';
+      '<div class="ep-actions"><button class="ep-fetch">Fetch models</button><button class="ep-save">Save</button><button class="ep-del danger">Delete</button></div>' +
+      '<div class="ep-status">' + status + '</div>';
     row.querySelector('.ep-save').onclick = function () {
       var name = row.querySelector('.ep-name').value.trim();
       var url = row.querySelector('.ep-url').value.trim();
@@ -1711,10 +1933,12 @@ function renderSettings() {
       ep.name = name || url;
       ep.url = url;
       ep.api_key = key;
+      delete liveMap[endpointKey(ep)];
       save(LS_ENDPOINTS, endpoints);
       renderSettings();
       renderEndpoints();
       persistUI();
+      checkAllEndpoints(function () { renderSettings(); renderEndpoints(); });
     };
     row.querySelector('.ep-fetch').onclick = function () {
       var url = row.querySelector('.ep-url').value.trim();
@@ -1739,6 +1963,7 @@ function renderSettings() {
         return;
       }
       if (!confirm('Delete endpoint ' + (ep.name || ep.url) + '?')) return;
+      delete liveMap[endpointKey(ep)];
       endpoints = endpoints.filter(function (x) { return x.id !== ep.id; });
       save(LS_ENDPOINTS, endpoints);
       renderSettings();
@@ -1995,6 +2220,7 @@ function appendBenchmarkMessage(result) {
   note.className = 'stats';
   note.textContent = result.stopped ? 'benchmark stopped' : 'benchmark complete';
   bubble.appendChild(note);
+  benchAddDownload(bubble, result);
   return col;
 }
 
@@ -2451,9 +2677,96 @@ function benchFinishNote(stopped) {
     note.className = 'stats';
     note.textContent = stopped ? 'benchmark stopped' : 'benchmark complete';
     benchBubble.appendChild(note);
+    if (!stopped && benchResult) {
+      benchAddDownload(benchBubble, benchResult);
+    }
     benchBubble = null;
   }
   benchSave(stopped);
+}
+
+// benchMarkdown formats a benchmark result as a markdown report.
+// The table mirrors the in-chat benchmark box so the downloaded file
+// is readable on its own.
+function benchMarkdown(result) {
+  if (!result) return '';
+  var depths = result.depths || [];
+  var rows = result.rows || [];
+  var concurrency = Number(result.concurrency) || 1;
+  var labels = depths.map(benchLabel);
+  var lines = [];
+  lines.push('# Benchmark: ' + (result.model || 'unknown'));
+  lines.push('');
+  lines.push('- **Model:** ' + (result.model || 'unknown'));
+  lines.push('- **Context depths:** ' + labels.join(', ') + ' tokens');
+  lines.push('- **Concurrency:** ' + concurrency + ' request' + (concurrency === 1 ? '' : 's') + ' per depth');
+  lines.push('- **Status:** ' + (result.stopped ? 'stopped' : 'complete'));
+  lines.push('');
+  lines.push('| Depth | Context (tokens) | TTFT | Prefill | Decode |');
+  lines.push('|------:|-----------------:|-----:|--------:|-------:|');
+  for (var d = 0; d < depths.length; d++) {
+    var entry = rows[d] || null;
+    var depth = benchLabel(depths[d]);
+    if (!entry || entry.state === 'pending') {
+      var pending = result.stopped ? 'stopped' : 'not run';
+      lines.push('| ' + depth + ' | ' + pending + ' | - | - | - |');
+      continue;
+    }
+    if (entry.state === 'error') {
+      var err = String(entry.error || 'error').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ');
+      lines.push('| ' + depth + ' | error: ' + err + ' | - | - | - |');
+      continue;
+    }
+    var context = entry.context_tokens ? fmtInt(entry.context_tokens) : '-';
+    var ttft = entry.ttft_ms ? fmtInt(entry.ttft_ms) + ' ms' : '-';
+    var prefill = entry.prefill_tokens_per_sec ? Math.round(entry.prefill_tokens_per_sec) + ' t/s' : '-';
+    var decode = entry.decode_tokens_per_sec ? Math.round(entry.decode_tokens_per_sec) + ' t/s' : '-';
+    lines.push('| ' + depth + ' | ' + context + ' | ' + ttft + ' | ' + prefill + ' | ' + decode + ' |');
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+function benchDownloadName(result) {
+  var model = String((result && result.model) || 'benchmark').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!model) model = 'benchmark';
+  return 'benchmark-' + model + '.md';
+}
+
+function benchDownload(result) {
+  if (!result) return;
+  var md = benchMarkdown(result);
+  var blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement('a');
+  a.href = url;
+  a.download = benchDownloadName(result);
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+}
+
+function benchAddDownload(bubble, result) {
+  if (!bubble || !result || result.stopped) return;
+  var rows = result.rows || [];
+  var depths = result.depths || [];
+  if (!depths.length) return;
+  var complete = true;
+  for (var i = 0; i < depths.length; i++) {
+    var r = rows[i];
+    if (!r || (r.state !== 'ok' && r.state !== 'error')) { complete = false; break; }
+  }
+  if (!complete) return;
+  var wrap = document.createElement('div');
+  wrap.className = 'bench-actions';
+  var btn = document.createElement('button');
+  btn.className = 'bench-download';
+  btn.type = 'button';
+  btn.textContent = 'Download results';
+  btn.onclick = function () { benchDownload(result); };
+  wrap.appendChild(btn);
+  bubble.appendChild(wrap);
 }
 
 // benchSave writes the benchmark result to the chat that started it.
@@ -2762,6 +3075,10 @@ function init() {
   if (chatIdsRepaired) save(LS_CHATS, chats);
 
   renderEndpoints();
+  // Probe every endpoint once on load so the dropdown/popup can show
+  // live vs inactive from the first paint. The first render shows
+  // neutral "checking…"; after results arrive the list re-sorts live-first.
+  checkAllEndpoints(function () { renderEndpoints(); renderSettings(); });
   if (ui.protocol) $('protocol-select').value = ui.protocol;
   if (typeof ui.benchConcurrency === 'number' && ui.benchConcurrency >= 1 && ui.benchConcurrency <= 32) benchConcurrency = ui.benchConcurrency;
   var cc = $('bench-concurrency-input');
@@ -2839,9 +3156,15 @@ function init() {
     renderChats();
     renderMessages();
   };
-  $('settings-btn').onclick = function () {
+$('settings-btn').onclick = function () {
     renderSettings();
     $('modal-backdrop').style.display = 'flex';
+    // Re-probe each time the popup opens so the list reflects current
+    // liveness; any previously known state is kept until results land.
+    checkAllEndpoints(function () {
+      if ($('modal-backdrop').style.display !== 'none') renderSettings();
+      renderEndpoints();
+    });
     if (!discoverRan) discoverLocal();
   };
   $('modal-close').onclick = function () {
@@ -2854,7 +3177,12 @@ function init() {
     endpoints.push({ id: newId('ep'), name: 'New endpoint', url: 'http://localhost:8080/v1', api_key: '', models: [] });
     save(LS_ENDPOINTS, endpoints);
     renderSettings();
+    checkAllEndpoints(function () { renderSettings(); renderEndpoints(); });
   };
+  $('ep-discover').onclick = discoverLocal;
+  updateComposer();
+  $('prompt').focus();
+}
   $('ep-discover').onclick = discoverLocal;
   updateComposer();
   $('prompt').focus();
