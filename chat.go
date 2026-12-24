@@ -3192,10 +3192,6 @@ $('settings-btn').onclick = function () {
   updateComposer();
   $('prompt').focus();
 }
-  $('ep-discover').onclick = discoverLocal;
-  updateComposer();
-  $('prompt').focus();
-}
 
 init();
 </script>
