@@ -570,6 +570,177 @@ func TestDashboardSpeedDividesByBusyTime(t *testing.T) {
 	}
 }
 
+// TestEndpointGroupKey pins the leaderboard collapse identity: a provider's
+// per-API-key virtual endpoints ("p:m", "p:m:1", "p:m:2") map to the same
+// base model key, while a colon that is part of the model name (":free",
+// ":7b") is not mistaken for a key index. It mirrors the dashboard JS
+// splitEndpointKey parsing.
+func TestEndpointGroupKey(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"gemini:model-a", "gemini:model-a"},
+		{"gemini:model-a:1", "gemini:model-a"},
+		{"gemini:model-a:4", "gemini:model-a"},
+		{"nvidia:moonshotai/kimi-k3.1-pro:2", "nvidia:moonshotai/kimi-k3.1-pro"},
+		// a model's own colon suffix is not a numeric key index and survives
+		{"openrouter:foo:free", "openrouter:foo:free"},
+		{"ollama:llama3.1:8b", "ollama:llama3.1:8b"},
+		// model carrying its own colon plus a key index: only the trailing index is stripped
+		{"gemini:qwen/qwen2.5:7b:2", "gemini:qwen/qwen2.5:7b"},
+		// no provider colon: returned unchanged
+		{"standalone", "standalone"},
+	}
+	for _, c := range cases {
+		if got := endpointGroupKey(c.in); got != c.want {
+			t.Errorf("endpointGroupKey(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// TestCollapseEndpointAggsMergesKeyGroup checks the additive merge behind the
+// collapsed leaderboard row: the three key rows of one model sum into a
+// single base-keyed aggregate (counters, busy ticks, latency and histogram),
+// while an unrelated model stays its own group.
+func TestCollapseEndpointAggsMergesKeyGroup(t *testing.T) {
+	bounds := NewMetrics().attemptLatencyBounds
+	hist := func(counts ...int64) []int64 {
+		h := make([]int64, len(bounds)+1)
+		copy(h, counts)
+		return h
+	}
+	aggs := []dashboardEndpointAgg{
+		{Endpoint: "gemini:m", Attempts: 10, Failures: 1, LatencyNS: 1000, Tokens: 100, ActiveTicks: 5, LatencyHist: hist(1, 2)},
+		{Endpoint: "gemini:m:1", Attempts: 20, Failures: 2, LatencyNS: 2000, Tokens: 200, ActiveTicks: 10, LatencyHist: hist(3, 4)},
+		{Endpoint: "gemini:m:2", Attempts: 30, Failures: 3, LatencyNS: 3000, Tokens: 300, ActiveTicks: 15, LatencyHist: hist(5, 6)},
+		{Endpoint: "nvidia:other", Attempts: 7, Failures: 0, LatencyNS: 700, Tokens: 70, ActiveTicks: 3, LatencyHist: hist(1)},
+	}
+	out := collapseEndpointAggs(aggs, bounds)
+	if len(out) != 2 {
+		t.Fatalf("want 2 groups (gemini:m merged + nvidia:other), got %d: %+v", len(out), out)
+	}
+	byEp := make(map[string]dashboardEndpointAgg, len(out))
+	for _, a := range out {
+		byEp[a.Endpoint] = a
+	}
+	g, ok := byEp["gemini:m"]
+	if !ok {
+		t.Fatalf("merged row must be keyed by base gemini:m, got endpoints %v", mapKeys(byEp))
+	}
+	if g.Attempts != 60 || g.Failures != 6 || g.Tokens != 600 || g.ActiveTicks != 30 || g.LatencyNS != 6000 {
+		t.Fatalf("merged sums wrong: %+v", g)
+	}
+	if len(g.LatencyHist) < 2 || g.LatencyHist[0] != 9 || g.LatencyHist[1] != 12 {
+		t.Fatalf("histogram buckets not summed across keys: %v", g.LatencyHist)
+	}
+	o := byEp["nvidia:other"]
+	if o.Attempts != 7 || o.Tokens != 70 || o.Endpoint != "nvidia:other" {
+		t.Fatalf("unrelated group was altered: %+v", o)
+	}
+}
+
+func mapKeys(m map[string]dashboardEndpointAgg) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	return ks
+}
+
+// TestDashboardLeaderboardsCollapseKeyGroup exercises the handler path: the
+// three per-key labels of one model produce exactly one leaderboard row with
+// pooled totals and rate, not three rows.
+func TestDashboardLeaderboardsCollapseKeyGroup(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{
+		"work": {Chain: []ModelEndpoint{{Provider: "p1", Model: "m1"}}},
+	}}
+	g := dashboardTestGateway(t, cfg)
+	stop := g.metrics.StartDashboardTelemetry("")
+	defer stop()
+
+	g.metrics.Attempt("gemini:model-a", 100*time.Millisecond, true)
+	g.metrics.Attempt("gemini:model-a:1", 200*time.Millisecond, true)
+	g.metrics.Attempt("gemini:model-a:2", 300*time.Millisecond, false)
+	g.metrics.RecordDashboardTokens("gemini:model-a", 100)
+	g.metrics.RecordDashboardTokens("gemini:model-a:1", 200)
+	g.metrics.RecordDashboardTokens("gemini:model-a:2", 300)
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard/data?window=1d", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	g.HandleAdminDashboardData(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", w.Code, w.Body.String())
+	}
+	var resp dashboardResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("payload not JSON: %v", err)
+	}
+	if len(resp.Speed) != 1 {
+		t.Fatalf("speed board must collapse the 3 key rows into 1, got %d: %+v", len(resp.Speed), resp.Speed)
+	}
+	row := resp.Speed[0]
+	if row.Endpoint != "gemini:model-a" {
+		t.Fatalf("collapsed endpoint = %q, want gemini:model-a", row.Endpoint)
+	}
+	if row.Attempts != 3 || row.Failures != 1 || row.Tokens != 600 {
+		t.Fatalf("collapsed totals wrong: %+v", row)
+	}
+	if strings.Contains(row.Endpoint, ":1") || strings.Contains(row.Endpoint, ":2") {
+		t.Fatalf("key-index suffix leaked into collapsed endpoint: %q", row.Endpoint)
+	}
+	if len(resp.Volume) != 1 || resp.Volume[0].Endpoint != "gemini:model-a" || resp.Volume[0].Attempts != 3 {
+		t.Fatalf("volume board not collapsed to one pooled row: %+v", resp.Volume)
+	}
+	if len(resp.Failures) != 1 || resp.Failures[0].Failures != 1 || resp.Failures[0].Attempts != 3 {
+		t.Fatalf("failures board not collapsed: %+v", resp.Failures)
+	}
+	// Pooled failure rate = 1 failure / 3 attempts, the attempt-weighted
+	// average across the key group.
+	if r := resp.Failures[0].Rate; r < 0.33 || r > 0.34 {
+		t.Fatalf("pooled failure rate = %v, want ~0.333 (1/3)", r)
+	}
+}
+
+// TestDashboardTabOrderMatchesGoal pins the header navigation order:
+// Inflight & Chains, Usage Analytics, Endpoint Errors & SQLite Stats, then
+// Leaderboards. The buttons keep their stable tab-btn-N ids (switchTab is
+// id-based); only their visual order changes.
+func TestDashboardTabOrderMatchesGoal(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{
+		"smart": {Chain: []ModelEndpoint{{Provider: "p", Model: "m"}}},
+	}}
+	g := dashboardTestGateway(t, cfg)
+	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	g.HandleAdminDashboard(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	body := w.Body.String()
+	navStart := strings.Index(body, `<nav class="tabs">`)
+	if navStart < 0 {
+		t.Fatal("dashboard has no nav.tabs block")
+	}
+	relEnd := strings.Index(body[navStart:], `</nav>`)
+	if relEnd < 0 {
+		t.Fatal("nav.tabs block has no closing </nav>")
+	}
+	nav := body[navStart : navStart+relEnd]
+
+	wantOrder := []string{"Inflight", "Usage Analytics", "Endpoint Errors", "Leaderboards"}
+	prev := -1
+	for _, label := range wantOrder {
+		idx := strings.Index(nav, label)
+		if idx < 0 {
+			t.Fatalf("nav is missing %q; nav=%s", label, nav)
+		}
+		if idx <= prev {
+			t.Fatalf("nav order wrong: %q at %d must follow the previous label at %d; nav=%s", label, idx, prev, nav)
+		}
+		prev = idx
+	}
+}
+
 // TestDashboardWindowForRejectsUnknown pins the two advertised windows and
 // the rejection of everything else, which is what keeps the handler from
 // silently answering a question the dashboard never asked.

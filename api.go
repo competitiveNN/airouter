@@ -4334,6 +4334,14 @@ func (g *GatewayContext) HandleAdminDashboardData(w http.ResponseWriter, r *http
 	chains := DashboardChainStatus(cfg, status)
 	aggs := g.metrics.DashboardQuery(win)
 
+	// Collapse the per-API-key virtual endpoints of one provider
+	// ("gemini:m", "gemini:m:1", ...) into a single row per model. The
+	// additive totals are summed and the rates/percentiles are recomputed
+	// from the pooled sums below, so each leaderboard shows one averaged
+	// entry for the whole key group instead of one row per key. The chains
+	// and errors cards keep their per-key detail on purpose.
+	aggs = collapseEndpointAggs(aggs, g.metrics.attemptLatencyBounds)
+
 	// Derive the three leaderboards from the same aggregate set so they
 	// cannot disagree about what happened in the window.
 	speed := make([]dashboardLeaderboardEntry, 0, len(aggs))

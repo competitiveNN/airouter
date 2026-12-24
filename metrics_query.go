@@ -2,6 +2,7 @@ package main
 
 import (
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -145,6 +146,99 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 			a.Percentiles = percentileFromHistogram(a.LatencyHist, m.attemptLatencyBounds)
 		}
 		out = append(out, *a)
+	}
+	return out
+}
+
+// endpointGroupKey returns the model-level identity of a leaderboard row,
+// merging the per-API-key virtual endpoints one provider expands to. The
+// router turns a provider with N keys into endpoint keys
+// "provider:model", "provider:model:1", ..., "provider:model:N-1" (see
+// ModelEndpoint.Key); the leaderboards collapse those back into one row per
+// model.
+//
+// The key index is a trailing ":<digits>" on the MODEL part (after the first
+// colon). A model name that itself carries a colon suffix — ":free", ":7b",
+// ":key-2" — is not pure trailing digits and is preserved, matching the
+// boardEndpointLabel/splitEndpointKey parsing in the dashboard JS. A label
+// with no provider colon, or no numeric index suffix, is returned unchanged.
+func endpointGroupKey(endpoint string) string {
+	first := strings.IndexByte(endpoint, ':')
+	if first < 0 {
+		return endpoint
+	}
+	provider := endpoint[:first]
+	model := endpoint[first+1:]
+	if c := strings.LastIndexByte(model, ':'); c >= 0 {
+		suffix := model[c+1:]
+		if suffix != "" && isAllDigits(suffix) {
+			model = model[:c]
+		}
+	}
+	return provider + ":" + model
+}
+
+func isAllDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// collapseEndpointAggs merges per-key aggregate rows that belong to the same
+// model (endpointGroupKey) into one row per model, so a multi-key provider
+// shows a single leaderboard entry instead of one row per API key.
+//
+// Additive totals — attempts, failures, latency, tokens, busy ticks and the
+// latency histogram — are SUMMED across the key group. The derived rates are
+// then recomputed by the caller from those pooled sums, which is the
+// traffic/busy-time-weighted average of the per-key rates (a naive
+// unweighted mean would let an idle or low-traffic key dilute the result).
+// Latency percentiles are recomputed from the pooled histogram, the combined
+// distribution, rather than by averaging per-key percentiles. The merged
+// Endpoint is the base "provider:model" key (index 0 form), even when only a
+// higher index carried traffic in the window.
+func collapseEndpointAggs(aggs []dashboardEndpointAgg, bounds []float64) []dashboardEndpointAgg {
+	groups := make(map[string]*dashboardEndpointAgg)
+	order := make([]string, 0, len(aggs))
+	for _, a := range aggs {
+		base := endpointGroupKey(a.Endpoint)
+		g, ok := groups[base]
+		if !ok {
+			merged := a
+			merged.Endpoint = base
+			// Own copy of the histogram so summing later members never
+			// mutates the aggregate DashboardQuery returned.
+			merged.LatencyHist = append([]int64(nil), a.LatencyHist...)
+			groups[base] = &merged
+			order = append(order, base)
+			continue
+		}
+		g.Attempts += a.Attempts
+		g.Failures += a.Failures
+		g.LatencyNS += a.LatencyNS
+		g.Tokens += a.Tokens
+		g.ActiveTicks += a.ActiveTicks
+		if len(a.LatencyHist) > 0 {
+			if len(g.LatencyHist) < len(a.LatencyHist) {
+				g.LatencyHist = append(g.LatencyHist, make([]int64, len(a.LatencyHist)-len(g.LatencyHist))...)
+			}
+			for i, v := range a.LatencyHist {
+				g.LatencyHist[i] += v
+			}
+		}
+	}
+	out := make([]dashboardEndpointAgg, 0, len(order))
+	for _, base := range order {
+		g := groups[base]
+		if len(g.LatencyHist) > 0 {
+			g.Percentiles = percentileFromHistogram(g.LatencyHist, bounds)
+		} else {
+			g.Percentiles = latencyPercentiles{}
+		}
+		out = append(out, *g)
 	}
 	return out
 }

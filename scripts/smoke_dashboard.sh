@@ -349,10 +349,12 @@ grep -q "AI Router Dashboard" <<<"$HTML" || bad "dashboard HTML did not render"
 for label in Chains Inflight Fastest "Most requests" "failure rate"; do
   grep -q "$label" <<<"$HTML" || bad "dashboard HTML is missing the '$label' section"
 done
-# The Routing Priorities page was removed: its tab, header button and editor
-# script must all be gone, and the per-endpoint boost editor must live on the
-# chain rows instead.
-if grep -qE 'Routing Priorities|page-4|tab-btn-4|loadChainsEditorData|priorityListContainer' <<<"$HTML"; then
+# The Routing Priorities page was removed: its tab label and editor script
+# must be gone, and the per-endpoint boost editor must live on the chain rows
+# instead. page-4/tab-btn-4 are NOT forbidden: those ids now belong to the
+# Usage Analytics tab (see TestDashboardHasNoRoutingPrioritiesPage), so the
+# removed feature is checked by name/editor-function, not by generic tab ids.
+if grep -qE 'Routing Priorities|loadChainsEditorData|priorityListContainer' <<<"$HTML"; then
   bad "dashboard still carries the removed Routing Priorities page"
 fi
 grep -q "buildBoostControl" <<<"$HTML" || bad "chain rows lost the per-endpoint boost editor"
