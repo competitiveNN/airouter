@@ -2181,7 +2181,11 @@ function renderMessages() {
   });
   // A running benchmark's bubble is appended live (not stored in the
   // chat until it finishes), so a re-render (e.g. switching chats back)
-  // would drop it. Re-attach the live bubble when viewing the run's chat.
+  // would drop it. Re-attach the live benchmark row when viewing the
+  // run's chat. benchWrap is the outer .msg.assistant element (the
+  // direct child of #messages), not .msg-col: the bubble background and
+  // layout rules (.msg.assistant .bubble, .msg-col) hang off that
+  // ancestor, so re-appending .msg-col alone would show it unstyled.
   if (benchRunning && benchWrap && benchChat && currentChatId === benchChat.id) {
     box.appendChild(benchWrap);
   }
@@ -2931,7 +2935,10 @@ function runBenchmark() {
   benchFinished = false;
   benchAbortCtrls = [];
   benchBubble = bubble;
-  benchWrap = col;
+  // Store the outer .msg.assistant row (the direct child of #messages),
+  // not the .msg-col returned by appendMessage, so a chat-switch
+  // re-render re-attaches the full styled row (see renderMessages).
+  benchWrap = col.closest('.msg') || col;
   $('benchmark').textContent = 'Stop';
   $('bench-stop').style.display = '';
 

@@ -1620,13 +1620,22 @@ func TestChatPageBenchmarkPersistsInChatHistory(t *testing.T) {
 // live bubble survives chat switches: the bubble is appended live (not
 // stored until finish), so renderMessages() must re-attach the active
 // benchmark wrapper when the user returns to the benchmark's chat.
+//
+// The re-attached node must be the outer .msg.assistant row, not the
+// .msg-col returned by appendMessage: the bubble background and layout
+// selectors (.msg.assistant .bubble, .msg-col) hang off that ancestor,
+// and re-appending .msg-col alone made the box reappear unstyled
+// (background/borders lost).
 func TestChatPageBenchmarkLiveRerender(t *testing.T) {
 	for _, want := range []string{
 		"var benchWrap = null;",
-		"benchWrap = col;",
+		"benchWrap = col.closest('.msg') || col;",
 		"benchWrap = null;",
 		"if (benchRunning && benchWrap && benchChat && currentChatId === benchChat.id) {",
 		"box.appendChild(benchWrap);",
+		// The styling ancestor the outer wrapper preserves.
+		".msg.assistant .bubble {",
+		".msg-col {",
 	} {
 		if !strings.Contains(chatHTML, want) {
 			t.Errorf("chatHTML missing %q", want)
