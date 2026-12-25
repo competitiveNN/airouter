@@ -114,3 +114,6 @@ opencode-serve
 # rather than ignored means one stray `git add -A` commits a second copy of the
 # tree; each worktree carries its own .git file pointing back here.
 /worktrees/
+
+# Regenerable Telperion capabilities index cache.
+telperion-cache.json

@@ -30,11 +30,12 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
-FETCHER = REPO / "fetch-free-models.py"
+FETCHER = REPO / "src" / "fetch-free-models.py"
 
 
 def _load_fetcher():
-    sys.path.insert(0, str(REPO))  # fetch-free-models imports model_utils
+    sys.path.insert(0, str(REPO / "src"))  # fetch-free-models imports model_utils
+    sys.path.insert(0, str(REPO))
     try:
         spec = importlib.util.spec_from_file_location("fetch_free_models", FETCHER)
         module = importlib.util.module_from_spec(spec)
@@ -527,7 +528,7 @@ def test_timestamp_contract_between_the_producer_and_the_consumer():
     rubber stamp that makes every stale verdict look fresh.
     """
     import importlib.util as _ilu
-    spec = _ilu.spec_from_file_location("regenerate_config_contract", REPO / "regenerate_config.py")
+    spec = _ilu.spec_from_file_location("regenerate_config_contract", REPO / "src" / "regenerate_config.py")
     gen = _ilu.module_from_spec(spec)
     spec.loader.exec_module(gen)
 
@@ -568,7 +569,7 @@ def test_producer_and_consumer_agree_end_to_end_through_json(monkeypatch, tmp_pa
     anywhere. So freshness has to survive the round trip, not just parse.
     """
     import importlib.util as _ilu
-    spec = _ilu.spec_from_file_location("regenerate_config_contract2", REPO / "regenerate_config.py")
+    spec = _ilu.spec_from_file_location("regenerate_config_contract2", REPO / "src" / "regenerate_config.py")
     gen = _ilu.module_from_spec(spec)
     spec.loader.exec_module(gen)
 
@@ -2463,3 +2464,77 @@ def test_registry_context_never_overrides_the_nim_model_page(monkeypatch):
     assert record["context_length"] == 1048576
     assert record["context_source"] == "nim-model-page"
 
+
+# ── Telperion capabilities index ────────────────────────────────────────────
+
+def test_telperion_normalizes_and_caches(tmp_path, monkeypatch):
+    cache = tmp_path / "telperion-cache.json"
+    monkeypatch.setattr(ff, "TELPERION_CACHE_FILE", cache)
+    monkeypatch.setattr(ff, "TELPERION_CACHE_TTL_HOURS", 24)
+    # also patch the module where it's used
+    import fetch_scoring as fs
+    monkeypatch.setattr(fs, "TELPERION_CACHE_FILE", cache)
+    monkeypatch.setattr(fs, "TELPERION_CACHE_TTL_HOURS", 24)
+
+    payload = {
+        "meta": {"version": "v0.4-preview"},
+        "models": [
+            {"id": "gemma-4-31b", "name": "Gemma 4 31B IT", "cod": 44.01, "gen": 45.58, "date": "2026-04-02"},
+            {"id": "gpt-oss-120b", "name": "gpt-oss-120b", "cod": 38.13, "gen": 40.64, "date": "2025-08-05"},
+            {"id": "no-score", "name": "No Score", "cod": None, "gen": None},
+        ],
+    }
+    monkeypatch.setattr(fs, "fetch_json", lambda url, **kw: payload)
+
+    data = ff.fetch_telperion_data(force=True)
+    assert data["gemma-4-31b"]["intelligence"] == 44.0
+    assert data["gemma-4-31b"]["intelligence_source"] == "telperion capabilities index (coding)"
+    assert data["gemma-4-31b"]["released"] == "2026-04-02"
+    # cached
+    monkeypatch.setattr(fs, "fetch_json", lambda url, **kw: (_ for _ in ()).throw(AssertionError("no fetch")))
+    data2 = ff.fetch_telperion_data(force=False)
+    assert data2["gpt-oss-120b"]["intelligence"] == 38.1
+
+
+def test_telperion_match_handles_provider_ids():
+    telperion = {
+        "gemma-4-31b": {"intelligence": 44.0, "intelligence_source": "telperion capabilities index (coding)"},
+        "qwen3-5-35b-a3b": {"intelligence": 44.1, "intelligence_source": "telperion capabilities index (coding)"},
+    }
+    assert ff.match_telperion_model("google/gemma-4-31b-it", telperion)["intelligence"] == 44.0
+    assert ff.match_telperion_model("qwen/qwen3.5-35b-a3b:free", telperion)["intelligence"] == 44.1
+    assert ff.match_telperion_model("unknown/model-x", telperion) is None
+
+
+def test_enrich_with_telperion_is_fallback_only():
+    telperion = {
+        "gemma-4-31b": {"intelligence": 44.0, "intelligence_source": "telperion capabilities index (coding)", "released": "2026-04-02"},
+        "glm-5": {"intelligence": 48.9, "intelligence_source": "telperion capabilities index (coding)", "released": "2026-02-11"},
+    }
+    models = [
+        {"id": "google/gemma-4-31b-it", "intelligence": 50.0, "intelligence_source": "artificial analysis intelligence index"},
+        {"id": "z-ai/glm-5", "intelligence": None, "released": None},
+    ]
+    matched = ff.enrich_with_telperion(models, telperion)
+    assert matched == 2
+    # existing AA score preserved
+    assert models[0]["intelligence"] == 50.0
+    assert models[0]["intelligence_source"] == "artificial analysis intelligence index"
+    # missing score filled
+    assert models[1]["intelligence"] == 48.9
+    assert models[1]["intelligence_source"] == "telperion capabilities index (coding)"
+    assert models[1]["released"] == "2026-02-11"
+
+
+def test_forced_telperion_refresh_falls_back_to_stale_cache(tmp_path, monkeypatch):
+    cache = tmp_path / "telperion-cache.json"
+    cache.write_text(json.dumps({
+        "fetched_at": "2020-01-01T00:00:00Z",
+        "enrichment": {"glm-5": {"intelligence": 48.9, "intelligence_source": "telperion capabilities index (coding)"}},
+    }))
+    import fetch_scoring as fs
+    monkeypatch.setattr(fs, "TELPERION_CACHE_FILE", cache)
+    monkeypatch.setattr(fs, "TELPERION_CACHE_TTL_HOURS", 24)
+    monkeypatch.setattr(fs, "fetch_json", lambda url, **kw: None)
+    data = ff.fetch_telperion_data(force=True)
+    assert data["glm-5"]["intelligence"] == 48.9
