@@ -986,15 +986,22 @@ type chatStreamStats struct {
 	firstContent time.Time
 	usage        chatUsage
 	usageSeen    bool
-	// countedOutput is the number of output tokens the proxy has seen
-	// itself: one per text/reasoning delta. It is only used before the
-	// upstream reports usage, which arrives once, late, so a stream
-	// whose upstream reports no usage still shows a live decode speed.
+	// countedRunes is the total rune length of text/reasoning deltas seen.
+	// countedOutput is derived from it (cumulative chars/4 heuristic) so
+	// per-chunk rounding does not inflate live tok/s. The real
+	// completion_tokens (when reported by upstream usage) replaces
+	// countedOutput in the final event.
+	countedRunes  int
 	countedOutput int
 	// firstTokenAt is the time of the first content-bearing chunk,
 	// which opens the decode window. It is kept separate from
 	// firstContent so a caller can pass a clock at render time.
 	firstTokenAt time.Time
+	// lastContentAt is the time of the last content-bearing chunk.
+	// The final decode window ends here (not at stream teardown) so
+	// trailing protocol silence after generation does not deflate the
+	// reported tok/s.
+	lastContentAt time.Time
 	// lastEventAt gates the interval timer: it is the last time a stats
 	// event was written, not the last token.
 	lastEventAt time.Time
@@ -1025,8 +1032,11 @@ func (st *chatStreamStats) chatStreamStatsFor(now time.Time, t0 time.Time) chatS
 
 // renderStats is the single arithmetic behind every airouter.stats event.
 // Prefill is context tokens over the time to the first content token.
-// Decode is output tokens over the time since the first content token.
-// Both are cumulative, so a live event never contradicts a later one.
+// Decode is output tokens over the generation window: cumulative for
+// live events (now - first token) and, for the final event, bounded by
+// the last content token so post-generation stream teardown / usage /
+// [DONE] silence does not deflate tok/s. Both windows are monotonic in
+// meaning: live never retracts upwardly, final reports the real rate.
 func (st *chatStreamStats) renderStats(now time.Time, t0 time.Time, final bool) chatStats {
 	contextTokens := st.usage.promptTokens()
 	if contextTokens <= 0 {
@@ -1056,7 +1066,11 @@ func (st *chatStreamStats) renderStats(now time.Time, t0 time.Time, final bool) 
 	if ttft < time.Millisecond {
 		ttft = time.Millisecond
 	}
-	gen := now.Sub(st.firstTokenAt)
+	genEnd := now
+	if final && !st.lastContentAt.IsZero() {
+		genEnd = st.lastContentAt
+	}
+	gen := genEnd.Sub(st.firstTokenAt)
 	if gen < 0 {
 		gen = 0
 	}
@@ -1149,22 +1163,27 @@ func chatPumpStream(w http.ResponseWriter, flusher http.Flusher, body io.Reader,
 					st.firstTokenAt = now
 					res.firstContent = now
 				}
-				// Approximate token count from text length. The real
-				// completion_tokens (when the upstream reports usage)
-				// replaces this in the final event; live events use this
-				// so a reasoning/content delta stream shows decode speed
-				// before usage arrives.
+				// Approximate token count from cumulative text length. The real
+				// completion_tokens (when the upstream reports usage) replaces
+				// this in the final event; live events use this so a
+				// reasoning/content delta stream shows decode speed before
+				// usage arrives. Count from the cumulative total (not per
+				// chunk) so many small deltas do not round up into an
+				// inflated live tok/s that collapses when real usage arrives.
 				n := len([]rune(text))
-				if n <= 0 {
-					n = 1
+				if n > 0 {
+					st.countedRunes += n
+					st.lastContentAt = now
 				}
-				// Heuristic: ~4 chars per token for Latin/code; count
-				// runes as a cheap upper-bound proxy but clamp to >=1.
-				tok := (n + 3) / 4
-				if tok < 1 {
+				if st.firstTokenAt.IsZero() {
+					st.firstTokenAt = now
+					res.firstContent = now
+				}
+				tok := st.countedRunes / 4
+				if tok < 1 && st.countedRunes > 0 {
 					tok = 1
 				}
-				st.countedOutput += tok
+				st.countedOutput = tok
 			}
 		}
 		if _, err := w.Write(line); err != nil {
