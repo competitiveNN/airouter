@@ -93,7 +93,7 @@ echo "[sync] fetching free model list..."
 # that was re-adjusted upstream (benchmarks get harder, leaderboards recalibrated)
 # is picked up on this run instead of lingering until the cache expires. A failed
 # refresh falls back to the last valid snapshot; it never empties the enrichment.
-ENABLE_OPENCODE_PROBE=1 "$PYTHON" "$PROJECT_DIR/fetch-free-models.py" --json --probe-auto \
+ENABLE_OPENCODE_PROBE=1 "$PYTHON" "$PROJECT_DIR/src/fetch-free-models.py" --json --probe-auto \
     --refresh-nim-specs --refresh-scores --guess-intelligence --save "$MODELS_JSON"
 
 # Multi-backup rotation: maintain config.yaml.bak and config.yaml.bak2
@@ -148,7 +148,7 @@ echo "[sync] regenerating config.yaml..."
 # provider API reports that class of failure. It is recorded in cooldowns.db,
 # which the daemon owns and acts on at request time -- the cooldown is the
 # backoff, and the sync does not second-guess it.
-if ! "$PYTHON" "$PROJECT_DIR/regenerate_config.py" --write --models "$MODELS_JSON"; then
+if ! "$PYTHON" "$PROJECT_DIR/src/regenerate_config.py" --write --models "$MODELS_JSON"; then
     echo "[sync] ERROR: regeneration failed, restoring previous config" >&2
     cp "$BACKUP1" "$PROJECT_DIR/config.yaml"
     exit 1

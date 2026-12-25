@@ -203,7 +203,7 @@ compared against `HEAD`'s. (`git am` re-creates each commit, so the resulting
 commits have different hashes — the trees are what must match, and they do.)
 The recovered tree builds, and the full test suite passes there:
 
-    go build ./... && go test -count=1 ./... && bash scripts/fuzz-gate-selftest.sh
+    (cd src && go build ./... && go test -count=1 ./...) && bash scripts/fuzz-gate-selftest.sh
 
 Use the bundle when the history itself matters: `git am` re-hashes every commit
 it replays, so a patch-recovered tree preserves the tree but none of the hashes.

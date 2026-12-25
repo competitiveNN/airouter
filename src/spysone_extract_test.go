@@ -11,7 +11,7 @@ import (
 )
 
 // loadSpysFixture reads one captured spys.one body. The bodies live in
-// testdata/proxies/ so a decode regression is pinned against the real bytes the
+// src/testdata/proxies/ so a decode regression is pinned against the real bytes the
 // site served on 2026-10-19, not a hand-simplified snippet.
 func loadSpysFixture(t *testing.T, name string) []byte {
 	t.Helper()

@@ -18,7 +18,16 @@
 #        FROZEN=1 scripts/fuzz-gate.sh     # seeds only, no fuzzing
 set -uo pipefail
 
-cd "$(git rev-parse --show-toplevel)" || exit 2
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT" || exit 2
+
+# Source layout: this repo keeps Go code in src/; synthetic fixture repos used
+# by the selftest may keep a single package at the root.
+if [ -f src/go.mod ]; then
+  GO_PKG_DIR="src"
+else
+  GO_PKG_DIR="."
+fi
 
 # Validate the duration BEFORE it reaches `go test -fuzztime`, which takes a
 # silently-invalid value and reports "invalid duration" as if it were a fuzz
@@ -172,7 +181,7 @@ for pair in "${TARGET_PAIRS[@]}"; do
   # command's status, so a failing corpus cannot be masked by the `$?` that
   # follows a bare command. The assignment is the condition, so nothing runs
   # between the test and the check that could overwrite `$?`.
-  if ! seed_out=$(go test -run "^${t}\$" -v ./... 2>&1); then
+  if ! seed_out=$(cd "$GO_PKG_DIR" && go test -run "^${t}\$" -v . 2>&1); then
     echo "$seed_out" | tail -20
     echo "::error::seed corpus failed for $t. If a crasher was found, Go has written"
     echo "::error::it to ${dir}/testdata/fuzz/${t}/ — commit it."
@@ -199,7 +208,7 @@ fuzz_phase() {
     dir="${pair%%$'\t'*}"
     t="${pair#*$'\t'}"
     echo "--- fuzzing ${t} in ${dir} for ${SECONDS_PER_TARGET}s"
-    if ! go test -run '^$' -fuzz "^${t}\$" -fuzztime "${SECONDS_PER_TARGET}s" "$dir"; then
+    if ! (cd "$GO_PKG_DIR" && go test -run '^$' -fuzz "^${t}\$" -fuzztime "${SECONDS_PER_TARGET}s" .); then
       echo "::error::$t failed in ${dir}. If Go reported a counterexample it has"
       echo "::error::written it to ${dir}/testdata/fuzz/${t}/ — commit it so it replays on"
       echo "::error::every later run. If the output above is a build or setup failure"

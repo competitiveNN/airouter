@@ -34,7 +34,7 @@ var grepPattern = regexp.MustCompile(`grep\s+-l\s+-i\s+'([^']*)'`)
 // The two guards drifted apart once: one searched for the misspelling, the
 // other for the correct word.
 func TestCINomenclatureGuardsSearchForTheMisspelling(t *testing.T) {
-	raw, err := os.ReadFile(".github/workflows/ci.yml")
+	raw, err := os.ReadFile("../.github/workflows/ci.yml")
 	if err != nil {
 		t.Skipf("ci.yml not readable: %v", err)
 	}
@@ -756,7 +756,7 @@ func TestNomenclatureNoMisspelling(t *testing.T) {
 	}
 	var violations []string
 	for _, file := range strings.Split(string(out), "\x00") {
-		if file == "" || file == "metrics_cardinality_test.go" || file == ".github/workflows/ci.yml" {
+		if file == "" || file == "metrics_cardinality_test.go" || file == "../.github/workflows/ci.yml" {
 			continue
 		}
 		data, err := os.ReadFile(file)
@@ -1041,7 +1041,7 @@ func splitSampleLine(line string) (string, map[string]string, string, error) {
 // This test reads the constants straight out of the script's source, so
 // editing one without the other fails here rather than in production.
 func TestValidateConfigRangeMatchesGo(t *testing.T) {
-	const scriptPath = "scripts/validate-config.py"
+	const scriptPath = "../scripts/validate-config.py"
 	src, err := os.ReadFile(scriptPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", scriptPath, err)

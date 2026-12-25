@@ -39,8 +39,8 @@ not uniformly Responses-capable: measured 2026-10-02, opencode's
 `/chat/completions` while answering 200 on `/responses`, and `big-pickle` is the
 other way round. Without the field the router still recovers — it flips and
 retries the same endpoint — at the cost of one failed round trip per endpoint
-per process start. `fetch-free-models.py` records the shape its probe proved,
-`regenerate_config.py` writes it, and `check-rules.py` rule 13 compares the two.
+per process start. `src/fetch-free-models.py` records the shape its probe proved,
+`src/regenerate_config.py` writes it, and `check-rules.py` rule 13 compares the two.
 Never write `protocol: chat`: absence already means it.
 
 ### Logical models

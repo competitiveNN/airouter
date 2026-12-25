@@ -134,7 +134,7 @@ APIKEY="smoke-dashboard-key"
 # stage to pick up.
 BIN="$WORK/airouter"
 note "building airouter (this is the slow part)"
-if ! ( cd "$REPO" && go build -o "$BIN" . ) 2>&1; then
+if ! ( cd "$REPO/src" && go build -o "$BIN" . ) 2>&1; then
   echo "smoke_dashboard: go build failed" >&2
   exit 2
 fi

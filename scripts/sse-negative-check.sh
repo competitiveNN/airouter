@@ -28,7 +28,7 @@ TESTS='TestStreamSSE_BuffersPreReleaseEventsUntilReleasePoint|TestStreamSSE_Wire
 
 restore() {
   if [ -n "${BACKUP:-}" ] && [ -f "$BACKUP" ]; then
-    cp "$BACKUP" proxy.go
+    cp "$BACKUP" src/proxy.go
   fi
 }
 # PRE must outlive restore() — it is the reference the restore is checked
@@ -42,15 +42,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 BACKUP=$(mktemp)
-cp proxy.go "$BACKUP"
+cp src/proxy.go "$BACKUP"
 # PRE is the file as it was BEFORE this run touched anything. It is the only
 # honest reference for "restore worked": the run must leave the working tree
 # exactly as it found it, whatever state that was.
 PRE=$(mktemp)
-cp proxy.go "$PRE"
+cp src/proxy.go "$PRE"
 
 echo "sse-negative-check: baseline (unmutated) must PASS"
-if ! go test -run "$TESTS" ./... >/dev/null 2>&1; then
+if ! (cd src && go test -run "$TESTS" ./...) >/dev/null 2>&1; then
   echo "  FAIL: the ordering tests do not pass on unmodified code." >&2
   echo "  Something is already broken; fix that before trusting this check." >&2
   restore
@@ -60,7 +60,7 @@ echo "  ok"
 
 # Prose for both outcomes, so the pre-check and the mutation cannot disagree.
 refactored() {
-  echo "  SKIP: the mutation site is no longer present in proxy.go." >&2
+  echo "  SKIP: the mutation site is no longer present in src/proxy.go." >&2
   echo "  Proxy.streamSSE has been refactored since this script was written." >&2
   echo "  The fix (flush the buffer before forwarding the releasing event) may" >&2
   echo "  have moved or changed shape — confirm the ordering contract by hand" >&2
@@ -72,18 +72,18 @@ refactored() {
 # two copies of the site string can drift apart, and when they do the pre-check
 # reports "refactored" for a site that is still present (or vice versa).
 
-echo "sse-negative-check: mutating proxy.go to reintroduce the ordering bug"
+echo "sse-negative-check: mutating src/proxy.go to reintroduce the ordering bug"
 # Capture python's exit code directly. Using `if ! cmd` would lose it, because
 # $? then reflects the negation, not the command.
 set +e
 python3 - <<'PY'
 import sys
-src = open('proxy.go').read()
+src = open('src/proxy.go').read()
 old = "			released = true\n			// The first token of this attempt is on its way to the client.\n			markFirstOutput()\n			if err := flushBuffered(); err != nil {\n				return err\n			}\n		}"
 new = "			released = true\n			// The first token of this attempt is on its way to the client.\n			markFirstOutput()\n		}"
 if old not in src:
     sys.exit(3)   # 3 = site gone, not a write failure
-open('proxy.go', 'w').write(src.replace(old, new, 1))
+open('src/proxy.go', 'w').write(src.replace(old, new, 1))
 PY
 mutate_code=$?
 set -e
@@ -100,15 +100,15 @@ esac
 # Verify the mutation actually changed something. Comparing against the backup
 # is the real test; a substring grep would also match the pre-mutation text,
 # since the "broken" form is a prefix of the "fixed" form.
-if cmp -s proxy.go "$BACKUP"; then
-  echo "  FAIL: the mutation did not change proxy.go." >&2
+if cmp -s src/proxy.go "$BACKUP"; then
+  echo "  FAIL: the mutation did not change src/proxy.go." >&2
   restore
   exit 1
 fi
 echo "  mutation applied"
 
 echo "sse-negative-check: mutated code must FAIL the ordering tests"
-if go test -run "$TESTS" ./... >/dev/null 2>&1; then
+if (cd src && go test -run "$TESTS" ./...) >/dev/null 2>&1; then
   echo "  FAIL: the ordering tests still pass with the bug reintroduced." >&2
   echo "  The guard is toothless — it does not actually protect the contract." >&2
   restore
@@ -124,9 +124,9 @@ if [ "${SKE:-0}" = "1" ]; then
 fi
 
 echo "sse-negative-check: restored code must PASS again"
-if ! go test -run "$TESTS" ./... >/dev/null 2>&1; then
-  echo "  FAIL: tests do not pass after restoring proxy.go." >&2
-  echo "  git diff proxy.go to inspect what changed." >&2
+if ! (cd src && go test -run "$TESTS" ./...) >/dev/null 2>&1; then
+  echo "  FAIL: tests do not pass after restoring src/proxy.go." >&2
+  echo "  git diff src/proxy.go to inspect what changed." >&2
   exit 1
 fi
 
@@ -137,12 +137,12 @@ fi
 # mutates -- the old check failed every run for work it had not touched, and the
 # obvious "fix" of committing first would have destroyed that work. `cmp` against
 # PRE is what the stage actually means: byte-identical to where it started.
-if ! cmp -s proxy.go "$PRE"; then
-  echo "  FAIL: proxy.go was not restored to its pre-run contents." >&2
-  git --no-pager diff --stat proxy.go >&2
+if ! cmp -s src/proxy.go "$PRE"; then
+  echo "  FAIL: src/proxy.go was not restored to its pre-run contents." >&2
+  git --no-pager diff --stat src/proxy.go >&2
   exit 1
 fi
-echo "  ok (and proxy.go is byte-identical to its pre-run contents)"
+echo "  ok (and src/proxy.go is byte-identical to its pre-run contents)"
 
 echo
 echo "sse-negative-check: PASS — the ordering guard demonstrably has teeth."

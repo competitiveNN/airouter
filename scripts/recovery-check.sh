@@ -253,12 +253,12 @@ if [ "$QUICK" -eq 1 ]; then
   printf '  --   skipping build and tests (--quick)\n'
 else
   if command -v go >/dev/null 2>&1; then
-    if go build ./... >/dev/null 2>&1; then
+    if (cd src && go build ./...) >/dev/null 2>&1; then
       ok "recovered tree builds"
     else
       bad "recovered tree does not build"
     fi
-    if go test -count=1 ./... >/dev/null 2>&1; then
+    if (cd src && go test -count=1 ./...) >/dev/null 2>&1; then
       ok "recovered tree passes its test suite"
     else
       bad "recovered tree fails its test suite"

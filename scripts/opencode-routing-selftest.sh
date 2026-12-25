@@ -51,7 +51,7 @@ command -v python3 >/dev/null || { echo "$P python3 not found" >&2; exit 1; }
 BIN="$REPO/airouter"
 if [[ ! -x "$BIN" ]]; then
   command -v go >/dev/null || { echo "$P no go toolchain to build $BIN" >&2; exit 1; }
-  ( cd "$REPO" && go build -o "$BIN" . ) || { echo "$P go build failed" >&2; exit 1; }
+  ( cd "$REPO/src" && go build -o "$BIN" . ) || { echo "$P go build failed" >&2; exit 1; }
 fi
 
 # A private skeleton so the harness's own REPO_DIR (derived from the script's

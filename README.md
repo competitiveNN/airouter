@@ -104,7 +104,7 @@ every past chat.
 ## Running it
 
 ```sh
-make build             # ./airouter
+make build             # ./airouter (builds from src/)
 make airouter-proxy    # ./airouter-proxy, the standalone per-provider proxy
 ./airouter -config config.yaml -port 8080 -api-key "$AIROUTER_API_KEY"
 ```
@@ -164,7 +164,7 @@ observed tokens-per-second and persisted error counts survive a reload.
 
 Two user units ship in `systemd/`. They assume the checkout lives at
 `~/dev/airouter` (the units use `%h`), the binary is built
-(`go build -o airouter .`), and a `.envrc` sits next to it holding the
+(`cd src && go build -o ../airouter .`), and a `.envrc` sits next to it holding the
 provider keys as `export KEY=value` lines (direnv format; gitignored).
 
 ```sh
@@ -368,7 +368,7 @@ being exported as a histogram whose finite buckets were all `0` while its own
 `config.yaml` is the output of a nightly pipeline, not a hand-edited
 file. `scripts/sync-models.sh` (the timer's unit) runs:
 
-1. **Fetch** — `fetch-free-models.py --json --probe-auto --refresh-nim-specs`
+1. **Fetch** — `src/fetch-free-models.py --json --probe-auto --refresh-nim-specs`
    pulls the free
    model listings from every provider (NVIDIA NIM, Kilocode, OpenCode,
    Google AI Studio, CommandCode), enriches each candidate
@@ -387,7 +387,7 @@ file. `scripts/sync-models.sh` (the timer's unit) runs:
    JSON API behind them: that API throttled and 404'd on spellings it had
    served before. First-seen dates are committed in
    `first-seen-cache.json`, so they survive a fresh clone.
-2. **Regenerate** — `regenerate_config.py --write` rewrites the
+2. **Regenerate** — `src/regenerate_config.py --write` rewrites the
    `models:` section deterministically (same input, same output, ~0.1s,
    no agent, no commits): profile membership (smart ≥ 15 and unbounded
    above, work ≥ 10 and ≤ 40 — anything smarter belongs to `smart`
@@ -521,9 +521,9 @@ JSON entry per endpoint with its error count, status code and last error.
 | `proxy.go` | Upstream request/stream handling, SSE framing, mid-stream failover, OpenCode attribution |
 | `metrics.go` | Metric registry, cardinality bounding, exposition |
 | `config.go` | Config schema, defaults, validation |
-| `fetch-free-models.py` | Fetches, enriches and probes the free-model list |
-| `regenerate_config.py` | Deterministic `config.yaml` generation from the fetched list |
-| `model_utils.py`, `model-tester.py` | Shared model utilities, ad-hoc model testing |
+| `src/fetch-free-models.py` | Fetches, enriches and probes the free-model list |
+| `src/regenerate_config.py` | Deterministic `config.yaml` generation from the fetched list |
+| `src/model_utils.py`, `src/model-tester.py` | Shared model utilities, ad-hoc model testing |
 | `systemd/` | User units: the daemon and the model-sync service + timer |
 | `scripts/` | Config validation, rules checker, mutation harness, sync, gates |
 | `docs/RUNBOOK.md` | Operational runbook: metrics, endpoint error state, failure modes |
@@ -552,9 +552,9 @@ process table of every push. Use a credential helper, or let git prompt.
 ```sh
 bash scripts/gate.sh                # FAST gate: the critical path, <30s (default)
 bash scripts/gate.sh full           # FULL gate: every stage, ~25min; run it when breakage is expected
-go test -race -count=1 ./...        # the Go suite; run it before committing
-gofmt -l .                          # must print nothing
-go vet ./...
+(cd src && go test -race -count=1 ./...)  # the Go suite; run it before committing
+(cd src && gofmt -l .)               # must print nothing
+(cd src && go vet ./...)
 bash scripts/smoke_dashboard.sh     # the dashboard against the real binary
 python3 scripts/run-config-tests.py # config suites; asserts a collection floor
 python3 scripts/mutation-check.py   # plants defects, proves the suites go red
@@ -604,7 +604,7 @@ Fuzzing (the binary must be built somewhere writable, and `-test.fuzz`
 needs both a matching `-test.run` and a cache directory):
 
 ```sh
-go test -c -o /tmp/fuzz/fuzz.bin . && cd /tmp/fuzz &&
+(cd src && go test -c -o /tmp/fuzz/fuzz.bin .) && cd /tmp/fuzz &&
   ./fuzz.bin -test.run '^FuzzExpositionRoundTrip$' -test.fuzz '^FuzzExpositionRoundTrip$' \
              -test.fuzzcachedir /tmp/fuzz/cache -test.fuzztime 60s
 ```

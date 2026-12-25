@@ -887,7 +887,7 @@ def test_shell_lint_notice_names_the_file_not_a_scratch_elsewhere(tmp_path):
 # serialised against each other by $PORT_LOCK, which the test below checks.
 BATCH_ALLOWLIST = {
     "go vet ./...",
-    "gofmt -l . is clean",
+    "gofmt -l src is clean",
     # The curated critical Go subset. It is the fast profile's replacement for
     # the two full suites, and it is inside the batch because it only reads the
     # tree: `go test` writes to the build cache and the test's own temp dirs,
@@ -1161,7 +1161,7 @@ def test_the_fast_profile_keeps_the_checks_that_catch_a_broken_gateway():
     for stage in (
         "go build ./...",
         "go vet ./...",
-        "gofmt -l . is clean",
+        "gofmt -l src is clean",
         "go test -critical",
         "shell-lint",
         "shell-lint-control",

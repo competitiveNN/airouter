@@ -12,8 +12,8 @@ def go_test(pattern: str, timeout: int = 120):
     env = os.environ.copy()
     env["PATH"] = "/var/home/fra/.local/gosdk/go/bin:" + env.get("PATH", "")
     return subprocess.run(
-        [GO, "test", "-run", pattern, "-count=1", "-timeout", f"{timeout}s", "."],
-        cwd=str(REPO), capture_output=True, text=True, env=env,
+        [GO, "test", "-run", pattern, "-count=1", "-timeout", f"{timeout}s", "./..."],
+        cwd=str(REPO / "src"), capture_output=True, text=True, env=env,
     )
 
 

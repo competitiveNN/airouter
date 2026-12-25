@@ -92,6 +92,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+SRC = REPO / 'src'
 
 # A suite run that takes longer than this is a hang, not a slow pass. Every
 # failure seen while building this was a timeout, and the default gate budget is
@@ -148,7 +149,7 @@ class Mutation:
 MUTATIONS: list[Mutation] = [
     Mutation(
         "stale verdict still trusted",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "        if age_days <= AUTO_PROBE_MAX_AGE_DAYS:",
         "        if True:",
         "A probe verdict older than the window would stay actionable "
@@ -157,7 +158,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "untimestamped verdict trusted",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "    if rec is not None and rec.verified is not None and rec.probe_checked_at is not None:",
         "    if rec is not None and rec.verified is not None:",
         "A `verified` with no timestamp would count as evidence, so a "
@@ -165,7 +166,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "dead verdict still trusted",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "    if state == 'dead':",
         "    if False:",
         "A probe verdict of `dead` would be ignored, so a router the provider "
@@ -174,7 +175,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "comment preservation dropped",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "if state == 'unknown' and previous is not None and previous[:2] == (provider, model):",
         "if False:",
         "An unverifiable run would rewrite a recorded 'probed live' into "
@@ -182,7 +183,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "preservation ignores an endpoint change",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "previous[:2] == (provider, model):",
         "previous[:2] == (provider, model) and False:",
         "A kilocode terminator would inherit a comment naming opencode — the "
@@ -190,7 +191,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "comment loses its hash on re-read",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "                entry[2] = mod.group(2) or ''",
         "                entry[2] = (mod.group(2) or '').lstrip('#').strip()",
         "A preserved comment written back bare is a YAML syntax error, not a "
@@ -198,7 +199,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "bare-hash comment no longer parsed",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "            mod = re.match(r'^\\s+model: (\\S+)(?:\\s+(#.*))?$', line)",
         "            mod = re.match(r'^\\s+model: (\\S+)(?:\\s+# (.*))?$', line)",
         "Requiring '# ' means a comment that is a bare '#' is not recognised, so "
@@ -206,7 +207,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "date parser loses fractional seconds",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "        try:\n            parsed = datetime.fromisoformat(s.replace(\"Z\", \"+00:00\"))",
         "        try:\n            parsed = None",
         "Every probe verdict would parse as no timestamp, so the whole guard "
@@ -214,7 +215,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "abbreviations re-enabled",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "        allow_abbrev=False,",
         "        allow_abbrev=True,",
         "`--model` would be accepted as `--models`, so a typo'd flag exits 0 "
@@ -222,7 +223,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "--write no longer required",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "    if not write:",
         "    if False:",
         "A dry run would rewrite a hand-maintained config.",
@@ -244,7 +245,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "probe record dedupe removed",
-        "fetch-free-models.py",
+        "src/fetch-free-models.py",
         '    by_id = {(m.get("provider"), m.get("id")): m for m in models}',
         "    by_id = {}",
         "Each --probe-auto run would append another record per router, and the "
@@ -252,7 +253,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "SKIP_AUTO_PROBE ignored",
-        "fetch-free-models.py",
+        "src/fetch-free-models.py",
         '    if env.get("SKIP_AUTO_PROBE") == "1":',
         "    if False:",
         "The offline path would touch the network, so CI and fixture runs "
@@ -260,7 +261,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "probe falls back to the listing timeout",
-        "fetch-free-models.py",
+        "src/fetch-free-models.py",
         "        with open_url(req, timeout=PROBE_TIMEOUT) as resp:",
         "        with open_url(req, timeout=TIMEOUT) as resp:",
         "A probe would wait on the listing fetcher's timeout instead of the "
@@ -268,7 +269,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "unknown verdict stamps verified=false",
-        "fetch-free-models.py",
+        "src/fetch-free-models.py",
         '        else:\n            record.pop("verified", None)',
         '        else:\n            record["verified"] = False',
         "A 429 or timeout would be recorded as a confirmed refusal, and the "
@@ -276,7 +277,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "probe transport errors escape",
-        "fetch-free-models.py",
+        "src/fetch-free-models.py",
         "    except Exception as e:  # noqa: BLE001 - a probe must not lose the model list",
         "    except ZeroDivisionError as e:  # noqa: BLE001",
         "An ssl.SSLError or RemoteDisconnected would abort the nightly sync "
@@ -284,7 +285,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "once-ever verdict expires",
-        "fetch-free-models.py",
+        "src/fetch-free-models.py",
         "        live[model_id] = entry\n    return live",
         "        checked = datetime.fromisoformat(str(entry.get(\"checked_at\", \"\")).replace(\"Z\", \"+00:00\"))\n"
         "        if (datetime.now(UTC) - checked).total_seconds() > 24 * 3600:\n"
@@ -300,7 +301,7 @@ MUTATIONS: list[Mutation] = [
     # the wire shape it refuses.
     Mutation(
         "protocol dropped from the emitter",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "        protocol = _normalize_protocol(entry.get('protocol'))\n        if protocol and protocol != 'chat':\n            lines.append(f\"{' ' * (indent + 2)}protocol: {protocol}\")",
         "        protocol = None",
         "A responses-only endpoint goes back to POST /chat/completions and 400s "
@@ -308,7 +309,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "configured protocol not preserved",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "        protocol = m.protocol or protocols.get((provider, m.id))",
         "        protocol = m.protocol",
         "The generator owns the whole models section, so a field it cannot "
@@ -345,7 +346,7 @@ MUTATIONS: list[Mutation] = [
     # wrongly. Nothing but a test can tell.
     Mutation(
         "vision field dropped from the emitter",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "        lines.append(f\"{' ' * (indent + 2)}vision: {str(entry['vision']).lower()}\")",
         "        pass  # vision no longer emitted",
         "Capability-aware routing reads vision: an absent flag is read as "
@@ -354,7 +355,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "intelligence field dropped from the emitter",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "            lines.append(f\"{' ' * (indent + 2)}intelligence: {score:.1f}\")",
         "            pass  # intelligence no longer emitted",
         "An endpoint with no intelligence is excluded from initial-session "
@@ -362,7 +363,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "smart floor lowered",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "            if m.score is not None and m.score >= 15 and m.is_chain_candidate\n"
         "            and not m.is_large_profile_only]",
         "            if m.score is not None and m.score >= 10 and m.is_chain_candidate\n"
@@ -372,7 +373,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "work floor lowered",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "            if m.score is not None and m.score >= 10\n"
         "            and not m.is_excluded and m.is_chain_candidate\n"
         "            and not m.is_large_profile_only\n"
@@ -386,7 +387,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "work ceiling dropped",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "            and not m.is_large_profile_only\n"
         "            and m.score <= WORK_MAX_INTELLIGENCE]",
         "            and not m.is_large_profile_only]",
@@ -396,7 +397,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "large ceiling dropped",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "                      and m.is_chain_candidate\n"
         "                      and m.score <= WORK_MAX_INTELLIGENCE)]",
         "                      and m.is_chain_candidate)]",
@@ -405,7 +406,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "ceiling value inflated",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "WORK_MAX_INTELLIGENCE = 40.0",
         "WORK_MAX_INTELLIGENCE = 55.0",
         "Every frontier model in the list would qualify for the workhorse tiers "
@@ -413,7 +414,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "chain order reversed",
-        "regenerate_config.py",
+        "src/regenerate_config.py",
         "        models.sort(\n"
         "            key=lambda x: (\n"
         "                x.score or 0,\n"
