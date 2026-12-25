@@ -1719,6 +1719,11 @@ func TestChatPageBenchmarkDownload(t *testing.T) {
 		"Download results",
 		"benchmark-",
 		".md",
+		// The filename carries the concurrency so runs at different
+		// parallelism download as distinct files instead of colliding
+		// on benchmark-<model>.md.
+		"-concurrency-",
+		"'benchmark-' + model + '-concurrency-' + concurrency + '.md'",
 		"text/markdown;charset=utf-8",
 		"| Depth | Context (tokens) | TTFT | Prefill | Decode |",
 		"|------:|-----------------:|-----:|--------:|-------:|",

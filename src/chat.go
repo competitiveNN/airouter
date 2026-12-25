@@ -2783,7 +2783,8 @@ function benchMarkdown(result) {
 function benchDownloadName(result) {
   var model = String((result && result.model) || 'benchmark').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
   if (!model) model = 'benchmark';
-  return 'benchmark-' + model + '.md';
+  var concurrency = Number(result && result.concurrency) || 1;
+  return 'benchmark-' + model + '-concurrency-' + concurrency + '.md';
 }
 
 function benchDownload(result) {
