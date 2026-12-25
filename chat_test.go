@@ -612,6 +612,69 @@ func TestChatProxyLiveStatsCleanFramingDuringReasoning(t *testing.T) {
 	}
 }
 
+// TestChatProxyStreamingFinalDecodeNotDeflatedByTailSilence is the regression
+// for "decode tok/s is high while streaming but drops on finish": the
+// decode window must end at the last content token, not at stream teardown.
+// A trailing silence after the last content (usage/[DONE] delay, network
+// tail) must not deflate the final tok/s below the live rate.
+func TestChatProxyStreamingFinalDecodeNotDeflatedByTailSilence(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		flusher := w.(http.Flusher)
+		// Emit content steadily, then go silent before closing the stream.
+		// 4 deltas * "one two three four" (~4 tokens each by heuristic) = 16 tokens.
+		for i := 0; i < 4; i++ {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"one two three four \"}}]}\n\n")
+			flusher.Flush()
+			time.Sleep(120 * time.Millisecond)
+		}
+		// Trailing silence: generation is over but the stream lingers.
+		time.Sleep(700 * time.Millisecond)
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":16}}\n\n")
+		flusher.Flush()
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	g := newChatTestGateway(t)
+	payload := `{"endpoint":{"url":"` + upstream.URL + `/v1"},"model":"smart","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	g.HandleWebChatCompletions(rec, chatTestRequest(t, http.MethodPost, "/chat/completions", payload))
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	evs := chatStatsEvents(rec.Body.String())
+	if len(evs) < 2 {
+		t.Fatalf("expected live+final stats events, got %d: %+v", len(evs), evs)
+	}
+	var lastLive chatStats
+	var sawLive bool
+	for _, ev := range evs {
+		if !ev.Final && ev.DecodeTPS > 0 {
+			lastLive = ev
+			sawLive = true
+		}
+	}
+	if !sawLive {
+		t.Fatalf("expected at least one live decode event, got %+v", evs)
+	}
+	final := evs[len(evs)-1]
+	if !final.Final {
+		t.Fatalf("last event not final: %+v", final)
+	}
+	if final.OutputTokens != 16 {
+		t.Fatalf("final output_tokens=%d want 16", final.OutputTokens)
+	}
+	// The trailing 700ms silence must not deflate final decode below the
+	// live rate. Allow generous tolerance for scheduler jitter, but a
+	// tail-deflated final would be ~half (or worse) of live.
+	if final.DecodeTPS < lastLive.DecodeTPS*0.60 {
+		t.Fatalf("final decode tok/s deflated by trailing silence: live=%.2f final=%.2f (events=%+v)", lastLive.DecodeTPS, final.DecodeTPS, evs)
+	}
+}
+
 // TestChatProxyResponsesStreamingMetrics covers the Responses
 // API grammar: text deltas in response.output_text.delta events
 // and usage nested inside response.completed.
