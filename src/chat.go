@@ -2871,15 +2871,14 @@ function benchMax(list) {
 // tokens per second) in a table in the chat. Running N
 // requests at the same depth is what makes the numbers
 // comparable: the prefill and decode columns are
-// aggregate throughput — the total tokens per second
-// the endpoint produced with N requests in flight — so
-// the figure rises when the provider is the same and
-// the load is higher. TTFT is the mean across the N
-// requests. The Benchmark button becomes Stop for the
-// duration; Stop (that button or the dedicated one)
-// aborts every in-flight depth. A depth that fails (a
-// 64k prompt exceeds the model's context, say) shows its
-// error in the table and the run continues.
+// aggregate throughput — total tokens over the batch's wall
+// time — so they describe the endpoint whether the server
+// runs the requests in parallel or serializes them. TTFT is
+// the mean across the N requests. The Benchmark button
+// becomes Stop for the duration; Stop (that button or the
+// dedicated one) aborts every in-flight depth. A depth that
+// fails (a 64k prompt exceeds the model's context, say)
+// shows its error in the table and the run continues.
 function runBenchmark() {
   if (benchRunning) {
     stopBenchmark();
@@ -3012,21 +3011,45 @@ function runBenchmark() {
       if (samples.length) {
         var contextTokens = benchMax(samples.map(function (s) { return s.context_tokens; }));
         var ttft = benchMean(samples.map(function (s) { return s.ttft_ms; }));
-        var prefill = benchMean(samples.map(function (s) { return s.prefill_tokens_per_sec; }));
-        var decode = benchMean(samples.map(function (s) { return s.decode_tokens_per_sec; }));
+        // Aggregate throughput is measured over the batch's wall
+        // time, not mean(per-request rate) x N, so the number is
+        // correct whether the server runs requests in parallel or
+        // serializes them: total tokens / total wall time. All
+        // requests fire together, so prefill spans the last first
+        // token and decode spans first-first-token to last finish.
+        var totalContext = 0;
+        var maxTtft = 0;
+        var minTtft = 0;
+        var haveMin = false;
+        var maxElapsed = 0;
+        var totalOutput = 0;
+        for (var si = 0; si < samples.length; si++) {
+          var ss = samples[si];
+          totalContext += (ss.context_tokens || 0);
+          if (ss.ttft_ms > maxTtft) maxTtft = ss.ttft_ms;
+          if (!haveMin || ss.ttft_ms < minTtft) { minTtft = ss.ttft_ms; haveMin = true; }
+          if (ss.elapsed_ms > maxElapsed) maxElapsed = ss.elapsed_ms;
+          totalOutput += (ss.output_tokens || 0);
+        }
+        var prefill = (maxTtft > 0) ? (totalContext / (maxTtft / 1000)) : 0;
+        var decodeWall = maxElapsed - minTtft;
+        var decode = (decodeWall > 0 && totalOutput > 0) ? (totalOutput / (decodeWall / 1000)) : 0;
+        if (decode === 0) {
+          decode = benchMean(samples.map(function (s) { return s.decode_tokens_per_sec; }));
+        }
         cells[1].textContent = fmtInt(contextTokens);
         cells[2].textContent = ttft ?
           fmtInt(Math.round(ttft)) + ' ms' : '—';
         cells[3].textContent = prefill ?
-          Math.round(prefill * (benchConcurrency > 1 ? benchConcurrency : 1)) + ' t/s' : '—';
+          Math.round(prefill) + ' t/s' : '—';
         cells[4].textContent = decode ?
-          Math.round(decode * (benchConcurrency > 1 ? benchConcurrency : 1)) + ' t/s' : '—';
+          Math.round(decode) + ' t/s' : '—';
         benchStoreRow(depthIdx, {
           state: 'ok',
           context_tokens: contextTokens,
           ttft_ms: Math.round(ttft),
-          prefill_tokens_per_sec: prefill * (benchConcurrency > 1 ? benchConcurrency : 1),
-          decode_tokens_per_sec: decode * (benchConcurrency > 1 ? benchConcurrency : 1)
+          prefill_tokens_per_sec: prefill,
+          decode_tokens_per_sec: decode
         });
       }
       startOne();
