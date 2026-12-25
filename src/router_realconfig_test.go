@@ -14,7 +14,7 @@ import (
 // of each chain. This is the end-to-end check that the intelligence field is
 // populated and that the rotation has something to rotate over.
 func TestRealConfigInitialSpread(t *testing.T) {
-	raw, err := os.ReadFile("config.yaml")
+	raw, err := os.ReadFile("../config.yaml")
 	if err != nil {
 		t.Skipf("config.yaml not available: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestRealConfigInitialSpread(t *testing.T) {
 //   - a single-key NVIDIA or CommandCode endpoint left a 429 with nowhere to
 //     fall through to.
 func TestRealConfigChainInvariants(t *testing.T) {
-	raw, err := os.ReadFile("config.yaml")
+	raw, err := os.ReadFile("../config.yaml")
 	if err != nil {
 		t.Skipf("config.yaml not available: %v", err)
 	}

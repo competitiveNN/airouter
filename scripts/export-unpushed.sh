@@ -60,7 +60,7 @@ echo
 echo "verify before relying on these:"
 echo "  git clone <repo> /tmp/check && cd /tmp/check"
 echo "  git fetch <abs-path>/dist/airouter-unpushed.bundle 'refs/heads/$EXPORT_REF:refs/heads/fb'"
-echo "  git checkout fb && go build ./... && go test ./..."
+echo "  git checkout fb && (cd src && go build ./... && go test ./...)"
 echo
 echo "note: $EXPORT_REF was a temporary local ref, created only so the bundle"
 echo "has a name git fetch can resolve. It is not a branch on your machine."

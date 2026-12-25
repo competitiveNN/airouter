@@ -44,25 +44,25 @@ jobs:
           cache: true
 
       - name: build
-        run: go build ./...
+        run: cd src && go build ./...
 
       - name: vet
-        run: go vet ./...
+        run: cd src && go vet ./...
 
       # gofmt drift is semantically a no-op but hides real diffs, so it is
-      # gated rather than left to rot. Fix with: gofmt -w *.go
+      # gated rather than left to rot. Fix with: (cd src && gofmt -w .)
       - name: gofmt
         run: |
-          unformatted=$(gofmt -l .)
+          unformatted=$(gofmt -l src)
           if [ -n "$unformatted" ]; then
             echo "::error::these files are not gofmt-clean:"
             echo "$unformatted"
-            echo "run: gofmt -w ."
+            echo "run: (cd src && gofmt -w .)"
             exit 1
           fi
 
       - name: test
-        run: go test -race ./...
+        run: cd src && go test -race ./...
 
       # The suite has a size, and `go test` cannot report that it changed.
       #
@@ -270,7 +270,7 @@ jobs:
         run: python3 scripts/mutation-check.py
 
       - name: compile python scripts
-        run:           python3 -m py_compile fetch-free-models.py regenerate_config.py model_utils.py scripts/validate-config.py scripts/check-rules.py scripts/sse-check.py scripts/fake-sse-upstream.py
+        run:           python3 -m py_compile src/fetch-free-models.py src/regenerate_config.py src/model_utils.py src/model_blacklist.py scripts/validate-config.py scripts/check-rules.py scripts/sse-check.py scripts/fake-sse-upstream.py
 
       # Nomenclature guard: prevent "airrouter" misspelling (must be "airouter").
       # Runs in both go and config jobs so any new occurrence is caught at PR time.
@@ -347,13 +347,13 @@ jobs:
 
       - name: start gateway
         run: |
-          go build -o /tmp/airouter .
+          cd src && go build -o /tmp/airouter .
           # FAKE_KEY is what the fixture's api_key_env names. It is set so the
           # upstream request carries an Authorization header, matching a real
           # deployment — Config.validate does not require it and the fake
           # upstream ignores it, so this is realism, not a dependency.
           setsid env FAKE_KEY=ci-fake-key /tmp/airouter \
-            -config testdata/ci-config.yaml -port 9090 \
+            -config "$GITHUB_WORKSPACE/src/testdata/ci-config.yaml" -port 9090 \
             -api-key ci-test-key > /tmp/airouter.log 2>&1 < /dev/null &
           echo $! > /tmp/airouter.pid
           for i in $(seq 1 100); do

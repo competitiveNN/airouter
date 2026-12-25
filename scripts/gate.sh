@@ -591,7 +591,7 @@ echo ""
 # that produces a corrupt copy and a failure that has nothing to do with the
 # code, and it is invisible afterwards. So the build runs first, alone, and the
 # batch opens behind it.
-run "go build ./..."          go build ./...
+run "go build ./..."          go build -C "$REPO/src" -o "$REPO/airouter" .
 
 # ---- WHY THE READ-ONLY STAGES RUN CONCURRENTLY ---------------------------
 #
@@ -626,7 +626,7 @@ run "go build ./..."          go build ./...
 #     against nothing else, which is exactly what running them one after
 #     another did.
 #   EXCLUSIVE -- writes into the working tree. doc-verify-selftest rewrites
-#     dist/README.md, sse-negative-check rewrites proxy.go, config pytest
+#     dist/README.md, sse-negative-check rewrites src/proxy.go, config pytest
 #     rewrites three tracked sources, mutation-check plants defects, doc-verify
 #     rewrites the dist bundle and patch, and recovery-check must read the
 #     artifacts after that. None of them may share the run with another stage
@@ -639,8 +639,8 @@ run "go build ./..."          go build ./...
 # is what enforces that, and scripts/test_gate_invariants.py drives it.
 gate_batch_begin
 
-run "go vet ./..."           go vet ./...
-fmt_ok "gofmt -l . is clean"  gofmt -l .
+run "go vet ./..."           bash -c 'cd "$1/src" && go vet ./...' _ "$REPO"
+fmt_ok "gofmt -l src is clean"  bash -c 'cd "$1/src" && gofmt -l .' _ "$REPO" 
 
 # ---- THE CRITICAL GO SUBSET (fast profile) -------------------------------
 #
@@ -680,7 +680,7 @@ fmt_ok "gofmt -l . is clean"  gofmt -l .
 # time -- a typo would make this stage a green no-op, which is the most
 # expensive kind of silent failure.
 GATE_CRITICAL_TESTS='TestE2E500FallbackNeverReturns500|TestE2EStreaming500FallbackNeverReturns500|TestE2EResponses500FallbackNeverReturns500|TestE2EResponsesSurfaceNeverReturns500|TestE2EResponsesSurfaceStreamingNeverReturns500|TestE2EDialRefusedNeverReturns500|TestE2EDialRefusedFailoverReasonIsTransport|TestE2EStreamingResetReplays|TestE2EFailoverReasonInstrumented|TestE2EFallbackLogLinePresent|TestE2EMidStreamFallbackLogLinePresent|TestIsRetryableForChain|TestFailoverReason|TestRouterScoreBreakdown|TestScoreNeverImproves|TestRepeatedErrorsDemoteScore|TestRecordSuccessRestoresRank|TestHostPenaltySurvives|TestDashboardChainCard|TestStreamSSE|TestSelectEndpoint|TestRouterSelectEndpoint|TestInitialPick|TestEstimateTokensFromBody|TestEstimateChatTokens|TestDefaultMaxTokens|TestBodySessionID|TestApplyAttemptTimeouts|TestFallbackBudget|TestBudgetStateAllows|TestBudgetStateScaled|TestAllDeadChainCycles|TestExhaustedSessionCycles|TestVisionChainStatus|TestUpstreamFailureMessage|TestMetricsOverflow|TestMetricsLabel|TestLabelEscape|TestHistogramInvariant|TestFullExposition|TestGoldenExpositions|TestSuccessRateIsNotPinned|TestAttemptHistoryStaysBounded|TestPersistedSaturatedRow'
-run "go test -critical" go test -run "$GATE_CRITICAL_TESTS" -count=1 ./...
+run "go test -critical" bash -c 'cd "$1/src" && go test -run "$2" -count=1 ./...' _ "$REPO" "$GATE_CRITICAL_TESTS" 
 
 # `go test` without -race and with it, because the race detector changes the
 # timing and a suite that only ever runs one way has not been run both ways.
@@ -688,13 +688,13 @@ run "go test -critical" go test -run "$GATE_CRITICAL_TESTS" -count=1 ./...
 # the race detector's value is in catching a race that a normal run cannot
 # see -- which is worth doing when something is EXPECTED to be broken, not on
 # every keystroke.
-run_full "go test -count=1"       go test -count=1 ./...
-run_full "go test -race -count=1" go test -race -count=1 ./...
+run_full "go test -count=1"       bash -c 'cd "$1/src" && go test -count=1 ./...' _ "$REPO" 
+run_full "go test -race -count=1" bash -c 'cd "$1/src" && go test -race -count=1 ./...' _ "$REPO" 
 # Chaotic load tests are timing sensitive — the stall and mid-stream-reset
 # paths rely on per-attempt timeouts that can race with the scheduler under
 # heavy load. Run them five times so a per-run timing-dependent flake is
 # surfaced rather than being smoothed over by a single green pass.
-run_full "chaos-load-stability"  go test -run 'TestE2EChaotic' -count=5 -timeout=600s ./...
+run_full "chaos-load-stability"  bash -c "cd \"$1/src\" && go test -run 'TestE2EChaotic' -count=5 -timeout=600s ./..." _ "$REPO" 
 # ------------------------------------------------------------ self-tests ----
 run "fuzz-gate-selftest"         bash "$REPO/scripts/fuzz-gate-selftest.sh"
 run "dist-freshness-selftest"    bash "$REPO/scripts/dist-freshness-selftest.sh"
@@ -826,7 +826,7 @@ gate_batch_end
 #
 #   doc-verify-selftest   rewrites dist/README.md and restores it. It runs first
 #                         in this section because it writes tracked content.
-#   sse-negative-check    rewrites proxy.go and restores it. It must not overlap
+#   sse-negative-check    rewrites src/proxy.go and restores it. It must not overlap
 #                         a `go test` run, which compiles that same file.
 #   config pytest         rewrites three tracked sources with identical
 #                         content.

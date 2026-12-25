@@ -113,7 +113,7 @@ command -v go >/dev/null 2>&1 || { echo "smoke-opencode-serve: go not found" >&2
 
 BIN="$WORK/opencode-serve"
 note "building opencode-serve"
-if ! ( cd "$REPO" && go build -tags opencode_serve -o "$BIN" . ) 2>&1; then
+if ! ( cd "$REPO/src" && go build -tags opencode_serve -o "$BIN" . ) 2>&1; then
   echo "smoke-opencode-serve: build failed" >&2
   exit 2
 fi

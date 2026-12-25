@@ -15,7 +15,7 @@ from typing import Any
 # path made load_cache() blow up with `AttributeError: 'list' object has no
 # attribute 'get'` on every sync, and it surfaced as an opaque
 # "airouter-model-sync.service failed" rather than a cache-staleness no-op.
-CACHE_FILE = Path(__file__).resolve().parent / "aa-enrichment-cache.json"
+CACHE_FILE = Path(__file__).resolve().parent.parent / "aa-enrichment-cache.json"
 CACHE_TTL_HOURS = 24
 
 # Models to hide — specialized, outdated, or low-quality models

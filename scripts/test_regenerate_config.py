@@ -26,7 +26,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = REPO / "config.yaml"
-GENERATOR = REPO / "regenerate_config.py"
+GENERATOR = REPO / "src" / "regenerate_config.py"
 
 
 def _load_generator():

@@ -119,11 +119,11 @@ sys.exit(0 if s.connect_ex(('127.0.0.1', int(sys.argv[1]))) == 0 else 1)
 }
 
 # The binary is a gitignored build artifact, so building it here cannot move the
-# gate's tree fingerprint. `go build ./...` does not produce it.
+# gate's tree fingerprint. `go build` from the repo root does not produce it.
 if [[ ! -x "$BIN" ]]; then
   command -v go >/dev/null 2>&1 || skip "no go toolchain to build $BIN"
   echo "building $BIN ..."
-  ( cd "$REPO_DIR" && go build -o "$BIN" . ) || { echo "go build failed" >&2; exit 1; }
+  ( cd "$REPO_DIR/src" && go build -o "$BIN" . ) || { echo "go build failed" >&2; exit 1; }
 fi
 [[ -x "$BIN" ]] || { echo "no airouter binary at $BIN" >&2; exit 1; }
 [[ -r "$FIXTURE" ]] || { echo "missing fixture $FIXTURE" >&2; exit 1; }

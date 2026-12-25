@@ -116,7 +116,7 @@ func TestHandleAdminChainsRejectsEmptyChain(t *testing.T) {
 // /admin/chains persisted the test's 2-model stub over the repo-root config.
 // The PUT must persist only to the gateway's own (temp) config path.
 func TestHandleAdminChainsPutNeverTouchesRepoConfig(t *testing.T) {
-	const repoConfig = "config.yaml"
+	const repoConfig = "../config.yaml"
 	before, beforeErr := os.ReadFile(repoConfig)
 
 	cfg := &Config{

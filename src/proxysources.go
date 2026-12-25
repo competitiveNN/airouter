@@ -11,7 +11,7 @@ package main
 // <td>1.2.3.4</td><td>8080</td> adjacency that none of those sites emit.
 //
 // Verification of all six sources was done live on 2026-10-19 against captured
-// bodies in testdata/proxies/; see proxy_source_test.go for the counts each
+// bodies in src/testdata/proxies/; see proxy_source_test.go for the counts each
 // extractor must hit.
 
 import (
@@ -80,7 +80,7 @@ type proxySource struct {
 
 // defaultProxySources is the built-in source list. Proxy lists are long-lived
 // and frequently updated, so they belong in the repo rather than in a file only
-// one machine happens to have; docs/proxy_sources.txt keeps the same list in a
+// one machine happens to have; ../docs/proxy_sources.txt keeps the same list in a
 // human-readable form for reference.
 var defaultProxySources = []proxySource{
 	{

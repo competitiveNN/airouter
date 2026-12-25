@@ -15,7 +15,7 @@ import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parent.parent
 BLACKLIST_FILE = REPO / "blacklisted-models.json"
 # Current state store. The constant keeps its historical name so the fetcher's
 # import does not need a second spelling.

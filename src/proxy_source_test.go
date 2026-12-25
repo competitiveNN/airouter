@@ -656,10 +656,10 @@ func TestLoadSourcesWithoutFileUsesBuiltins(t *testing.T) {
 	}
 }
 
-// TestSourcesReferenceDocIsInSync keeps docs/proxy_sources.txt honest: it is
+// TestSourcesReferenceDocIsInSync keeps ../docs/proxy_sources.txt honest: it is
 // the human-readable copy of the built-in list, so it must name the same URLs.
 func TestSourcesReferenceDocIsInSync(t *testing.T) {
-	body, err := os.ReadFile(filepath.Join("docs", "proxy_sources.txt"))
+	body, err := os.ReadFile(filepath.Join("..", "docs", "proxy_sources.txt"))
 	if err != nil {
 		t.Fatalf("read reference doc: %v", err)
 	}
@@ -671,7 +671,7 @@ func TestSourcesReferenceDocIsInSync(t *testing.T) {
 	}
 	for _, url := range defaultProxySourceURLs() {
 		if !doc[url] {
-			t.Errorf("docs/proxy_sources.txt is missing built-in source %s", url)
+			t.Errorf("../docs/proxy_sources.txt is missing built-in source %s", url)
 		}
 	}
 	if len(doc) != len(defaultProxySources) {

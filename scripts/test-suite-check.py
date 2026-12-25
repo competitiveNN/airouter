@@ -64,7 +64,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parent.parent
+ROOT = REPO / "src"
 BASELINE = Path(__file__).resolve().parent / "test-suite-baseline.txt"
 
 VERBOSE = "--verbose" in sys.argv
