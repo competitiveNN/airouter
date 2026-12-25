@@ -1,48 +1,55 @@
 # Free-tier / free-quota provider catalog (airouter)
 
-Date: 2026-12-25. Source: [OmniRoute FREE_TIERS.md v3.8.57](https://github.com/cheaper-inference/OmniRoute/blob/release/v3.8.57/docs/reference/FREE_TIERS.md#how-we-count) (catalog audited 2026-12-16 + Removed ledger + ToS/freeNote), cross-checked against airouter code/config and primary provider docs. ToS/avoid **not** used as an exclusion; KYC/phone/real-name/credit gates and proxy/resale terms are operator acceptance, not translation work.
+Date: 2026-12-25. Source consulted: [OmniRoute FREE_TIERS.md v3.8.57](https://github.com/cheaper-inference/OmniRoute/blob/release/v3.8.57/docs/reference/FREE_TIERS.md#how-we-count) (per-provider catalog + Removed ledger + notes; fetched 2026-12-25), cross-checked against airouter code/config (`responses_outbound.go` protocolFor, `config.go` auth) and provider docs.
 
-Use this as a registration shortlist: **COMPAT** entries can be added as zero-code custom providers (OpenAI-style endpoint + key). **INTEGRATED** are already wired. **TRANSLATE** need protocol/auth work in airouter first.
+**Goal filter (this doc):** providers worth adding to airouter = **no usable OpenAI-compatible API** (so API translation/integration is required) AND **high probability of remaining active long-term** (exclude acquisition/bankruptcy/shutdown/near-term collapse). **ToS/avoid/caution in the source is ignored** per the goal. Recurring/ongoing quota is noted but is not the selection criterion.
 
 **Legend**
 - **INTEGRATED** — already in airouter `config.yaml`.
-- **COMPAT** — OpenAI-style `/v1/chat/completions` (or Responses) surface, or an OpenAI-compatible gateway; **zero-code custom-provider add, no translator**. Verify exact base URL / key env / model ids at add time.
-- **TRANSLATE** — non-compat private/web protocol or special auth glue (needs code/auth work in airouter).
-- **ENDED** — free tier ended / service shut / removed (F2). ToS removal does not resurrect.
-- **SEARCH/MEDIA/SELF-HOST** — not chat completions; separate API category or self-hosted, out of chat-fallback scope.
-- **VERIFY** — protocol, free status, or longevity not confirmed this pass.
+- **COMPAT** — OpenAI-compatible chat/responses surface or compat gateway; **already supported by airouter, zero-code add** (excluded from “worth adding / needs translation”).
+- **TRANSLATE (worth adding)** — no usable OpenAI-compat surface; needs translation/auth integration; passes long-term stability screen.
+- **ENDED / unstable** — free tier ended / shut / removed, or near-term collapse risk (F2 exclude).
+- **SEARCH/MEDIA/SELF-HOST** — not chat completions.
+- **VERIFY** — protocol/free/longevity not confirmed.
 
 ---
 
 ## A. INTEGRATED (airouter `config.yaml`)
 `commandcode` (custom `commandcode` protocol), `gemini` (`generativelanguage.googleapis.com/v1beta/openai`, 5 keys), `kilo-gateway` / `kilocode` (`api.kilo.ai`, `x-api-key`), `nvidia` (`integrate.api.nvidia.com/v1`, 3 keys), `ollama` (`ollama.com/v1` — NOTE: OmniRoute says Ollama cloud free tier ended 2026-11-09; verify that account's plan/billing), `opencode` (`opencode.ai/inference/openai/v1`).
 
-## B. TRANSLATE / special integration (non-compat; needs code/auth work)
-Tier 1: `agy`, `kiro`, `gigachat` (OAuth2 30-min token + `RqUID` + custom RU root CA; body is OpenAI-shaped but auth is not zero-code).
-Tier 2 web wrappers: `duckduckgo-web`, `muse-spark-web`.
-Tier 3 best-effort/watch web & keyless wrappers: `t3-web`, `veoaifree-web`, `uncloseai`-class long-tail.
+## B. TRANSLATE — worth adding (no OpenAI-compat; stable; needs integration)
 
-## C. COMPAT — zero-code add (OpenAI-compatible; no implementation needed)
+| Tier | Provider | API shape / translation needed | Long-term stability (F2) | Notes |
+|---|---|---|---|---|
+| 1 | `agy` (Google Antigravity) | Private Cloud Code `v1internal` envelope (`project/model/request/requestType/userAgent/requestId`) + Google OAuth2 PKCE access/refresh; Gemini thought-signature/function encoding. Not the Gemini OpenAI-compat endpoint. | **Pass** — Google/Alphabet. | Unofficial/private; version-pinned; quota/offer can change (not vendor instability). |
+| 1 | `kiro` (Amazon Kiro / CodeWhisperer-Q) | CodeWhisperer/Q streaming `GenerateAssistantResponse` (EventStream binary) on `q.*.amazonaws.com`/`codewhisperer.*`/`runtime.*.kiro.dev` + AWS OIDC/Bearer, profile-ARN/region/UA headers, token refresh. | **Pass** — Amazon/AWS. | Unofficial/private; host/model-set migration observed (CodeWhisperer→Q); credits modest. `amazon-q` (same family) excluded: new free signups stopped 2026-05-15. |
+| 1 | `gigachat` (Sber) | Chat body is OpenAI-shaped, but **auth is not**: OAuth2 Basic→30-min access token (`ngw.devices.sberbank.ru:9443/api/v2/oauth`) + per-request `RqUID`/scope + RU MinTsifry root CA. airouter supports only bearer/raw/x-api-key. | **Pass** — Sber (state-linked, systemically important). | Integration = OAuth refresh + custom CA + RqUID (not chat-shape translation). RU KYC/sanctions/migration are operator facts, not vendor collapse. |
+| 2 | `duckduckgo-web` (DuckDuckGo / duck.ai) | Unofficial web/chat surface (cookie/session/websocket-ish), no public API; needs scraper/translator. | **Pass** — DuckDuckGo (private, established). | Higher route-churn/anti-automation maintenance risk (engineering, not F2). |
+| 2 | `muse-spark-web` (Meta AI) | Unofficial web wrapper, no public API; needs scraper/translator. | **Pass** — Meta. | Same durability caveat as above. |
+| 3 (watch) | `t3-web`, `veoaifree-web`, `uncloseai`-class keyless web | Unofficial web/keyless wrappers; no public OpenAI-compat API; scraping required. | **Mixed/weak** (smaller operators, opaque) — not near-term-acquisition/bankruptcy evidence, but lower longevity confidence than Tier 1/2. | Best-effort/watch only; promote only if an official stable API appears.
 
-**Major first-party / cloud / regional:**
-`cohere` (`api.cohere.ai/compatibility/v1`), `groq`, `cloudflare-ai`, `cerebras`, `sambanova`, `openrouter`, `scaleway`, `vertex` (Google; OpenAI-compat + already have gemini), `byteplus` / `doubao` (Volcano/Ark), `alibaba` / `alibaba-cn` / `modelscope` (DashScope-compatible; regional/real-name), `baidu` (Qianfan; ERNIE free), `tencent` (Hunyuan), `zai` / `bigmodel` / `zhipu` (Z.AI/GLM; phone gate), `siliconflow` / `siliconflow-cn`, `deepseek`, `fireworks`, `together`, `friendliai`, `nebius`, `novita`, `hyperbolic`, `deepinfra`, `baseten`, `typhoon` (`api.opentyphoon.ai/v1`), `sealion`, `opper`, `morph`, `sensenova` (beta), `iflytek` / `sparkdesk` (`spark-api-open.xf-yun.com/v1`, Bearer APIPassword, Lite free), `aihorde` (`oai.aihorde.net/v1`, Bearer or anonymous `0000000000`; volunteer capacity/latency), `xkiro` (`api.xkiro.com/v1`; unrelated to Amazon Kiro), `pollinations` (keyless compat text endpoint), `nous-research` (portal; `:free` models), `baichuan` (trial credit), `nomic` / `voyage-ai` (embeddings).
+**Excluded from B (non-compat but NOT worth adding):** `amazon-q` (same auth family as kiro, but new free signups stopped 2026-05-15 = near-term unavailable). No other non-compat source provider showed acquisition/bankruptcy/shutdown risk; the rest are either OpenAI-compat (C) or already ended (E).
 
-**OpenAI-compatible gateways / resellers / aggregators (long tail; base URL + key at add time):**
-`requesty`, `routeway`, `naga-ac`, `hanzo`, `meganova-ai`, `bazaarlink`, `jamaibase`, `septor`, `zylo-api`, `meldport`, `onomeo`, `inferbase`, `kenari`, `kiosapi`, `dgrid`, `synap`, `lucidity`, `bee-heossi`, `plugsky`, `dreamprompting`, `free-ai`, `rewind`, `miapi`, `aihubmix`, `anyapi`, `empiriolabs`, `infron`, `llm-kiwi`, `merkium`, `mixlayer`, `tokenharbor`, `zro`, `gonkarouter`, `dahl`, `regolo`, `agentrouter`, `crazyrouter`, `publicai`, `gitlawb` / `gitlawb-gmi` (free narrowed to promo Nemotron), `aion`, `gonka-broker`, `gizmo`, `zylo`, `bytez`, `monsterapi`, `freemodel-dev`, `nabh-cloud`.
-(Duplicate IDs above are harmless cross-listing from the catalog's quota/uncapped/signup tables; the canonical set is the OmniRoute per-provider table.)
+## C. COMPAT — excluded from “worth adding” (OpenAI-compatible = already supported)
 
-## D. SEARCH / READER / MEDIA / SELF-HOST (not chat-completion fallback)
-`exa-search`, `tavily-search`, `brave-search`, `serper-search`, `jina-reader`, `firecrawl`, `searxng-search`, `comfyui`, `sdwebui`, `dify` (self-host platform; multi-tenant terms), `liquid` (open weights; no hosted API to proxy). These have their own units (results/characters/images) and are not `/v1/chat/completions` fallback endpoints.
+These expose an OpenAI-style chat/completions (or compatible) surface, so airouter can add them as zero-code custom providers (no translation). **Not a build target for this goal.** (Representative, not exhaustive of the full OmniRoute list.)
 
-## E. ENDED / SHUT / free-tier paused or unconfirmed (F2 — do not add; ToS ignored does not resurrect)
-`phind` (shut 2026-01), `logfare` (shut + removed 2026-12-17), `puter` (removed at owner request), `poolside` (direct inference shut 2026-10-31), `predibase` (product discontinued), `ollama-cloud` (free tier ended 2026-11-09), `chutes` (free ended 2026-03), `kluster` (sunset → MITO 2026-06-09), `mistral` (free API access ended 2026-11-23), `llm7` (no published free quota), `nara` (free plan lists no models 2026-11-23; row lingers behind Telegram), `navy` (no free quota confirmed 2026-11-23; Discord gate), `bluesminds` (removed-ledger: paid-only after credit; conflicting older freeNote), `amazon-q` (new free signups stopped 2026-05-15), `longcat` (preview ended; one-time KYC credit only), `huggingface` / `huggingchat` (free inference credits ended; buy/PRO), `featherless-ai` (no current free tier; invite-only), `aimlapi` (free tier paused 2026-06-18), `yi` (Yi-Light retired; pay-as-you-go), `stepfun` (free LLM tier ended; paid), `ainative` (paid after 3-day trial), `arcee-ai` (direct paid-only; Trinity free via OpenRouter `:free`), `chat-oripe` (host 530), `naga-ai` (duplicate of naga.ac), `dxnt` (signup bonus accepted by no model), `chipotle` (widget 404), `360ai` (application-gated/paid; promo expired).
+- `cohere` (`api.cohere.ai/compatibility/v1`), `groq`, `cloudflare-ai`, `sambanova`, `openrouter`, `baidu`, `tencent`, `zai`/`bigmodel`/`zhipu`, `siliconflow-cn`, `typhoon`, `sealion`, `opper`, `morph`, `iflytek`/`sparkdesk` (`spark-api-open.xf-yun.com/v1`), `aihorde` (`oai.aihorde.net/v1`), `xkiro` (`api.xkiro.com/v1`, unrelated to Amazon Kiro), `pollinations`, `modelscope`.
+- Gateways/aggregators (long tail): `requesty`, `routeway`, `naga-ac`, `hanzo`, `meganova-ai`, `bazaarlink`, `jamaibase`, `septor`, `zylo-api`, `meldport`, `onomeo`, `inferbase`, `kenari`, `kiosapi`, `dgrid`, `synap`, `lucidity`, `bee-heossi`, `plugsky`, `dreamprompting`, `free-ai`, `rewind`, `miapi`, `aihubmix`, `anyapi`, `empiriolabs`, `infron`, `llm-kiwi`, `merkium`, `mixlayer`, `tokenharbor`, `zro`, `aion`, `gonka-broker`, `gizmo`, `zylo`, `nabh-cloud`, `nara`, `navy`, etc.
+- Also compat-but-not-recurring-free (trial/signup/one-time): `agentrouter`, `ai21`, `alibaba`/`alibaba-cn`, `baichuan`, `baseten`, `byteplus`, `cerebras`, `crazyrouter`, `dahl`, `deepinfra`, `deepseek`, `doubao`, `fireworks`, `freemodel-dev`, `friendliai`, `gonkarouter`, `hyperbolic`, `monsterapi`, `nebius`, `nomic`, `nous-research`, `novita`, `publicai`, `qoder`, `regolo`, `scaleway`, `sensenova`, `siliconflow` (static free removed), `together`, `vertex`, `voyage-ai`, `gitlawb-gmi`.
 
-## F. VERIFY (protocol, free status, or longevity not confirmed this pass)
-`nlpcloud` (native REST vs compat; proxy-resale ToS ignored), `ai21` (7-day trial; compat surface unconfirmed; business uncertainty), `qoder`, `blackbox`, `coze` (IDE/agent harnesses, not clean public chat APIs), `modal`, `inference-net`, `reka`, `sensenova`, `bytez`, `monsterapi`, `freemodel-dev` ($ trial credit; unknown), `nabh-cloud`, `gizmo`, `aion`, `gonka-broker`, `360ai`. Check official docs + live `/v1/models` before adding; if a stable compat endpoint is confirmed, move to group C.
+## D. NOT APPLICABLE / ENDED (excluded)
+
+- **Not chat-completion fallback (different API category):** `exa-search`, `tavily-search`, `brave-search`, `serper-search`, `jina-reader`, `firecrawl`, `searxng-search`, `comfyui`, `sdwebui`, `dify` (self-host), `liquid` (no hosted API).
+- **Ended/shut/paused/unavailable (F2 exclude, not resurrected by ignoring ToS):** `phind` (shut 2026-01), `logfare` (shut 2026-12-17), `puter` (removed), `poolside` (direct inference shut 2026-10-31), `predibase` (discontinued), `ollama-cloud` free (ended 2026-11-09), `chutes` (free ended 2026-03), `kluster` (sunset → MITO 2026-06-09), `mistral` free API (ended 2026-11-23), `amazon-q` (new free signups stopped 2026-05-15), `longcat` preview (ended), `huggingface`/`huggingchat` (free inference credits ended), `featherless-ai` (no free tier), `aimlapi` (free paused 2026-06-18), `yi` (retired), `stepfun` (free LLM ended), `ainative` (paid after trial), `arcee-ai` (direct paid-only), `chat-oripe` (host 530), `naga-ai` (dup), `dxnt`, `chipotle` (widget 404), `llm7`/`bluesminds` (no confirmed free quota).
+
+## E. VERIFY (not confirmed)
+`nlpcloud` (native REST vs compat), `blackbox`/`coze` (harness, not clean chat API), `modal`, `inference-net`, `reka`, `360ai` (application-gated), `bytez` (4-week credit refresh; no published token allowance). Confirm protocol + longevity before adding; if OpenAI-compat, it belongs in C (zero-code), not B.
 
 ---
 
 ### Notes
-- "COMPAT" is a protocol classification from the OmniRoute catalog + known provider APIs + airouter codebase; it means an OpenAI-style chat/responses surface or compat gateway exists, so airouter needs no translator. It is not a live availability or billing guarantee — re-verify base URL, key env, model ids, and current free quota at add time (the OmniRoute doc itself is an estimate, audited 2026-11/12).
-- Already integrated in airouter and therefore not "new": `gemini`, `nvidia`, `kilo`/`kilocode`, `opencode`, `ollama`, `commandcode`.
-- Non-compat translation candidates (the actual "build" list) are only: `agy`, `kiro`, `gigachat` (auth glue), `duckduckgo-web`, `muse-spark-web`, and the Tier-3 `t3-web` / `veoaifree-web` / `uncloseai` wrapper long tail. Detail/protocol notes (local analysis): `agy` = Google Antigravity Cloud Code `v1internal` + Google OAuth2 PKCE; `kiro` = Amazon Kiro/CodeWhisperer-Q EventStream + AWS OIDC; `gigachat` = Sber, OpenAI-shaped body but OAuth2 30-min token + `RqUID` + RU MinTsifry root CA (auth glue, not zero-code). Tier 2/3 are unofficial web/keyless wrappers (higher breakage/maintenance).
+- airouter upstream surfaces (code): OpenAI Chat Completions (default), OpenAI Responses, `commandcode` — no native Antigravity/GigaChat/Kiro translator; auth is static bearer/raw/x-api-key only (no OAuth refresh, no custom CA, no per-request RqUID).
+- "COMPAT" = OpenAI-style surface exists → zero-code add, not a translation target. Verify base URL/key/model/quota at add time.
+- Name traps: Kilo Code (`api.kilo.ai`, integrated) ≠ Amazon Kiro (`kiro`, B/Tier 1) ≠ xKiro (`xkiro.com`, compat gateway).
+- Non-compat worth-adding (goal answer): **Tier 1** `agy`, `kiro`, `gigachat` (auth glue); **Tier 2** `duckduckgo-web`, `muse-spark-web`; **Tier 3 watch** `t3-web`, `veoaifree-web`, `uncloseai`-class.
