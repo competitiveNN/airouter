@@ -1559,6 +1559,19 @@ func TestChatPageBenchmarkUI(t *testing.T) {
 	if strings.Contains(chatHTML, "function runBenchmark") && !strings.Contains(chatHTML, "s.decode_tokens_per_sec") {
 		t.Errorf("benchmark rows do not record decode speed")
 	}
+	// The aggregate is total tokens / total batch wall time,
+	// not mean(per-request rate) x N: the number must be
+	// right whether the server runs the batch in parallel
+	// or serializes it.
+	if strings.Contains(chatHTML, "function runBenchmark") && !strings.Contains(chatHTML, "totalContext / (maxTtft / 1000)") {
+		t.Errorf("benchmark prefill aggregate must divide total context tokens by the batch's max TTFT")
+	}
+	if strings.Contains(chatHTML, "function runBenchmark") && strings.Contains(chatHTML, "prefill * (benchConcurrency > 1 ? benchConcurrency : 1)") {
+		t.Errorf("benchmark still multiplies the mean prefill rate by concurrency; that is wrong under serialization")
+	}
+	if strings.Contains(chatHTML, "function runBenchmark") && !strings.Contains(chatHTML, "totalOutput += (ss.output_tokens || 0);") {
+		t.Errorf("benchmark decode aggregate must sum output tokens before dividing by the decode wall time")
+	}
 }
 
 // nonFlusherResponseWriter wraps an http.ResponseWriter and intentionally omits
