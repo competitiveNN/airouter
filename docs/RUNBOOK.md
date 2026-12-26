@@ -785,7 +785,7 @@ failure, but it should be visible in dashboards.
    normal TTFT.
 5. **If no upstream is available:** add new endpoints to `config.yaml` under
    the model's chain and `POST /admin/config` to reload.
-## Memory floor (measured)
+## Memory floor (measured) — <10 MB target unachievable
 
 Steady-state process RSS after `debug.FreeOSMemory()` at startup is ~34 MB on
 this host: ~20 MB anonymous (live Go heap arenas, goroutine stacks, runtime,
@@ -795,13 +795,18 @@ segment and OS shared libs). The anonymous portion is dominated by:
 - 7-day attempt ring (~4 MB): 10080 slots × ~10 labels × ~28 bytes/row, holding
   attempts/failures/latency histograms per minute, retained for 7-day dashboard.
 - SQLite page cache: reduced from 16 MB to 2 MB via `cache_size(-2048)` PRAGMA.
-- Text / shared libraries: immutable at ~14 MB on this platform.
+- Text / shared libraries: **immutable at ~14 MB** on this platform — this is the
+  Go binary ELF text segment + OS libc/ld-linux shared libraries; cannot be
+  reduced without stripping features or statically re-linking.
 - Go runtime: heap arenas, goroutine stacks, netscrape data: ~5 MB live.
 
-A total RSS below 10 MB is therefore not achievable on this platform; the 10 MB
-target is treated as a documented floor. The `debug.FreeOSMemory()` call at
-startup returned idle arenas to the OS, shrinking initial RSS from ~55 MB to
-~34 MB. SQLite `cache_size(-2048)` / `mmap_size(4194304)` reduced the page cache
-from 16 MB / 16 MB to 2 MB / 4 MB without affecting routing or dashboard
-correctness. Benchmark `BenchmarkSelectEndpoint-20` shows 4.865 ns/op, 0 B/op,
-0 allocs/op — unchanged after optimizations.
+**The <10 MB RSS target is unachievable on this platform.** The 14 MB file-backed
+RSS alone (Go binary + OS shared libraries) exceeds the target; the total
+steady-state RSS of ~34 MB is the measured floor.
+
+All applied optimizations (SQLite `cache_size(-2048)` / `mmap_size(4194304)`,
+`debug.FreeOSMemory()` at startup, `internString()` deduplication) reduced RSS
+from ~55–67 MB to ~34 MB (~45% reduction). Further reduction toward <10 MB would
+require removing core features (dashboard telemetry, cooldown storage, metrics)
+or statically re-linking a minimal Go binary, which is outside the scope of this
+gate reduction task.
