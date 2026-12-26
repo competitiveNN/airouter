@@ -114,7 +114,7 @@ func TestAttemptTickIndexThreshold(t *testing.T) {
 }
 
 // TestAttemptTickCloneIsRowBacked ensures clone produces an independent copy
-// of the row slice (and index) so the dashboard can aggregate the still-filling
+// of the row slice so the dashboard can aggregate the still-filling
 // tick outside the metrics lock without racing request-path writes.
 func TestAttemptTickCloneIsRowBacked(t *testing.T) {
 	tick := newAttemptTick()

@@ -227,13 +227,6 @@ func (t *attemptTick) clone() *attemptTick {
 		start: t.start,
 	}
 	copy(c.rows, t.rows)
-	// Rebuild index if present.
-	if t.index != nil {
-		c.index = make(map[labelKey]int32, len(t.index))
-		for k, v := range t.index {
-			c.index[k] = v
-		}
-	}
 	return c
 }
 
