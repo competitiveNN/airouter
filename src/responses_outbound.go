@@ -232,6 +232,12 @@ func chatBodyToResponsesDecode(body []byte, endpointModel string) ([]byte, error
 	if in.MaxTokens != nil {
 		out["max_output_tokens"] = *in.MaxTokens
 	}
+	if in.Temperature != nil {
+		out["temperature"] = *in.Temperature
+	}
+	if in.TopP != nil {
+		out["top_p"] = *in.TopP
+	}
 	if in.ReasoningEffort != nil {
 		out["reasoning_effort"] = *in.ReasoningEffort
 	}
@@ -540,6 +546,32 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 			reasoningRaw = body[span.Start:span.End]
 		}
 	}
+	// temperature / top_p: oracle decodes *float64 then re-marshals (canonical
+	// Go float formatting), so we must re-encode rather than splice raw.
+	var temperatureRaw, topPRaw []byte
+	for _, key := range []string{"temperature", "top_p"} {
+		span, found := findJSONMember(root, key)
+		if !found {
+			continue
+		}
+		v := jsonLiteralValue(body, span, true)
+		if bytes.Equal(v, []byte("null")) {
+			continue
+		}
+		var f float64
+		if json.Unmarshal(v, &f) != nil {
+			return nil, nil, false
+		}
+		b, err := json.Marshal(f)
+		if err != nil {
+			return nil, nil, false
+		}
+		if key == "temperature" {
+			temperatureRaw = b
+		} else {
+			topPRaw = b
+		}
+	}
 	// thinking: opaque provider control object (e.g. Anthropic
 	// {"type":"enabled","budget_tokens":N}). Preserve the raw JSON value.
 	var thinkingRaw []byte
@@ -641,11 +673,17 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 	if stream {
 		add("stream", []byte("true"))
 	}
+	if temperatureRaw != nil {
+		add("temperature", temperatureRaw)
+	}
 	if thinkingRaw != nil {
 		add("thinking", thinkingRaw)
 	}
 	if len(toolsBuf) > 2 { // non-empty array
 		add("tools", toolsBuf)
+	}
+	if topPRaw != nil {
+		add("top_p", topPRaw)
 	}
 	out = append(out, `}`...)
 	// No output json.Valid gate: the input passed it, every splice is
