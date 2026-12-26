@@ -136,3 +136,52 @@ func TestAttemptTickCloneIsRowBacked(t *testing.T) {
 		t.Errorf("clone aliased original rows: got %d, want 42 (deep copy required)", got)
 	}
 }
+
+// TestAdvanceRingTickFinalizesCompletedTick pins the tick-finalization
+// behavior of advanceRingTickLocked: when a tick's rows backing array was
+// grown by append (cap > len), advancing the ring compacts it to an exact-
+// length slice and releases the lazy index, freeing retained capacity and
+// map memory without touching the hot record path.
+func TestAdvanceRingTickFinalizesCompletedTick(t *testing.T) {
+	m := NewMetrics()
+	m.attemptRing = make([]*attemptTick, dashboardRingLen)
+	m.attemptRingNow = 0
+	m.attemptRing[0] = newAttemptTick()
+	m.attemptRing[0].start = time.Now().Truncate(time.Minute)
+
+	ep := "prov:model-finalize"
+	key := singleLabelKey("endpoint", ep)
+
+	// Grow rows past the linear-scan threshold so an index map is built,
+	// then append a couple more to leave cap > len.
+	for i := 0; i < tickIndexFrom+2; i++ {
+		k := singleLabelKey("endpoint", fmt.Sprintf("prov:model-%d", i))
+		m.recordRingAttemptLocked(k, fmt.Sprintf("prov:model-%d", i), int64(50_000_000), true, 2)
+	}
+	// Record one more attempt on the existing first key to ensure the tick
+	// has an index and append-grown capacity.
+	m.recordRingAttemptLocked(key, ep, int64(50_000_000), true, 2)
+
+	completed := m.attemptRing[m.attemptRingNow]
+	if completed == nil {
+		t.Fatal("current tick is nil")
+	}
+	if completed.index == nil {
+		t.Fatal("index not built; need >= tickIndexFrom rows to test finalization")
+	}
+	if cap(completed.rows) <= len(completed.rows) {
+		t.Fatalf("rows not append-grown: cap=%d len=%d", cap(completed.rows), len(completed.rows))
+	}
+
+	m.advanceRingTickLocked()
+
+	if completed.rows == nil {
+		t.Fatal("finalized tick rows nilled (journal/rollup still read them)")
+	}
+	if cap(completed.rows) != len(completed.rows) {
+		t.Errorf("completed tick rows not compacted: cap=%d len=%d", cap(completed.rows), len(completed.rows))
+	}
+	if completed.index != nil {
+		t.Errorf("completed tick index not released: %v", completed.index)
+	}
+}
