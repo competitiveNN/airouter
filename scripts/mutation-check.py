@@ -229,18 +229,18 @@ MUTATIONS: list[Mutation] = [
         "A dry run would rewrite a hand-maintained config.",
     ),
     Mutation(
-        "unverifiable claim reported as contradiction",
+        "unverifiable claim branch disabled",
         "scripts/check-rules.py",
-        "                if _no_verdict(rc, present, index):",
-        "                if False:",
-        "A claim nobody can check would be reported as a contradiction, which "
-        "tells the operator to edit a comment instead of to re-probe.",
+        '                    if _no_verdict(rc, present, index) and "#" in line:',
+        "                    if False:",
+        "The distinct no-verdict report would be skipped, so an unverifiable "
+        "'probed live' claim could pass instead of telling the operator to re-probe.",
     ),
     Mutation(
         "unverifiable claim not reported at all",
         "scripts/check-rules.py",
-        '                    if "probed live" in line or "probed dead" in line:',
-        "                    if False:",
+        "                if line is not None and line != expected:",
+        "                if False:",
         "A 'probed live' claim with no verdict behind it would pass the gate.",
     ),
     Mutation(
@@ -436,7 +436,7 @@ MUTATIONS: list[Mutation] = [
     # Failover/hardening paths in Go code: mutation anchors for the harness.
     Mutation(
         "provider branch 429 classification to unknown",
-        "api.go",
+        "src/api.go",
         "\t// HTTP status-based classification.\n\tif statusCode != 0 {\n\t\tswitch {\n\t\tcase statusCode == 429:\n\t\t\treturn FailoverHTTP429\n\t\tcase statusCode >= 500 && statusCode <= 599:\n\t\t\treturn FailoverHTTP5xx\n\t\tcase statusCode >= 400 && statusCode < 500:\n\t\t\t// 429 already handled above; 400/401/403/404 etc.\n\t\t\treturn FailoverHTTP4xx\n\t\t}\n\t}",
         "\t// HTTP status-based classification.\n\tif statusCode != 0 {\n\t\tswitch {\n\t\tcase statusCode == 429:\n\t\t\treturn FailoverUnknown\n\t\tcase statusCode >= 500 && statusCode <= 599:\n\t\t\treturn FailoverHTTP5xx\n\t\tcase statusCode >= 400 && statusCode < 500:\n\t\t\t// 429 already handled above; 400/401/403/404 etc.\n\t\t\treturn FailoverHTTP4xx\n\t\t}\n\t}",
         "A 429 upstream refusal would be classified as unknown, hiding rate-limit "
@@ -444,7 +444,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "failover truncation classification unreachable",
-        "api.go",
+        "src/api.go",
         "\tif len(body) > maxUpstreamBodyBytes || strings.Contains(body, \"body exceeds\") {\n\t\treturn FailoverTruncation\n\t}",
         "\tif false {\n\t\treturn FailoverTruncation\n\t}",
         "A body the gateway stopped reading would be filed under the status "
@@ -453,7 +453,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "recordFallback log line replaced with no-op",
-        "api.go",
+        "src/api.go",
         "\tproxyMarker := \"\"\n\tif usedProxy {\n\t\tproxyMarker = \" [PROXY]\"\n\t}\n\tlog.Printf(\"[fallback]%s reason=%s endpoint=%s status=%d err=%s%s\",\n\t\tproxyMarker, reason, key, statusCode, summarizeError(errString(err, body)), proxyMarker)",
         "// noop",
         "Operators would lose the structured log line needed to tie a request's "
@@ -461,7 +461,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "recordMidStreamFallback log line replaced with no-op",
-        "api.go",
+        "src/api.go",
         "\tlog.Printf(\"[fallback][mid-stream] reason=%s endpoint=%s status=%d err=%s\",\n\t\treason, key, statusCode, summarizeError(errString(err, body)))",
         "// noop",
         "Operators would lose the mid-stream fallback log, hiding which request "
@@ -469,7 +469,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "isRetryableForChain treats 429 as non-retryable",
-        "api.go",
+        "src/api.go",
         "\tif statusCode == 429 {\n\t\treturn true\n\t}\n\tif statusCode >= 500 && statusCode <= 599 {\n\t\treturn true\n\t}",
         "\tif False {\n\t\treturn true\n\t}\n\tif statusCode >= 500 && statusCode <= 599 {\n\t\treturn true\n\t}",
         "A 429 would not advance the fallback chain, so a rate-limited endpoint "
@@ -477,7 +477,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "isRetryableForChain treats 5xx as non-retryable",
-        "api.go",
+        "src/api.go",
         "\tif statusCode == 429 {\n\t\treturn true\n\t}\n\tif statusCode >= 500 && statusCode <= 599 {\n\t\treturn true\n\t}",
         "\tif statusCode == 429 {\n\t\treturn true\n\t}\n\tif False {\n\t\treturn true\n\t}",
         "A 5xx would not advance the fallback chain, so a server error would hold "
@@ -485,7 +485,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "responses_ws.go failed turn stops recording endpoint errors",
-        "responses_ws.go",
+        "src/responses_ws.go",
         "\t\t\t\t} else if !isAuthShapeError(err) {\n\t\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\t}",
         "\t\t\t\t} else if !isAuthShapeError(err) {\n\t\t\t\t}",
         "A failed WebSocket turn would never demote the endpoint that failed, "
@@ -497,7 +497,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "responses_ws.go failed turn charges a proxy fault to the endpoint",
-        "responses_ws.go",
+        "src/responses_ws.go",
         "\t\t\t\tvar pErr *ProxyError\n\t\t\t\tif errors.As(err, &pErr) {\n\t\t\t\t\tif url := pErr.ProxyURL(); url != \"\" {\n\t\t\t\t\t\tg.proxy.MarkProxyDown(url, proxyCooldown)\n\t\t\t\t\t}\n\t\t\t\t} else if !isAuthShapeError(err) {\n\t\t\t\t\tg.router.RecordErrorFromError(ep, err)\n\t\t\t\t}",
         "\t\t\t\tg.router.RecordErrorFromError(ep, err)",
         "The WS turn loop was the only fallback loop with no *ProxyError guard, "
@@ -508,7 +508,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "dashboard chain card ranks by configured order",
-        "metrics_query.go",
+        "src/metrics_query.go",
         "\t\tsort.SliceStable(infos, func(i, j int) bool {\n\t\t\treturn endpointInfoScore(infos[i]) > endpointInfoScore(infos[j])\n\t\t})",
         "\t\tsort.SliceStable(infos, func(i, j int) bool {\n\t\t\treturn endpointInfoScore(infos[i]) < endpointInfoScore(infos[j])\n\t\t})",
         "A card ranked ASCENDING would show the worst endpoint first and hide "
@@ -517,7 +517,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "dashboard chain card ranks a scoreless member by dereferencing nil",
-        "metrics_query.go",
+        "src/metrics_query.go",
         "\tif info.Priority == nil {\n\t\treturn 0\n\t}\n\treturn info.Priority.Score",
         "\treturn info.Priority.Score",
         "The nil-score guard is what keeps a chain with no published score on "
@@ -526,7 +526,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "published score breakdown hides the success ratio",
-        "priority.go",
+        "src/priority.go",
         "b.SuccessRatio = successRatio(successCount, errCount)",
         "b.SuccessRatio = 1.0",
         "The card would publish a live score next to a ratio that does not "
