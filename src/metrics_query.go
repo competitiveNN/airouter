@@ -70,62 +70,26 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 		if t == nil {
 			continue
 		}
-		for k, v := range t.attempts {
+		for _, row := range t.rows {
+			k := row.key
 			a := agg[k]
 			if a == nil {
 				a = &dashboardEndpointAgg{}
 				agg[k] = a
 			}
-			a.Attempts += v
-		}
-		for k, v := range t.failures {
-			a := agg[k]
-			if a == nil {
-				a = &dashboardEndpointAgg{}
-				agg[k] = a
-			}
-			a.Failures += v
-		}
-		for k, v := range t.latencyNS {
-			a := agg[k]
-			if a == nil {
-				a = &dashboardEndpointAgg{}
-				agg[k] = a
-			}
-			a.LatencyNS += v
-		}
-		for k, v := range t.tokens {
-			a := agg[k]
-			if a == nil {
-				a = &dashboardEndpointAgg{}
-				agg[k] = a
-			}
-			a.Tokens += v
-		}
-		for k, v := range t.activeTicks {
-			a := agg[k]
-			if a == nil {
-				a = &dashboardEndpointAgg{}
-				agg[k] = a
-			}
-			a.ActiveTicks += v
-		}
-		for k, v := range t.hist {
-			a := agg[k]
-			if a == nil {
-				a = &dashboardEndpointAgg{}
-				agg[k] = a
-			}
+			a.Attempts += row.attempts
+			a.Failures += row.failures
+			a.LatencyNS += row.latencyNS
+			a.Tokens += row.tokens
+			a.ActiveTicks += row.activeTicks
 			if a.LatencyHist == nil {
-				a.LatencyHist = make([]int64, len(v))
+				a.LatencyHist = make([]int64, attemptHistSlots)
 			}
-			for i := range v {
-				a.LatencyHist[i] += v[i]
+			for i := range row.hist {
+				a.LatencyHist[i] += row.hist[i]
 			}
-		}
-		for k, ep := range t.endpoints {
 			if _, exists := endpoints[k]; !exists {
-				endpoints[k] = ep
+				endpoints[k] = row.endpoint
 			}
 		}
 	}
@@ -365,47 +329,4 @@ func endpointInfoScore(info dashboardEndpointInfo) float64 {
 		return 0
 	}
 	return info.Priority.Score
-}
-
-// clone returns a deep copy of a tick suitable for aggregation outside the
-// metrics lock. The current ring tick is mutated in place by every recorded
-// attempt, so the dashboard must never iterate it after releasing the lock;
-// completed ticks are immutable, but cloning the current one is the only way
-// to include the still-filling minute in the window without a race.
-func (t *attemptTick) clone() *attemptTick {
-	if t == nil {
-		return nil
-	}
-	c := &attemptTick{
-		attempts:    cloneInt64Map(t.attempts),
-		failures:    cloneInt64Map(t.failures),
-		latencyNS:   cloneInt64Map(t.latencyNS),
-		tokens:      cloneInt64Map(t.tokens),
-		activeTicks: cloneInt64Map(t.activeTicks),
-		endpoints:   make(map[labelKey]string, len(t.endpoints)),
-		start:       t.start,
-	}
-	for k, v := range t.endpoints {
-		c.endpoints[k] = v
-	}
-	if t.hist != nil {
-		c.hist = make(map[labelKey][]int64, len(t.hist))
-		for k, v := range t.hist {
-			cp := make([]int64, len(v))
-			copy(cp, v)
-			c.hist[k] = cp
-		}
-	}
-	return c
-}
-
-func cloneInt64Map(src map[labelKey]int64) map[labelKey]int64 {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[labelKey]int64, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
 }

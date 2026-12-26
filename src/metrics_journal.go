@@ -50,30 +50,8 @@ func journalSlot(minute int64) int {
 	return int(minute % dashboardRingLen)
 }
 
-func (t *attemptTick) journalLine() journalLine {
-	return journalLine{
-		Start:     t.start,
-		Attempts:  t.attempts,
-		Failures:  t.failures,
-		LatencyNS: t.latencyNS,
-		Tokens:    t.tokens,
-		Active:    t.activeTicks,
-		Hist:      t.hist,
-		Endpoints: t.endpoints,
-	}
-}
-
 func (l journalLine) attemptTick() *attemptTick {
-	return &attemptTick{
-		attempts:    l.Attempts,
-		failures:    l.Failures,
-		latencyNS:   l.LatencyNS,
-		tokens:      l.Tokens,
-		activeTicks: l.Active,
-		hist:        l.Hist,
-		endpoints:   l.Endpoints,
-		start:       l.Start,
-	}
+	return attemptTickForJSON(l)
 }
 
 // appendDashboardJournal appends one completed tick to the journal.

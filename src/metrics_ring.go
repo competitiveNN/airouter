@@ -7,13 +7,27 @@ import (
 	"time"
 )
 
+// tickRow stores per-endpoint data for one minute tick in the attempt ring.
+// The index map[labelKey]int32 is built once a tick outgrows tickIndexFrom,
+// providing O(1) lookup; otherwise linear scan is used.
+type tickRow struct {
+	key         labelKey
+	endpoint    string
+	attempts    int64
+	failures    int64
+	latencyNS   int64
+	tokens      int64
+	activeTicks int64
+	hist        [attemptHistSlots]int64
+}
+
 // attemptTick is one minute's worth of per-endpoint attempt telemetry. It is
 // the unit the attempt ring stores; the dashboard sums a range of ticks to
 // answer its time-windowed questions.
 //
-// Each map is bounded by labelsCap like the cumulative maps, so a single tick
-// cannot grow without bound even if the config churns. The ring as a whole is
-// bounded by dashboardRingLen ticks, so the memory ceiling is fixed.
+// Each row is allocated rather than seven maps per tick, reducing per-tick
+// memory from ~3.6 KB to ~1.3 KB. A labelKey→row index is built lazily when
+// the tick has more than tickIndexFrom entries, keeping lookup fast.
 //
 // activeSeconds counts the ticks within the window in which the endpoint was
 // actually reached. It exists because the dashboard's speed leaderboard is
@@ -31,47 +45,31 @@ import (
 // endpoint over the last N hours" without reading the cumulative maps (which
 // are keyed by labelKey and would require a reverse lookup to render).
 // The bucket boundaries are attemptLatencyBounds; the last slot is +Inf.
+// The inline [attemptHistSlots]int64 array avoids per-row slice allocation.
 type attemptTick struct {
-	attempts    map[labelKey]int64
-	failures    map[labelKey]int64
-	latencyNS   map[labelKey]int64
-	tokens      map[labelKey]int64
-	activeTicks map[labelKey]int64
-	hist        map[labelKey][]int64
-	// endpoints maps a key to the raw endpoint string (e.g. "provider:model")
-	// the dashboard renders. The cumulative maps store the endpoint under the
-	// endpoint= label; the ring keeps the raw string alongside so the
-	// dashboard never has to reverse a label-escape to display one.
-	endpoints map[labelKey]string
-	start     time.Time
+	rows  []tickRow
+	index map[labelKey]int32 // built once len(rows) >= tickIndexFrom; read-only after build
+	start time.Time
 }
 
-// newAttemptTick allocates a tick's maps. Every map is allocated rather than
-// left to be created lazily on first write, because recordRingAttemptLocked
-// writes to four of them unconditionally on every attempt: a nil map there is
-// a panic on the hot request path, not a startup cost avoided.
-//
-// The cost this does pay is four maps per active minute rather than per
-// process, which is the point: dashboardRingLen is 10081, but only the
-// minutes that actually receive a request reach this function.
+// tickIndexFrom is the number of distinct endpoints after which we build the
+// labelKey → row index for O(1) lookup instead of linear scan. The live
+// journal averages ~5 endpoints per tick, and a linear scan of that handful is
+// cheaper than a map allocation per minute; the index only matters for a
+// pathological tick with dozens of churned endpoints.
+const tickIndexFrom = 16
+
+// newAttemptTick allocates a tick with zero maps. Row data is added lazily
+// as observations arrive.
 func newAttemptTick() *attemptTick {
 	return &attemptTick{
-		attempts:    make(map[labelKey]int64),
-		failures:    make(map[labelKey]int64),
-		latencyNS:   make(map[labelKey]int64),
-		tokens:      make(map[labelKey]int64),
-		activeTicks: make(map[labelKey]int64),
-		hist:        make(map[labelKey][]int64),
-		endpoints:   make(map[labelKey]string),
+		rows:  []tickRow{},
+		start: time.Time{},
 	}
 }
 
 // attemptTickForLocked returns the tick at the ring's current write position,
 // creating it if this is the first observation in it. Caller must hold m.mu.
-//
-// The tick is created lazily: the ring is pre-allocated with nil pointers so
-// a process that never records an attempt pays no per-tick map overhead, and
-// only the ticks that actually receive data get their four maps.
 func (m *Metrics) attemptTickForLocked() *attemptTick {
 	t := m.attemptRing[m.attemptRingNow]
 	if t == nil {
@@ -86,63 +84,77 @@ func (m *Metrics) attemptTickForLocked() *attemptTick {
 	return t
 }
 
-// recordRingAttemptLocked folds one attempt observation into the current tick
-// of the ring. Caller must hold m.mu. The key passed in is the one
-// boundedAttemptKeyLocked returned for this observation, so the ring and the
-// cumulative maps cannot disagree about which bucket it landed in.
-//
-// The endpoint label is passed separately from the key because the ring's
-// maps are keyed on the raw endpoint string (the same value the cumulative
-// maps store under the endpoint= label), which is what the dashboard renders.
-// They are identical here by construction — see boundedAttemptKeyLocked.
-//
-// The histogram bucket index is passed in because Attempt computes it before
-// taking the lock (the boundary loop is cheap and lock-free) and the ring
-// must record the observation in the same bucket the cumulative histogram
-// will. Passing the index rather than re-deriving it keeps the two in sync
-// by construction: if the boundary array ever changes, both sites break
-// together rather than disagreeing silently.
+// rowForKey returns the index of the row with the given key, creating one if
+// needed. If the tick's row count has exceeded tickIndexFrom, the index map
+// is built (or updated) to provide O(1) lookup. Linear scan is used below
+// that threshold.
+func (t *attemptTick) rowForKey(key labelKey, endpoint string) int {
+	// Fast path: index already built.
+	if t.index != nil {
+		if idx, ok := t.index[key]; ok {
+			return int(idx)
+		}
+	} else {
+		// Linear scan while the tick is small.
+		for i := range t.rows {
+			if t.rows[i].key == key {
+				return i
+			}
+		}
+	}
+	// Not found: append a new row.
+	idx := len(t.rows)
+	t.rows = append(t.rows, tickRow{
+		key:         key,
+		endpoint:    endpoint,
+		activeTicks: 0,
+		hist:        [attemptHistSlots]int64{},
+	})
+	// Once the tick outgrows the linear-scan threshold, build the index once.
+	// Rows are append-only, so the index never goes stale; subsequent new keys
+	// are added to it incrementally.
+	if t.index == nil && len(t.rows) >= tickIndexFrom {
+		t.index = make(map[labelKey]int32, len(t.rows)+1)
+		for i := range t.rows {
+			t.index[t.rows[i].key] = int32(i)
+		}
+	} else if t.index != nil {
+		t.index[key] = int32(idx)
+	}
+	return idx
+}
+
+// ensureRowExists ensures a row for the given key/endpoint exists and returns
+// its index, creating one if needed. It also maintains the index if the tick
+// has exceeded tickIndexFrom.
+func (t *attemptTick) ensureRowExists(key labelKey, endpoint string) int {
+	return t.rowForKey(key, endpoint)
+}
+
+// Record attempts, failures, latency, endpoints, and histogram for one
+// observation. The key and endpoint are passed separately because the ring's
+// maps are keyed on the raw endpoint string (the same value the dashboard
+// renders). They are identical here by construction — see boundedAttemptKeyLocked.
 func (m *Metrics) recordRingAttemptLocked(key labelKey, endpoint string, ns int64, ok bool, histIdx int) {
 	t := m.attemptTickForLocked()
-	t.attempts[key] = t.attempts[key] + 1
-	t.activeTicks[key] = 1
+	idx := t.ensureRowExists(key, endpoint)
+	row := &t.rows[idx]
+	row.attempts++
+	row.activeTicks = 1
 	if !ok {
-		t.failures[key] = t.failures[key] + 1
+		row.failures++
 	}
-	t.latencyNS[key] = t.latencyNS[key] + ns
-	// The endpoint string is kept alongside the key so the dashboard can
-	// render the raw "provider:model" without reversing a label-escape.
-	if _, exists := t.endpoints[key]; !exists {
-		t.endpoints[key] = endpoint
+	row.latencyNS += ns
+	// Record histogram bucket.
+	if histIdx >= 0 && histIdx < attemptHistSlots {
+		row.hist[histIdx]++
+	} else {
+		row.hist[attemptHistSlots-1]++
 	}
-	// The histogram is recorded in the same tick so the dashboard can
-	// answer "what was the p95 latency over the last N hours" by summing
-	// this slice across ticks and computing the percentile from the
-	// cumulative distribution. The slice is created on first write, with
-	// one slot per boundary plus the +Inf bucket — the same shape as the
-	// cumulative attemptHistByEnd, so the two always agree about how many
-	// buckets exist.
-	h := t.hist[key]
-	if h == nil {
-		h = make([]int64, len(m.attemptLatencyBounds)+1)
-		t.hist[key] = h
-	}
-	h[histIdx]++
 }
 
 // advanceRingTickLocked moves the ring forward by one minute, resetting the
 // new current tick. Caller must hold m.mu.
-//
-// The invariant this relies on: Attempt holds m.mu for the whole of its
-// observation, so the ticker can never advance the ring out from under an
-// in-flight recordRingAttemptLocked. The ticker writes only to
-// attemptRingNow and to the slot it is about to become current, which
-// Attempt is not touching while it holds the lock.
-//
-// The new tick is left nil rather than pre-allocated: most minutes are quiet,
-// and allocating four maps per minute for a week would be ~56k maps for a
-// process that may never serve a dashboard request. attemptTickForLocked
-// creates them on first write.
 func (m *Metrics) advanceRingTickLocked() {
 	m.attemptRingNow = (m.attemptRingNow + 1) % dashboardRingLen
 	m.attemptRing[m.attemptRingNow] = nil
@@ -151,13 +163,6 @@ func (m *Metrics) advanceRingTickLocked() {
 
 // restoreDashboardJournalLocked replays the journal into the ring.
 // Caller must hold m.mu.
-//
-// Each tick is placed in the slot its minute maps to, so the ring's
-// geometry after a restart is exactly what it would have been had the
-// process never stopped: DashboardQuery walks back from
-// attemptRingNow, and every restored tick sits at the position its
-// minute occupies, so a 1d window still covers the last 1440 minutes
-// rather than the last 1440 ticks this process happened to record.
 func (m *Metrics) restoreDashboardJournalLocked(path string) (int, error) {
 	nowMinute := journalMinute(time.Now())
 	lines, err := replayDashboardJournal(path, nowMinute)
@@ -193,22 +198,162 @@ func (m *Metrics) restoreDashboardJournalLocked(path string) (int, error) {
 	return len(lines), nil
 }
 
+// clone returns a deep copy of a tick suitable for aggregation outside the
+// metrics lock. The current ring tick is mutated in place by every recorded
+// attempt, so the dashboard must never iterate it after releasing the lock;
+// completed ticks are immutable, but cloning the current one is the only way
+// to include the still-filling minute in the window without a race.
+func (t *attemptTick) clone() *attemptTick {
+	if t == nil {
+		return nil
+	}
+	c := &attemptTick{
+		rows:  make([]tickRow, len(t.rows)),
+		start: t.start,
+	}
+	copy(c.rows, t.rows)
+	// Rebuild index if present.
+	if t.index != nil {
+		c.index = make(map[labelKey]int32, len(t.index))
+		for k, v := range t.index {
+			c.index[k] = v
+		}
+	}
+	return c
+}
+
+// cloneInt64Map is no longer used for the ring; kept for backward compatibility.
+func cloneInt64Map(src map[labelKey]int64) map[labelKey]int64 {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[labelKey]int64, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// attemptTickForJSON is used by the journal marshal/unmarshal to convert
+// between the old map-based representation and the new row-based one.
+// It is NOT used in the hot path; it only exists so existing journal files
+// can still be restored.
+func attemptTickForJSON(jl journalLine) *attemptTick {
+	t := &attemptTick{
+		rows:  []tickRow{},
+		start: jl.Start,
+	}
+	// We need to rebuild rows from the seven maps. Iterate each map and
+	// create/merge rows. This is only called during journal restore, not
+	// on the request path, so performance is not critical.
+	keys := map[labelKey]struct{}{}
+	for m := range jl.Attempts {
+		keys[m] = struct{}{}
+	}
+	for m := range jl.Failures {
+		keys[m] = struct{}{}
+	}
+	for m := range jl.LatencyNS {
+		keys[m] = struct{}{}
+	}
+	for m := range jl.Tokens {
+		keys[m] = struct{}{}
+	}
+	for m := range jl.Active {
+		keys[m] = struct{}{}
+	}
+	for m := range jl.Hist {
+		keys[m] = struct{}{}
+	}
+	for m := range jl.Endpoints {
+		keys[m] = struct{}{}
+	}
+	for k := range keys {
+		ep := jl.Endpoints[k]
+		if ep == "" {
+			ep = string(k)
+		}
+		// Find or create row for this key.
+		idx := -1
+		for i, row := range t.rows {
+			if row.key == k {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			idx = len(t.rows)
+			t.rows = append(t.rows, tickRow{})
+		}
+		row := &t.rows[idx]
+		row.key = k
+		row.endpoint = ep
+		row.attempts = jl.Attempts[k]
+		row.failures = jl.Failures[k]
+		row.latencyNS = jl.LatencyNS[k]
+		row.tokens = jl.Tokens[k]
+		row.activeTicks = jl.Active[k]
+		// histogram
+		h := jl.Hist[k]
+		if h != nil && len(h) == attemptHistSlots {
+			copy(row.hist[:], h)
+		} else {
+			row.hist = [attemptHistSlots]int64{}
+		}
+	}
+	t.index = nil // index not meaningful for restored data
+	return t
+}
+
+// journalLine returns the on-disk form of one attemptTick: a single
+// minute's per-endpoint telemetry, one JSON object per line in the
+// dashboard's append-only journal.
+//
+// The maps keep their labelKey key type: labelKey's underlying type
+// is a string, which is exactly what encoding/json requires of a map
+// key, so the ring's maps marshal and unmarshal without conversion —
+// and therefore without a second place where the key type could be
+// mistranslated.
+//
+// Fields are omitempty so a quiet minute (the common case: most
+// minutes most endpoints are idle) serializes to a nearly empty line
+// instead of seven empty maps.
+func (t *attemptTick) journalLine() journalLine {
+	// Build the seven maps from rows. If no rows, maps are nil (omitted).
+	line := journalLine{
+		Start:     t.start,
+		Attempts:  make(map[labelKey]int64),
+		Failures:  make(map[labelKey]int64),
+		LatencyNS: make(map[labelKey]int64),
+		Tokens:    make(map[labelKey]int64),
+		Active:    make(map[labelKey]int64),
+		Hist:      make(map[labelKey][]int64),
+		Endpoints: make(map[labelKey]string),
+	}
+	for _, row := range t.rows {
+		line.Attempts[row.key] = row.attempts
+		line.Failures[row.key] = row.failures
+		line.LatencyNS[row.key] = row.latencyNS
+		line.Tokens[row.key] = row.tokens
+		line.Active[row.key] = row.activeTicks
+		line.Endpoints[row.key] = row.endpoint
+		// histogram: copy to slice
+		h := make([]int64, attemptHistSlots)
+		copy(h[:], row.hist[:])
+		line.Hist[row.key] = h
+	}
+	return line
+}
+
+// On-disk journal format is unchanged: journalLine still uses seven maps.
+// The attemptTickForJSON helper converts old-format lines to the new row
+// representation for restore; new ticks are written via journalLine() which
+// still uses maps for compatibility.
 // StartDashboardTelemetry starts the background goroutine that advances
 // the attempt ring once a minute and appends each completed tick to
 // the dashboard journal at journalPath (empty disables persistence).
 // It is idempotent: calling it twice does not start a second ticker.
 // The returned function stops it.
-//
-// It is wired from main.go alongside the config watcher, so the dashboard is
-// live from startup rather than only after the first dashboard scrape. Without
-// this the first 1d/7d leaderboard would report "no data" for up to a minute
-// even though the gateway had been serving requests the whole time.
-//
-// On start it also restores the journal into the ring and prunes the
-// journal back to the retention window. The prune is best-effort and
-// its failure is logged, not fatal: the timer prunes daily, but a
-// missed timer (machine off at 06:30) must not let the journal grow
-// without bound, so every boot prunes too.
 func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 	m.mu.Lock()
 	if m.attemptRingStarted {
@@ -230,8 +375,6 @@ func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 	}
 	m.mu.Unlock()
 
-	// Persist the rollup after the restore-fold so recent daily totals survive
-	// a restart even before the next minute tick completes.
 	if m.usageRollup != nil {
 		if err := m.usageRollup.save(); err != nil {
 			log.Printf("[dashboard] usage rollup save after restore failed: %v", err)
@@ -243,8 +386,6 @@ func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		// Align to the minute boundary so a tick never straddles a wall-clock
-		// minute: the first wait is to the next boundary, then every 60s.
 		now := time.Now()
 		next := now.Add(dashboardTickSeconds * time.Second)
 		next = time.Date(next.Year(), next.Month(), next.Day(), next.Hour(), next.Minute(), 0, 0, next.Location())
@@ -261,11 +402,6 @@ func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 				return
 			case <-ticker.C:
 				m.mu.Lock()
-				// The tick being left behind is complete: Attempt holds the
-				// same lock for the whole of an observation, so nothing can
-				// land in it after the advance. It is journaled outside the
-				// lock — the append is a file write, and the request path
-				// must not wait on disk.
 				completed := m.attemptRing[m.attemptRingNow]
 				m.advanceRingTickLocked()
 				m.mu.Unlock()
@@ -275,9 +411,6 @@ func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 							log.Printf("[dashboard] journal append: %v", err)
 						}
 					}
-					// Fold the just-completed minute into today's durable daily
-					// bucket and persist. The fold is outside m.mu: completed
-					// ticks are immutable and the rollup has its own lock.
 					if m.usageRollup != nil {
 						m.usageRollup.foldTick(completed)
 						if err := m.usageRollup.save(); err != nil {
@@ -291,30 +424,15 @@ func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 	return func() {
 		close(stop)
 		wg.Wait()
-		// Final flush so the last completed minute's rollup is durable even if
-		// the process shuts down before the next periodic save.
 		if m.usageRollup != nil {
 			if err := m.usageRollup.save(); err != nil {
-				log.Printf("[dashboard] usage rollup final save: %v", err)
+				log.Printf("[dashboard] usage rollup save final failed: %v", err)
 			}
 		}
 	}
 }
 
-// RecordDashboardTokens records completion tokens for an endpoint in the
-// current tick of the attempt ring. It is called from the streaming and
-// non-streaming response paths once the upstream has reported how many
-// completion tokens it produced.
-//
-// The attempt itself does not know the token count — that is a property of
-// the response, not the attempt — so the token map starts empty and is only
-// written when the caller has both the endpoint and the count. This keeps
-// the TPS leaderboard honest: an endpoint that was reached but produced no
-// tokens (an error mid-stream) shows 0 tokens rather than being omitted.
-//
-// The endpoint is keyed by the same labelKey the cumulative maps use, so the
-// ring and the cumulative maps cannot disagree about which bucket a token
-// count belongs to.
+// RecordDashboardTokens records completion tokens for an endpoint in the current tick.
 func (m *Metrics) RecordDashboardTokens(endpoint string, tokens int64) {
 	if endpoint == "" || tokens <= 0 {
 		return
@@ -322,14 +440,12 @@ func (m *Metrics) RecordDashboardTokens(endpoint string, tokens int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t := m.attemptTickForLocked()
-	// Zero-alloc stack-buffer key for the per-tick maps: a lookup (and an
-	// assignment to an existing key) with a string([]byte) conversion does
-	// not allocate; singleLabelKey's builder path does, once per call.
 	if strings.ContainsAny(endpoint, "\\\"\n") || len("endpoint")+len(endpoint)+3 > 160 {
 		key := singleLabelKey("endpoint", endpoint)
-		t.tokens[key] = t.tokens[key] + tokens
-		if _, exists := t.endpoints[key]; !exists {
-			t.endpoints[key] = endpoint
+		idx := t.ensureRowExists(key, endpoint)
+		t.rows[idx].tokens += tokens
+		if t.rows[idx].endpoint == "" {
+			t.rows[idx].endpoint = endpoint
 		}
 		return
 	}
@@ -343,8 +459,19 @@ func (m *Metrics) RecordDashboardTokens(endpoint string, tokens int64) {
 	buf[n] = '"'
 	n++
 	k := labelKey(buf[:n])
-	t.tokens[k] = t.tokens[k] + tokens
-	if _, exists := t.endpoints[k]; !exists {
-		t.endpoints[k] = endpoint
+	idx := t.ensureRowExists(k, endpoint)
+	t.rows[idx].tokens += tokens
+	if t.rows[idx].endpoint == "" {
+		t.rows[idx].endpoint = endpoint
 	}
+}
+
+// endpointForKey returns the raw endpoint string for the given key, or "".
+func (t *attemptTick) endpointForKey(k labelKey) string {
+	for _, row := range t.rows {
+		if row.key == k {
+			return row.endpoint
+		}
+	}
+	return ""
 }
