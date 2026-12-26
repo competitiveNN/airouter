@@ -138,42 +138,49 @@ def update_first_seen_cache(
     today: date,
     prune: bool = True,
 ) -> tuple[int, int]:
-    """Apply the census to the first-seen cache. Mutates both maps in place."""
+    """Record first-seen dates and prune models absent for a month."""
     newly_seen = 0
     pruned = 0
-    today_str = today.isoformat()
+
+    if prune:
+        for mid in list(missing_since):
+            if mid in census:
+                del missing_since[mid]
+        for mid in first_seen:
+            if mid not in census:
+                missing_since.setdefault(mid, today.isoformat())
+        for mid in list(missing_since):
+            try:
+                since = datetime.strptime(missing_since[mid], "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if (today - since).days >= FIRST_SEEN_MISSING_DAYS:
+                first_seen.pop(mid, None)
+                del missing_since[mid]
+                pruned += 1
 
     for model in models:
         mid = model.get("id", "")
         if not mid or mid in META_ROUTER_MODELS:
             continue
-        missing_since.pop(mid, None)
-        if mid not in first_seen:
-            first_seen[mid] = today_str
-            newly_seen += 1
-        if not model.get("released"):
-            cached = first_seen.get(mid)
-            if cached:
-                model["released"] = cached
+        if model.get("released") is not None:
+            continue
 
-    if prune and census:
-        for mid in list(first_seen):
-            if mid in META_ROUTER_MODELS or mid in census:
-                missing_since.pop(mid, None)
-                continue
-            started = missing_since.get(mid)
-            if not started:
-                missing_since[mid] = today_str
-                continue
-            try:
-                started_day = date.fromisoformat(started)
-            except ValueError:
-                missing_since[mid] = today_str
-                continue
-            if (today - started_day).days >= FIRST_SEEN_MISSING_DAYS:
-                del first_seen[mid]
-                del missing_since[mid]
-                pruned += 1
+        provider_released = model.get("provider_released")
+        if provider_released:
+            model["released"] = provider_released
+            model["released_source"] = "provider listing"
+            continue
+
+        if mid in first_seen:
+            model["released"] = first_seen[mid]
+            model["released_source"] = "first-seen cache"
+        else:
+            first_seen[mid] = today.isoformat()
+            model["released"] = today.isoformat()
+            model["released_source"] = "first-seen (this run)"
+            newly_seen += 1
+
     return newly_seen, pruned
 
 
