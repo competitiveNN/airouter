@@ -18,7 +18,7 @@ SRC          ?= ./src
 all: build airouter-proxy
 
 build:
-	cd src && $(GO) build $(GOFLAGS) -o ../$(BIN) .
+	cd src && $(GO) build $(GOFLAGS) -ldflags="-s -w" -o ../$(BIN) .
 
 commandcode-proxy:
 	cd src && $(GO) build $(GOFLAGS) -tags commandcode_proxy -o ../$(CC_BIN) .

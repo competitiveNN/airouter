@@ -105,8 +105,8 @@ func (t *attemptTick) rowForKey(key labelKey, endpoint string) int {
 	// Not found: append a new row.
 	idx := len(t.rows)
 	t.rows = append(t.rows, tickRow{
-		key:         key,
-		endpoint:    endpoint,
+		key:         labelKey(internString(string(key))),
+		endpoint:    internString(endpoint),
 		activeTicks: 0,
 		hist:        [attemptHistSlots]int64{},
 	})
@@ -213,6 +213,25 @@ func (m *Metrics) restoreDashboardJournalLocked(path string) (int, error) {
 	return len(lines), nil
 }
 
+// internString deduplicates equal strings so the 7-day attempt ring shares one
+// backing array per distinct value instead of one per tick row. The set of
+// distinct endpoints/label keys is small (<= a few dozen), so the map stays
+// bounded and the lock is only taken on the new-row path.
+var (
+	internMu        sync.Mutex
+	internedStrings = make(map[string]string)
+)
+
+func internString(s string) string {
+	internMu.Lock()
+	defer internMu.Unlock()
+	if v, ok := internedStrings[s]; ok {
+		return v
+	}
+	internedStrings[s] = s
+	return s
+}
+
 // clone returns a deep copy of a tick suitable for aggregation outside the
 // metrics lock. The current ring tick is mutated in place by every recorded
 // attempt, so the dashboard must never iterate it after releasing the lock;
@@ -294,8 +313,8 @@ func attemptTickForJSON(jl journalLine) *attemptTick {
 			t.rows = append(t.rows, tickRow{})
 		}
 		row := &t.rows[idx]
-		row.key = k
-		row.endpoint = ep
+		row.key = labelKey(internString(string(k)))
+		row.endpoint = internString(ep)
 		row.attempts = jl.Attempts[k]
 		row.failures = jl.Failures[k]
 		row.latencyNS = jl.LatencyNS[k]

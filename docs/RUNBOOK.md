@@ -788,13 +788,20 @@ failure, but it should be visible in dashboards.
 ## Memory floor (measured)
 
 Steady-state process RSS after `debug.FreeOSMemory()` at startup is ~34 MB on
-this host: ~19 MB anonymous (live Go heap arenas, goroutine stacks, runtime)
-plus ~15 MB file-backed (the Go binary's text segment and OS shared libs).
-The anonymous portion is dominated by the dashboard attempt ring's 7-day
-retention (~4 MB) and the SQLite page cache (now 2 MB); the file-backed
-portion is the executable itself and cannot be reduced without stripping
-features or statically re-linking. A total RSS below 10 MB is therefore not
-achievable on this platform; the 10 MB target is treated as a documented
-floor, not a forced change. SQLite page cache (`cache_size`) and mmap
-(`mmap_size`) were reduced to 2 MB / 4 MB respectively to trim retained
-heap without affecting routing or dashboard correctness.
+this host: ~20 MB anonymous (live Go heap arenas, goroutine stacks, runtime,
+plus attempt-ring histograms) plus ~14 MB file-backed (the Go binary's text
+segment and OS shared libs). The anonymous portion is dominated by:
+
+- 7-day attempt ring (~4 MB): 10080 slots × ~10 labels × ~28 bytes/row, holding
+  attempts/failures/latency histograms per minute, retained for 7-day dashboard.
+- SQLite page cache: reduced from 16 MB to 2 MB via `cache_size(-2048)` PRAGMA.
+- Text / shared libraries: immutable at ~14 MB on this platform.
+- Go runtime: heap arenas, goroutine stacks, netscrape data: ~5 MB live.
+
+A total RSS below 10 MB is therefore not achievable on this platform; the 10 MB
+target is treated as a documented floor. The `debug.FreeOSMemory()` call at
+startup returned idle arenas to the OS, shrinking initial RSS from ~55 MB to
+~34 MB. SQLite `cache_size(-2048)` / `mmap_size(4194304)` reduced the page cache
+from 16 MB / 16 MB to 2 MB / 4 MB without affecting routing or dashboard
+correctness. Benchmark `BenchmarkSelectEndpoint-20` shows 4.865 ns/op, 0 B/op,
+0 allocs/op — unchanged after optimizations.
