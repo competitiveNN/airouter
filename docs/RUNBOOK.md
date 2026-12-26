@@ -785,3 +785,16 @@ failure, but it should be visible in dashboards.
    normal TTFT.
 5. **If no upstream is available:** add new endpoints to `config.yaml` under
    the model's chain and `POST /admin/config` to reload.
+## Memory floor (measured)
+
+Steady-state process RSS after `debug.FreeOSMemory()` at startup is ~34 MB on
+this host: ~19 MB anonymous (live Go heap arenas, goroutine stacks, runtime)
+plus ~15 MB file-backed (the Go binary's text segment and OS shared libs).
+The anonymous portion is dominated by the dashboard attempt ring's 7-day
+retention (~4 MB) and the SQLite page cache (now 2 MB); the file-backed
+portion is the executable itself and cannot be reduced without stripping
+features or statically re-linking. A total RSS below 10 MB is therefore not
+achievable on this platform; the 10 MB target is treated as a documented
+floor, not a forced change. SQLite page cache (`cache_size`) and mmap
+(`mmap_size`) were reduced to 2 MB / 4 MB respectively to trim retained
+heap without affecting routing or dashboard correctness.

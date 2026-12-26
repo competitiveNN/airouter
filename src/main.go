@@ -97,6 +97,10 @@ func main() {
 	}
 	stopDashboardTelemetry := gateway.metrics.StartDashboardTelemetry(filepath.Join(stateDir, "dashboard-journal.jsonl"))
 	defer stopDashboardTelemetry()
+	// Return idle arenas to the OS after the one-off startup allocations
+	// (config load, cooldown restore, dashboard journal replay) so the
+	// steady-state RSS reflects live data, not retained heap arenas.
+	debug.FreeOSMemory()
 
 	// Direct API exposure: providers with api_port set get a listener on
 	// that port, serving the OpenAI-compatible direct surface.

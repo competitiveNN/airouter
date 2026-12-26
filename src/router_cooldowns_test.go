@@ -1170,7 +1170,7 @@ func TestCooldownDBPragmas(t *testing.T) {
 		{"synchronous", "1"}, // NORMAL
 		{"wal_autocheckpoint", "4000"},
 		{"journal_size_limit", "16777216"},
-		{"cache_size", "-8000"}, // 8MB, in KiB units
+		{"cache_size", "-2048"}, // 2MB, in KiB units
 		{"temp_store", "1"},     // FILE
 	}
 	for _, tc := range cases {

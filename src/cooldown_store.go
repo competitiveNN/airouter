@@ -87,8 +87,8 @@ const cooldownStorePragmas = "" +
 	"&_pragma=synchronous(NORMAL)" +
 	"&_pragma=wal_autocheckpoint(4000)" +
 	"&_pragma=journal_size_limit(16777216)" +
-	"&_pragma=cache_size(-8000)" +
-	"&_pragma=mmap_size(16777216)" +
+	"&_pragma=cache_size(-2048)" +
+	"&_pragma=mmap_size(4194304)" +
 	"&_pragma=temp_store(FILE)" +
 	"&_txlock=immediate"
 
