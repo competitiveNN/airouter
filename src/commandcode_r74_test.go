@@ -93,6 +93,7 @@ func ccPrepareEnvelopeDecodeOnly(clientBody []byte) (*ccEnvelopeParts, error) {
 		maxTokens:         ccMaxTokens(req.MaxTokens),
 		temperature:       req.Temperature,
 		reasoningEffort:   req.ReasoningEffort,
+		thinking:          nonNullRawMessage(req.Thinking),
 		tools:             ccConvertTools(req.Tools),
 		toolChoice:        ccConvertToolChoice(req.ToolChoice),
 		parallelToolCalls: req.ParallelToolCalls,

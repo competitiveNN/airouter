@@ -168,9 +168,12 @@ func TestResponsesInboundSpanParity(t *testing.T) {
 		{"unicode text", `{"model":"smart","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"café — ünïcode ✓"}]}]}`, true},
 		{"sampling heads", `{"model":"smart","temperature":0.7,"top_p":0.9,"presence_penalty":0.1,"frequency_penalty":-0.2,"max_output_tokens":512,"reasoning_effort":"high","stream":true,"input":"x"}`, true},
 		{"null sampling heads", `{"model":"smart","temperature":null,"max_output_tokens":null,"stream":false,"input":"x"}`, true},
-		{"unknown top keys ignored", `{"model":"smart","previous_response_id":"resp_1","store":true,"metadata":{"a":1},"text":{"format":"json"},"reasoning":{"effort":"low"},"input":"x"}`, true},
+		{"thinking object", `{"model":"smart","thinking":{"type":"enabled","budget_tokens":1024},"input":"x"}`, true},
+		{"thinking null", `{"model":"smart","thinking":null,"input":"x"}`, true},
+		{"reasoning effort object declines", `{"model":"smart","reasoning":{"effort":"low"},"input":"x"}`, false},
+		{"unknown top keys ignored", `{"model":"smart","previous_response_id":"resp_1","store":true,"metadata":{"a":1},"text":{"format":"json"},"input":"x"}`, true},
 		{"unknown item keys ignored (id)", `{"model":"smart","input":[{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"x"}]}]}`, true},
-		{"ignored top fields", `{"model":"smart","previous_response_id":"r1","store":true,"metadata":{"a":1},"reasoning":{"effort":"low"},"text":{"format":"json"},"input":"x"}`, true},
+		{"ignored top fields", `{"model":"smart","previous_response_id":"r1","store":true,"metadata":{"a":1},"text":{"format":"json"},"input":"x"}`, true},
 		{"explicit max_output_tokens 0", `{"model":"smart","max_output_tokens":0,"input":"x"}`, true},
 		// Declined shapes: the fast path must fall back, and the oracle must
 		// produce its own extraction. The parity assertion below still holds
@@ -341,6 +344,8 @@ func responsesInboundDiffSeeds() []string {
 		`,"stream":null`,
 		`,"reasoning_effort":"low"`,
 		`,"reasoning_effort":null`,
+		`,"thinking":{"type":"enabled","budget_tokens":1024}`,
+		`,"thinking":null`,
 		`,"previous_response_id":"resp_1"`,
 		`,"previous_response_id":null`,
 		`,"store":true`,
@@ -449,5 +454,29 @@ func TestResponsesInboundSpanDifferential(t *testing.T) {
 	// shape declined would hide a divergence behind the fallback.
 	if accepted < 20 {
 		t.Fatalf("fast path accepted %d of %d matrix shapes, want it exercised", accepted, len(responsesInboundDiffSeeds()))
+	}
+}
+
+func TestResponsesReasoningEffortAndThinkingForwarding(t *testing.T) {
+	raw := []byte(`{"model":"smart","reasoning":{"effort":"high"},"thinking":{"type":"enabled","budget_tokens":1024},"input":"x"}`)
+	_, body, chat, _, err := responsesInboundTranslate(raw)
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	if chat == nil || chat.ReasoningEffort == nil || *chat.ReasoningEffort != "high" {
+		t.Fatalf("reasoning effort not extracted: %+v", chat)
+	}
+	if want := `{"type":"enabled","budget_tokens":1024}`; string(chat.Thinking) != want {
+		t.Fatalf("chat thinking = %s, want %s", chat.Thinking, want)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatalf("body is not JSON: %v\n%s", err, body)
+	}
+	if got := string(doc["reasoning_effort"]); got != `"high"` {
+		t.Fatalf("body reasoning_effort = %s, want \"high\"", got)
+	}
+	if got := string(doc["thinking"]); got != `{"type":"enabled","budget_tokens":1024}` {
+		t.Fatalf("body thinking = %s, want the raw control object", got)
 	}
 }

@@ -116,9 +116,10 @@ type chatRequestBody struct {
 
 	MaxTokens       *int `json:"max_tokens"`
 	Temperature     *float64
-	TopP            *float64  `json:"top_p"`
-	Stop            *[]string `json:"stop"`
-	ReasoningEffort *string   `json:"reasoning_effort,omitempty"`
+	TopP            *float64        `json:"top_p"`
+	Stop            *[]string       `json:"stop"`
+	ReasoningEffort *string         `json:"reasoning_effort,omitempty"`
+	Thinking        json.RawMessage `json:"thinking,omitempty"`
 }
 
 // upstreamItem is one entry of the Responses `input` array as it goes ON THE
@@ -233,6 +234,9 @@ func chatBodyToResponsesDecode(body []byte, endpointModel string) ([]byte, error
 	}
 	if in.ReasoningEffort != nil {
 		out["reasoning_effort"] = *in.ReasoningEffort
+	}
+	if thinking := nonNullRawMessage(in.Thinking); thinking != nil {
+		out["thinking"] = thinking
 	}
 
 	// A leading system message becomes `instructions`, which is the field the
@@ -446,12 +450,12 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 	// Duplicates of any top-level key the oracle's struct declares decline:
 	// the decoder errors if ANY occurrence is wrong-typed (even one a later
 	// duplicate would shadow), and a last-wins span read could take it.
-	for _, k := range []string{"messages", "tools", "stream", "max_tokens", "reasoning_effort", "model", "temperature", "top_p", "stop"} {
+	for _, k := range []string{"messages", "tools", "stream", "max_tokens", "reasoning_effort", "thinking", "model", "temperature", "top_p", "stop"} {
 		if respSpanKeyCount(root, k) > 1 {
 			return nil, nil, false
 		}
 	}
-	if respSpanFoldCollision(root, "model", "stream", "messages", "tools", "max_tokens", "temperature", "top_p", "stop", "reasoning_effort") {
+	if respSpanFoldCollision(root, "model", "stream", "messages", "tools", "max_tokens", "temperature", "top_p", "stop", "reasoning_effort", "thinking") {
 		return nil, nil, false
 	}
 	if hasEscapedKey(body, root) {
@@ -534,6 +538,18 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 			}
 			_ = s
 			reasoningRaw = body[span.Start:span.End]
+		}
+	}
+	// thinking: opaque provider control object (e.g. Anthropic
+	// {"type":"enabled","budget_tokens":N}). Preserve the raw JSON value.
+	var thinkingRaw []byte
+	if span, found := findJSONMember(root, "thinking"); found {
+		v := jsonLiteralValue(body, span, true)
+		if len(v) == 0 {
+			return nil, nil, false
+		}
+		if !bytes.Equal(v, []byte("null")) {
+			thinkingRaw = body[span.Start:span.End]
 		}
 	}
 
@@ -624,6 +640,9 @@ func chatBodyToResponsesSpan(body []byte, endpointModel string) ([]byte, error, 
 	}
 	if stream {
 		add("stream", []byte("true"))
+	}
+	if thinkingRaw != nil {
+		add("thinking", thinkingRaw)
 	}
 	if len(toolsBuf) > 2 { // non-empty array
 		add("tools", toolsBuf)

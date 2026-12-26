@@ -68,6 +68,10 @@ type responsesRequest struct {
 	Reasoning          json.RawMessage `json:"reasoning,omitempty"`
 	Text               json.RawMessage `json:"text,omitempty"`
 	ReasoningEffort    *string         `json:"reasoning_effort,omitempty"`
+	// Thinking carries provider-specific thinking controls (Anthropic
+	// {"type":"enabled","budget_tokens":N} / {"type":"adaptive"}). Forwarded
+	// as raw JSON so the client's shape reaches the upstream verbatim.
+	Thinking json.RawMessage `json:"thinking,omitempty"`
 }
 
 // item is one entry of the Responses `input` / `output` array. The Responses

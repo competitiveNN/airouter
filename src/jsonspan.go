@@ -2099,6 +2099,15 @@ func jsonLiteralValue(body []byte, span jsonSpan, found bool) []byte {
 	return bytes.TrimSpace(body[span.Start:span.End])
 }
 
+// nonNullRawMessage clones an explicit raw value; absent/null become nil so
+// decode and span routes omit the same optional passthrough fields.
+func nonNullRawMessage(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil
+	}
+	return append(json.RawMessage(nil), raw...)
+}
+
 // encodeJSONString encodes s as a JSON string with HTML escaping off:
 // a rewritten field must not inflate '<' to < on the wire, and
 // every consumer decodes either form identically.

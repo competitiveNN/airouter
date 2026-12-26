@@ -159,6 +159,19 @@ func toChatCompletionRequest(req *responsesRequest) (*ChatCompletionRequest, err
 	if err != nil {
 		return nil, err
 	}
+	// Extract reasoning.effort from the Responses `reasoning` object if the
+	// client used that form instead of the top-level reasoning_effort field.
+	// Both are accepted by spec-complete clients.
+	re := req.ReasoningEffort
+	if re == nil && len(req.Reasoning) > 0 {
+		var reasoning struct {
+			Effort *string `json:"effort"`
+		}
+		if err := json.Unmarshal(req.Reasoning, &reasoning); err == nil && reasoning.Effort != nil {
+			re = reasoning.Effort
+		}
+	}
+	thinking := nonNullRawMessage(req.Thinking)
 	return &ChatCompletionRequest{
 		Model:            req.Model,
 		Messages:         msgs,
@@ -168,7 +181,8 @@ func toChatCompletionRequest(req *responsesRequest) (*ChatCompletionRequest, err
 		FrequencyPenalty: req.FrequencyPenalty,
 		MaxTokens:        req.MaxOutputTokens,
 		Stream:           req.Stream,
-		ReasoningEffort:  req.ReasoningEffort,
+		ReasoningEffort:  re,
+		Thinking:         thinking,
 	}, nil
 }
 
