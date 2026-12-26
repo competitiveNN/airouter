@@ -59,16 +59,16 @@ fi
 # loopback URL. The provider NAME is what the check pins; the URL is ours to
 # choose, which is what makes this hermetic.
 SKEL="$WORK/repo"
-mkdir -p "$SKEL/scripts" "$SKEL/testdata"
+mkdir -p "$SKEL/scripts" "$SKEL/src/testdata"
 cp "$HARNESS" "$SKEL/scripts/opencode-routing-check.sh"
 cp "$BIN" "$SKEL/airouter"
 # The preflight reads the official prompt/toolset constants out of the gateway
 # source so it mirrors the emulation exactly; the skeleton needs that file too.
-cp "$REPO/opencode_cli.go" "$SKEL/opencode_cli.go"
+cp "$REPO/src/opencode_cli.go" "$SKEL/src/opencode_cli.go"
 printf 'export OPENCODE_API_KEY=fake-key-for-selftest\n' >"$SKEL/.envrc"
 
 write_fixture() { # <url> <model>
-  cat >"$SKEL/testdata/opencode-config.yaml" <<EOF
+  cat >"$SKEL/src/testdata/opencode-config.yaml" <<EOF
 providers:
   opencode:
     url: $1
@@ -229,7 +229,7 @@ kill "$DECOY_PID" 2>/dev/null; DECOY_PID=""
 # 6. The provider is pinned in the harness, not taken from the fixture. A
 #    fixture repointed elsewhere must be rejected: otherwise the check asserts
 #    its own fixture and reports OK, which is the trap this guards.
-cat >"$SKEL/testdata/opencode-config.yaml" <<'EOF'
+cat >"$SKEL/src/testdata/opencode-config.yaml" <<'EOF'
 providers:
   kilocode:
     url: http://127.0.0.1:1/v1
@@ -262,7 +262,7 @@ fi
 
 # 7. A fixture mixing two models is a fixture bug; it must be reported as such
 #    before the daemon starts, not as a gateway that "died on startup".
-python3 - "$SKEL/testdata/opencode-config.yaml" <<'PY'
+python3 - "$SKEL/src/testdata/opencode-config.yaml" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
