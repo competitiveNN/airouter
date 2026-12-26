@@ -1551,6 +1551,7 @@ select, input[type=text] { background: #1b1e24; color: #e6e6e6; border: 1px soli
 .bench-download { font-size: 12px; padding: 2px 8px; }
 .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #4ade80; margin-right: 6px; vertical-align: middle; flex: none; }
 .ep-inactive { color: #6b7280; }
+.ep-row input.ep-inactive { color: #6b7280; }
 .ep-unknown { color: #8b93a1; }
 .ep-row .live-dot { margin-right: 8px; }
 .ep-row .ep-name-val { color: #e6e6e6; }
@@ -1956,12 +1957,13 @@ function renderSettings() {
     row.className = 'ep-row';
     var live = liveMap[endpointKey(ep)];
     var status;
-    if (live === true) status = '<span class="live-dot"></span><span class="ep-status-live">live</span>';
+    if (live === true) status = '<span class="ep-status-live">live</span>';
     else if (live === false) status = '<span class="ep-inactive">inactive</span>';
     else status = '<span class="ep-unknown">checking…</span>';
     var nameClass = live === false ? 'ep-name ep-inactive' : 'ep-name';
+    var liveDot = live === true ? '<span class="live-dot" title="Live"></span>' : '';
     row.innerHTML =
-      '<label>Name</label><div class="ep-name-row"><input type="text" class="' + nameClass + '" value="' + esc(ep.name) + '"></div>' +
+      '<label>Name</label><div class="ep-name-row">' + liveDot + '<input type="text" class="' + nameClass + '" value="' + esc(ep.name) + '"></div>' +
       '<label>Base URL (OpenAI-compatible, incl. /v1)</label><input type="text" class="ep-url" value="' + esc(ep.url) + '">' +
       '<label>API key</label><input type="text" class="ep-key" value="' + esc(ep.api_key) + '">' +
       '<div class="ep-actions"><button class="ep-fetch">Fetch models</button><button class="ep-save">Save</button><button class="ep-del danger">Delete</button></div>' +
