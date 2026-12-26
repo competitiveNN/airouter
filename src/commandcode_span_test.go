@@ -288,6 +288,7 @@ func ccOraclePrepare(clientBody []byte) (*ccEnvelopeParts, error) {
 		maxTokens:         ccMaxTokens(req.MaxTokens),
 		temperature:       req.Temperature,
 		reasoningEffort:   req.ReasoningEffort,
+		thinking:          nonNullRawMessage(req.Thinking),
 		tools:             ccConvertTools(req.Tools),
 		toolChoice:        ccConvertToolChoice(req.ToolChoice),
 		parallelToolCalls: req.ParallelToolCalls,
@@ -329,6 +330,9 @@ func ccAssertParity(t *testing.T, name, body string) {
 	if got.model != want.model || got.maxTokens != want.maxTokens || got.promptCacheKey != want.promptCacheKey {
 		t.Fatalf("%s: scalars drift: got (%q,%d,%q) want (%q,%d,%q)", name, got.model, got.maxTokens, got.promptCacheKey, want.model, want.maxTokens, want.promptCacheKey)
 	}
+	if !bytes.Equal(got.thinking, want.thinking) {
+		t.Fatalf("%s: thinking drift: got %s want %s", name, got.thinking, want.thinking)
+	}
 	// Session identity must match oracle trees via the lookup map. A
 	// span-spliced parts (R74) carries no tree: derive through the fast
 	// session inputs with the body's own model, exactly as assembly
@@ -352,13 +356,24 @@ func ccAssertParity(t *testing.T, name, body string) {
 		t.Fatalf("%s: session drift got %q want %q", name, sidGot, sidWant)
 	}
 	// Assembled envelope session must agree too.
-	_, sidEnv, _ := ccAssembleEnvelope(got, "m", ccTestAPIKey, nil)
+	env, sidEnv, _ := ccAssembleEnvelope(got, "m", ccTestAPIKey, nil)
 	if sidEnv != sidWant {
 		// model differs ("m" vs body model) so only check non-empty here;
 		// exact equality is covered above with matching model params.
 		if sidEnv == "" {
 			t.Fatalf("%s: assembled session empty", name)
 		}
+	}
+	var envProbe struct {
+		Params struct {
+			Thinking json.RawMessage `json:"thinking"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(env, &envProbe); err != nil {
+		t.Fatalf("%s: assembled envelope is not JSON: %v", name, err)
+	}
+	if !bytes.Equal(envProbe.Params.Thinking, got.thinking) {
+		t.Fatalf("%s: envelope thinking = %s, want %s", name, envProbe.Params.Thinking, got.thinking)
 	}
 }
 
@@ -398,6 +413,8 @@ func TestCCSpanFastPathParity(t *testing.T) {
 		{"no messages", `{"model":"m"}`},
 		{"null messages", `{"model":"m","messages":null}`},
 		{"reasoning_effort + parallel", `{"model":"m","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","parallel_tool_calls":true}`},
+		{"thinking object", `{"model":"m","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":1024}}`},
+		{"thinking null", `{"model":"m","messages":[{"role":"user","content":"hi"}],"thinking":null}`},
 		{"explicit max_tokens zero", `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":0}`},
 	}
 	for _, c := range cases {

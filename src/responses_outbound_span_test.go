@@ -75,6 +75,8 @@ func TestChatBodyToResponsesSpanParity(t *testing.T) {
 		{"max-tokens-neg", `{"model":"m","max_tokens":-5,"messages":[]}`, true},
 		{"reasoning-effort", `{"model":"m","reasoning_effort":"high","messages":[]}`, true},
 		{"reasoning-null", `{"model":"m","reasoning_effort":null,"messages":[]}`, true},
+		{"thinking-object", `{"model":"m","messages":[],"thinking":{"type":"enabled","budget_tokens":1024}}`, true},
+		{"thinking-null", `{"model":"m","messages":[],"thinking":null}`, true},
 		{"stream-true", `{"model":"m","stream":true,"messages":[]}`, true},
 		{"stream-false", `{"model":"m","stream":false,"messages":[]}`, true},
 		{"empty-messages", `{"model":"m","messages":[]}`, true},

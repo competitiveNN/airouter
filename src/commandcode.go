@@ -723,6 +723,7 @@ type ccClientRequest struct {
 	ToolChoice        json.RawMessage   `json:"tool_choice"`
 	ParallelToolCalls *bool             `json:"parallel_tool_calls"`
 	ReasoningEffort   *string           `json:"reasoning_effort"`
+	Thinking          json.RawMessage   `json:"thinking"`
 	PromptCacheKey    string            `json:"prompt_cache_key"`
 }
 
@@ -745,6 +746,7 @@ type ccEnvelopeParts struct {
 	maxTokens         int
 	temperature       *float64
 	reasoningEffort   *string
+	thinking          json.RawMessage
 	tools             []any
 	toolChoice        any // nil = absent; false = "none" (tools cleared)
 	parallelToolCalls *bool
@@ -858,6 +860,7 @@ func ccPrepareEnvelope(clientBody []byte) (*ccEnvelopeParts, error) {
 		maxTokens:         ccMaxTokens(req.MaxTokens),
 		temperature:       req.Temperature,
 		reasoningEffort:   req.ReasoningEffort,
+		thinking:          nonNullRawMessage(req.Thinking),
 		tools:             ccConvertTools(req.Tools),
 		toolChoice:        ccConvertToolChoice(req.ToolChoice),
 		parallelToolCalls: req.ParallelToolCalls,
@@ -1006,7 +1009,7 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 	env = ccAppendJSONStringHTML(env, ccCliMode())
 	// params, key-sorted as json.Marshal would sort the map:
 	// max_tokens, messages, model, parallel_tool_calls?, reasoning_effort?,
-	// stream, system?, temperature?, tool_choice?, tools.
+	// stream, system?, temperature?, thinking?, tool_choice?, tools.
 	if !first {
 		env = append(env, ',')
 	}
@@ -1041,6 +1044,10 @@ func ccAssembleEnvelope(parts *ccEnvelopeParts, model, apiKey string, clientHead
 	if parts.temperature != nil {
 		writeKey("temperature", &pFirst)
 		env = strconv.AppendFloat(env, *parts.temperature, 'g', -1, 64)
+	}
+	if len(parts.thinking) > 0 {
+		writeKey("thinking", &pFirst)
+		env = append(env, parts.thinking...)
 	}
 	if parts.toolChoice != nil {
 		if cleared, ok := parts.toolChoice.(bool); !ok || cleared {
@@ -1738,6 +1745,7 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 		countJSONMember(obj, "max_tokens") > 1 || countJSONMember(obj, "temperature") > 1 ||
 		countJSONMember(obj, "tools") > 1 || countJSONMember(obj, "tool_choice") > 1 ||
 		countJSONMember(obj, "parallel_tool_calls") > 1 || countJSONMember(obj, "reasoning_effort") > 1 ||
+		countJSONMember(obj, "thinking") > 1 ||
 		countJSONMember(obj, "prompt_cache_key") > 1 {
 		return nil, false
 	}
@@ -1773,6 +1781,16 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 		} else {
 			v := ccSpanDecodeString(clientBody, reSpan)
 			reasoningEffort = &v
+		}
+	}
+	var thinking json.RawMessage
+	if thSpan, thFound := findJSONMember(obj, "thinking"); thFound {
+		v := jsonLiteralValue(clientBody, thSpan, true)
+		if len(v) == 0 {
+			return nil, false
+		}
+		if !bytes.Equal(v, []byte("null")) {
+			thinking = append(json.RawMessage(nil), clientBody[thSpan.Start:thSpan.End]...)
 		}
 	}
 	ptcSpan, ptcFound := findJSONMember(obj, "parallel_tool_calls")
@@ -2121,6 +2139,7 @@ func ccPrepareEnvelopeFast(clientBody []byte) (*ccEnvelopeParts, bool) {
 		maxTokens:         ccMaxTokens(maxTok),
 		temperature:       temperature,
 		reasoningEffort:   reasoningEffort,
+		thinking:          thinking,
 		tools:             ccConvertTools(tools),
 		toolChoice:        ccConvertToolChoice(toolChoiceRaw),
 		parallelToolCalls: parallel,

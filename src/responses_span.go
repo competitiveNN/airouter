@@ -69,7 +69,7 @@ var respTopKnownNames = []string{
 	"model", "input", "instructions", "temperature", "top_p",
 	"presence_penalty", "frequency_penalty", "max_output_tokens",
 	"stream", "previous_response_id", "store", "metadata",
-	"reasoning", "text", "reasoning_effort",
+	"reasoning", "text", "reasoning_effort", "thinking",
 }
 
 // respItemKnownNames are the members an item object may carry and keep the
@@ -200,6 +200,24 @@ func spanTranslateResponses(raw []byte) (model string, body []byte, chat *ChatCo
 			}
 			v := s
 			chat.ReasoningEffort = &v
+		}
+	}
+	// The `reasoning` object (Responses-native form) may carry an
+	// `effort` field that maps to reasoning_effort. The oracle extracts it;
+	// the span path declines when `reasoning` is present so the oracle
+	// handles the extraction (and any other members it may carry).
+	if span, _, found := memberOf(raw, root, "reasoning"); found && !isNullSpan(raw, span) {
+		return "", nil, nil, 0, false
+	}
+	if span, _, found := memberOf(raw, root, "thinking"); found {
+		if isNullSpan(raw, span) {
+			// null pointer: unset.
+		} else {
+			v := jsonLiteralValue(raw, span, true)
+			if len(v) == 0 {
+				return "", nil, nil, 0, false
+			}
+			chat.Thinking = nonNullRawMessage(raw[span.Start:span.End])
 		}
 	}
 

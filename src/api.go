@@ -147,6 +147,10 @@ type ChatCompletionRequest struct {
 	LogitBias        map[string]int          `json:"logit_bias,omitempty"`
 	User             string                  `json:"user,omitempty"`
 	ReasoningEffort  *string                 `json:"reasoning_effort,omitempty"`
+	// Thinking carries provider-specific thinking controls (e.g. Anthropic
+	// {"type":"enabled","budget_tokens":N} or {"type":"adaptive"}). Kept as
+	// raw JSON so the client's shape is forwarded verbatim.
+	Thinking json.RawMessage `json:"thinking,omitempty"`
 }
 
 type ChatCompletionMessage struct {
