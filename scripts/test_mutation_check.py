@@ -120,7 +120,7 @@ def test_preflight_reports_a_mutation_whose_anchor_moved():
     # rather than "the anchor moved" — two different problems, and this test is
     # about the second one.
     stale = mc.Mutation(
-        "anchor that no longer exists", "regenerate_config.py",
+        "anchor that no longer exists", "src/regenerate_config.py",
         "this text is not in the file", "<not present anywhere in the tree>",
         "a defect whose anchor moved",
     )
@@ -135,7 +135,7 @@ def test_preflight_reports_a_mutation_whose_anchor_moved():
 def test_preflight_reports_a_non_unique_anchor():
     """An anchor that appears twice makes the patch ambiguous."""
     dup = mc.Mutation(
-        "ambiguous anchor", "regenerate_config.py",
+        "ambiguous anchor", "src/regenerate_config.py",
         "        if suf in tokens or full.endswith(suf):",
         "        if False:",
         "an anchor that is not unique",
@@ -192,7 +192,7 @@ def _with_mutations(replacements):
 def _sandbox(tmp_path):
     """A writable copy of a real source file the harness is allowed to edit."""
     target = tmp_path / "victim.py"
-    shutil.copyfile(REPO / "regenerate_config.py", target)
+    shutil.copyfile(REPO / "src" / "regenerate_config.py", target)
     return str(target)
 
 
@@ -246,10 +246,10 @@ def test_the_sweep_restores_every_file_it_touches():
     harness ever failed to restore, this test puts the tree back before failing,
     so a red run never leaves a sabotaged repo behind.
     """
-    path = REPO / "regenerate_config.py"
+    path = REPO / "src" / "regenerate_config.py"
     original = path.read_text()
     restore = _with_mutations([mc.Mutation(
-        "caught defect", "regenerate_config.py",
+        "caught defect", "src/regenerate_config.py",
         "        allow_abbrev=False,", "        allow_abbrev=True,",
         "a typo'd flag would be accepted",
     )])

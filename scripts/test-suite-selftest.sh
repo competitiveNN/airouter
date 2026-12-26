@@ -65,16 +65,16 @@ ok()  { PASSED=$((PASSED + 1)); printf '  ok   %s\n' "$1"; }
 bad() { FAILED=$((FAILED + 1)); printf '  FAIL %s\n' "$1"; }
 
 FX="$TMP/fixture"
-mkdir -p "$FX/scripts" || exit 2
+mkdir -p "$FX/scripts" "$FX/src" || exit 2
 cp "$CHECK" "$FX/scripts/" || exit 2
 
-cat > "$FX/go.mod" <<'EOF'
+cat > "$FX/src/go.mod" <<'EOF'
 module fixturesuite
 
 go 1.21
 EOF
 
-cat > "$FX/a.go" <<'EOF'
+cat > "$FX/src/a.go" <<'EOF'
 package fixture
 
 func Add(a, b int) int { return a + b }
@@ -86,7 +86,7 @@ EOF
 # matters: a mutation that stops a test from using os or strings makes the
 # fixture stop BUILDING, and the check then correctly exits 2 for the wrong
 # reason -- which is a fixture bug wearing the costume of a result.
-cat > "$FX/a_test.go" <<'EOF'
+cat > "$FX/src/a_test.go" <<'EOF'
 package fixture
 
 import (
@@ -134,7 +134,7 @@ EOF
 
 # A second file so case 6 can truncate one file while the package still builds.
 # Its first 9 lines are self-contained on purpose: head -n 9 is a valid Go file.
-cat > "$FX/b_test.go" <<'EOF'
+cat > "$FX/src/b_test.go" <<'EOF'
 package fixture
 
 import "testing"
@@ -190,13 +190,13 @@ fi
 if printf '%s' "$out" | grep -q '^test-suite-check: 6 discovered by the toolchain, 6 in source files'; then
   ok "and it saw all 6 tests, so the pass is not an empty verdict"
 else
-  bad "it did not report 7 discovered tests; a pass here would prove nothing"
+  bad "it did not report 6 discovered tests; a pass here would prove nothing"
   printf '%s\n' "$out" | head -2 | sed 's/^/         | /'
 fi
 
 # ------------------------------------------------------------------------
 echo "test-suite-selftest: case 2 -- a deleted test is caught and named"
-if mutate "$FX/a_test.go" <<'PY'
+if mutate "$FX/src/a_test.go" <<'PY'
 import re, sys
 p = sys.argv[1]
 s = open(p).read()
@@ -220,7 +220,7 @@ fi
 
 # ------------------------------------------------------------------------
 echo "test-suite-selftest: case 3 -- adding a test is free"
-if mutate "$FX/a_test.go" <<'PY'
+if mutate "$FX/src/a_test.go" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
@@ -250,7 +250,7 @@ echo "test-suite-selftest: case 4 -- a test stripped of its assertions is caught
 # The exact shape a lost assertion takes: the name survives, the check does not.
 # os and strings stay in use, or the fixture stops building and the case would
 # report a compile error as a verdict about the test.
-if mutate "$FX/a_test.go" <<'PY'
+if mutate "$FX/src/a_test.go" <<'PY'
 import re, sys
 p = sys.argv[1]
 s = open(p).read()
@@ -286,7 +286,7 @@ echo "test-suite-selftest: case 5 -- the two false accusations this check made w
 # after the trap line) and it must not flag TestThroughHelper either, whose only
 # failure path runs through a helper taking (t, got, want). Both were false
 # accusations the first version made; together they are the whole case.
-if mutate "$FX/a_test.go" <<'PY'
+if mutate "$FX/src/a_test.go" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
@@ -319,7 +319,7 @@ echo "test-suite-selftest: case 6 -- a truncated file names what it lost"
 # head -n 9 keeps the file valid Go and drops two tests, which is the shape the
 # real incident had: the file still exists, still compiles, still contributes
 # tests, and `go test ./...` is green.
-head -n 9 "$FX/b_test.go" > "$TMP/b.truncated" && cp "$TMP/b.truncated" "$FX/b_test.go"
+head -n 9 "$FX/src/b_test.go" > "$TMP/b.truncated" && cp "$TMP/b.truncated" "$FX/src/b_test.go"
 out=$(run_check); got=$?
 lost=$(printf '%s' "$out" | grep -c 'the suite lost')
 if [ "$got" -ne 0 ] && [ "$lost" -eq 2 ] \
@@ -344,7 +344,7 @@ mv "$TMP/baseline.saved" "$FX/scripts/test-suite-baseline.txt"
 
 # ------------------------------------------------------------------------
 echo "test-suite-selftest: case 8 -- an unbuilt suite is not a shrunken suite"
-printf 'package fixture\n\nthis is not go\n' > "$FX/broken_test.go"
+printf 'package fixture\n\nthis is not go\n' > "$FX/src/broken_test.go"
 out=$(run_check); got=$?
 if [ "$got" -eq 2 ] && printf '%s' "$out" | grep -qi 'does not build'; then
   ok "a suite that does not build exits 2 and says why, instead of reporting lost tests"
