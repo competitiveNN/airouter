@@ -155,7 +155,22 @@ func (m *Metrics) recordRingAttemptLocked(key labelKey, endpoint string, ns int6
 
 // advanceRingTickLocked moves the ring forward by one minute, resetting the
 // new current tick. Caller must hold m.mu.
+//
+// Before advancing, the completed tick is finalized: its rows backing array
+// is compacted to an exact-length slice (freeing append-growth capacity) and
+// its lazy index is released (no longer needed once the tick is closed and
+// aggregation iterates rows). Journal serialization and usage rollup still
+// read the tick's rows after unlock, so rows itself is never nilled.
 func (m *Metrics) advanceRingTickLocked() {
+	old := m.attemptRing[m.attemptRingNow]
+	if old != nil {
+		if cap(old.rows) > len(old.rows) {
+			compacted := make([]tickRow, len(old.rows))
+			copy(compacted, old.rows)
+			old.rows = compacted
+		}
+		old.index = nil
+	}
 	m.attemptRingNow = (m.attemptRingNow + 1) % dashboardRingLen
 	m.attemptRing[m.attemptRingNow] = nil
 	m.attemptRingStarted = true
