@@ -1796,7 +1796,7 @@ function checkAllEndpoints(done) {
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     return resp.json();
   }).then(function (obj) {
-    var next = {};
+    var next = Object.assign({}, liveMap);
     var results = (obj && Array.isArray(obj.results)) ? obj.results : [];
     results.forEach(function (r, i) {
       var ep = list[i];
