@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assert the gateway really routes to OpenCode, end to end and live.
 #
-# Runs airouter against testdata/opencode-config.yaml, whose four logical chains
+# Runs airouter against src/testdata/opencode-config.yaml, whose four logical chains
 # contain nothing but an OpenCode endpoint. Any successful completion therefore
 # proves the OpenCode path works: chain selection, the synthesized
 # client-attribution headers (without them the free tier answers 403
@@ -30,7 +30,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$REPO_DIR/airouter"
-FIXTURE="$REPO_DIR/testdata/opencode-config.yaml"
+FIXTURE="$REPO_DIR/src/testdata/opencode-config.yaml"
 # Empty means "ask the OS for a free port" (see pick_port below). A hardcoded
 # default is a trap: if something else already listens there, this harness talks
 # to THAT process and happily asserts about a gateway it did not start.
@@ -305,7 +305,7 @@ fi
 echo ""
 
 # cooldowns.db is written next to the config file, so the fixture is copied
-# into a temp dir: running against testdata/ would drop a state file into the repo.
+# into a temp dir: running against src/testdata/ would drop a state file into the repo.
 WORK="$(mktemp -d)"
 cp "$FIXTURE" "$WORK/config.yaml"
 
@@ -317,7 +317,7 @@ if [[ -z "$PROVIDER_URL" || "$PROVIDER_URL" == *,* ]]; then
   echo "  is willing to answer; several or none means the fixture is wrong." >&2
   exit 1
 fi
-PREFLIGHT_BODY="$(python3 - "$EXPECTED_MODEL" "$REPO_DIR/opencode_cli.go" <<'PREFLIGHT_PY'
+PREFLIGHT_BODY="$(python3 - "$EXPECTED_MODEL" "$REPO_DIR/src/opencode_cli.go" <<'PREFLIGHT_PY'
 import json, sys, datetime
 model, src_path = sys.argv[1], sys.argv[2]
 src = open(src_path).read()
