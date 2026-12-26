@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import model_blacklist
 sys.path.remove(str(REPO))
 
-GENERATOR = REPO / "regenerate_config.py"
+GENERATOR = REPO / "src" / "regenerate_config.py"
 DEFAULT_MODELS = "/tmp/free-models.json"
 BLACKLIST_DEFAULT = REPO / "blacklisted-models.json"
 
