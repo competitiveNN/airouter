@@ -236,27 +236,24 @@ func (s *usageRollupStore) foldLocked(day time.Time, t *attemptTick) {
 		s.days[d] = byEp
 	}
 
-	// accum folds one per-tick metric map into the matching endpoint counter,
-	// resolving the raw endpoint string the dashboard renders.
-	accum := func(src map[labelKey]int64, get func(*usageCounters) *int64) {
-		for k, v := range src {
-			ep := t.endpoints[k]
-			if ep == "" {
-				ep = string(k)
-			}
-			c := byEp[ep]
-			if c == nil {
-				c = &usageCounters{}
-				byEp[ep] = c
-			}
-			*get(c) += v
+	// Fold each row into the matching endpoint counter, resolving the raw
+	// endpoint string the dashboard renders.
+	for _, row := range t.rows {
+		ep := row.endpoint
+		if ep == "" {
+			ep = string(row.key)
 		}
+		c := byEp[ep]
+		if c == nil {
+			c = &usageCounters{}
+			byEp[ep] = c
+		}
+		c.Attempts += row.attempts
+		c.Failures += row.failures
+		c.Tokens += row.tokens
+		c.LatencyNS += row.latencyNS
+		c.ActiveTicks += row.activeTicks
 	}
-	accum(t.attempts, func(c *usageCounters) *int64 { return &c.Attempts })
-	accum(t.failures, func(c *usageCounters) *int64 { return &c.Failures })
-	accum(t.tokens, func(c *usageCounters) *int64 { return &c.Tokens })
-	accum(t.latencyNS, func(c *usageCounters) *int64 { return &c.LatencyNS })
-	accum(t.activeTicks, func(c *usageCounters) *int64 { return &c.ActiveTicks })
 }
 
 // replaceDaysFromTicks overwrites, rather than adds, the rollup days covered by

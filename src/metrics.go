@@ -24,6 +24,10 @@ const (
 	dashboardWindow30d dashboardWindow = "30d"
 )
 
+// attemptHistSlots is the number of histogram buckets per endpoint tick,
+// equal to len(attemptLatencyBoundaries) + 1 (the +Inf bucket).
+const attemptHistSlots = 12 // len(attemptLatencyBoundaries) + 1
+
 // dashboardTickSeconds is the granularity of the attempt ring. One minute is
 // coarse enough that a tick never spans a request boundary in a way that
 // matters for a leaderboard (a model measured over 60s vs 59s is noise, not

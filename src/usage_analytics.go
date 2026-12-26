@@ -184,10 +184,8 @@ func (m *Metrics) snapshotUsageTicks(n int) []*attemptTick {
 // if a token count were ever recorded without a matching attempt.
 func tickEndpointKeys(t *attemptTick) []labelKey {
 	seen := make(map[labelKey]struct{})
-	for _, m := range []map[labelKey]int64{t.attempts, t.failures, t.tokens, t.latencyNS, t.activeTicks} {
-		for k := range m {
-			seen[k] = struct{}{}
-		}
+	for _, row := range t.rows {
+		seen[row.key] = struct{}{}
 	}
 	keys := make([]labelKey, 0, len(seen))
 	for k := range seen {
@@ -198,12 +196,62 @@ func tickEndpointKeys(t *attemptTick) []labelKey {
 
 func tickCounters(t *attemptTick, k labelKey) usageCounters {
 	return usageCounters{
-		Attempts:    t.attempts[k],
-		Failures:    t.failures[k],
-		Tokens:      t.tokens[k],
-		LatencyNS:   t.latencyNS[k],
-		ActiveTicks: t.activeTicks[k],
+		Attempts:    t.rowAttempts(k),
+		Failures:    t.rowFailures(k),
+		Tokens:      t.rowTokens(k),
+		LatencyNS:   t.rowLatencyNS(k),
+		ActiveTicks: t.rowActiveTicks(k),
 	}
+}
+
+// rowAttempts returns the attempts count for the given key from the tick's rows.
+func (t *attemptTick) rowAttempts(k labelKey) int64 {
+	for _, row := range t.rows {
+		if row.key == k {
+			return row.attempts
+		}
+	}
+	return 0
+}
+
+// rowFailures returns the failures count for the given key from the tick's rows.
+func (t *attemptTick) rowFailures(k labelKey) int64 {
+	for _, row := range t.rows {
+		if row.key == k {
+			return row.failures
+		}
+	}
+	return 0
+}
+
+// rowTokens returns the tokens count for the given key from the tick's rows.
+func (t *attemptTick) rowTokens(k labelKey) int64 {
+	for _, row := range t.rows {
+		if row.key == k {
+			return row.tokens
+		}
+	}
+	return 0
+}
+
+// rowLatencyNS returns the latencyNS count for the given key from the tick's rows.
+func (t *attemptTick) rowLatencyNS(k labelKey) int64 {
+	for _, row := range t.rows {
+		if row.key == k {
+			return row.latencyNS
+		}
+	}
+	return 0
+}
+
+// rowActiveTicks returns the activeTicks count for the given key from the tick's rows.
+func (t *attemptTick) rowActiveTicks(k labelKey) int64 {
+	for _, row := range t.rows {
+		if row.key == k {
+			return row.activeTicks
+		}
+	}
+	return 0
 }
 
 // UsageAnalytics computes the usage report for a period and provider filter.
@@ -303,7 +351,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 				continue
 			}
 			for _, k := range tickEndpointKeys(t) {
-				ep := t.endpoints[k]
+				ep := t.endpointForKey(k)
 				if ep == "" {
 					ep = string(k)
 				}
@@ -357,7 +405,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 					continue
 				}
 				for _, k := range tickEndpointKeys(t) {
-					ep := t.endpoints[k]
+					ep := t.endpointForKey(k)
 					if ep == "" {
 						ep = string(k)
 					}
@@ -384,7 +432,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 					continue
 				}
 				for _, k := range tickEndpointKeys(t) {
-					ep := t.endpoints[k]
+					ep := t.endpointForKey(k)
 					if ep == "" {
 						ep = string(k)
 					}

@@ -1211,8 +1211,11 @@ def test_the_critical_go_subset_matches_tests_that_exist():
     assert m, "gate.sh has no GATE_CRITICAL_TESTS pattern"
     prefixes = [p for p in m.group(1).split("|") if p]
 
+    # The Go package lives in src/; a non-recursive REPO.glob("*_test.go")
+    # matches nothing at the repo root and would make every prefix "missing"
+    # (a false red). Glob the src/ directory where the _test.go files are.
     sources = "\n".join(
-        p.read_text() for p in REPO.glob("*_test.go")
+        p.read_text() for p in REPO.glob("src/*_test.go")
     )
     missing = [p for p in prefixes if f"func {p}" not in sources]
     assert not missing, (

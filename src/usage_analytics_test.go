@@ -58,27 +58,28 @@ func makeTick(minute time.Time, attempts, failures, tokens, latencyNS int64) *at
 	// tickCounters resolve them; using the raw endpoint as the key is exactly
 	// what the dashboard sees for a single-series tick.
 	k := labelKey(ep)
-	return &attemptTick{
-		attempts:    map[labelKey]int64{k: attempts},
-		failures:    map[labelKey]int64{k: failures},
-		tokens:      map[labelKey]int64{k: tokens},
-		latencyNS:   map[labelKey]int64{k: latencyNS},
-		activeTicks: map[labelKey]int64{k: 1},
-		endpoints:   map[labelKey]string{k: ep},
-		start:       minute.Truncate(time.Minute),
+	t := &attemptTick{
+		rows:  []tickRow{{key: k, endpoint: ep, attempts: attempts, failures: failures, tokens: tokens, latencyNS: latencyNS, activeTicks: 1}},
+		start: minute.Truncate(time.Minute),
 	}
+	return t
 }
 
 // helpers to read a tick's counters by raw endpoint key.
 func tickCountersFor(t *attemptTick, ep string) usageCounters {
 	k := labelKey(ep)
-	return usageCounters{
-		Attempts:    t.attempts[k],
-		Failures:    t.failures[k],
-		Tokens:      t.tokens[k],
-		LatencyNS:   t.latencyNS[k],
-		ActiveTicks: t.activeTicks[k],
+	for _, r := range t.rows {
+		if r.key == k {
+			return usageCounters{
+				Attempts:    r.attempts,
+				Failures:    r.failures,
+				Tokens:      r.tokens,
+				LatencyNS:   r.latencyNS,
+				ActiveTicks: r.activeTicks,
+			}
+		}
 	}
+	return usageCounters{}
 }
 
 // hourAt builds the UTC minute aligned to a specific hour on a fixed day.
@@ -267,15 +268,11 @@ func TestUsageAnalyticsProviderFilter(t *testing.T) {
 // makeTickFor builds a tick for a specific endpoint.
 func makeTickFor(ep string, minute time.Time, attempts, failures, tokens, latencyNS int64) *attemptTick {
 	k := labelKey(ep)
-	return &attemptTick{
-		attempts:    map[labelKey]int64{k: attempts},
-		failures:    map[labelKey]int64{k: failures},
-		tokens:      map[labelKey]int64{k: tokens},
-		latencyNS:   map[labelKey]int64{k: latencyNS},
-		activeTicks: map[labelKey]int64{k: 1},
-		endpoints:   map[labelKey]string{k: ep},
-		start:       minute.Truncate(time.Minute),
+	t := &attemptTick{
+		rows:  []tickRow{{key: k, endpoint: ep, attempts: attempts, failures: failures, tokens: tokens, latencyNS: latencyNS, activeTicks: 1}},
+		start: minute.Truncate(time.Minute),
 	}
+	return t
 }
 
 // TestUsageAnalyticsWeeklyRollupsAndToday exercises the weekly path with a
@@ -437,13 +434,8 @@ func TestUsageAnalyticsClampsCounts(t *testing.T) {
 	ep := "prov:bad"
 	k := labelKey(ep)
 	tick := &attemptTick{
-		attempts:    map[labelKey]int64{k: 10},
-		failures:    map[labelKey]int64{k: 25}, // inconsistent: > attempts
-		tokens:      map[labelKey]int64{k: 0},
-		latencyNS:   map[labelKey]int64{k: 0},
-		activeTicks: map[labelKey]int64{k: 1},
-		endpoints:   map[labelKey]string{k: ep},
-		start:       now.Truncate(time.Minute),
+		rows:  []tickRow{{key: k, endpoint: ep, attempts: 10, failures: 25, tokens: 0, latencyNS: 0, activeTicks: 1}},
+		start: now.Truncate(time.Minute),
 	}
 	m := newTestUsageRing(t, []*attemptTick{tick})
 	res, err := m.UsageAnalytics("daily", "", now)

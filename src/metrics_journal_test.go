@@ -15,14 +15,13 @@ func journalTestTick(minute int64, endpoint string, attempts int64) *attemptTick
 	t := newAttemptTick()
 	t.start = time.Unix(minute*60, 0).UTC()
 	key := singleLabelKey("endpoint", endpoint)
-	t.attempts[key] = attempts
-	t.failures[key] = attempts / 2
-	t.latencyNS[key] = attempts * 1000
-	t.tokens[key] = attempts * 10
-	t.activeTicks[key] = 1
-	t.hist[key] = make([]int64, len(attemptLatencyBoundaries)+1)
-	t.hist[key][0] = attempts
-	t.endpoints[key] = endpoint
+	idx := t.ensureRowExists(key, endpoint)
+	t.rows[idx].attempts = attempts
+	t.rows[idx].failures = attempts / 2
+	t.rows[idx].latencyNS = attempts * 1000
+	t.rows[idx].tokens = attempts * 10
+	t.rows[idx].activeTicks = 1
+	t.rows[idx].hist[0] = attempts
 	return t
 }
 
@@ -43,20 +42,30 @@ func TestDashboardJournalRoundTrip(t *testing.T) {
 	}
 	restored := line.attemptTick()
 	key := singleLabelKey("endpoint", "prov:model")
-	if restored.attempts[key] != 7 {
-		t.Errorf("attempts = %d, want 7", restored.attempts[key])
+	row := -1
+	for i, r := range restored.rows {
+		if r.key == key {
+			row = i
+			break
+		}
 	}
-	if restored.failures[key] != 3 {
-		t.Errorf("failures = %d, want 3", restored.failures[key])
+	if row < 0 {
+		t.Fatalf("row for key not found")
 	}
-	if restored.tokens[key] != 70 {
-		t.Errorf("tokens = %d, want 70", restored.tokens[key])
+	if restored.rows[row].attempts != 7 {
+		t.Errorf("attempts = %d, want 7", restored.rows[row].attempts)
 	}
-	if restored.hist[key][0] != 7 {
-		t.Errorf("hist[0] = %d, want 7", restored.hist[key][0])
+	if restored.rows[row].failures != 3 {
+		t.Errorf("failures = %d, want 3", restored.rows[row].failures)
 	}
-	if restored.endpoints[key] != "prov:model" {
-		t.Errorf("endpoint = %q, want prov:model", restored.endpoints[key])
+	if restored.rows[row].tokens != 70 {
+		t.Errorf("tokens = %d, want 70", restored.rows[row].tokens)
+	}
+	if restored.rows[row].hist[0] != 7 {
+		t.Errorf("hist[0] = %d, want 7", restored.rows[row].hist[0])
+	}
+	if restored.rows[row].endpoint != "prov:model" {
+		t.Errorf("endpoint = %q, want prov:model", restored.rows[row].endpoint)
 	}
 	if !restored.start.Equal(tick.start) {
 		t.Errorf("start = %v, want %v", restored.start, tick.start)
@@ -223,8 +232,15 @@ func TestStartDashboardTelemetryRestoresRing(t *testing.T) {
 			t.Fatalf("minute %d not restored to slot %d", nowMinute+offset, slot)
 		}
 		key := singleLabelKey("endpoint", "prov:model")
-		if tick.attempts[key] != -offset*10 {
-			t.Errorf("minute %d restored %d attempts, want %d", nowMinute+offset, tick.attempts[key], -offset*10)
+		got := int64(0)
+		for _, r := range tick.rows {
+			if r.key == key {
+				got = r.attempts
+				break
+			}
+		}
+		if got != -offset*10 {
+			t.Errorf("minute %d restored %d attempts, want %d", nowMinute+offset, got, -offset*10)
 		}
 	}
 }
