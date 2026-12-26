@@ -39,6 +39,8 @@ def _load_fetcher():
     try:
         spec = importlib.util.spec_from_file_location("fetch_free_models", FETCHER)
         module = importlib.util.module_from_spec(spec)
+        # fetch_scoring resolves this circular fetcher through sys.modules.
+        sys.modules["fetch_free_models"] = module
         spec.loader.exec_module(module)
         return module
     finally:
@@ -1091,7 +1093,7 @@ def test_opencode_ua_matches_the_gateway():
     gateway serves requests with independently hardcoded copies, so bumping one
     silently leaves the other claiming to be a version that no longer exists.
     """
-    go = (REPO / "config.go").read_text()
+    go = (REPO / "src" / "config.go").read_text()
     m = re.search(r'"User-Agent":\s*"(opencode/[^"]+)"', go)
     assert m, "config.go no longer sets a User-Agent for the opencode gateway"
     assert m.group(1) == ff.OPENCODE_UA, (
@@ -2484,14 +2486,14 @@ def test_telperion_normalizes_and_caches(tmp_path, monkeypatch):
             {"id": "no-score", "name": "No Score", "cod": None, "gen": None},
         ],
     }
-    monkeypatch.setattr(fs, "fetch_json", lambda url, **kw: payload)
+    monkeypatch.setattr(ff, "fetch_json", lambda url, **kw: payload)
 
     data = ff.fetch_telperion_data(force=True)
     assert data["gemma-4-31b"]["intelligence"] == 44.0
     assert data["gemma-4-31b"]["intelligence_source"] == "telperion capabilities index (coding)"
     assert data["gemma-4-31b"]["released"] == "2026-04-02"
     # cached
-    monkeypatch.setattr(fs, "fetch_json", lambda url, **kw: (_ for _ in ()).throw(AssertionError("no fetch")))
+    monkeypatch.setattr(ff, "fetch_json", lambda url, **kw: (_ for _ in ()).throw(AssertionError("no fetch")))
     data2 = ff.fetch_telperion_data(force=False)
     assert data2["gpt-oss-120b"]["intelligence"] == 38.1
 
@@ -2533,8 +2535,10 @@ def test_forced_telperion_refresh_falls_back_to_stale_cache(tmp_path, monkeypatc
         "enrichment": {"glm-5": {"intelligence": 48.9, "intelligence_source": "telperion capabilities index (coding)"}},
     }))
     import fetch_scoring as fs
+    monkeypatch.setattr(ff, "TELPERION_CACHE_FILE", cache)
+    monkeypatch.setattr(ff, "TELPERION_CACHE_TTL_HOURS", 24)
     monkeypatch.setattr(fs, "TELPERION_CACHE_FILE", cache)
     monkeypatch.setattr(fs, "TELPERION_CACHE_TTL_HOURS", 24)
-    monkeypatch.setattr(fs, "fetch_json", lambda url, **kw: None)
+    monkeypatch.setattr(ff, "fetch_json", lambda url, **kw: None)
     data = ff.fetch_telperion_data(force=True)
     assert data["glm-5"]["intelligence"] == 48.9
