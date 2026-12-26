@@ -787,26 +787,37 @@ failure, but it should be visible in dashboards.
    the model's chain and `POST /admin/config` to reload.
 ## Memory floor (measured) — <10 MB target unachievable
 
-Steady-state process RSS after `debug.FreeOSMemory()` at startup is ~34 MB on
-this host: ~20 MB anonymous (live Go heap arenas, goroutine stacks, runtime,
-plus attempt-ring histograms) plus ~14 MB file-backed (the Go binary's text
-segment and OS shared libs). The anonymous portion is dominated by:
+Steady-state process RSS after `debug.FreeOSMemory()` at startup is ~29 MB on
+this host: ~14 MB anonymous (live Go heap arenas, goroutine stacks, runtime,
+plus the 7-day attempt ring) plus ~15 MB file-backed (the Go binary's text
+segment and OS shared libs). Substantiated by `/proc/<pid>/smaps_rollup` and
+`/debug/pprof/heap`:
 
-- 7-day attempt ring (~4 MB): 10080 slots × ~10 labels × ~28 bytes/row, holding
-  attempts/failures/latency histograms per minute, retained for 7-day dashboard.
-- SQLite page cache: reduced from 16 MB to 2 MB via `cache_size(-2048)` PRAGMA.
-- Text / shared libraries: **immutable at ~14 MB** on this platform — this is the
-  Go binary ELF text segment + OS libc/ld-linux shared libraries; cannot be
-  reduced without stripping features or statically re-linking.
-- Go runtime: heap arenas, goroutine stacks, netscrape data: ~5 MB live.
+- File-backed (immutable): ~15 MB resident, of which ~14 MB is the Go binary's
+  `r-xp` text segment (16.16 MB ELF text) + `r--p` rodata + `rw-p` data, and
+  the rest OS shared libs (libc/ld-linux). Measured via smaps per-mapping
+  aggregation: `r-xp .../airouter` 7.4 MB + `r--p .../airouter` 6.1 MB +
+  `rw-p .../airouter` 0.4 MB. This exceeds the 10 MB target on its own, so
+  <10 MB RSS is impossible on this platform without a smaller binary.
+- Anonymous heap (live, after GC + FreeOSMemory): ~7.4 MB `HeapAlloc`, dominated
+  by `restoreDashboardJournalLocked` (~8.2 MB incl. `attemptTickForJSON`):
+  the 7-day attempt ring restored from `dashboard-journal.jsonl` (3836 ticks
+  × ~5 endpoints × ~2 KB/minute). The ring is retained for the 7-day dashboard
+  and is pinned by the `dashboardRingLen == 7*24*60+1` invariant.
+- SQLite page cache: reduced from 16 MB to 2 MB via `cache_size(-2048)` PRAGMA;
+  mmap reduced to 4 MB via `mmap_size(4194304)`.
+- Go runtime: goroutine stacks, GC, mspan/mcache, buckhash ~6.5 MB live.
+- Tor proxies run as separate subprocesses (~66 MB each × 4) and are NOT part
+  of this process's RSS.
 
-**The <10 MB RSS target is unachievable on this platform.** The 14 MB file-backed
-RSS alone (Go binary + OS shared libraries) exceeds the target; the total
-steady-state RSS of ~34 MB is the measured floor.
+**The <10 MB RSS target is unachievable on this platform.** The ~15 MB
+file-backed RSS alone (Go binary + OS shared libraries) exceeds the target; the
+total steady-state RSS of ~29 MB is the measured floor.
 
-All applied optimizations (SQLite `cache_size(-2048)` / `mmap_size(4194304)`,
-`debug.FreeOSMemory()` at startup, `internString()` deduplication) reduced RSS
-from ~55–67 MB to ~34 MB (~45% reduction). Further reduction toward <10 MB would
-require removing core features (dashboard telemetry, cooldown storage, metrics)
-or statically re-linking a minimal Go binary, which is outside the scope of this
-gate reduction task.
+Applied optimizations (SQLite `cache_size(-2048)` / `mmap_size(4194304)`,
+`debug.FreeOSMemory()` at startup, `internString()` deduplication, plus
+compacting restored ring ticks and avoiding duplicate tick allocation during
+journal restore) reduced RSS from ~55–67 MB to ~29 MB. Further reduction toward
+<10 MB would require removing core features (dashboard telemetry, cooldown
+storage, metrics) or statically re-linking a minimal Go binary, which is
+outside the scope of this task.

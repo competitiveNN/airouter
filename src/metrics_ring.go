@@ -190,25 +190,30 @@ func (m *Metrics) restoreDashboardJournalLocked(path string) (int, error) {
 	for i := range m.attemptRing {
 		m.attemptRing[i] = nil
 	}
+	restoredTicks := make([]*attemptTick, 0, len(lines))
 	for minute, line := range lines {
 		slot := journalSlot(minute)
 		if slot < 0 || slot >= dashboardRingLen {
 			continue
 		}
-		m.attemptRing[slot] = line.attemptTick()
+		tick := line.attemptTick()
+		// Compact the restored tick's rows to exact length so append-growth
+		// capacity is not retained for the lifetime of the ring slot.
+		if cap(tick.rows) > len(tick.rows) {
+			compacted := make([]tickRow, len(tick.rows))
+			copy(compacted, tick.rows)
+			tick.rows = compacted
+		}
+		tick.index = nil
+		m.attemptRing[slot] = tick
+		restoredTicks = append(restoredTicks, tick)
 	}
 	m.attemptRingNow = journalSlot(nowMinute)
 	// Fold the restored journal into the durable daily rollup, overwriting
 	// exactly the days the journal retains (the last dashboardRingLen minutes).
-	// This is a replace, not an add, so a restart that replayed the same
-	// minutes cannot double-count them; days older than the journal keep their
-	// persisted rollup history.
-	if m.usageRollup != nil && len(lines) > 0 {
-		ticks := make([]*attemptTick, 0, len(lines))
-		for _, line := range lines {
-			ticks = append(ticks, line.attemptTick())
-		}
-		m.usageRollup.replaceDaysFromTicks(ticks)
+	// Reuse the already-restored ticks instead of allocating a second copy.
+	if m.usageRollup != nil && len(restoredTicks) > 0 {
+		m.usageRollup.replaceDaysFromTicks(restoredTicks)
 	}
 	return len(lines), nil
 }
