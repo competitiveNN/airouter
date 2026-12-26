@@ -333,12 +333,11 @@ func TestSanitizeRequestBody(t *testing.T) {
 		name      string
 		provider  string
 		body      string
-		wantStrip bool // whether "thinking"/"reasoning" should be absent afterward
+		wantStrip bool // whether "thinking"/"reasoning" object keys should be absent afterward
 	}{
 		{"top-level thinking", "gemini", `{"model":"x","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled"}}`, true},
 		{"nested thinking", "gemini", `{"model":"x","messages":[{"role":"user","content":"hi"}],"stream_options":{"thinking":true}}`, true},
 		{"nested in array", "gemini", `{"model":"x","messages":[{"role":"user","content":"hi"}],"extra":[{"thinking":"on"}]}`, true},
-		{"reasoning_effort", "gemini", `{"model":"x","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}`, true},
 		{"reasoning", "gemini", `{"model":"x","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"high"}}`, true},
 		{"non-gemini untouched", "openai", `{"model":"x","messages":[{"role":"user","content":"hi"}],"thinking":true}`, false},
 		{"no fields", "gemini", `{"model":"x","messages":[{"role":"user","content":"hi"}]}`, true},
@@ -346,7 +345,7 @@ func TestSanitizeRequestBody(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			out := sanitizeRequestBody([]byte(c.body), c.provider)
-			hasThinking := strings.Contains(string(out), "thinking") || strings.Contains(string(out), "reasoning")
+			hasThinking := strings.Contains(string(out), `"thinking"`) || strings.Contains(string(out), `"reasoning"`)
 			if c.wantStrip && hasThinking {
 				t.Errorf("provider=%s: unsupported field leaked -> %s", c.provider, out)
 			}
@@ -359,6 +358,18 @@ func TestSanitizeRequestBody(t *testing.T) {
 			}
 		})
 	}
+
+	// reasoning_effort is Gemini OpenAI-compatible thinking control; preserve it.
+	t.Run("reasoning_effort preserved", func(t *testing.T) {
+		body := `{"model":"x","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}`
+		out := sanitizeRequestBody([]byte(body), "gemini")
+		if !strings.Contains(string(out), `"reasoning_effort":"high"`) {
+			t.Fatalf("reasoning_effort stripped: %s", out)
+		}
+		if !json.Valid(out) {
+			t.Fatalf("invalid JSON: %s", out)
+		}
+	})
 }
 
 func TestExtractSSEError_OpenAIStyle(t *testing.T) {

@@ -100,3 +100,20 @@ func TestGeminiSignatureAndFieldStrippingCompose(t *testing.T) {
 		t.Fatalf("signature missing after field stripping: %s", out)
 	}
 }
+
+func TestGeminiPreservesReasoningEffortWhileStrippingThinking(t *testing.T) {
+	body := `{"model":"x","reasoning_effort":"high","thinking":{"type":"enabled"},"reasoning":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`
+	out := sanitizeRequestBody([]byte(body), "gemini")
+	if !strings.Contains(string(out), `"reasoning_effort":"high"`) {
+		t.Fatalf("reasoning_effort was stripped: %s", out)
+	}
+	if strings.Contains(string(out), `"thinking"`) {
+		t.Fatalf("thinking field leaked: %s", out)
+	}
+	if strings.Contains(string(out), `"reasoning"`) {
+		t.Fatalf("reasoning object leaked: %s", out)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("output is not valid JSON: %s", out)
+	}
+}

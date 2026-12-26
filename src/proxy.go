@@ -1173,11 +1173,13 @@ func NewProxy(cfg *Config) *Proxy {
 
 // geminiStripFields lists request fields that Gemini's OpenAI-compatible
 // endpoint rejects (it surfaces them as 400 "Unknown name" proto errors).
+// reasoning_effort is intentionally NOT stripped: the Gemini OpenAI-compatible
+// endpoint accepts it as the thinking-level control (mapped to thinking_level).
 // The router otherwise forwards the raw client body, so these are removed
 // before sending upstream. They are stripped recursively at any nesting
 // depth, because clients may place them inside nested objects/arrays. Applies
 // to all providers whose name starts with "gemini" (gemini, gemini2, ...).
-var geminiStripFields = []string{"thinking", "thinking_budget", "reasoning", "reasoning_effort"}
+var geminiStripFields = []string{"thinking", "thinking_budget", "reasoning"}
 
 // geminiToolCallKeys are the members whose presence means the body carries a
 // tool call that may need a thought_signature.
