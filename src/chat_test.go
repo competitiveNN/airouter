@@ -2107,6 +2107,8 @@ func TestChatPageEndpointLivenessUI(t *testing.T) {
 		`class="live-dot"`,
 		`class="ep-inactive"`,
 		`ep-status-live`,
+		`var nameDot = live === true ? '<span class="live-dot" title="Live"></span>' : '';`,
+		`'<label>Name</label><div class="ep-name-row">' + nameDot + '<input type="text" class="' + nameClass + '" value="' + esc(ep.name) + '"></div>'`,
 		`checkAllEndpoints(function () { renderEndpoints(); renderSettings(); });`,
 		`if ($('modal-backdrop').style.display !== 'none') renderSettings();`,
 	} {
