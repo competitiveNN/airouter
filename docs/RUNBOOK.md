@@ -807,12 +807,14 @@ OS shared libs). Substantiated by `/proc/<pid>/smaps_rollup` and heap profiles:
   bucket count cannot overflow uint32. The ring itself is retained for the
   7-day dashboard and is pinned by the `dashboardRingLen == 7*24*60+1`
   invariant.
-- Journal prune (`-prune-stats` / startup) is a single streaming pass: it
-  writes each retained line to a temp file as it scans, without holding a map
-  or a second in-memory copy of the journal, and stops reading once it passes
-  the oldest retained minute. Measured on a 100 MB / 3836-tick synthetic
-  journal: peak RSS ~116 MB -> ~11.3 MB, prune time ~0.32 s -> ~0.22 s, with
-  the same retained tick count and output bytes.
+- Journal prune (`-prune-stats` / startup) is a two-pass bounded-memory
+  rewrite: pass 1 streams in-window lines into a spill file and keeps only the
+  last byte offset per minute (last-wins, O(window) index, no full-journal map);
+  pass 2 writes kept minutes in order to a temp file and renames it. A write/IO
+  error aborts without replacing the original. On a 100 MB / 3836-tick
+  synthetic journal this removed the full retained-line map copy (peak RSS
+  dominated by process baseline, not journal size) while preserving prune
+  semantics.
 - SQLite page cache: reduced from 16 MB to 2 MB via `cache_size(-2048)` PRAGMA;
   mmap reduced to 4 MB via `mmap_size(4194304)`.
 - Go runtime: goroutine stacks, GC, mspan/mcache, buckhash ~6 MB live.

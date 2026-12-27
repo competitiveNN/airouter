@@ -205,6 +205,73 @@ func TestDashboardJournalReplayDropsFutureAndDuplicates(t *testing.T) {
 	}
 }
 
+func TestDashboardJournalPruneDuplicateMinuteLastWins(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics-ring.jsonl")
+	nowMinute := journalMinute(time.Now())
+	// Two lines for the same minute: prune must keep the last (matching replay).
+	if err := appendDashboardJournal(path, journalTestTick(nowMinute-1, "prov:dup", 1)); err != nil {
+		t.Fatalf("append first: %v", err)
+	}
+	if err := appendDashboardJournal(path, journalTestTick(nowMinute-1, "prov:dup", 9)); err != nil {
+		t.Fatalf("append second: %v", err)
+	}
+	kept, err := pruneDashboardJournal(path)
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if kept != 1 {
+		t.Fatalf("prune kept %d ticks, want 1 (duplicate minute must collapse)", kept)
+	}
+	lines, err := replayDashboardJournal(path, nowMinute)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	line, ok := lines[nowMinute-1]
+	if !ok {
+		t.Fatal("minute missing after prune")
+	}
+	key := singleLabelKey("endpoint", "prov:dup")
+	if line.Attempts[key] != 9 {
+		t.Errorf("pruned duplicate resolved to %d attempts, want 9 (last wins)", line.Attempts[key])
+	}
+}
+
+func TestDashboardJournalPruneWriteErrorLeavesOriginal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics-ring.jsonl")
+	nowMinute := journalMinute(time.Now())
+	if err := appendDashboardJournal(path, journalTestTick(nowMinute, "prov:ok", 3)); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read before: %v", err)
+	}
+	// Force the spill-file create to fail by occupying its path with a dir.
+	spill := path + ".spill"
+	if err := os.Mkdir(spill, 0o755); err != nil {
+		t.Fatalf("mkdir spill: %v", err)
+	}
+	kept, pruneErr := pruneDashboardJournal(path)
+	if pruneErr == nil {
+		t.Fatal("prune should fail when spill path is not a writable file")
+	}
+	if kept != 0 {
+		t.Errorf("kept=%d want 0 on error", kept)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read after: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Error("original journal changed after failed prune")
+	}
+	if _, err := os.Stat(path + ".tmp"); err == nil {
+		t.Error("temp file left behind after failed prune")
+	}
+}
+
 func TestStartDashboardTelemetryRestoresRing(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "metrics-ring.jsonl")

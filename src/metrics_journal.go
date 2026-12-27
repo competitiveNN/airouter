@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
+	"sort"
 	"time"
 )
 
@@ -124,7 +125,10 @@ func scanDashboardJournalLines(path string, nowMinute int64, fn func(minute int6
 // (without the trailing newline). It exists so prune can retain original line
 // bytes without decoding the whole journal into journalLine maps.
 func scanDashboardJournalLinesRaw(path string, nowMinute int64, fn func(minute int64, raw []byte)) error {
-	return scanDashboardJournalLinesRawRange(path, nowMinute, nowMinute-dashboardRingLen, fn)
+	return scanDashboardJournalLinesRawRange(path, nowMinute, nowMinute-dashboardRingLen, func(minute int64, raw []byte) error {
+		fn(minute, raw)
+		return nil
+	})
 }
 
 // scanDashboardJournalLinesRawRange is scanDashboardJournalLinesRaw restricted
@@ -132,7 +136,7 @@ func scanDashboardJournalLinesRaw(path string, nowMinute int64, fn func(minute i
 // older than the retention window: the journal is append-only, so a line is
 // either inside the window or permanently stale, and once the scanner passes
 // the oldest retained minute there is nothing new to emit.
-func scanDashboardJournalLinesRawRange(path string, nowMinute, startMinute int64, fn func(minute int64, raw []byte)) error {
+func scanDashboardJournalLinesRawRange(path string, nowMinute, startMinute int64, fn func(minute int64, raw []byte) error) error {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil
@@ -159,12 +163,11 @@ func scanDashboardJournalLinesRawRange(path string, nowMinute, startMinute int64
 			continue
 		}
 		if minute <= startMinute {
-			// The journal is append-only and lines are chronological, so
-			// everything left is outside the retention window; there is no
-			// need to keep scanning.
-			return nil
+			continue
 		}
-		fn(minute, raw)
+		if err := fn(minute, raw); err != nil {
+			return err
+		}
 	}
 	return sc.Err()
 }
@@ -193,52 +196,97 @@ func replayDashboardJournal(path string, nowMinute int64) (map[int64]journalLine
 func pruneDashboardJournal(path string) (int, error) {
 	nowMinute := journalMinute(time.Now())
 	startMinute := nowMinute - dashboardRingLen
-	// One pass over the window, writing each retained line straight to the
-	// output as it is scanned: no map of lines, no second copy of the journal
-	// in the heap. The journal is a chronology (append-only, oldest first), so
-	// the scan order IS the output order; the buffer is just the tmp file.
-	//
-	// The scanner still must read the whole file once (lines are append-only
-	// and older lines precede the window), but it decodes only the start field
-	// of each line and holds one line at a time, so peak heap is one line plus
-	// the OS page cache, not a full in-memory copy of the journal.
-	tmp := path + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	// Two-pass, bounded-memory prune: pass 1 appends every in-window line to a
+	// spill file and records the last offset/length per minute (last wins,
+	// matching replay). Pass 2 writes kept lines in minute order to the final
+	// temp and renames it into place. Memory is O(window) for the index
+	// (<=10081 entries) plus one scanned line, never a full journal copy.
+	type span struct {
+		off int64
+		len int
+	}
+	spillPath := path + ".spill"
+	spill, err := os.OpenFile(spillPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
 	if err != nil {
 		return 0, err
 	}
-	kept := 0
-	scanErr := scanDashboardJournalLinesRawRange(path, nowMinute, startMinute, func(minute int64, raw []byte) {
-		if _, werr := out.Write(raw); werr != nil {
-			return
+	cleanup := func() {
+		spill.Close()
+		os.Remove(spillPath)
+	}
+	index := make(map[int64]span)
+	var off int64
+	scanErr := scanDashboardJournalLinesRawRange(path, nowMinute, startMinute, func(minute int64, raw []byte) error {
+		n, err := spill.Write(raw)
+		if err != nil {
+			return err
 		}
-		if _, werr := out.Write([]byte{'\n'}); werr != nil {
-			return
+		if _, err := spill.Write([]byte{'\n'}); err != nil {
+			return err
 		}
-		kept++
+		index[minute] = span{off: off, len: n}
+		off += int64(n) + 1
+		return nil
 	})
-	closeErr := out.Close()
 	if scanErr != nil {
-		os.Remove(tmp)
+		cleanup()
 		return 0, scanErr
 	}
-	if closeErr != nil {
-		os.Remove(tmp)
-		return 0, closeErr
-	}
-	if kept == 0 {
+	if len(index) == 0 {
+		cleanup()
 		// Nothing within the window: remove the file so a gateway that
 		// has never served a request (or has been down longer than the
 		// window) leaves no stale journal behind.
-		os.Remove(tmp)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return 0, err
 		}
 		return 0, nil
 	}
+	minutes := make([]int64, 0, len(index))
+	for minute := range index {
+		minutes = append(minutes, minute)
+	}
+	sort.Slice(minutes, func(i, j int) bool { return minutes[i] < minutes[j] })
+	tmp := path + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		cleanup()
+		return 0, err
+	}
+	buf := make([]byte, 64*1024)
+	for _, minute := range minutes {
+		sp := index[minute]
+		if sp.len > len(buf) {
+			buf = make([]byte, sp.len)
+		}
+		if _, err := spill.ReadAt(buf[:sp.len], sp.off); err != nil {
+			out.Close()
+			os.Remove(tmp)
+			cleanup()
+			return 0, err
+		}
+		if _, err := out.Write(buf[:sp.len]); err != nil {
+			out.Close()
+			os.Remove(tmp)
+			cleanup()
+			return 0, err
+		}
+		if _, err := out.Write([]byte{'\n'}); err != nil {
+			out.Close()
+			os.Remove(tmp)
+			cleanup()
+			return 0, err
+		}
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		cleanup()
+		return 0, err
+	}
+	cleanup()
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
 		return 0, err
 	}
-	return kept, nil
+	return len(index), nil
 }
