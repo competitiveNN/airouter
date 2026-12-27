@@ -216,9 +216,14 @@ func TestDashboardHasNoRoutingPrioritiesPage(t *testing.T) {
 	// exist. Note the dashboard is now 4 tabs, so tab-btn-4/page-4 are the
 	// Usage page, not a stale Routing Priorities page — assert them positively
 	// instead of as forbidden literals.
-	for _, wantTab := range []string{"tab-btn-4", "page-4", "switchTab(4)", "Usage Analytics", "usageProvider", "refreshUsage"} {
+	for _, wantTab := range []string{"tab-btn-4", "page-4", "switchTab(4)", "Usage Analytics", "usageProvider", "refreshUsage", "All providers"} {
 		if !strings.Contains(body, wantTab) {
 			t.Errorf("dashboard missing %q — the Usage Analytics tab is absent", wantTab)
+		}
+	}
+	for _, gone := range []string{"Command Code Usage Analytics", "value=\"commandcode\"", "usageProviderAll"} {
+		if strings.Contains(body, gone) {
+			t.Errorf("dashboard still carries %q — usage page should default to all providers with no provider-specific title", gone)
 		}
 	}
 	for _, want := range []string{"buildBoostControl", "/admin/priority", "priority_boost", "boost-apply", "splitEndpointKey"} {

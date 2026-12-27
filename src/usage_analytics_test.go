@@ -178,6 +178,12 @@ func TestUsageAnalyticsDailyFromRing(t *testing.T) {
 	if res.Period != UsagePeriodDaily {
 		t.Errorf("period = %q, want daily", res.Period)
 	}
+	if res.Provider != "" {
+		t.Errorf("provider = %q, want empty (all providers)", res.Provider)
+	}
+	if len(res.Providers) != 1 || res.Providers[0] != "prov" {
+		t.Errorf("providers = %v, want [prov]", res.Providers)
+	}
 	// 24 hourly buckets.
 	if len(res.Trend) != 24 {
 		t.Fatalf("trend len = %d, want 24", len(res.Trend))

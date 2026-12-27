@@ -68,6 +68,7 @@ type UsageSummary struct {
 type UsageAnalytics struct {
 	Period        UsagePeriod        `json:"period"`
 	Provider      string             `json:"provider"`
+	Providers     []string           `json:"providers"`
 	Generated     time.Time          `json:"generated"`
 	RangeStart    time.Time          `json:"range_start"`
 	RangeEnd      time.Time          `json:"range_end"`
@@ -273,11 +274,20 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 	res := &UsageAnalytics{
 		Period:        period,
 		Provider:      filter,
+		Providers:     []string{},
 		Generated:     now,
 		Trend:         []UsageTrendPoint{},
 		Endpoints:     []UsageEndpointRow{},
 		Validation:    []string{},
 		RollupEnabled: m.usageRollup != nil,
+	}
+	providerSet := make(map[string]struct{})
+	noteProvider := func(ep string) {
+		prov, _ := splitModelKey(ep)
+		prov = strings.ToLower(strings.TrimSpace(prov))
+		if prov != "" {
+			providerSet[prov] = struct{}{}
+		}
 	}
 
 	// endpoints aggregates per-endpoint counters across every source, so the
@@ -355,6 +365,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 				if ep == "" {
 					ep = string(k)
 				}
+				noteProvider(ep)
 				add(idx, ep, tickCounters(t, k))
 			}
 		}
@@ -395,6 +406,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 					continue
 				}
 				for ep, c := range byEp {
+					noteProvider(ep)
 					add(idx, ep, c)
 				}
 			}
@@ -409,6 +421,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 					if ep == "" {
 						ep = string(k)
 					}
+					noteProvider(ep)
 					add(todayIdx, ep, tickCounters(t, k))
 				}
 			}
@@ -436,6 +449,7 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 					if ep == "" {
 						ep = string(k)
 					}
+					noteProvider(ep)
 					add(idx, ep, tickCounters(t, k))
 				}
 			}
@@ -483,6 +497,13 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 		return rows[i].Endpoint < rows[j].Endpoint
 	})
 	res.Endpoints = rows
+
+	providers := make([]string, 0, len(providerSet))
+	for p := range providerSet {
+		providers = append(providers, p)
+	}
+	sort.Strings(providers)
+	res.Providers = providers
 
 	res.Summary = UsageSummary{
 		Requests:        summary.Attempts,

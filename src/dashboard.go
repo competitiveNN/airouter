@@ -115,7 +115,8 @@ details.tree[open]>summary{margin-bottom:.3rem}
 .usage-card .lbl{font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:#64748b;font-weight:600}
 .usage-card .val{font-size:1.5rem;font-weight:700;color:#0f172a;font-variant-numeric:tabular-nums;margin-top:.15rem}
 .usage-controls{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
-.usage-controls input[type=text]{padding:.4rem .7rem;border:1px solid #cbd5e1;border-radius:8px;font:inherit;width:11rem}
+.usage-controls input[type=text],.usage-controls select{padding:.4rem .7rem;border:1px solid #cbd5e1;border-radius:8px;font:inherit;background:#fff;color:#111}
+.usage-controls select{min-width:12rem;max-width:22rem}
 .usage-note{font-size:.78rem;color:#475569;background:#f1f5f9;border-left:3px solid #2563eb;padding:.5rem .75rem;border-radius:4px;margin:.4rem 0}
 .usage-note.warn{background:#fef9c3;border-left-color:#ca8a04;color:#854d0e}
 .usage-legend{display:flex;gap:1rem;font-size:.75rem;color:#475569;margin:.3rem 0;flex-wrap:wrap;align-items:center}
@@ -226,21 +227,20 @@ details.tree[open]>summary{margin-bottom:.3rem}
   </div>
 </div>
 
-<!-- PAGE 4: CommandCode Usage Analytics -->
+<!-- PAGE 4: Usage Analytics -->
 <div id="page-4" class="page">
   <div class="card">
-    <h2>Command Code Usage Analytics
-      <span class="usage-controls" style="float:right">
-        <span id="usagePeriodSel" class="usage-controls">
-          <button type="button" class="wsel usage-period on" data-period="daily" onclick="setUsagePeriod('daily')">Daily</button>
-          <button type="button" class="wsel usage-period" data-period="weekly" onclick="setUsagePeriod('weekly')">Weekly</button>
-          <button type="button" class="wsel usage-period" data-period="monthly" onclick="setUsagePeriod('monthly')">Monthly</button>
-        </span>
-        <input type="text" id="usageProvider" value="commandcode" placeholder="provider (blank/all = every)" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter'){applyUsageProvider(this.value);}">
-        <button id="usageProviderAll" class="wsel" type="button" onclick="applyUsageProvider('')">All providers</button>
+    <div class="usage-controls" style="justify-content:flex-end;margin-bottom:.5rem">
+      <span id="usagePeriodSel" class="usage-controls">
+        <button type="button" class="wsel usage-period on" data-period="daily" onclick="setUsagePeriod('daily')">Daily</button>
+        <button type="button" class="wsel usage-period" data-period="weekly" onclick="setUsagePeriod('weekly')">Weekly</button>
+        <button type="button" class="wsel usage-period" data-period="monthly" onclick="setUsagePeriod('monthly')">Monthly</button>
       </span>
-    </h2>
-    <p>Daily, weekly and monthly usage for the Command Code proxy providers (<code>commandcode</code>, <code>commandcode2</code>, &hellip;). Live from the minute ring; completed days are kept in a durable daily rollup so monthly history survives restarts. Refreshes every 30&nbsp;s while this tab is open.</p>
+      <select id="usageProvider" onchange="applyUsageProvider(this.value)">
+        <option value="">All providers</option>
+      </select>
+    </div>
+    <p>Daily, weekly and monthly usage by endpoint. Live from the minute ring; completed days are kept in a durable daily rollup so monthly history survives restarts. Refreshes every 30&nbsp;s while this tab is open.</p>
     <div id="usageValidation"></div>
     <div id="usageSummary" class="usage-cards"></div>
   </div>
@@ -306,6 +306,34 @@ function applyUsageProvider(v){
   usageEpPage=0;
   refreshUsage();
 }
+function syncUsageProviderOptions(providers, selected){
+  const sel=document.getElementById('usageProvider');
+  if(!sel) return;
+  const list=Array.isArray(providers)?providers.slice():[];
+  const cur=(selected||'').trim();
+  if(cur && !list.includes(cur)) list.push(cur);
+  list.sort((a,b)=>a.localeCompare(b));
+  const want=[''].concat(list);
+  const have=Array.from(sel.options).map(o=>o.value);
+  const same=want.length===have.length && want.every((v,i)=>v===have[i]);
+  if(!same){
+    sel.innerHTML='';
+    const all=document.createElement('option');
+    all.value=''; all.textContent='All providers';
+    sel.appendChild(all);
+    for(const p of list){
+      const opt=document.createElement('option');
+      opt.value=p; opt.textContent=p;
+      sel.appendChild(opt);
+    }
+  }
+  sel.value=cur;
+  if(sel.value!==cur){
+    // Selected provider disappeared; fall back to all.
+    sel.value='';
+    if(cur){ usageEpPage=0; refreshUsage(); }
+  }
+}
 function fmtInt(v){ v=Number(v)||0; return v.toLocaleString(); }
 function fmtTokens(v){
   v=Number(v)||0;
@@ -348,6 +376,7 @@ function renderUsage(d){
   document.querySelectorAll('.usage-period').forEach(b=>{
     b.classList.toggle('on', b.dataset.period===(d.period||usagePeriod));
   });
+  syncUsageProviderOptions(d.providers||[], d.provider||'');
   const v=document.getElementById('usageValidation');
   if(v){
     const notes=d.validation||[];
