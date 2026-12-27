@@ -1957,13 +1957,12 @@ function renderSettings() {
     row.className = 'ep-row';
     var live = liveMap[endpointKey(ep)];
     var status;
-    if (live === true) status = '<span class="ep-status-live">live</span>';
+    if (live === true) status = '<span class="live-dot"></span><span class="ep-status-live">live</span>';
     else if (live === false) status = '<span class="ep-inactive">inactive</span>';
     else status = '<span class="ep-unknown">checking…</span>';
     var nameClass = live === false ? 'ep-name ep-inactive' : 'ep-name';
-    var liveDot = live === true ? '<span class="live-dot" title="Live"></span>' : '';
     row.innerHTML =
-      '<label>Name</label><div class="ep-name-row">' + liveDot + '<input type="text" class="' + nameClass + '" value="' + esc(ep.name) + '"></div>' +
+      '<label>Name</label><div class="ep-name-row"><input type="text" class="' + nameClass + '" value="' + esc(ep.name) + '"></div>' +
       '<label>Base URL (OpenAI-compatible, incl. /v1)</label><input type="text" class="ep-url" value="' + esc(ep.url) + '">' +
       '<label>API key</label><input type="text" class="ep-key" value="' + esc(ep.api_key) + '">' +
       '<div class="ep-actions"><button class="ep-fetch">Fetch models</button><button class="ep-save">Save</button><button class="ep-del danger">Delete</button></div>' +
