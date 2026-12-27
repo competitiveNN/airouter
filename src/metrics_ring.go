@@ -230,23 +230,101 @@ func (m *Metrics) restoreDashboardJournalLocked(path string) (int, error) {
 	return restored, nil
 }
 
-// internString deduplicates equal strings so the 7-day attempt ring shares one
-// backing array per distinct value instead of one per tick row. The set of
-// distinct endpoints/label keys is small (<= a few dozen), so the map stays
-// bounded and the lock is only taken on the new-row path.
-var (
-	internMu        sync.Mutex
-	internedStrings = make(map[string]string)
+// internMaxStrings is the process-wide high-water mark for the string dedup
+// cache: a generous multiple of the default label cap, far above the distinct
+// endpoints a live ring holds, while still a hard ceiling on retention. The
+// configurable labelsCap bounds the cumulative maps; this bounds the intern
+// side-channel, which otherwise retained every endpoint/label ever seen across
+// config hot-reload and journal restore for the life of the process.
+const (
+	internMaxStrings = defaultMaxLabelValues * 8 // 4096 at the default cap
+	internEvictBatch = 256
 )
 
-func internString(s string) string {
-	internMu.Lock()
-	defer internMu.Unlock()
-	if v, ok := internedStrings[s]; ok {
+// stringInterner deduplicates equal strings so the 7-day attempt ring shares
+// one backing array per distinct value instead of one per tick row.
+//
+// It is a bounded FIFO, not an insert-only map: on a miss at capacity the
+// oldest admitted entries are dropped in a batch. Eviction is safe because the
+// cache owns only the canonical string object — ring rows and cumulative
+// counters already holding that string keep their own reference, Go string
+// equality and map keys are content-based (never object identity), and a later
+// lookup for an evicted value simply re-interns it. The lock is taken only on
+// the new-row path (rowForKey / journal restore), never per recorded attempt.
+type stringInterner struct {
+	mu    sync.Mutex
+	items map[string]string
+	order []string // FIFO admission order; order[0] is the oldest entry
+	cap   int
+	batch int
+}
+
+func newStringInterner(cap, batch int) *stringInterner {
+	if cap <= 0 {
+		cap = internMaxStrings
+	}
+	if batch <= 0 {
+		batch = internEvictBatch
+	}
+	if batch > cap {
+		batch = cap
+	}
+	return &stringInterner{
+		items: make(map[string]string, cap),
+		order: make([]string, 0, cap),
+		cap:   cap,
+		batch: batch,
+	}
+}
+
+// intern returns the canonical copy of s, inserting it on first sight.
+func (c *stringInterner) intern(s string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v, ok := c.items[s]; ok {
 		return v
 	}
-	internedStrings[s] = s
+	if len(c.items) >= c.cap {
+		c.evictOldestLocked(c.batch)
+	}
+	c.items[s] = s
+	c.order = append(c.order, s)
 	return s
+}
+
+// len reports the current number of interned entries.
+func (c *stringInterner) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.items)
+}
+
+// evictOldestLocked drops the n oldest admitted entries (FIFO). Caller holds
+// c.mu. The surviving order prefix is copied into a fresh backing array so the
+// evicted string headers are not retained by the slice's spare capacity.
+func (c *stringInterner) evictOldestLocked(n int) {
+	if n <= 0 || len(c.order) == 0 {
+		return
+	}
+	if n > len(c.order) {
+		n = len(c.order)
+	}
+	for _, k := range c.order[:n] {
+		delete(c.items, k)
+	}
+	rest := c.order[n:]
+	compacted := make([]string, len(rest), c.cap)
+	copy(compacted, rest)
+	c.order = compacted
+}
+
+// defaultInterner is the process-wide dedup cache shared by all ring ticks.
+var defaultInterner = newStringInterner(internMaxStrings, internEvictBatch)
+
+// internString is the package entry point used on the ring new-row and
+// journal-restore paths.
+func internString(s string) string {
+	return defaultInterner.intern(s)
 }
 
 // clone returns a deep copy of a tick suitable for aggregation outside the

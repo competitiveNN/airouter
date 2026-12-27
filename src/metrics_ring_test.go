@@ -185,3 +185,71 @@ func TestAdvanceRingTickFinalizesCompletedTick(t *testing.T) {
 		t.Errorf("completed tick index not released: %v", completed.index)
 	}
 }
+
+// TestStringInternerBoundedUnderChurn is the regression test for the
+// insert-only string interning side-channel. The cumulative metrics maps are
+// FIFO-bounded by labelsCap, but the process-wide intern cache used to retain
+// every endpoint/label string ever seen across config hot-reload and journal
+// restore for the life of the process. Churn far beyond the label cap must
+// evict old entries so the cache stays bounded, while strings already handed
+// to live ring rows remain valid and ring map indexing is preserved.
+func TestStringInternerBoundedUnderChurn(t *testing.T) {
+	cap := defaultMaxLabelValues // 512, the same scale as label admission
+	c := newStringInterner(cap, cap/4)
+
+	// Many config/journal generations of distinct endpoints, ~20x the cap.
+	const generations = 20
+	total := generations * cap
+	for i := 0; i < total; i++ {
+		_ = c.intern(fmt.Sprintf("prov%d:model-%d", i%generations, i))
+	}
+
+	// Without FIFO eviction the insert-only map holds all `total` strings; the
+	// hard cap is what fails that regression (len would be 20*cap).
+	if got := c.len(); got > cap {
+		t.Fatalf("intern cache unbounded: %d entries after %d distinct strings, cap %d", got, total, cap)
+	}
+
+	// A canonical already handed to a ring row must survive FIFO eviction, and
+	// an evicted-then-reinterned value must index the same labelKey: Go string
+	// equality and map keys are content-based, never object identity.
+	live := labelKey(c.intern("prov-live:model-keep"))
+	for i := 0; i < cap*2; i++ {
+		_ = c.intern(fmt.Sprintf("churn-%d", i))
+	}
+	if string(live) != "prov-live:model-keep" {
+		t.Fatalf("live interned reference invalid after eviction: %q", live)
+	}
+	fresh := labelKey(c.intern("prov-live:model-keep"))
+	ringIndex := map[labelKey]int{live: 7}
+	if ringIndex[fresh] != 7 {
+		t.Fatalf("eviction/re-intern broke ring key equality: live=%q fresh=%q", live, fresh)
+	}
+}
+
+// TestStringInternerDedup pins the basic interning contract on a cache small
+// enough that no eviction runs: equal values share one canonical entry and a
+// hit does not grow the cache.
+func TestStringInternerDedup(t *testing.T) {
+	c := newStringInterner(16, 4)
+
+	a := c.intern("prov:model-a")
+	b := c.intern("prov:model-a")
+	if a != b {
+		t.Fatalf("equal strings not deduped: %q vs %q", a, b)
+	}
+	if got := c.len(); got != 1 {
+		t.Fatalf("dedup cache len = %d, want 1", got)
+	}
+
+	_ = c.intern("prov:model-b")
+	if got := c.len(); got != 2 {
+		t.Fatalf("cache len = %d, want 2", got)
+	}
+	if got := c.intern("prov:model-b"); got != "prov:model-b" {
+		t.Fatalf("re-intern returned %q", got)
+	}
+	if got := c.len(); got != 2 {
+		t.Fatalf("hit path grew cache: len = %d, want 2", got)
+	}
+}
