@@ -21,7 +21,7 @@ func journalTestTick(minute int64, endpoint string, attempts int64) *attemptTick
 	t.rows[idx].latencyNS = attempts * 1000
 	t.rows[idx].tokens = attempts * 10
 	t.rows[idx].activeTicks = 1
-	t.rows[idx].hist[0] = attempts
+	t.rows[idx].hist[0] = uint32(attempts)
 	return t
 }
 

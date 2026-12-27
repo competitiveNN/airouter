@@ -787,37 +787,42 @@ failure, but it should be visible in dashboards.
    the model's chain and `POST /admin/config` to reload.
 ## Memory floor (measured) — <10 MB target unachievable
 
-Steady-state process RSS after `debug.FreeOSMemory()` at startup is ~29 MB on
-this host: ~14 MB anonymous (live Go heap arenas, goroutine stacks, runtime,
-plus the 7-day attempt ring) plus ~15 MB file-backed (the Go binary's text
-segment and OS shared libs). Substantiated by `/proc/<pid>/smaps_rollup` and
-`/debug/pprof/heap`:
+Steady-state process RSS after `debug.FreeOSMemory()` at startup is ~26 MB on
+this host (VmHWM during startup ~53 MB with a 14 MB / 3836-tick journal):
+~12 MB anonymous (live Go heap arenas, goroutine stacks, runtime, plus the
+7-day attempt ring) plus ~14 MB file-backed (the Go binary's text segment and
+OS shared libs). Substantiated by `/proc/<pid>/smaps_rollup` and heap profiles:
 
-- File-backed (immutable): ~15 MB resident, of which ~14 MB is the Go binary's
-  `r-xp` text segment (16.16 MB ELF text) + `r--p` rodata + `rw-p` data, and
-  the rest OS shared libs (libc/ld-linux). Measured via smaps per-mapping
-  aggregation: `r-xp .../airouter` 7.4 MB + `r--p .../airouter` 6.1 MB +
-  `rw-p .../airouter` 0.4 MB. This exceeds the 10 MB target on its own, so
-  <10 MB RSS is impossible on this platform without a smaller binary.
-- Anonymous heap (live, after GC + FreeOSMemory): ~7.4 MB `HeapAlloc`, dominated
-  by `restoreDashboardJournalLocked` (~8.2 MB incl. `attemptTickForJSON`):
-  the 7-day attempt ring restored from `dashboard-journal.jsonl` (3836 ticks
-  × ~5 endpoints × ~2 KB/minute). The ring is retained for the 7-day dashboard
-  and is pinned by the `dashboardRingLen == 7*24*60+1` invariant.
+- File-backed (immutable): ~14 MB resident, of which the bulk is the Go binary's
+  `r-xp` text segment + `r--p` rodata + `rw-p` data, and the rest OS shared
+  libs (libc/ld-linux). This exceeds a 10 MB target on its own, so <10 MB RSS
+  is impossible on this platform without a smaller binary.
+- Anonymous heap (live, after GC + FreeOSMemory): the retained 7-day attempt
+  ring restored from `dashboard-journal.jsonl` (3836 ticks × ~5 endpoints).
+  Restore now STREAMS the journal line-by-line into ring slots instead of
+  first decoding every line into a `map[int64]journalLine`, so startup peak
+  heap no longer holds a second full copy of the journal (VmHWM measured
+  64 MB -> 53 MB). Per-row latency histograms are stored as `[12]uint32`
+  counts (on-disk journal stays `[]int64`), halving the inline hist array;
+  a single minute's bucket count cannot overflow uint32. The ring itself is
+  retained for the 7-day dashboard and is pinned by the
+  `dashboardRingLen == 7*24*60+1` invariant.
 - SQLite page cache: reduced from 16 MB to 2 MB via `cache_size(-2048)` PRAGMA;
   mmap reduced to 4 MB via `mmap_size(4194304)`.
-- Go runtime: goroutine stacks, GC, mspan/mcache, buckhash ~6.5 MB live.
+- Go runtime: goroutine stacks, GC, mspan/mcache, buckhash ~6 MB live.
 - Tor proxies run as separate subprocesses (~66 MB each × 4) and are NOT part
   of this process's RSS.
 
-**The <10 MB RSS target is unachievable on this platform.** The ~15 MB
+**The <10 MB RSS target is unachievable on this platform.** The ~14 MB
 file-backed RSS alone (Go binary + OS shared libraries) exceeds the target; the
-total steady-state RSS of ~29 MB is the measured floor.
+total steady-state RSS of ~26 MB (~53 MB startup peak with a large journal) is
+the measured floor.
 
 Applied optimizations (SQLite `cache_size(-2048)` / `mmap_size(4194304)`,
-`debug.FreeOSMemory()` at startup, `internString()` deduplication, plus
-compacting restored ring ticks and avoiding duplicate tick allocation during
-journal restore) reduced RSS from ~55–67 MB to ~29 MB. Further reduction toward
-<10 MB would require removing core features (dashboard telemetry, cooldown
-storage, metrics) or statically re-linking a minimal Go binary, which is
-outside the scope of this task.
+`debug.FreeOSMemory()` at startup, `internString()` deduplication, compacting
+restored ring ticks, streaming journal restore without a duplicate decoded
+map, and `uint32` ring hist buckets) reduced steady RSS from ~55–67 MB to
+~26 MB and large-journal startup VmHWM from ~68 MB to ~53 MB. Further reduction
+toward <10 MB would require removing core features (dashboard telemetry,
+cooldown storage, metrics) or statically re-linking a minimal Go binary, which
+is outside the scope of this task.

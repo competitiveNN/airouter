@@ -96,21 +96,32 @@ func appendDashboardJournal(path string, t *attemptTick) error {
 // re-appended a minute) resolve last-wins, matching the ring's own
 // semantics: the later observation of the same minute is the more
 // complete one.
-func replayDashboardJournal(path string, nowMinute int64) (map[int64]journalLine, error) {
+// scanDashboardJournalLines streams the journal one line at a time and calls
+// fn for each parseable line whose minute falls inside the retention window.
+// A torn final line is skipped rather than fatal: it is the expected crash
+// artifact, and one bad minute must not cost the other 43,200. The file is
+// opened, scanned and closed here; the callback must not retain the
+// journalLine maps beyond the call unless it copies them.
+//
+// Streaming (instead of first decoding every line into a map) keeps journal
+// restore's peak heap proportional to one line plus the retained ring, not to
+// the whole on-disk journal: a 14 MB journal no longer materializes a second
+// full copy of itself as journalLine maps during startup.
+func scanDashboardJournalLines(path string, nowMinute int64, fn func(minute int64, line journalLine)) (int, error) {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer f.Close()
-	out := make(map[int64]journalLine)
 	sc := bufio.NewScanner(f)
 	// A line is one tick: a few KB at the most, but a hist with many
-	// endpoints can exceed the 64KB default scanner limit, so raise
-	// the cap rather than fail a journal that grew a busy minute.
+	// endpoints can exceed the 64KB default scanner limit, so raise the
+	// cap rather than fail a journal that grew a busy minute.
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanned := 0
 	for sc.Scan() {
 		var line journalLine
 		if err := json.Unmarshal(sc.Bytes(), &line); err != nil {
@@ -120,9 +131,24 @@ func replayDashboardJournal(path string, nowMinute int64) (map[int64]journalLine
 		if minute > nowMinute || minute <= nowMinute-dashboardRingLen {
 			continue
 		}
-		out[minute] = line
+		scanned++
+		fn(minute, line)
 	}
 	if err := sc.Err(); err != nil {
+		return scanned, err
+	}
+	return scanned, nil
+}
+
+func replayDashboardJournal(path string, nowMinute int64) (map[int64]journalLine, error) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil, nil
+	}
+	out := make(map[int64]journalLine)
+	_, err := scanDashboardJournalLines(path, nowMinute, func(minute int64, line journalLine) {
+		out[minute] = line
+	})
+	if err != nil {
 		return nil, err
 	}
 	return out, nil

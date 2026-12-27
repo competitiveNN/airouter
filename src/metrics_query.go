@@ -86,7 +86,7 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 				a.LatencyHist = make([]int64, attemptHistSlots)
 			}
 			for i := range row.hist {
-				a.LatencyHist[i] += row.hist[i]
+				a.LatencyHist[i] += int64(row.hist[i])
 			}
 			if _, exists := endpoints[k]; !exists {
 				endpoints[k] = row.endpoint

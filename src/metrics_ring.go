@@ -18,7 +18,7 @@ type tickRow struct {
 	latencyNS   int64
 	tokens      int64
 	activeTicks int64
-	hist        [attemptHistSlots]int64
+	hist        [attemptHistSlots]uint32
 }
 
 // attemptTick is one minute's worth of per-endpoint attempt telemetry. It is
@@ -108,7 +108,7 @@ func (t *attemptTick) rowForKey(key labelKey, endpoint string) int {
 		key:         labelKey(internString(string(key))),
 		endpoint:    internString(endpoint),
 		activeTicks: 0,
-		hist:        [attemptHistSlots]int64{},
+		hist:        [attemptHistSlots]uint32{},
 	})
 	// Once the tick outgrows the linear-scan threshold, build the index once.
 	// Rows are append-only, so the index never goes stale; subsequent new keys
@@ -180,21 +180,22 @@ func (m *Metrics) advanceRingTickLocked() {
 // Caller must hold m.mu.
 func (m *Metrics) restoreDashboardJournalLocked(path string) (int, error) {
 	nowMinute := journalMinute(time.Now())
-	lines, err := replayDashboardJournal(path, nowMinute)
-	if err != nil {
-		return 0, err
-	}
 	// Clear every slot first so stale entries from a previous process
 	// (or from a journal that no longer covers a given minute) cannot
 	// leak into the restored window and be reported as recent data.
 	for i := range m.attemptRing {
 		m.attemptRing[i] = nil
 	}
-	restoredTicks := make([]*attemptTick, 0, len(lines))
-	for minute, line := range lines {
+	// Stream the journal straight into ring slots instead of first decoding
+	// every line into a map[int64]journalLine. Within the retention window a
+	// minute maps to a unique slot, so a duplicate minute (two writers, or a
+	// restart that re-appended a minute) simply overwrites the same slot —
+	// last-wins, matching the old map semantics. The ring itself is therefore
+	// the dedup set; no second full-size map of decoded lines is retained.
+	restored, err := scanDashboardJournalLines(path, nowMinute, func(minute int64, line journalLine) {
 		slot := journalSlot(minute)
 		if slot < 0 || slot >= dashboardRingLen {
-			continue
+			return
 		}
 		tick := line.attemptTick()
 		// Compact the restored tick's rows to exact length so append-growth
@@ -206,16 +207,27 @@ func (m *Metrics) restoreDashboardJournalLocked(path string) (int, error) {
 		}
 		tick.index = nil
 		m.attemptRing[slot] = tick
-		restoredTicks = append(restoredTicks, tick)
+	})
+	if err != nil {
+		return restored, err
 	}
 	m.attemptRingNow = journalSlot(nowMinute)
 	// Fold the restored journal into the durable daily rollup, overwriting
 	// exactly the days the journal retains (the last dashboardRingLen minutes).
-	// Reuse the already-restored ticks instead of allocating a second copy.
-	if m.usageRollup != nil && len(restoredTicks) > 0 {
-		m.usageRollup.replaceDaysFromTicks(restoredTicks)
+	// Collect the unique ticks the ring now holds (one per occupied slot), so
+	// a duplicated journal minute is folded once, not twice.
+	if m.usageRollup != nil {
+		restoredTicks := make([]*attemptTick, 0, restored)
+		for _, t := range m.attemptRing {
+			if t != nil {
+				restoredTicks = append(restoredTicks, t)
+			}
+		}
+		if len(restoredTicks) > 0 {
+			m.usageRollup.replaceDaysFromTicks(restoredTicks)
+		}
 	}
-	return len(lines), nil
+	return restored, nil
 }
 
 // internString deduplicates equal strings so the 7-day attempt ring shares one
@@ -325,12 +337,14 @@ func attemptTickForJSON(jl journalLine) *attemptTick {
 		row.latencyNS = jl.LatencyNS[k]
 		row.tokens = jl.Tokens[k]
 		row.activeTicks = jl.Active[k]
-		// histogram
+		// histogram: on-disk buckets are int64 counts; the in-memory ring
+		// stores them as uint32 (a single minute's per-endpoint bucket count
+		// cannot overflow uint32), halving the inline array footprint.
 		h := jl.Hist[k]
 		if h != nil && len(h) == attemptHistSlots {
-			copy(row.hist[:], h)
-		} else {
-			row.hist = [attemptHistSlots]int64{}
+			for i, v := range h {
+				row.hist[i] = uint32(v)
+			}
 		}
 	}
 	t.index = nil // index not meaningful for restored data
@@ -369,9 +383,12 @@ func (t *attemptTick) journalLine() journalLine {
 		line.Tokens[row.key] = row.tokens
 		line.Active[row.key] = row.activeTicks
 		line.Endpoints[row.key] = row.endpoint
-		// histogram: copy to slice
+		// histogram: widen the compact uint32 ring buckets to the on-disk
+		// int64 journal representation.
 		h := make([]int64, attemptHistSlots)
-		copy(h[:], row.hist[:])
+		for i, v := range row.hist {
+			h[i] = int64(v)
+		}
 		line.Hist[row.key] = h
 	}
 	return line
