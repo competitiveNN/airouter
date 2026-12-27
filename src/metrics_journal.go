@@ -108,12 +108,29 @@ func appendDashboardJournal(path string, t *attemptTick) error {
 // the whole on-disk journal: a 14 MB journal no longer materializes a second
 // full copy of itself as journalLine maps during startup.
 func scanDashboardJournalLines(path string, nowMinute int64, fn func(minute int64, line journalLine)) (int, error) {
+	scanned := 0
+	err := scanDashboardJournalLinesRaw(path, nowMinute, func(minute int64, raw []byte) {
+		var line journalLine
+		if err := json.Unmarshal(raw, &line); err != nil {
+			return
+		}
+		scanned++
+		fn(minute, line)
+	})
+	return scanned, err
+}
+
+// scanDashboardJournalLinesRaw streams the journal one line at a time and
+// calls fn for each parseable, in-window line, passing the raw JSON bytes
+// (without the trailing newline). It exists so prune can retain original line
+// bytes without decoding the whole journal into journalLine maps.
+func scanDashboardJournalLinesRaw(path string, nowMinute int64, fn func(minute int64, raw []byte)) error {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
-		return 0, nil
+		return nil
 	}
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -121,23 +138,21 @@ func scanDashboardJournalLines(path string, nowMinute int64, fn func(minute int6
 	// endpoints can exceed the 64KB default scanner limit, so raise the
 	// cap rather than fail a journal that grew a busy minute.
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	scanned := 0
 	for sc.Scan() {
-		var line journalLine
-		if err := json.Unmarshal(sc.Bytes(), &line); err != nil {
+		raw := sc.Bytes()
+		var probe struct {
+			Start time.Time `json:"start"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil {
 			continue
 		}
-		minute := journalMinute(line.Start)
+		minute := journalMinute(probe.Start)
 		if minute > nowMinute || minute <= nowMinute-dashboardRingLen {
 			continue
 		}
-		scanned++
-		fn(minute, line)
+		fn(minute, raw)
 	}
-	if err := sc.Err(); err != nil {
-		return scanned, err
-	}
-	return scanned, nil
+	return sc.Err()
 }
 
 func replayDashboardJournal(path string, nowMinute int64) (map[int64]journalLine, error) {
@@ -163,11 +178,19 @@ func replayDashboardJournal(path string, nowMinute int64) (map[int64]journalLine
 // pruned file.
 func pruneDashboardJournal(path string) (int, error) {
 	nowMinute := journalMinute(time.Now())
-	lines, err := replayDashboardJournal(path, nowMinute)
+	// Keep only raw line bytes per retained minute (last wins). This avoids
+	// decoding the whole journal into journalLine maps: prune only needs the
+	// minute key and the original line content, not the per-endpoint maps.
+	kept := make(map[int64][]byte)
+	err := scanDashboardJournalLinesRaw(path, nowMinute, func(minute int64, raw []byte) {
+		line := make([]byte, len(raw))
+		copy(line, raw)
+		kept[minute] = line
+	})
 	if err != nil {
 		return 0, err
 	}
-	if len(lines) == 0 {
+	if len(kept) == 0 {
 		// Nothing within the window: remove the file so a gateway that
 		// has never served a request (or has been down longer than the
 		// window) leaves no stale journal behind.
@@ -178,8 +201,8 @@ func pruneDashboardJournal(path string) (int, error) {
 	}
 	// Minutes are written in order so the journal stays a chronology
 	// an operator can read with tail(1), not a map dump.
-	minutes := make([]int64, 0, len(lines))
-	for minute := range lines {
+	minutes := make([]int64, 0, len(kept))
+	for minute := range kept {
 		minutes = append(minutes, minute)
 	}
 	sort.Slice(minutes, func(i, j int) bool { return minutes[i] < minutes[j] })
@@ -188,9 +211,13 @@ func pruneDashboardJournal(path string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	enc := json.NewEncoder(f)
 	for _, minute := range minutes {
-		if err := enc.Encode(lines[minute]); err != nil {
+		if _, err := f.Write(kept[minute]); err != nil {
+			f.Close()
+			os.Remove(tmp)
+			return 0, err
+		}
+		if _, err := f.Write([]byte{'\n'}); err != nil {
 			f.Close()
 			os.Remove(tmp)
 			return 0, err
@@ -204,5 +231,5 @@ func pruneDashboardJournal(path string) (int, error) {
 		os.Remove(tmp)
 		return 0, err
 	}
-	return len(lines), nil
+	return len(kept), nil
 }
