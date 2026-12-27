@@ -799,14 +799,20 @@ OS shared libs). Substantiated by `/proc/<pid>/smaps_rollup` and heap profiles:
   is impossible on this platform without a smaller binary.
 - Anonymous heap (live, after GC + FreeOSMemory): the retained 7-day attempt
   ring restored from `dashboard-journal.jsonl` (3836 ticks × ~5 endpoints).
-  Restore now STREAMS the journal line-by-line into ring slots instead of
-  first decoding every line into a `map[int64]journalLine`, so startup peak
-  heap no longer holds a second full copy of the journal (VmHWM measured
-  64 MB -> 53 MB). Per-row latency histograms are stored as `[12]uint32`
-  counts (on-disk journal stays `[]int64`), halving the inline hist array;
-  a single minute's bucket count cannot overflow uint32. The ring itself is
-  retained for the 7-day dashboard and is pinned by the
-  `dashboardRingLen == 7*24*60+1` invariant.
+  Restore STREAMS the journal line-by-line into ring slots instead of first
+  decoding every line into a `map[int64]journalLine`, so startup peak heap no
+  longer holds a second full copy of the journal (VmHWM measured 64 MB -> 53
+  MB). Per-row latency histograms are stored as `[12]uint32` counts (on-disk
+  journal stays `[]int64`), halving the inline hist array; a single minute's
+  bucket count cannot overflow uint32. The ring itself is retained for the
+  7-day dashboard and is pinned by the `dashboardRingLen == 7*24*60+1`
+  invariant.
+- Journal prune (`-prune-stats` / startup) is a single streaming pass: it
+  writes each retained line to a temp file as it scans, without holding a map
+  or a second in-memory copy of the journal, and stops reading once it passes
+  the oldest retained minute. Measured on a 100 MB / 3836-tick synthetic
+  journal: peak RSS ~116 MB -> ~11.3 MB, prune time ~0.32 s -> ~0.22 s, with
+  the same retained tick count and output bytes.
 - SQLite page cache: reduced from 16 MB to 2 MB via `cache_size(-2048)` PRAGMA;
   mmap reduced to 4 MB via `mmap_size(4194304)`.
 - Go runtime: goroutine stacks, GC, mspan/mcache, buckhash ~6 MB live.

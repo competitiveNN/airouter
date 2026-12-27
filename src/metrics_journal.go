@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
-	"sort"
 	"time"
 )
 
@@ -125,6 +124,15 @@ func scanDashboardJournalLines(path string, nowMinute int64, fn func(minute int6
 // (without the trailing newline). It exists so prune can retain original line
 // bytes without decoding the whole journal into journalLine maps.
 func scanDashboardJournalLinesRaw(path string, nowMinute int64, fn func(minute int64, raw []byte)) error {
+	return scanDashboardJournalLinesRawRange(path, nowMinute, nowMinute-dashboardRingLen, fn)
+}
+
+// scanDashboardJournalLinesRawRange is scanDashboardJournalLinesRaw restricted
+// to minutes in (startMinute, nowMinute]. Prune uses it to stop feeding lines
+// older than the retention window: the journal is append-only, so a line is
+// either inside the window or permanently stale, and once the scanner passes
+// the oldest retained minute there is nothing new to emit.
+func scanDashboardJournalLinesRawRange(path string, nowMinute, startMinute int64, fn func(minute int64, raw []byte)) error {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil
@@ -147,8 +155,14 @@ func scanDashboardJournalLinesRaw(path string, nowMinute int64, fn func(minute i
 			continue
 		}
 		minute := journalMinute(probe.Start)
-		if minute > nowMinute || minute <= nowMinute-dashboardRingLen {
+		if minute > nowMinute {
 			continue
+		}
+		if minute <= startMinute {
+			// The journal is append-only and lines are chronological, so
+			// everything left is outside the retention window; there is no
+			// need to keep scanning.
+			return nil
 		}
 		fn(minute, raw)
 	}
@@ -178,58 +192,53 @@ func replayDashboardJournal(path string, nowMinute int64) (map[int64]journalLine
 // pruned file.
 func pruneDashboardJournal(path string) (int, error) {
 	nowMinute := journalMinute(time.Now())
-	// Keep only raw line bytes per retained minute (last wins). This avoids
-	// decoding the whole journal into journalLine maps: prune only needs the
-	// minute key and the original line content, not the per-endpoint maps.
-	kept := make(map[int64][]byte)
-	err := scanDashboardJournalLinesRaw(path, nowMinute, func(minute int64, raw []byte) {
-		line := make([]byte, len(raw))
-		copy(line, raw)
-		kept[minute] = line
-	})
+	startMinute := nowMinute - dashboardRingLen
+	// One pass over the window, writing each retained line straight to the
+	// output as it is scanned: no map of lines, no second copy of the journal
+	// in the heap. The journal is a chronology (append-only, oldest first), so
+	// the scan order IS the output order; the buffer is just the tmp file.
+	//
+	// The scanner still must read the whole file once (lines are append-only
+	// and older lines precede the window), but it decodes only the start field
+	// of each line and holds one line at a time, so peak heap is one line plus
+	// the OS page cache, not a full in-memory copy of the journal.
+	tmp := path + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return 0, err
 	}
-	if len(kept) == 0 {
+	kept := 0
+	scanErr := scanDashboardJournalLinesRawRange(path, nowMinute, startMinute, func(minute int64, raw []byte) {
+		if _, werr := out.Write(raw); werr != nil {
+			return
+		}
+		if _, werr := out.Write([]byte{'\n'}); werr != nil {
+			return
+		}
+		kept++
+	})
+	closeErr := out.Close()
+	if scanErr != nil {
+		os.Remove(tmp)
+		return 0, scanErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		return 0, closeErr
+	}
+	if kept == 0 {
 		// Nothing within the window: remove the file so a gateway that
 		// has never served a request (or has been down longer than the
 		// window) leaves no stale journal behind.
+		os.Remove(tmp)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return 0, err
 		}
 		return 0, nil
 	}
-	// Minutes are written in order so the journal stays a chronology
-	// an operator can read with tail(1), not a map dump.
-	minutes := make([]int64, 0, len(kept))
-	for minute := range kept {
-		minutes = append(minutes, minute)
-	}
-	sort.Slice(minutes, func(i, j int) bool { return minutes[i] < minutes[j] })
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		return 0, err
-	}
-	for _, minute := range minutes {
-		if _, err := f.Write(kept[minute]); err != nil {
-			f.Close()
-			os.Remove(tmp)
-			return 0, err
-		}
-		if _, err := f.Write([]byte{'\n'}); err != nil {
-			f.Close()
-			os.Remove(tmp)
-			return 0, err
-		}
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return 0, err
-	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
 		return 0, err
 	}
-	return len(kept), nil
+	return kept, nil
 }
