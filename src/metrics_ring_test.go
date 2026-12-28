@@ -30,7 +30,6 @@ func TestAttemptTickCompactRowSize(t *testing.T) {
 		tick.rows[idx].failures = int32(i)
 		tick.rows[idx].tokens = int64(1000 + i)
 		tick.rows[idx].latencyNS = int64(50_000_000)
-		tick.rows[idx].activeTicks = 1
 		tick.rows[idx].hist[0] = uint32(100 + i)
 	}
 

@@ -11,14 +11,13 @@ import (
 // The index map[labelKey]int32 is built once a tick outgrows tickIndexFrom,
 // providing O(1) lookup; otherwise linear scan is used.
 type tickRow struct {
-	key         labelKey
-	endpoint    string
-	attempts    int32
-	failures    int32
-	latencyNS   int64
-	tokens      int64
-	activeTicks int64
-	hist        [attemptHistSlots]uint32
+	key       labelKey
+	endpoint  string
+	attempts  int32
+	failures  int32
+	latencyNS int64
+	tokens    int64
+	hist      [attemptHistSlots]uint32
 }
 
 // attemptTick is one minute's worth of per-endpoint attempt telemetry. It is
@@ -105,10 +104,9 @@ func (t *attemptTick) rowForKey(key labelKey, endpoint string) int {
 	// Not found: append a new row.
 	idx := len(t.rows)
 	t.rows = append(t.rows, tickRow{
-		key:         labelKey(internString(string(key))),
-		endpoint:    internString(endpoint),
-		activeTicks: 0,
-		hist:        [attemptHistSlots]uint32{},
+		key:      labelKey(internString(string(key))),
+		endpoint: internString(endpoint),
+		hist:     [attemptHistSlots]uint32{},
 	})
 	// Once the tick outgrows the linear-scan threshold, build the index once.
 	// Rows are append-only, so the index never goes stale; subsequent new keys
@@ -140,7 +138,6 @@ func (m *Metrics) recordRingAttemptLocked(key labelKey, endpoint string, ns int6
 	idx := t.ensureRowExists(key, endpoint)
 	row := &t.rows[idx]
 	row.attempts++
-	row.activeTicks = 1
 	if !ok {
 		row.failures++
 	}
@@ -414,7 +411,6 @@ func attemptTickForJSON(jl journalLine) *attemptTick {
 		row.failures = int32(jl.Failures[k])
 		row.latencyNS = jl.LatencyNS[k]
 		row.tokens = jl.Tokens[k]
-		row.activeTicks = jl.Active[k]
 		// histogram: on-disk buckets are int64 counts; the in-memory ring
 		// stores them as uint32 (a single minute's per-endpoint bucket count
 		// cannot overflow uint32), halving the inline array footprint.
@@ -459,7 +455,7 @@ func (t *attemptTick) journalLine() journalLine {
 		line.Failures[row.key] = int64(row.failures)
 		line.LatencyNS[row.key] = row.latencyNS
 		line.Tokens[row.key] = row.tokens
-		line.Active[row.key] = row.activeTicks
+		line.Active[row.key] = 1
 		line.Endpoints[row.key] = row.endpoint
 		// histogram: widen the compact uint32 ring buckets to the on-disk
 		// int64 journal representation.

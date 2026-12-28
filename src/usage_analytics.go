@@ -249,7 +249,7 @@ func (t *attemptTick) rowLatencyNS(k labelKey) int64 {
 func (t *attemptTick) rowActiveTicks(k labelKey) int64 {
 	for _, row := range t.rows {
 		if row.key == k {
-			return row.activeTicks
+			return 1
 		}
 	}
 	return 0

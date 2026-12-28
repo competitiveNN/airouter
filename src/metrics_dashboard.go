@@ -27,7 +27,7 @@ type latencyPercentiles struct {
 // histogram buckets, and the window it was summed over.
 //
 // ActiveTicks is the denominator the speed leaderboard divides by, and it is
-// not the window: see attemptTick.activeTicks for why. It is carried on the
+// not the window: each populated ring row is one active minute. It is carried on the
 // aggregate rather than recomputed by the handler so the three leaderboards
 // cannot disagree about how long each endpoint was busy.
 //

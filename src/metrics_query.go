@@ -81,7 +81,7 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 			a.Failures += int64(row.failures)
 			a.LatencyNS += row.latencyNS
 			a.Tokens += row.tokens
-			a.ActiveTicks += row.activeTicks
+			a.ActiveTicks++
 			if a.LatencyHist == nil {
 				a.LatencyHist = make([]int64, attemptHistSlots)
 			}

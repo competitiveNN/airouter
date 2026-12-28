@@ -252,7 +252,7 @@ func (s *usageRollupStore) foldLocked(day time.Time, t *attemptTick) {
 		c.Failures += int64(row.failures)
 		c.Tokens += row.tokens
 		c.LatencyNS += row.latencyNS
-		c.ActiveTicks += row.activeTicks
+		c.ActiveTicks++
 	}
 }
 
