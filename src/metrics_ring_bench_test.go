@@ -28,7 +28,7 @@ func BenchmarkRecordRingAttempt(b *testing.B) {
 	var got int64
 	for _, r := range m.attemptRing[0].rows {
 		if r.key == key {
-			got = r.attempts
+			got = int64(r.attempts)
 		}
 	}
 	if got != int64(b.N) {

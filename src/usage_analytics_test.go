@@ -59,7 +59,7 @@ func makeTick(minute time.Time, attempts, failures, tokens, latencyNS int64) *at
 	// what the dashboard sees for a single-series tick.
 	k := labelKey(ep)
 	t := &attemptTick{
-		rows:  []tickRow{{key: k, endpoint: ep, attempts: attempts, failures: failures, tokens: tokens, latencyNS: latencyNS, activeTicks: 1}},
+		rows:  []tickRow{{key: k, endpoint: ep, attempts: int32(attempts), failures: int32(failures), tokens: tokens, latencyNS: latencyNS, activeTicks: 1}},
 		start: minute.Truncate(time.Minute),
 	}
 	return t
@@ -71,8 +71,8 @@ func tickCountersFor(t *attemptTick, ep string) usageCounters {
 	for _, r := range t.rows {
 		if r.key == k {
 			return usageCounters{
-				Attempts:    r.attempts,
-				Failures:    r.failures,
+				Attempts:    int64(r.attempts),
+				Failures:    int64(r.failures),
 				Tokens:      r.tokens,
 				LatencyNS:   r.latencyNS,
 				ActiveTicks: r.activeTicks,
@@ -275,7 +275,7 @@ func TestUsageAnalyticsProviderFilter(t *testing.T) {
 func makeTickFor(ep string, minute time.Time, attempts, failures, tokens, latencyNS int64) *attemptTick {
 	k := labelKey(ep)
 	t := &attemptTick{
-		rows:  []tickRow{{key: k, endpoint: ep, attempts: attempts, failures: failures, tokens: tokens, latencyNS: latencyNS, activeTicks: 1}},
+		rows:  []tickRow{{key: k, endpoint: ep, attempts: int32(attempts), failures: int32(failures), tokens: tokens, latencyNS: latencyNS, activeTicks: 1}},
 		start: minute.Truncate(time.Minute),
 	}
 	return t

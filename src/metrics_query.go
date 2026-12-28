@@ -77,8 +77,8 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 				a = &dashboardEndpointAgg{}
 				agg[k] = a
 			}
-			a.Attempts += row.attempts
-			a.Failures += row.failures
+			a.Attempts += int64(row.attempts)
+			a.Failures += int64(row.failures)
 			a.LatencyNS += row.latencyNS
 			a.Tokens += row.tokens
 			a.ActiveTicks += row.activeTicks

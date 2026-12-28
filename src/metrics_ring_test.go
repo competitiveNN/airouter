@@ -26,8 +26,8 @@ func TestAttemptTickCompactRowSize(t *testing.T) {
 		ep := fmt.Sprintf("prov%d:model-%d", i, i)
 		key := singleLabelKey("endpoint", ep)
 		idx := tick.ensureRowExists(key, ep)
-		tick.rows[idx].attempts = int64(100 + i)
-		tick.rows[idx].failures = int64(i)
+		tick.rows[idx].attempts = int32(100 + i)
+		tick.rows[idx].failures = int32(i)
 		tick.rows[idx].tokens = int64(1000 + i)
 		tick.rows[idx].latencyNS = int64(50_000_000)
 		tick.rows[idx].activeTicks = 1

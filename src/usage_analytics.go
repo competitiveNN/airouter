@@ -209,7 +209,7 @@ func tickCounters(t *attemptTick, k labelKey) usageCounters {
 func (t *attemptTick) rowAttempts(k labelKey) int64 {
 	for _, row := range t.rows {
 		if row.key == k {
-			return row.attempts
+			return int64(row.attempts)
 		}
 	}
 	return 0
@@ -219,7 +219,7 @@ func (t *attemptTick) rowAttempts(k labelKey) int64 {
 func (t *attemptTick) rowFailures(k labelKey) int64 {
 	for _, row := range t.rows {
 		if row.key == k {
-			return row.failures
+			return int64(row.failures)
 		}
 	}
 	return 0

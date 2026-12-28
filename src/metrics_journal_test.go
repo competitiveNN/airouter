@@ -16,8 +16,8 @@ func journalTestTick(minute int64, endpoint string, attempts int64) *attemptTick
 	t.start = time.Unix(minute*60, 0).UTC()
 	key := singleLabelKey("endpoint", endpoint)
 	idx := t.ensureRowExists(key, endpoint)
-	t.rows[idx].attempts = attempts
-	t.rows[idx].failures = attempts / 2
+	t.rows[idx].attempts = int32(attempts)
+	t.rows[idx].failures = int32(attempts / 2)
 	t.rows[idx].latencyNS = attempts * 1000
 	t.rows[idx].tokens = attempts * 10
 	t.rows[idx].activeTicks = 1
@@ -302,7 +302,7 @@ func TestStartDashboardTelemetryRestoresRing(t *testing.T) {
 		got := int64(0)
 		for _, r := range tick.rows {
 			if r.key == key {
-				got = r.attempts
+				got = int64(r.attempts)
 				break
 			}
 		}

@@ -13,8 +13,8 @@ import (
 type tickRow struct {
 	key         labelKey
 	endpoint    string
-	attempts    int64
-	failures    int64
+	attempts    int32
+	failures    int32
 	latencyNS   int64
 	tokens      int64
 	activeTicks int64
@@ -45,7 +45,7 @@ type tickRow struct {
 // endpoint over the last N hours" without reading the cumulative maps (which
 // are keyed by labelKey and would require a reverse lookup to render).
 // The bucket boundaries are attemptLatencyBounds; the last slot is +Inf.
-// The inline [attemptHistSlots]int64 array avoids per-row slice allocation.
+// The inline [attemptHistSlots]uint32 array avoids per-row slice allocation.
 type attemptTick struct {
 	rows  []tickRow
 	index map[labelKey]int32 // built once len(rows) >= tickIndexFrom; read-only after build
@@ -410,8 +410,8 @@ func attemptTickForJSON(jl journalLine) *attemptTick {
 		row := &t.rows[idx]
 		row.key = labelKey(internString(string(k)))
 		row.endpoint = internString(ep)
-		row.attempts = jl.Attempts[k]
-		row.failures = jl.Failures[k]
+		row.attempts = int32(jl.Attempts[k])
+		row.failures = int32(jl.Failures[k])
 		row.latencyNS = jl.LatencyNS[k]
 		row.tokens = jl.Tokens[k]
 		row.activeTicks = jl.Active[k]
@@ -455,8 +455,8 @@ func (t *attemptTick) journalLine() journalLine {
 		Endpoints: make(map[labelKey]string),
 	}
 	for _, row := range t.rows {
-		line.Attempts[row.key] = row.attempts
-		line.Failures[row.key] = row.failures
+		line.Attempts[row.key] = int64(row.attempts)
+		line.Failures[row.key] = int64(row.failures)
 		line.LatencyNS[row.key] = row.latencyNS
 		line.Tokens[row.key] = row.tokens
 		line.Active[row.key] = row.activeTicks
