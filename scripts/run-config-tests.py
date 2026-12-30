@@ -48,6 +48,7 @@ SUITES = [
     # the CLI-spawned `opencode serve --service` process is found through the
     # CLI's own state file, and a dead descriptor must fail closed.
     "scripts/test_ask_opencode.py",
+    "scripts/test_domain_benchmark.py",
 ]
 
 # A floor, not an exact count: it should fail only when a suite stops being

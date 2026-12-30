@@ -131,6 +131,8 @@ INVENTORY_ONLY = [
     # Service-discovery tests for scripts/ask-opencode.py's `service` target:
     # counted by the dropped-test guard and run via scripts/run-config-tests.py.
     "scripts/test_ask_opencode.py",
+    # Multi-domain benchmark framework (code + prose) scoring/formatting/CLI.
+    "scripts/test_domain_benchmark.py",
 ]
 
 
@@ -622,6 +624,7 @@ SUITE_TEST_FLOORS = {
     # wrongly: the descriptor is found and used, a dead pid is refused, a
     # missing file fails closed, and an explicit --base still wins.
     "scripts/test_ask_opencode.py": 4,
+    "scripts/test_domain_benchmark.py": 22,
     # 48 through the distribution rules and the terminator/comment machinery,
     # plus the 11 covering the `protocol:` field: emitted when a probe proved a
     # shape, never emitted for chat, an unrecognised value dropped rather than
