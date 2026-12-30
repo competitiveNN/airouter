@@ -97,6 +97,11 @@ from fetch_scoring import (  # noqa: F401
     match_telperion_model,
     enrich_with_telperion,
 )
+from cross_index_impute import (  # noqa: F401
+    fetch_external_sources as fetch_cross_index_sources,
+    enrich_with_cross_index,
+    run_analysis as run_cross_index_analysis,
+)
 
 # Back-compat alias expected by old code paths.
 _DEFAULT_GUESS_CACHE_PATH = INTELLIGENCE_GUESS_CACHE_FILE
@@ -4483,6 +4488,24 @@ def main() -> None:
              "valid snapshot rather than emptying the enrichment.",
     )
     parser.add_argument(
+        "--no-cross-index",
+        action="store_true",
+        help="Disable the cross-index consensus stage (BenchLM, LLM-Stats, "
+             "OpenEvals one-factor imputation + six-index min/max averaging). "
+             "The stage is on by default and never aborts a sync: fetch or fit "
+             "failures fall back to the AA/Arena/Telperion scores already set.",
+    )
+    parser.add_argument(
+        "--cross-index-report",
+        nargs="?",
+        const=str(_REPO_ROOT / "cross-index-data"),
+        default=None,
+        metavar="DIR",
+        help="Also write scores.csv / scores-matrix.csv / cross-index-report.json "
+             "to DIR (default cross-index-data/ when the flag is given bare). "
+             "A normal sync does not write these artifacts.",
+    )
+    parser.add_argument(
         "--guess-intelligence",
         action="store_true",
         help="Use an LLM agent to browse for published benchmark scores and "
@@ -4708,6 +4731,50 @@ def main() -> None:
     telperion_data = fetch_telperion_data(force=bool(args.refresh_scores))
     if telperion_data:
         enrich_with_telperion(all_models, telperion_data)
+
+    # Cross-index consensus: add BenchLM / LLM-Stats / OpenEvals and average
+    # every available index onto the AA scale (one-factor imputation fills
+    # gaps).  Advisory stage: any failure leaves the AA/Arena/Telperion scores
+    # intact and never aborts the sync.
+    # Capture baseline intelligence (from AA/Arena/Telperion enrichment) so the
+    # cross-index divergence gate can preserve trusted scores unless a strong
+    # downward signal exists.
+    baseline_intel: dict[str, float] = {}
+    for m in all_models:
+        mid = str(m.get("match_id") or m.get("id") or "")
+        if mid:
+            baseline_intel[mid] = m.get("intelligence")
+
+    if not getattr(args, "no_cross_index", False):
+        try:
+            cross_sources = fetch_cross_index_sources(force=bool(args.refresh_scores))
+            if cross_sources:
+                cross_stats = enrich_with_cross_index(
+                    all_models,
+                    aa_data=aa_data,
+                    arena_data=arena_data,
+                    telperion_data=telperion_data,
+                    sources=cross_sources,
+                    baseline_intel=baseline_intel,
+                )
+                _ci_conn = cross_stats.get("connectivity") or {}
+                print(
+                    "Cross-index: consensus for "
+                    f"{cross_stats['updated']} models "
+                    f"(matches {cross_stats['match_counts']}; "
+                    f"connectivity={'ok' if _ci_conn.get('ok') else 'limited'}; "
+                    f"lambda={cross_stats.get('lambda')})",
+                    file=sys.stderr,
+                )
+            if getattr(args, "cross_index_report", None):
+                from pathlib import Path as _CIPath
+                report_dir = _CIPath(args.cross_index_report)
+                run_cross_index_analysis(
+                    report_dir, force=bool(args.refresh_scores), run_loo=True
+                )
+                print(f"Cross-index: analysis artifacts in {report_dir}", file=sys.stderr)
+        except Exception as _ci_err:
+            print(f"Cross-index: stage failed (non-fatal): {_ci_err}", file=sys.stderr)
 
     # Apply hardcoded intelligence overrides (takes precedence over AA, Arena ELO, and smart floor).
     for model in all_models:
