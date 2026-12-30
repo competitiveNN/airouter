@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -430,8 +431,150 @@ def _cap_telperion_intelligence(model_id: str, score: float | None) -> float | N
         cap = 7.0 if re.search(r"\d+b-a\d+b", low) else 10.0
         return min(float(score), cap)
     if re.search(r"(?<![a-z0-9])flint(?![a-z0-9])", low):
-        return min(float(score), 15.0)
+        # Flint variants are small/unevaluated on AA; keep below smart threshold.
+        return min(float(score), 10.0)
     return float(score)
+
+
+def _score_range(entries: dict[str, Any] | list[Any], key: str = "intelligence") -> tuple[float, float] | None:
+    """Return (min, max) of numeric `key` values from a dict-of-dicts or list."""
+    vals: list[float] = []
+    items = entries.values() if isinstance(entries, dict) else entries
+    for v in items:
+        if not isinstance(v, dict):
+            continue
+        score = v.get(key)
+        if isinstance(score, (int, float)):
+            vals.append(float(score))
+    if not vals:
+        return None
+    lo, hi = min(vals), max(vals)
+    if hi <= lo:
+        return None
+    return lo, hi
+
+
+def _normalize_score(value: float, src: tuple[float, float], dst: tuple[float, float]) -> float:
+    """Linearly map value from src (min,max) to dst (min,max)."""
+    src_lo, src_hi = src
+    dst_lo, dst_hi = dst
+    if src_hi <= src_lo:
+        return float(value)
+    ratio = (float(value) - src_lo) / (src_hi - src_lo)
+    ratio = max(0.0, min(1.0, ratio))
+    return dst_lo + ratio * (dst_hi - dst_lo)
+
+
+def _load_aa_score_range() -> tuple[float, float] | None:
+    """Best-effort AA intelligence min/max from the local AA cache."""
+    try:
+        from model_utils import load_cache as _load_aa_cache
+        cached = _load_aa_cache()
+        if isinstance(cached, dict):
+            return _score_range(cached)
+    except Exception:
+        pass
+    # Fallback to observed AA bounds (stable reference scale).
+    return (3.0, 65.0)
+
+
+def _is_moe_slug(slug: str) -> bool:
+    return bool(re.search(r"\d+(?:\.\d+)?b-a\d+(?:\.\d+)?b", str(slug).lower()))
+
+
+def _effective_params(slug: str, *fallbacks: str) -> tuple[float | None, bool]:
+    """(effective_param_billions, is_moe).
+
+    For MoE slugs like 30b-a3b, use active params (a3b) as the effective size
+    signal for capability interpolation. Fall back to total params.
+    """
+    for s in (slug, *fallbacks):
+        if not s:
+            continue
+        low = str(s).lower()
+        m = re.search(r"(\d+(?:\.\d+)?)b-a(\d+(?:\.\d+)?)b", low)
+        if m:
+            try:
+                active = float(m.group(2))
+                if active > 0:
+                    return active, True
+            except (TypeError, ValueError):
+                pass
+    for s in (slug, *fallbacks):
+        if not s:
+            continue
+        p = guess_param_count(str(s))
+        if p is not None and float(p) > 0:
+            return float(p), _is_moe_slug(str(s))
+    return None, any(_is_moe_slug(str(s)) for s in (slug, *fallbacks) if s)
+
+
+def _release_year(*sources: dict[str, Any]) -> float | None:
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        rel = src.get("released") or src.get("release_date") or src.get("date")
+        if isinstance(rel, str):
+            m = re.search(r"(20\d{2})", rel)
+            if m:
+                y = int(m.group(1))
+                if 2018 <= y <= 2035:
+                    return float(y)
+    return None
+
+
+def _interp_reference_rows(
+    telperion: dict[str, dict[str, Any]],
+    telp_range: tuple[float, float],
+    aa_range: tuple[float, float],
+) -> list[tuple[float, float, bool, float | None]]:
+    rows: list[tuple[float, float, bool, float | None]] = []
+    for slug, entry in telperion.items():
+        if not isinstance(entry, dict):
+            continue
+        sc = entry.get("intelligence")
+        if not isinstance(sc, (int, float)):
+            continue
+        params, is_moe = _effective_params(str(slug), str(entry.get("telperion_name") or ""))
+        if params is None or params <= 0:
+            continue
+        norm = _normalize_score(float(sc), telp_range, aa_range)
+        yr = _release_year(entry)
+        rows.append((params, norm, is_moe, yr))
+    return rows
+
+
+def _interpolate_from_params(
+    *,
+    params: float | None,
+    is_moe: bool,
+    release_year: float | None,
+    rows: list[tuple[float, float, bool, float | None]],
+) -> float | None:
+    """Estimate AA-scale intelligence from param/MoE/date nearest neighbors."""
+    if params is None or params <= 0 or not rows:
+        return None
+    lp = math.log(params)
+    scored: list[tuple[float, float]] = []
+    for rp, rscore, rmoe, ryear in rows:
+        if rp <= 0:
+            continue
+        dist = abs(math.log(rp) - lp)
+        arch_penalty = 0.0 if (rmoe == is_moe) else 0.35
+        rec_penalty = 0.0
+        if release_year is not None and ryear is not None:
+            rec_penalty = min(abs(release_year - ryear) * 0.03, 0.3)
+        d = dist + arch_penalty + rec_penalty
+        scored.append((1.0 / (0.15 + d), rscore))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top = scored[:25]
+    wsum = sum(w for w, _ in top)
+    if wsum <= 0:
+        return None
+    est = sum(w * s for w, s in top) / wsum
+    return round(max(1.0, min(65.0, est)), 1)
 
 
 def match_telperion_model(model_id: str, telperion: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
@@ -458,7 +601,9 @@ def match_telperion_model(model_id: str, telperion: dict[str, dict[str, Any]]) -
         entry = telperion.get(try_id)
         if entry and "intelligence" in entry:
             e = dict(entry)
+            e["_telperion_raw_intelligence"] = entry.get("intelligence")
             e["intelligence"] = _cap_telperion_intelligence(try_id, e.get("intelligence"))
+            e["_telperion_key"] = try_id
             return e
     # fuzzy match against telperion keys
     for try_id in uniq:
@@ -467,15 +612,43 @@ def match_telperion_model(model_id: str, telperion: dict[str, dict[str, Any]]) -
             entry = telperion.get(matched)
             if isinstance(entry, dict) and "intelligence" in entry:
                 e = dict(entry)
+                e["_telperion_raw_intelligence"] = entry.get("intelligence")
                 e["intelligence"] = _cap_telperion_intelligence(try_id, e.get("intelligence"))
+                e["_telperion_key"] = str(matched)
                 return e
     return None
 
 
 def enrich_with_telperion(models: list[dict[str, Any]], telperion: dict[str, dict[str, Any]]) -> int:
-    """Apply Telperion scores as fallback where intelligence is still missing."""
+    """Apply Telperion scores, normalizing to the AA scale.
+
+    Telperion uses a different absolute scale than Artificial Analysis (AA) and
+    Arena (which is already normalized to AA scale). To avoid inflated scores we
+    normalize Telperion values to the AA scale using per-index min/max ranges
+    before combining.
+
+    - If a model already has an intelligence score (AA or Arena-normalized) and
+      also has a Telperion score, combine them as an average of available index
+      scores (both on AA scale). This accounts for absolute divergence between
+      indexes.
+    - If a model has only a Telperion score, use the Telperion score normalized
+      to the AA scale (not the raw Telperion value).
+    - Per-family caps (Gemma 4 density, Flint) are applied on the final
+      AA-scale value.
+    - Released dates are filled when missing.
+    """
     if not telperion:
         return 0
+
+    # Per-index ranges for cross-index normalization.
+    telp_range = _score_range(telperion)
+    telp_default = (0.0, 80.2)
+    if telp_range is None or (telp_range[1] - telp_range[0]) < 20.0:
+        telp_range = telp_default
+    aa_range = _load_aa_score_range() or (3.0, 65.0)
+
+    ref_rows = _interp_reference_rows(telperion, telp_range, aa_range)
+
     matched = 0
     for model in models:
         match_id = model.get("match_id")
@@ -483,8 +656,92 @@ def enrich_with_telperion(models: list[dict[str, Any]], telperion: dict[str, dic
             continue
         model_id = match_id or model.get("id", "")
         entry = match_telperion_model(str(model_id), telperion)
-        if not entry:
-            continue
-        matched += 1
-        # Average intelligence scores across available indexes (AA, Arena, Telperion),\n        # accounting for absolute divergence between indexes.\n        # If the model already has an intelligence score from AA or Arena,\n        # combine it with the Telperion score; otherwise moderate the Telperion\n        # score by averaging with the smart floor so that models not scored by\n        # AA/Arena do not receive extreme values.\n        existing_intel = model.get("intelligence")\n        telperion_intel = entry.get("intelligence")\n\n        if existing_intel is not None and telperion_intel is not None:
-        # Average intelligence scores across available indexes (AA, Arena, Telperion),
+
+        existing_intel = model.get("intelligence")
+        existing_source = str(model.get("intelligence_source") or "")
+
+        telp_norm = None
+        if entry:
+            matched += 1
+            telperion_intel = entry.get("intelligence")
+            telperion_raw = entry.get("_telperion_raw_intelligence")
+            norm_source = telperion_raw if isinstance(telperion_raw, (int, float)) else telperion_intel
+            if isinstance(norm_source, (int, float)):
+                telp_norm = round(max(0.0, _normalize_score(float(norm_source), telp_range, aa_range)), 1)
+
+        if telp_norm is not None:
+            if isinstance(existing_intel, (int, float)):
+                is_index_score = any(
+                    tok in existing_source.lower()
+                    for tok in ("artificial analysis", "arena", "elo", "telperion")
+                )
+                if is_index_score:
+                    existing_f = float(existing_intel)
+                    capped = _cap_telperion_intelligence(str(model_id), existing_f)
+                    cap_applied = capped is not None and float(capped) < existing_f - 0.05
+                    # Only mitigate demonstrated inflation / scale mismatch:
+                    # - family cap applies (explicit policy), OR
+                    # - normalized Telperion is materially lower than the trusted
+                    #   index score (divergence signal). Never pull scores up.
+                    divergence = existing_f - float(telp_norm)
+                    if cap_applied:
+                        model["intelligence"] = capped
+                        model["intelligence_source"] = existing_source + " (family cap)"
+                        model["intelligence_note"] = (
+                            "Family cap applied to existing index score; "
+                            f"telperion_norm={telp_norm} used as cross-index check."
+                        )
+                    elif divergence >= 15.0:
+                        # Large downward divergence: average to mitigate likely
+                        # inflation/saturation while keeping some AA/Arena signal.
+                        combined = round((existing_f + float(telp_norm)) / 2.0, 1)
+                        combined = _cap_telperion_intelligence(str(model_id), combined)
+                        model["intelligence"] = combined
+                        model["intelligence_source"] = (
+                            existing_source + " + telperion (normalized avg, divergence-mitigated)"
+                        )
+                        model["intelligence_note"] = (
+                            "Cross-index downward divergence detected (possible inflation/"
+                            f"scale mismatch); averaged AA/Arena ({existing_f}) with "
+                            f"Telperion normalized ({telp_norm})."
+                        )
+                    # else: keep trusted AA/Arena score unchanged.
+                # else: do not average index scores into floor/guess defaults
+            else:
+                final = telp_norm
+                # For single-index Telperion-only scores, blend with a
+                # params/MoE/release-date interpolation when available.
+                params, is_moe = _effective_params(
+                    str(model_id),
+                    str((entry or {}).get("_telperion_key") or ""),
+                    str((entry or {}).get("telperion_name") or ""),
+                )
+                interp = _interpolate_from_params(
+                    params=params,
+                    is_moe=is_moe,
+                    release_year=_release_year(model, entry or {}),
+                    rows=ref_rows,
+                )
+                if interp is not None:
+                    # Weight interpolation more to avoid small-model inflation.
+                    final = round((telp_norm + 2.0 * float(interp)) / 3.0, 1)
+                    src = str((entry or {}).get("intelligence_source", "telperion capabilities index"))
+                    model["intelligence_source"] = src + " (normalized+interpolated avg)"
+                    model["intelligence_note"] = (
+                        "Telperion-only score normalized to AA scale using per-index "
+                        "min/max, then blended with params/MoE/release-date interpolation "
+                        f"(telperion_norm={telp_norm}, interp={interp}, params={params}, moe={is_moe})."
+                    )
+                else:
+                    model["intelligence_source"] = (
+                        str((entry or {}).get("intelligence_source", "telperion capabilities index"))
+                        + " (normalized to AA scale)"
+                    )
+                final = _cap_telperion_intelligence(str(model_id), final)
+                model["intelligence"] = final
+
+        if entry and model.get("released") is None and entry.get("released"):
+            model["released"] = entry["released"]
+    print(f"Telperion: matched {matched} models", file=sys.stderr)
+    return matched
+

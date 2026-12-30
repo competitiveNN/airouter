@@ -4163,9 +4163,11 @@ def cap_guessed_score(mid: str, score: float | None) -> float | None:
             cap = 10.0
         return min(float(score), cap)
 
-    # Flint (Recursive) models: ~15.
+    # Flint (Recursive): family cap below smart threshold (smart >= 15).
+    # Flint has no trusted AA/Arena score in this repo; keep deterministic cap
+    # consistent with _cap_telperion_intelligence to prevent inflation.
     if re.search(r"(?<![a-z0-9])flint(?![a-z0-9])", low_name):
-        return min(float(score), 15.0)
+        return min(float(score), 10.0)
 
     params = guess_param_count(mid)
     if params is not None:

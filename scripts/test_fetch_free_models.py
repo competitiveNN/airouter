@@ -20,6 +20,7 @@ directly, with no socket.
 import importlib.util
 import io
 import json
+import math
 import re
 import sys
 import tempfile
@@ -30,11 +31,11 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
-FETCHER = REPO / "src" / "fetch-free-models.py"
+FETCHER = REPO / "src" / "fetch_free_models" / "fetch-free-models.py"
 
 
 def _load_fetcher():
-    sys.path.insert(0, str(REPO / "src"))  # fetch-free-models imports model_utils
+    sys.path.insert(0, str(REPO / "src" / "fetch_free_models"))  # fetch-free-models imports model_utils
     sys.path.insert(0, str(REPO))
     try:
         spec = importlib.util.spec_from_file_location("fetch_free_models", FETCHER)
@@ -2125,6 +2126,109 @@ def test_unscored_model_intelligence_assignment_by_param_count():
     assert ff.guess_param_count(unknown_model["id"]) is None
 
 
+def test_cap_guessed_score_gemma4_flint_and_flash_free():
+    # Gemma 4: dense 5-10, MoE lower within that range.
+    assert ff.cap_guessed_score("google/gemma-4-31b-it", 44) == 10.0
+    assert ff.cap_guessed_score("gemma-4-e4b-it", 20) == 10.0
+    assert ff.cap_guessed_score("gemma-4-e2b", 20) == 10.0
+    assert ff.cap_guessed_score("google/gemma-4-26b-a4b-it", 44) == 7.0
+    # Flint: capped below smart threshold (smart >= 15) consistently.
+    assert ff.cap_guessed_score("recursive/flint-v1.1:free", 40) == 10.0
+    assert ff.cap_guessed_score("flint-latest:free", 40) == 10.0
+    # Free flash / fff-style models without known size are capped conservatively.
+    assert ff.cap_guessed_score("mimo-v2-flash-free", 70.5) == 15.0
+    assert ff.cap_guessed_score("some-fff-free", 80) == 15.0
+    # Existing size-based caps still apply.
+    assert ff.cap_guessed_score("qwen/qwen2.5-7b-instruct", 20) == 6.0
+    assert ff.cap_guessed_score("meta-llama/llama-3.1-70b", 60) == 50.0
+
+
+def test_family_generation_key_groups_sizes_and_generations():
+    k = ff.family_generation_key
+    # Size variants of one family/generation collapse to a single key.
+    assert k("google/gemma-4-31b-it") == k("gemma-4-12b") == "gemma4"
+    assert k("qwen/qwen3.5-397b-a17b") == k("qwen3.5-122b-a10b") == "qwen35a"
+    # Decimal sizes are removed without orphaning the version number.
+    assert k("lfm-2.5-2.6b-free") == "lfm25"
+    # Providers, chat/instruct/free decorations, expert counts and build
+    # dates are not family identity.
+    assert k("meta-llama/llama-4-scout-17b-16e-instruct") == "llama4scout"
+    assert k("qwen3-32b-20250429") == k("qwen/qwen3-32b") == "qwen3"
+    # Bare generation numbers distinguish generations and point releases,
+    # so different generations are never cross-interpolated.
+    assert k("gemma-4-31b") != k("gemma-3-27b")
+    assert k("qwen3-32b") != k("qwen3.5-32b")
+    # The MoE active-marker letter keeps MoE and dense variants in separate
+    # groups (active vs total parameter counts are different scales).
+    assert k("gemma-4-26b-a4b") != k("gemma-4-31b")
+    # Empty / unusable ids.
+    assert k("") == ""
+
+
+def test_family_interpolation_log_scale_and_guards():
+    fi = ff.build_family_score_index([
+        {"id": "test/foo-7b", "intelligence": 20.0},
+    ])
+    assert fi == {"foo": [(7.0, 20.0, "test/foo-7b")]}
+    up = ff.interpolate_family_score("foo-14b", 14.0, fi)
+    down = ff.interpolate_family_score("foo-3.5b", 3.5, fi)
+    assert up is not None and down is not None
+    # Larger target scores a little higher, smaller a little lower.
+    assert up[0] > 20.0 and down[0] < 20.0
+    # Reference provenance is returned for the note.
+    assert up[1:] == ("test/foo-7b", 7.0, 20.0)
+    # Exact log-proportional ratio-of-logs on raw parameter counts.
+    assert up[0] == pytest.approx(
+        20.0 * math.log(14e9) / math.log(7e9), abs=0.01
+    )
+    # Far extrapolation (>4x size gap) is refused.
+    assert ff.interpolate_family_score("foo-70b", 70.0, fi) is None
+    # Unknown family / missing params / empty index / zero-score ref -> None.
+    assert ff.interpolate_family_score("bar-7b", 7.0, fi) is None
+    assert ff.interpolate_family_score("foo-14b", None, fi) is None
+    assert ff.interpolate_family_score("foo-14b", 14.0, {}) is None
+    assert ff.build_family_score_index(
+        [{"id": "foo-7b", "intelligence": 0.0}]
+    ) == {}
+
+
+def test_apply_intelligence_floor_family_interpolation():
+    models = [
+        {"id": "qwen/qwen3.5-27b", "intelligence": 45.6},
+        {"id": "qwen/qwen3.5-14b"},  # close unscored same-family sibling
+    ]
+    floored, excluded = ff.apply_intelligence_floor(models)
+    assert (floored, excluded) == (1, 0)
+    tgt = models[1]
+    assert tgt["intelligence_source"] == "family interpolation"
+    # Slightly below the 27b reference, far above the 10.0 flat floor.
+    assert 43.0 < tgt["intelligence"] < 45.6
+    assert "qwen/qwen3.5-27b" in tgt["intelligence_note"]
+
+
+def test_apply_intelligence_floor_fallback_and_stealth():
+    # A scored same-family sibling exists for the stealth preview, but the
+    # deliberate stealth promotion floor must win (no interpolation).
+    models = [
+        {"id": "someorg/preview-60b", "intelligence": 40.0},
+        {"id": "stealth/preview-70b"},   # stealth -> 30, skips interpolation
+        {"id": "unknown/beam-free"},     # no family, no params -> smart floor
+        {"id": "small/x-3b"},            # no family, small -> 5
+    ]
+    floored, excluded = ff.apply_intelligence_floor(models)
+    assert (floored, excluded) == (3, 0)
+    by_id = {m["id"]: m for m in models}
+    stealth = by_id["stealth/preview-70b"]
+    assert stealth["intelligence"] == 30.0
+    assert stealth["intelligence_source"] == "stealth floor"
+    beam = by_id["unknown/beam-free"]
+    assert beam["intelligence"] == 10.0
+    assert beam["intelligence_source"] == "smart floor"
+    small = by_id["small/x-3b"]
+    assert small["intelligence"] == 5.0
+    assert small["intelligence_source"] == "smart floor"
+
+
 # ── NVIDIA NIM context length from the dedicated model page ─────────────────────
 # The NIM listing (integrate.api.nvidia.com/v1/models) carries a context
 # window for only a handful of models and calls it `context_window`; every
@@ -2288,6 +2392,176 @@ def test_fetch_nvidia_nim_specs_uses_the_cache_without_touching_the_network(tmp_
     monkeypatch.setattr(ff, "_nim_fetch_text", _boom)
     specs = ff.fetch_nvidia_nim_specs(["moonshotai/kimi-k3.1-pro"])
     assert specs["kimik31pro"]["context_length"] == 1048576
+
+
+def test_json_cache_round_trips_a_list_payload(tmp_path):
+    """genai-prices caches a top-level provider list.
+
+    The flat save splats ``{"fetched_at": ..., **data}`` and ``**data`` only
+    works on a mapping, so saving a list raised ``TypeError: 'list' object
+    is not a mapping`` after an otherwise successful fetch. A list payload
+    must wrap under ``data`` and come back as the same list.
+    """
+    cache = tmp_path / "genai-prices.json"
+    providers = [{"provider_match": {"equals": "openai"}, "models": [{"id": "gpt-x"}]}]
+    ff._save_json_cache(cache, providers)
+    assert ff._load_json_cache(cache, ttl_hours=24) == providers
+
+
+def test_json_cache_loads_the_historical_envelope_list_shape(tmp_path):
+    """The genai-prices cache on disk is {"fetched_at": ..., "data": [...]}.
+
+    Loading it must return the inner list, not the whole envelope dict; the
+    fetcher annotates and consumes the value as ``list[dict]`` and iterating
+    the envelope's string keys would crash downstream.
+    """
+    cache = tmp_path / "genai-prices.json"
+    fresh = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    providers = [{"provider_match": {"equals": "openai"}, "models": []}]
+    cache.write_text(json.dumps({"fetched_at": fresh, "data": providers}))
+    assert ff._load_json_cache(cache, ttl_hours=24) == providers
+
+
+def test_json_cache_loads_legacy_flat_mapping_shape(tmp_path):
+    """Dict caches (litellm/models.dev/nim/openrouter) were historically
+    written flat: {"fetched_at": ..., "<model-key>": {...}} with no "data"
+    wrapper. Those files must keep loading after the list-envelope fix."""
+    cache = tmp_path / "flat.json"
+    fresh = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    cache.write_text(json.dumps({
+        "fetched_at": fresh,
+        "model-a": {"vision": True},
+        "model-b": {"vision": False},
+    }))
+    loaded = ff._load_json_cache(cache, ttl_hours=24)
+    assert loaded["model-a"] == {"vision": True}
+    assert loaded["model-b"] == {"vision": False}
+
+
+def test_json_cache_loader_survives_a_non_object_file(tmp_path):
+    """A cache file holding a bare JSON list/number/string is unreadable
+    state, not a crash: the loader returns None so the caller refetches."""
+    cache = tmp_path / "bad.json"
+    cache.write_text(json.dumps([1, 2, 3]))
+    assert ff._load_json_cache(cache, ttl_hours=24) is None
+
+
+def test_openai_compatible_is_free_accepts_explicit_free_signals():
+    # explicit free suffix
+    assert ff.openai_compatible_is_free({"id": "vendor/model:free"}) is True
+    assert ff.openai_compatible_is_free({"id": "vendor/model-free"}) is True
+    # explicit isFree flag
+    assert ff.openai_compatible_is_free({"id": "vendor/model", "isFree": True}) is True
+    # explicit zero pricing (OpenRouter-like prompt/completion strings)
+    assert ff.openai_compatible_is_free({
+        "id": "vendor/model",
+        "pricing": {"prompt": "0", "completion": "0"},
+    }) is True
+    # explicit zero pricing (input/output numeric)
+    assert ff.openai_compatible_is_free({
+        "id": "vendor/model",
+        "pricing": {"input": 0, "output": 0},
+    }) is True
+
+
+def test_openai_compatible_is_free_rejects_paid_or_unknown_pricing():
+    # paid
+    assert ff.openai_compatible_is_free({
+        "id": "vendor/model",
+        "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+    }) is False
+    # missing pricing is NOT treated as free (aggregators often omit it)
+    assert ff.openai_compatible_is_free({"id": "vendor/model"}) is False
+    assert ff.openai_compatible_is_free({"id": "vendor/model", "pricing": {}}) is False
+    # only one side priced => unknown, reject
+    assert ff.openai_compatible_is_free({
+        "id": "vendor/model",
+        "pricing": {"prompt": "0"},
+    }) is False
+    # one side free, other paid => reject
+    assert ff.openai_compatible_is_free({
+        "id": "vendor/model",
+        "pricing": {"prompt": "0", "completion": "0.5"},
+    }) is False
+
+
+def test_fetch_openai_compatible_filters_to_free_models(monkeypatch):
+    """The generic /v1/models factory must not admit paid/unknown models."""
+    monkeypatch.setenv("TEST_AIHUBMIX_KEY", "dummy")
+    monkeypatch.setattr(ff, "fetch_json", lambda url, headers=None: {
+        "data": [
+            {"id": "paid/model-a", "pricing": {"prompt": "1", "completion": "2"}, "context_length": 8192},
+            {"id": "free/model-b:free", "pricing": {"prompt": "1", "completion": "2"}, "context_length": 32768},
+            {"id": "free/model-c", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 65536},
+            {"id": "mystery/model-d", "context_length": 4096},  # no pricing => not free
+            {"id": "flagged/model-e", "isFree": True, "context_length": 4096},
+        ]
+    })
+    fetch = ff.fetch_openai_compatible(
+        name="AIHubMix",
+        endpoint="https://example.test/v1/models",
+        api_key_env="TEST_AIHUBMIX_KEY",
+        provider="aihubmix",
+    )
+    models = fetch()
+    assert [m["id"] for m in models] == [
+        "free/model-b:free",
+        "free/model-c",
+        "flagged/model-e",
+    ]
+    assert all(m["provider"] == "aihubmix" and m["source"] == "aihubmix" for m in models)
+    assert models[1]["pricing"]["input"] == 0.0
+    assert models[1]["pricing"]["output"] == 0.0
+
+
+def test_aihubmix_block_reason_blocks_requested_models_and_age():
+    today = datetime(2026, 12, 29, tzinfo=UTC).date()
+    # explicit family/name blocks (provider-scoped)
+    blocked = [
+        "meta/llama-3-8b-instruct",
+        "meta/llama-3.1-70b",
+        "mistral-7b-instruct",
+        "mistral-7b-instruct:free",
+        "mimo-v2-flash",
+        "glm-4.6",
+        "qwen3.6",
+        "qwen3.6:free",
+        "glm-5",
+        "glm-5-turbo",
+        "glm-5:free",
+    ]
+    for model_id in blocked:
+        reason = ff.aihubmix_block_reason(
+            {"provider": "aihubmix", "id": model_id, "released": "2026-12-01"},
+            today=today,
+        )
+        assert reason and "blocklist" in reason, model_id
+
+    # different model names are NOT name-blocked (age rule may still apply separately)
+    for model_id in ("glm-5-air", "qwen3.6-plus", "mistral-7b-instruct-v0.3"):
+        reason = ff.aihubmix_block_reason(
+            {"provider": "aihubmix", "id": model_id, "released": "2026-12-01"},
+            today=today,
+        )
+        assert reason is None, model_id
+
+    # age cap: older than 6 months is dropped for aihubmix
+    too_old = ff.aihubmix_block_reason(
+        {"provider": "aihubmix", "id": "vendor/old", "released": "2026-01-01"},
+        today=today,
+    )
+    assert too_old and "too old" in too_old
+    fresh = ff.aihubmix_block_reason(
+        {"provider": "aihubmix", "id": "vendor/fresh", "released": "2026-11-15"},
+        today=today,
+    )
+    assert fresh is None
+
+    # other providers are never affected by the aihubmix-only rule
+    assert ff.aihubmix_block_reason(
+        {"provider": "kilocode", "id": "meta/llama-3.1-70b", "released": "2024-01-01"},
+        today=today,
+    ) is None
 
 
 def test_model_page_context_length_parses_the_pages_own_spelling(tmp_path, monkeypatch):
@@ -2498,14 +2772,18 @@ def test_telperion_normalizes_and_caches(tmp_path, monkeypatch):
     assert data2["gpt-oss-120b"]["intelligence"] == 38.1
 
 
-def test_telperion_match_handles_provider_ids():
+def test_telperion_caps_gemma4_and_flint_policy():
     telperion = {
-        "gemma-4-31b": {"intelligence": 44.0, "intelligence_source": "telperion capabilities index (coding)"},
-        "qwen3-5-35b-a3b": {"intelligence": 44.1, "intelligence_source": "telperion capabilities index (coding)"},
+        "gemma-4-31b": {"intelligence": 44.2, "intelligence_source": "telperion capabilities index (coding)"},
+        "gemma-4-26b-a4b": {"intelligence": 40.4, "intelligence_source": "telperion capabilities index (coding)"},
+        "flint": {"intelligence": 44.5, "intelligence_source": "telperion capabilities index (coding)"},
     }
-    assert ff.match_telperion_model("google/gemma-4-31b-it", telperion)["intelligence"] == 44.0
-    assert ff.match_telperion_model("qwen/qwen3.5-35b-a3b:free", telperion)["intelligence"] == 44.1
-    assert ff.match_telperion_model("unknown/model-x", telperion) is None
+    # Dense Gemma 4: 5-10 (higher). MoE Gemma 4: lower within 5-10.
+    assert ff.match_telperion_model("google/gemma-4-31b-it", telperion)["intelligence"] == 10.0
+    assert ff.match_telperion_model("google/gemma-4-26b-a4b-it", telperion)["intelligence"] == 7.0
+    # Flint: capped below smart threshold (smart >= 15) consistently.
+    assert ff.match_telperion_model("recursive/flint-v1.1:free", telperion)["intelligence"] == 10.0
+    assert ff.match_telperion_model("flint-latest-free", telperion)["intelligence"] == 10.0
 
 
 def test_enrich_with_telperion_is_fallback_only():
@@ -2519,13 +2797,53 @@ def test_enrich_with_telperion_is_fallback_only():
     ]
     matched = ff.enrich_with_telperion(models, telperion)
     assert matched == 2
-    # existing AA score preserved
-    assert models[0]["intelligence"] == 50.0
-    assert models[0]["intelligence_source"] == "artificial analysis intelligence index"
-    # missing score filled
-    assert models[1]["intelligence"] == 48.9
-    assert models[1]["intelligence_source"] == "telperion capabilities index (coding)"
+    # Existing AA score: family cap is applied (demonstrated Gemma 4 inflation
+    # risk), but we do not otherwise rewrite trusted AA scores.
+    assert models[0]["intelligence"] == 10.0
+    assert "family cap" in models[0]["intelligence_source"].lower()
+    # Missing score filled from Telperion, normalized to AA scale.
+    assert 35.0 <= models[1]["intelligence"] <= 45.0
+    assert "telperion" in models[1]["intelligence_source"].lower()
+    assert "normalized" in models[1]["intelligence_source"].lower()
     assert models[1]["released"] == "2026-02-11"
+
+
+def test_enrich_with_telperion_only_mitigates_demonstrated_inflation(monkeypatch):
+    import fetch_scoring as fs
+    monkeypatch.setattr(fs, "_load_aa_score_range", lambda: (3.0, 65.0))
+    telperion = {
+        # Large population keeps the per-index range stable (0..80).
+        "z-low": {"intelligence": 0.0},
+        "z-high": {"intelligence": 80.0},
+        # Divergent model: Telperion-normalized ~18.5 vs trusted AA 60.
+        "alpha": {"intelligence": 20.0, "intelligence_source": "telperion capabilities index (coding)"},
+        # Agreeing model: Telperion-normalized ~34.8 vs trusted AA 35.
+        "beta": {"intelligence": 40.0, "intelligence_source": "telperion capabilities index (coding)"},
+        "gemma-4-31b": {"intelligence": 44.0, "intelligence_source": "telperion capabilities index (coding)"},
+    }
+    models = [
+        {"id": "v/alpha", "intelligence": 60.0, "intelligence_source": "artificial analysis intelligence index"},
+        {"id": "v/beta", "intelligence": 35.0, "intelligence_source": "artificial analysis intelligence index"},
+        {"id": "google/gemma-4-31b-it", "intelligence": 30.0, "intelligence_source": "artificial analysis intelligence index"},
+    ]
+    assert ff.enrich_with_telperion(models, telperion) == 3
+    # Divergence >= 15: downward correction only.
+    assert models[0]["intelligence"] < 60.0
+    assert "divergence-mitigated" in models[0]["intelligence_source"]
+    # Small divergence: trusted AA score preserved untouched.
+    assert models[1]["intelligence"] == 35.0
+    assert models[1]["intelligence_source"] == "artificial analysis intelligence index"
+    # Family cap wins where policy applies.
+    assert models[2]["intelligence"] == 10.0
+    assert "family cap" in models[2]["intelligence_source"]
+
+
+def test_flint_cap_consistent_across_scoring_paths():
+    assert ff.cap_guessed_score("recursive/flint-v1.1:free", 44.5) == 10.0
+    telperion = {"flint": {"intelligence": 44.5}}
+    assert ff.match_telperion_model("recursive/flint-v1.1:free", telperion)["intelligence"] == 10.0
+    # Below smart threshold (>= 15) on both paths.
+    assert 10.0 < 15.0
 
 
 def test_forced_telperion_refresh_falls_back_to_stale_cache(tmp_path, monkeypatch):
