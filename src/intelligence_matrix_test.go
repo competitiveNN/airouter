@@ -200,6 +200,57 @@ func TestIntelDataEmptyDirReturnsEmptyArray(t *testing.T) {
 	}
 }
 
+// TestIntelDataMarksFreeTier verifies the free-tier filter's data source: a row
+// is free when its canonical key matches a configured chain model OR an id in
+// a free-models artifact (free-models.json). Non-free rows stay unmarked.
+func TestIntelDataMarksFreeTier(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfg := &Config{Models: map[string]ModelConfig{
+		"work": {Chain: []ModelEndpoint{{Provider: "p", Model: "Alpha"}}},
+	}}
+	router := NewRouter(cfg, filepath.Join(dir, "cooldowns.json"))
+	proxy := NewProxy(cfg)
+	g := NewGatewayContext(router, proxy, cfg, cfgPath, "secret")
+
+	csvDir := filepath.Join(dir, "cross-index-data")
+	if err := os.MkdirAll(csvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	csv := "model_key,aa,observed_indices\nalpha,35.5,1\nbeta,28.0,1\ngamma,10.0,1\n"
+	if err := os.WriteFile(filepath.Join(csvDir, "scores-matrix.csv"), []byte(csv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "free-models.json"), []byte(`[{"id":"beta"}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/dashboard/intel", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	g.HandleAdminDashboardIntelData(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body %s", w.Code, w.Body.String())
+	}
+	var payload intelMatrixPayload
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]bool{}
+	for _, r := range payload.Models {
+		byID[r.ModelID] = r.Free
+	}
+	if !byID["alpha"] {
+		t.Errorf("alpha (configured chain model) should be free")
+	}
+	if !byID["beta"] {
+		t.Errorf("beta (in free-models.json) should be free")
+	}
+	if byID["gamma"] {
+		t.Errorf("gamma should not be free")
+	}
+}
+
 // TestIntelDataRequiresAuth guards the JSON endpoint the same way as the page.
 func TestIntelDataRequiresAuth(t *testing.T) {
 	g, _ := intelTestGateway(t)

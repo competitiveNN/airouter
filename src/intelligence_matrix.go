@@ -30,6 +30,7 @@ type intelMatrixRow struct {
 	OpenEvalsScore  *float64        `json:"openevals_score,omitempty"`
 	ObservedIndices int             `json:"observed_indices"`
 	Imputed         map[string]bool `json:"imputed,omitempty"`
+	Free            bool            `json:"free,omitempty"`
 }
 
 type intelMatrixPayload struct {
@@ -55,6 +56,12 @@ func (g *GatewayContext) HandleAdminDashboardIntelData(w http.ResponseWriter, r 
 	}
 	dir := filepath.Dir(g.configPath)
 	payload := loadIntelMatrix(dir)
+	freeSet := freeModelKeys(dir, g.config.Load())
+	for i := range payload.Models {
+		if freeSet[payload.Models[i].ModelID] {
+			payload.Models[i].Free = true
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(payload)
@@ -195,6 +202,111 @@ func loadIntelMatrixCache(path string) ([]intelMatrixRow, string, bool) {
 	return rows, cache.FetchedAt, true
 }
 
+// freeModelKeys returns the set of matrix (canonical) keys considered free
+// tier. It unions two sources so the filter works in any environment:
+//   - the gateway's configured chain models (config.yaml), which are the
+//     free-tier models actually deployed; and
+//   - any free-models artifact the sync pipeline writes (free-models.json,
+//     or free-models-cache.json, in the config dir, cross-index-data/, or
+//     the documented /tmp/free-models.json), whose model ids are canonicalized
+//     the same way the Python pipeline canonicalizes them.
+func freeModelKeys(dir string, cfg *Config) map[string]bool {
+	out := map[string]bool{}
+	if cfg != nil {
+		for _, mc := range cfg.Models {
+			for _, ep := range mc.Chain {
+				if k := canonicalKey(ep.Model); k != "" {
+					out[k] = true
+				}
+			}
+		}
+	}
+	candidates := []string{
+		filepath.Join(dir, "free-models.json"),
+		filepath.Join(dir, "cross-index-data", "free-models.json"),
+		filepath.Join(dir, "free-models-cache.json"),
+		filepath.Join(dir, "cross-index-data", "free-models-cache.json"),
+		"/tmp/free-models.json",
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var arr []interface{}
+		var obj map[string]interface{}
+		if json.Unmarshal(data, &obj) == nil {
+			if m, ok := obj["models"].([]interface{}); ok {
+				arr = m
+			} else if m, ok := obj["data"].([]interface{}); ok {
+				arr = m
+			} else if m, ok := obj["free_models"].([]interface{}); ok {
+				arr = m
+			}
+		}
+		if arr == nil {
+			_ = json.Unmarshal(data, &arr)
+		}
+		for _, e := range arr {
+			var id string
+			switch v := e.(type) {
+			case string:
+				id = v
+			case map[string]interface{}:
+				for _, key := range []string{"id", "model", "model_id", "slug"} {
+					if s, ok := v[key].(string); ok && s != "" {
+						id = s
+						break
+					}
+				}
+			}
+			if id != "" {
+				if k := canonicalKey(id); k != "" {
+					out[k] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// canonicalKey mirrors Python's canonical_key() in cross_index_impute.py:
+// normalize_slug() then an alnum fold, so matrix row keys (already in that
+// form) can be matched against raw provider model ids.
+func canonicalKey(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if i := strings.Index(s, "/"); i >= 0 {
+		s = s[i+1:]
+	}
+	s = strings.ReplaceAll(s, ".", "-")
+	if strings.HasSuffix(s, ":free") {
+		s = s[:len(s)-5]
+	}
+	suffixes := []string{"-chat", "-instruct", "-it", "-free", "-latest", "-max", "-high"}
+	changed := true
+	for changed && s != "" {
+		changed = false
+		for _, suf := range suffixes {
+			if strings.HasSuffix(s, suf) {
+				s = s[:len(s)-len(suf)]
+				changed = true
+				break
+			}
+		}
+	}
+	for strings.Contains(s, "--") {
+		s = strings.ReplaceAll(s, "--", "-")
+	}
+	s = strings.Trim(s, "-_: .")
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 const intelligenceMatrixHTML = `<!DOCTYPE html>
 <html>
 <head>
@@ -238,11 +350,14 @@ td.imputed{color:#94a3b8;font-style:italic}
 <main>
   <div class="card">
     <h2>Intelligence Matrix</h2>
-    <p class="note">Cross-index scores for every model across AA, Arena, Telperion, BenchLM, LLM-Stats and OpenEvals. Each column is shown in its <b>source index's native scale</b> (they are not directly comparable across columns); the gateway's single <code>intelligence</code> score is the AA-scale calibrated result after the divergence gate, not this raw matrix. Cells prefixed <code>~</code> were imputed by the one-factor ALS model (&lambda;=0.03); <b>Obs</b> counts the indices actually observed for that model. Source: <code>cross-index-data/scores-matrix.csv</code> (regenerate with <code>fetch-free-models.py --cross-index-report</code>).</p>
+    <p class="note">Cross-index scores for every model across AA, Arena, Telperion, BenchLM, LLM-Stats and OpenEvals. Each column is shown in its <b>source index's native scale</b> (they are not directly comparable across columns); the gateway's single <code>intelligence</code> score is the AA-scale calibrated result after the divergence gate, not this raw matrix. Cells prefixed <code>~</code> were imputed by the one-factor ALS model (&lambda;=0.03); <b>Obs</b> counts the indices actually observed. Use <b>Free tier only</b> to restrict to models returned by <code>fetch-free-models.py</code> (matched by canonical model id against the gateway's configured chains and any <code>free-models.json</code> artifact).</p>
     <div class="search-bar">
       <input type="search" id="intelSearch" placeholder="Filter by model ID" autocomplete="off" spellcheck="false">
       <button id="intelSearchClear" title="Clear search">&times;</button>
     </div>
+    <label style="display:flex;align-items:center;gap:.4rem;font-size:.85rem;white-space:nowrap;margin-bottom:.75rem">
+      <input type="checkbox" id="freeOnly"> Free tier only
+    </label>
     <table>
       <thead><tr>
         <th class="clamp">Model</th>
@@ -278,6 +393,7 @@ let intelRows=[];
 let filteredRows=[];
 let intelPage=0;
 const intelPageSize=25;
+let freeOnly=false;
 function num(v){ return (v===undefined||v===null)?null:Number(v); }
 function cell(r, key, v){
   const td=document.createElement('td');
@@ -341,6 +457,7 @@ async function refreshIntel(){
 }
 document.getElementById('intelSearch').addEventListener('input', filterRows);
 document.getElementById('intelSearchClear').onclick=()=>{ document.getElementById('intelSearch').value=''; filterRows(); };
+document.getElementById('freeOnly').addEventListener('change', (e)=>{ freeOnly=e.target.checked; filterRows(); });
 refreshIntel();
 </script>
 </body>
