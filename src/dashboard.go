@@ -136,10 +136,10 @@ details.tree[open]>summary{margin-bottom:.3rem}
 </header>
 <nav class="tabs">
   <button id="tab-btn-1" class="active" onclick="switchTab(1)">Inflight &amp; Chains</button>
-  <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
-  <button id="tab-btn-3" onclick="switchTab(3)">Endpoint Errors &amp; SQLite Stats</button>
   <button id="tab-btn-4" onclick="switchTab(4)">Usage Analytics</button>
-  <button id="tab-btn-5" onclick="switchTab(5)">Intelligence Matrix</button>
+  <button id="tab-btn-3" onclick="switchTab(3)">Endpoint Errors &amp; SQLite Stats</button>
+  <button id="tab-btn-2" onclick="switchTab(2)">Leaderboards</button>
+  <button onclick="openIntelMatrix()">Intelligence Matrix ↗</button>
 </nav>
 <main>
 
@@ -266,21 +266,6 @@ details.tree[open]>summary{margin-bottom:.3rem}
   </div>
 </div>
 
-<!-- PAGE 5: Intelligence Matrix -->
-<div id="page-5" class="page">
-  <div class="card">
-    <h2>Intelligence Matrix</h2>
-    <p>Cross-index intelligence scores from AA, Arena, Telperion, BenchLM, LLM-Stats, and OpenEvals, normalized to the AA scale (3-65) and averaged with ALS one-factor imputation.</p>
-    <div class="search-bar" style="margin-bottom:.75rem">
-      <input type="search" id="intelSearch" placeholder="Filter by model ID" autocomplete="off" spellcheck="false">
-      <button id="intelSearchClear" class="wsel" title="Clear search">×</button>
-    </div>
-    <table><thead><tr><th class="clamp">Model</th><th>AA</th><th>Arena</th><th>Telperion</th><th>BenchLM</th><th>LLM-Stats</th><th>OpenEvals</th><th>Cross-Index</th><th>Source</th></tr></thead><tbody id="intelTable"></tbody></table>
-    <div class="pag" id="intelPage"></div>
-    <p class="life" id="intelStatus"></p>
-  </div>
-</div>
-
 </main>
 <script>
 const apiKey = new URLSearchParams(location.search).get('api_key') || prompt('Enter gateway API key for admin:') || '';
@@ -300,14 +285,13 @@ let usageEpPage=0;
 const usageEpPageSize=10;
 function switchTab(n){
   activeTab=n;
-  for(let i=1;i<=5;i++){
+  for(let i=1;i<=4;i++){
     const p=document.getElementById('page-'+i);
     const b=document.getElementById('tab-btn-'+i);
     if(p) p.classList.toggle('active', i===n);
     if(b) b.classList.toggle('active', i===n);
   }
   if(n===4){ refreshUsage(); }
-  if(n===5){ refreshIntel(); }
 }
 function setUsagePeriod(p){
   usagePeriod=p;
@@ -476,62 +460,7 @@ function renderUsageEndpoints(rows){
     pag.appendChild(prev); pag.appendChild(info); pag.appendChild(next);
   }
 }
-function refreshIntel(){
-  const search=document.getElementById('intelSearch').value.trim();
-  const url='/admin/dashboard/intel'+(search?'?q='+encodeURIComponent(search):'');
-  try{
-    const d=await req(url);
-    renderIntelTable(d||[]);
-    document.getElementById('intelStatus').textContent='Loaded '+((d&&d.models)?d.models.length:'0')+' model(s)';
-  }catch(e){
-    document.getElementById('intelStatus').textContent='Error: '+e;
-  }
-}
-function renderIntelTable(rows){
-  const tb=document.getElementById('intelTable');
-  if(!tb) return;
-  tb.innerHTML='';
-  if(!rows || !rows.length){
-    const tr=document.createElement('tr');
-    const td=document.createElement('td'); td.colSpan=9; td.textContent='No intelligence data for this filter.';
-    tr.appendChild(td);
-    tb.appendChild(tr);
-    return;
-  }
-  const pag=document.getElementById('intelPage');
-  if(pag) pag.innerHTML='';
-  const totalPages=Math.max(1, Math.ceil(rows.length/25));
-  if(usageEpPage>=totalPages) usageEpPage=totalPages-1;
-  if(usageEpPage<0) usageEpPage=0;
-  const pageRows=rows.slice(usageEpPage*25, usageEpPage*25+25);
-  for(const r of pageRows){
-    const tr=document.createElement('tr');
-    const td0=document.createElement('td'); td0.className='clamp'; td0.textContent=r.model_id||'—'; td0.title=r.model_id||''; tr.appendChild(td0);
-    const td1=document.createElement('td'); td1.textContent=r.aa_score!==undefined?r.aa_score.toFixed(1):'—'; tr.appendChild(td1);
-    const td2=document.createElement('td'); td2.textContent=r.arena_score!==undefined?arena_format(r.arena_score):'—'; tr.appendChild(td2);
-    const td3=document.createElement('td'); td3.textContent=r.telperion_score!==undefined?r.telperion_score.toFixed(1):'—'; tr.appendChild(td3);
-    const td4=document.createElement('td'); td4.textContent=r.benchlm_score!==undefined?r.benchlm_score.toFixed(1):'—'; tr.appendChild(td4);
-    const td5=document.createElement('td'); td5.textContent=r.llmstats_score!==undefined?r.llmstats_score.toFixed(1):'—'; tr.appendChild(td5);
-    const td6=document.createElement('td'); td6.textContent=r.openevals_score!==undefined?r.openevals_score.toFixed(1):'—'; tr.appendChild(td6);
-    const td7=document.createElement('td'); td7.textContent=r.cross_index!==undefined?r.cross_index.toFixed(1):'—'; tr.appendChild(td7);
-    const td8=document.createElement('td'); td8.textContent=r.source||'—'; tr.appendChild(td8);
-    tb.appendChild(tr);
-  }
-  if(pag && rows.length>25){
-    const prev=el('button',null,'Prev');
-    prev.disabled=usageEpPage===0;
-    prev.onclick=()=>{ usageEpPage--; renderIntelTable((usageData&&usageData.models)||rows); };
-    const info=el('span',null,(usageEpPage+1)+'/'+totalPages);
-    const next=el('button',null,'Next');
-    next.disabled=usageEpPage>=totalPages-1;
-    next.onclick=()=>{ usageEpPage++; renderIntelTable((usageData&&usageData.models)||rows); };
-    pag.appendChild(prev); pag.appendChild(info); pag.appendChild(next);
-  }
-}
-function el(tag,name,content){
-  const e=document.createElement(tag); if(content!==undefined) e.textContent=content; return e;
-}
-</script>
+function renderUsageTrend(trend){
   const host=document.getElementById('usageTrend');
   if(!host) return;
   host.innerHTML='';
@@ -1401,6 +1330,11 @@ async function refresh(){
 function openConfigEditor(){
   // Supported: /admin/config/editor /admin/config/edit /admin/config-editor
   const u=new URL('/admin/config/editor', location.href);
+  if(apiKey) u.searchParams.set('api_key', apiKey);
+  window.location.href=u.toString();
+}
+function openIntelMatrix(){
+  const u=new URL('/admin/intelligence-matrix', location.href);
   if(apiKey) u.searchParams.set('api_key', apiKey);
   window.location.href=u.toString();
 }

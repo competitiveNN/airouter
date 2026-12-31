@@ -4493,31 +4493,6 @@ func (g *GatewayContext) HandleAdminUsageAnalytics(w http.ResponseWriter, r *htt
 	json.NewEncoder(w).Encode(report)
 }
 
-func (g *GatewayContext) HandleAdminDashboardIntelData(w http.ResponseWriter, r *http.Request) {
-	if !g.checkAuth(r) {
-		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
-		return
-	}
-	if r.Method != http.MethodGet {
-		writeAPIError(w, 405, "Method not allowed", "invalid_request_error", "method_not_allowed")
-		return
-	}
-	cachePath := "/var/home/fra/dev/airouter/cross-index-cache.json"
-	data, err := os.ReadFile(cachePath)
-	if err != nil {
-		writeAPIError(w, 500, "Failed to read cross-index cache", "server_error", "cache_read_failed")
-		return
-	}
-	var cache map[string]interface{}
-	if err := json.Unmarshal(data, &cache); err != nil {
-		writeAPIError(w, 500, "Failed to parse cross-index cache", "server_error", "cache_parse_failed")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(cache)
-}
-
 func (g *GatewayContext) HandleAdminChains(w http.ResponseWriter, r *http.Request) {
 	if !g.checkAuth(r) {
 		writeAPIError(w, 401, "Invalid API key", "authentication_error", "invalid_api_key")
