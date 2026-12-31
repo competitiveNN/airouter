@@ -27,6 +27,7 @@ func main() {
 	warmup := flag.Bool("warmup", false, "Warm up model profiles on startup (fires test requests to each provider)")
 	toolCalls := flag.Bool("tool-calls", false, "Enable all tool-call handling: synthesized tool-call events, model patches that rescue a call trapped inside a thinking block, and the leaked-markup scrubber (disabled by default for compatibility)")
 	pruneStats := flag.String("prune-stats", "", "Prune the dashboard stats journal at PATH to the 30-day retention window, then exit")
+	disableUsageAnalytics := flag.Bool("disable-usage-analytics", false, "Disable usage analytics/telemetry (dashboard attempt ring, journal, and daily rollups) to save RAM")
 	flag.Parse()
 
 	// The prune mode is a maintenance operation, not a gateway: it
@@ -92,6 +93,10 @@ func main() {
 	// idempotent; the returned stop flushes the rollup and quiesces the ticker
 	// goroutine on shutdown.
 	stateDir := filepath.Dir(*configPath)
+	if *disableUsageAnalytics {
+		gateway.metrics.DisableUsageAnalytics()
+		log.Printf("Usage analytics disabled (-disable-usage-analytics): no ring/journal/rollup telemetry")
+	}
 	if err := gateway.metrics.EnableUsageRollup(filepath.Join(stateDir, "usage-daily.json")); err != nil {
 		log.Printf("Usage rollup disabled: %v", err)
 	}
@@ -134,6 +139,7 @@ func main() {
 	mux.HandleFunc("/v1/airouter/state", gateway.HandleAirouterState)
 	mux.HandleFunc("/admin/dashboard", gateway.HandleAdminDashboard)
 	mux.HandleFunc("/admin/dashboard/data", gateway.HandleAdminDashboardData)
+	mux.HandleFunc("/admin/dashboard/intel", gateway.HandleAdminDashboardIntelData)
 	mux.HandleFunc("/admin/dashboard/usage", gateway.HandleAdminUsageAnalytics)
 	mux.HandleFunc("/admin/chains", gateway.HandleAdminChains)
 	mux.HandleFunc("/admin/priority", gateway.HandleAdminPriorityBoost)
