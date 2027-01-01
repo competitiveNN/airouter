@@ -206,6 +206,9 @@ func openCooldownStore(path string) (*cooldownStore, error) {
 		}
 	}
 
+	if strings.ContainsAny(path, "?#") {
+		return nil, fmt.Errorf("state database path must not contain '?' or '#': %q", path)
+	}
 	dsn := "file:" + filepath.ToSlash(path) + "?" + cooldownStorePragmas
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
@@ -330,10 +329,7 @@ func TestKilocodeAuthStyleRejected(t *testing.T) {
 // kilocode provider must present its key the way the Kilo gateway accepts
 // it, whether that comes from the explicit auth_style or from the URL.
 func TestRealConfigKilocodeUsesXAPIKeyAuth(t *testing.T) {
-	raw, err := os.ReadFile("../config.yaml")
-	if err != nil {
-		t.Skipf("config.yaml not available: %v", err)
-	}
+	raw := readRepoFile(t, "config.yaml")
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("parse config.yaml: %v", err)

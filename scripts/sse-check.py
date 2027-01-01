@@ -20,7 +20,7 @@ Usage:
     python3 scripts/sse-check.py --models smart work    # subset
     python3 scripts/sse-check.py --rounds 20            # randomized soak
     python3 scripts/sse-check.py --expect PING OK        # content assertion
-    python3 scripts/sse-check.py --url http://host:9090
+    python3 scripts/sse-check.py --url https://gateway.example:9090
 
 Auth comes from AIROUTER_API_KEY in the environment (or --api-key).
 """

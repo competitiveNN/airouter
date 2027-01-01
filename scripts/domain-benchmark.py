@@ -13,6 +13,10 @@ Usage:
   scripts/domain-benchmark.py --model work --domains code prose --format json
   scripts/domain-benchmark.py --model fast --dry-run --format markdown
   scripts/domain-benchmark.py --base http://localhost:9090 --api-key $K --runs 2
+
+Security: code-domain scoring executes model-generated Python in a child process
+with a CPU and wall-clock bound. It is a benchmark harness, not a sandbox; run it
+only against trusted/local gateway output (use --dry-run for reference code).
 """
 from __future__ import annotations
 
@@ -22,6 +26,7 @@ import csv
 import io
 import json
 import math
+import multiprocessing
 import os
 import re
 import statistics
@@ -35,6 +40,7 @@ from typing import Any, Callable
 DONE = "data: [DONE]"
 DEFAULT_URL = "http://localhost:9090/v1/chat/completions"
 DOMAINS = ("code", "prose")
+CODE_EXEC_TIMEOUT_SECONDS = 5.0
 
 
 # ---------- data model ----------
@@ -254,33 +260,75 @@ def score_code_syntax(code: str) -> tuple[float, list[str]]:
         return 0.0, [f"syntax error: {e.msg} at line {e.lineno}"]
 
 
+def _code_case_worker(code: str, fn_name: str, cases: list[dict[str, Any]], conn) -> None:
+    """Child process: compile and run generated code with a wall-clock bound."""
+    notes: list[str] = []
+    try:
+        try:
+            import resource
+
+            resource.setrlimit(resource.RLIMIT_CPU, (int(CODE_EXEC_TIMEOUT_SECONDS + 1), int(CODE_EXEC_TIMEOUT_SECONDS + 2)))
+        except (ImportError, ValueError, OSError):
+            pass
+        env: dict[str, Any] = {}
+        exec(compile(code, "<benchmark>", "exec"), {"__builtins__": __builtins__}, env)
+        fn = env.get(fn_name)
+        if not callable(fn):
+            conn.send((0, [f"missing function {fn_name!r}"]))
+            return
+        passed = 0
+        for i, case in enumerate(cases):
+            args = case.get("args", [])
+            expect = case.get("expect")
+            try:
+                got = fn(*args)
+            except Exception as e:  # noqa: BLE001 - report any case failure
+                notes.append(f"case {i + 1}: raised {type(e).__name__}: {e}")
+                continue
+            if got == expect:
+                passed += 1
+            else:
+                notes.append(f"case {i + 1}: expected {expect!r}, got {got!r}")
+        conn.send((passed, notes))
+    except BaseException as e:  # noqa: BLE001 - report worker failure to parent
+        conn.send((0, [f"exec failed: {type(e).__name__}: {e}"]))
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _run_cases(code: str, spec: dict[str, Any]) -> tuple[float, list[str]]:
     fn_name = spec["function"]
     cases = spec.get("cases", [])
     if not cases:
         return 0.0, ["no test cases"]
-    env: dict[str, Any] = {}
-    try:
-        exec(compile(code, "<benchmark>", "exec"), {"__builtins__": __builtins__}, env)
-    except Exception as e:
-        return 0.0, [f"exec failed: {e}"]
-    fn = env.get(fn_name)
-    if not callable(fn):
-        return 0.0, [f"missing function {fn_name!r}"]
-    passed = 0
-    notes: list[str] = []
-    for i, case in enumerate(cases):
-        args = case.get("args", [])
-        expect = case.get("expect")
+    ctx = multiprocessing.get_context("fork")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=_code_case_worker, args=(code, fn_name, cases, child_conn))
+    process.start()
+    process.join(CODE_EXEC_TIMEOUT_SECONDS)
+    if process.is_alive():
+        process.terminate()
+        process.join(1)
+        if process.is_alive():
+            process.kill()
+            process.join()
         try:
-            got = fn(*args)
-        except Exception as e:
-            notes.append(f"case {i+1}: raised {type(e).__name__}: {e}")
-            continue
-        if got == expect:
-            passed += 1
-        else:
-            notes.append(f"case {i+1}: expected {expect!r}, got {got!r}")
+            parent_conn.close()
+        except Exception:
+            pass
+        return 0.0, [f"code evaluation timed out after {CODE_EXEC_TIMEOUT_SECONDS:g}s"]
+    try:
+        passed, notes = parent_conn.recv()
+    except (EOFError, OSError):
+        return 0.0, [f"code evaluation worker exited with status {process.exitcode}"]
+    finally:
+        try:
+            parent_conn.close()
+        except Exception:
+            pass
     return passed / len(cases), notes
 
 

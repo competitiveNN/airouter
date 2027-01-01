@@ -34,10 +34,7 @@ var grepPattern = regexp.MustCompile(`grep\s+-l\s+-i\s+'([^']*)'`)
 // The two guards drifted apart once: one searched for the misspelling, the
 // other for the correct word.
 func TestCINomenclatureGuardsSearchForTheMisspelling(t *testing.T) {
-	raw, err := os.ReadFile("../.github/workflows/ci.yml")
-	if err != nil {
-		t.Skipf("ci.yml not readable: %v", err)
-	}
+	raw := readRepoFile(t, ".github/workflows/ci.yml")
 	var wf struct {
 		Jobs map[string]struct {
 			Steps []struct {

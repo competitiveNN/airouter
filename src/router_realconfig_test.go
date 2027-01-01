@@ -3,21 +3,34 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
 
+func readRepoFile(t *testing.T, rel string) []byte {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Skip("cannot locate repository root")
+	}
+	root := filepath.Dir(filepath.Dir(thisFile))
+	raw, err := os.ReadFile(filepath.Join(root, rel))
+	if err != nil {
+		t.Skipf("%s not available: %v", rel, err)
+	}
+	return raw
+}
+
 // TestRealConfigInitialSpread loads the project's real config.yaml and checks
 // that new sessions actually spread across the equal-score group at the head
 // of each chain. This is the end-to-end check that the intelligence field is
 // populated and that the rotation has something to rotate over.
 func TestRealConfigInitialSpread(t *testing.T) {
-	raw, err := os.ReadFile("../config.yaml")
-	if err != nil {
-		t.Skipf("config.yaml not available: %v", err)
-	}
+	raw := readRepoFile(t, "config.yaml")
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("parse config.yaml: %v", err)
@@ -85,10 +98,7 @@ func TestRealConfigInitialSpread(t *testing.T) {
 //   - a single-key NVIDIA or CommandCode endpoint left a 429 with nowhere to
 //     fall through to.
 func TestRealConfigChainInvariants(t *testing.T) {
-	raw, err := os.ReadFile("../config.yaml")
-	if err != nil {
-		t.Skipf("config.yaml not available: %v", err)
-	}
+	raw := readRepoFile(t, "config.yaml")
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("parse config.yaml: %v", err)
