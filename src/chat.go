@@ -1547,6 +1547,7 @@ select, input[type=text] { background: #1b1e24; color: #e6e6e6; border: 1px soli
 .bench-bar { margin-top: 8px; display: flex; gap: 8px; align-items: center; font-size: 12px; color: #8b93a1; }
 .bench-bar input[type=range] { width: 120px; }
 .bench-bar label { min-width: 44px; text-align: right; }
+.bench-bar select { background: #1b1e24; color: #e6e6e6; border: 1px solid #333842; border-radius: 4px; padding: 2px 6px; font-size: 12px; }
 .bench-actions { margin-top: 6px; display: flex; gap: 8px; align-items: center; }
 .bench-download { font-size: 12px; padding: 2px 8px; }
 .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #4ade80; margin-right: 6px; vertical-align: middle; flex: none; }
@@ -1592,6 +1593,14 @@ select, input[type=text] { background: #1b1e24; color: #e6e6e6; border: 1px soli
         <label for="bench-window-input">Context window</label>
         <input type="range" id="bench-window-input" min="1" max="4" value="1">
         <span id="bench-window-val">1</span>
+      </div>
+      <div id="bench-domain" class="bench-bar">
+        <label for="bench-domain-input">Domain</label>
+        <select id="bench-domain-input" title="Prompt domain to benchmark with">
+          <option value="mixed" selected>Mixed</option>
+          <option value="code">Structured Code</option>
+          <option value="prose">Creative Prose</option>
+        </select>
       </div>
     </div>
     <div id="messages"></div>
@@ -1937,6 +1946,7 @@ function persistUI() {
   ui.protocol = $('protocol-select').value;
   ui.benchConcurrency = benchConcurrency;
   ui.benchWindow = benchWindow;
+  ui.benchDomain = benchDomain;
   save(LS_UI, ui);
 }
 
@@ -2644,6 +2654,19 @@ var BENCH_WINDOWS = [
   [65536, 131072, 262144, 524288]
 ];
 var benchWindow = 0;
+// BENCH_DOMAINS is the text domain the benchmark's
+// filler prompt is generated from: structured code for
+// formal/programming-style content, or creative prose
+// for unstructured natural language. The depth, not the
+// content, is what the benchmark measures; the domain
+// just keeps the prompt realistic for each regime.
+var BENCH_DOMAINS = [
+  { value: 'mixed', label: 'Mixed' },
+  { value: 'code', label: 'Structured Code' },
+  { value: 'prose', label: 'Creative Prose' }
+];
+var benchDomain = 'mixed';
+var BENCH_DOMAIN_LABELS = { mixed: 'Mixed', code: 'Structured Code', prose: 'Creative Prose' };
 
 // benchWindowLabel describes the current context window as
 // "min .. max" (e.g. "512 .. 64k") so the slider shows real
@@ -2688,11 +2711,38 @@ function benchLabel(depth) {
 // characters only, keeping every request in the
 // batch at the same depth. A repeat run also gets a
 // fresh nonce, so no two runs share a prompt.
+// BENCH_CODE_PARAGRAPHS / BENCH_PROSE_PARAGRAPHS: one paragraph
+// each of structured code and creative prose. benchPrompt repeats
+// them to fill the requested depth; the nonce varies the composition
+// per request so no two runs share a prompt.
+var BENCH_CODE_PARAGRAPHS = [
+  'Consider a Python function fizzbuzz(n) that returns a list of strings for the integers one through n inclusive, where multiples of three map to the string Fizz, multiples of five map to the string Buzz, and multiples of both map to FizzBuzz, and otherwise the decimal representation of the number itself. A correct implementation iterates once, tests divisibility by fifteen first, and appends exactly n elements; complexity is linear time and linear space in n.',
+  'A binary search over a sorted array halves the candidate window each iteration and terminates when the target is located or the window is empty; it requires logarithmic time and constant space, and correctness rests on the invariant that the target, if present, always lies within the current bounds. Off-by-one boundaries are the standard failure mode: the loop condition, the midpoint computation, and the inclusive-or-exclusive contract must all agree.',
+  'A hash-map word counter reads each token exactly once and updates a count table; expected constant time per insertion makes the whole pass linear in the input length, and the table is the dominant memory cost. When counts must be ranked, a binary heap yields the top-k in linear time overall, while a full sort of all distinct tokens costs log-linear time and is usually unnecessary.'
+];
+
+var BENCH_PROSE_PARAGRAPHS = [
+  'The lighthouse keeper found a bottle wedged against the copper rail at dawn. Inside, a salt-stained note asked for forgiveness across the tide, its ink blurred by years of water. He read it twice, held it close, and smiled in the quiet room. The whisper of waves carried the sender’s name back to him through the dark, and he felt hope rise like new light over the water, certain that tomorrow would bring a gentle beginning again for both of them.',
+  'Rain draped the night market like a dark curtain, and neon lanterns cast a shimmer across slick pavement. Vendors shouted over the clatter of woks while oil began to sizzle and steam rose in fragrant clouds. The aroma of spice and smoky skewers mixed with sweet fruit, and warm buns tasted savory in the damp air. He brushed a wet rail, felt its cold bite, and listened as patter and chatter wove a humming song through the glowing stalls.',
+  'Public libraries should stay open late because they give people a safe, quiet place to learn after work or school. Students who share crowded homes can study there, and adults can use computers to apply for jobs or complete important forms. Late hours support shift workers whose schedules do not match daytime services, giving them equal access to books and tools. Keeping the doors open longer shows that a city values knowledge, opportunity, and community for everyone.'
+];
+
 function benchPrompt(tokens, nonce) {
   var target = Math.max(16, Math.round(tokens * 4));
-  var sentence = 'The quick brown fox jumps over the lazy dog. ';
-  var s = 'bench-' + (nonce || '') + ' ';
+  var s = 'bench-' + (nonce || '');
   var n = 0;
+  if (benchDomain === 'code' || benchDomain === 'prose') {
+    var paras = benchDomain === 'code' ? BENCH_CODE_PARAGRAPHS : BENCH_PROSE_PARAGRAPHS;
+    var sep = benchDomain === 'code' ? '\n' : ' ';
+    s += sep;
+    while (s.length < target) {
+      s += paras[n % paras.length] + sep;
+      n++;
+    }
+    return s;
+  }
+  var sentence = 'The quick brown fox jumps over the lazy dog. ';
+  s += ' ';
   while (s.length < target) {
     s += n + ' ' + sentence;
     n++;
@@ -2756,6 +2806,7 @@ function benchMarkdown(result) {
   lines.push('- **Context depths:** ' + labels.join(', ') + ' tokens');
   lines.push('- **Concurrency:** ' + concurrency + ' request' + (concurrency === 1 ? '' : 's') + ' per depth');
   lines.push('- **Status:** ' + (result.stopped ? 'stopped' : 'complete'));
+  lines.push('- **Domain:** ' + (BENCH_DOMAIN_LABELS[result.domain] || BENCH_DOMAIN_LABELS.mixed));
   lines.push('');
   lines.push('| Depth | Context (tokens) | TTFT | Prefill | Decode |');
   lines.push('|------:|-----------------:|-----:|--------:|-------:|');
@@ -2900,7 +2951,8 @@ function runBenchmark() {
   var bubble = col.querySelector('.bubble');
   var labels = depths.map(benchLabel);
   bubble.innerHTML = '<p>Benchmarking <b>' + esc(model) + '</b> at ' + labels.join(' / ') + ' tokens' +
-    (benchConcurrency > 1 ? ', ' + benchConcurrency + ' concurrent requests per depth' : '') + '…</p>';
+    (benchConcurrency > 1 ? ', ' + benchConcurrency + ' concurrent requests per depth' : '') +
+    ' (' + BENCH_DOMAIN_LABELS[benchDomain] + ')…</p>';
   // The chat the run belongs to is captured BEFORE the first request
   // goes out: the user can switch chats while the benchmark runs, and
   // the result must land in the chat it was started from.
@@ -2909,6 +2961,7 @@ function runBenchmark() {
     model: model,
     depths: depths.slice(),
     concurrency: benchConcurrency,
+    domain: benchDomain,
     // One row per depth, in depth order, so the table rebuilt from
     // the stored record has the same shape as the one drawn live.
     rows: depths.map(function (depth) { return { depth: depth, state: 'pending' }; })
@@ -2973,6 +3026,14 @@ function runBenchmark() {
     var depthIdx = entry.idx;
     var row = entry.row;
     var cells = entry.cells;
+
+    // Running aggregates for preliminary incomplete aggregate live display.
+    // These converge to the final aggregate (computed in renderBatch after all
+    // benchConcurrency requests settle) as more requests complete.
+    var totalContext = 0;
+    var maxTtft = 0;
+    var minTtft = 1 / 0;
+    var totalOutput = 0;
 
     // One nonce per depth, branched per concurrent request
     // below: every request in the batch presents a distinct
@@ -3090,13 +3151,21 @@ function runBenchmark() {
         function () {},
         function (s) {
           if (!s) return;
-          // Live events update the row in place; only the final event
-          // counts as the sample for the aggregate.
+          // Live events update the row in place with a preliminary incomplete
+          // aggregate that converges to the final aggregate as requests finish.
           if (s.final === false) {
-            if (s.context_tokens) cells[1].textContent = fmtInt(s.context_tokens || 0);
-            if (s.ttft_ms) cells[2].textContent = fmtInt(Math.round(s.ttft_ms)) + ' ms';
-            if (s.prefill_tokens_per_sec) cells[3].textContent = Math.round(s.prefill_tokens_per_sec) + ' t/s';
-            if (s.decode_tokens_per_sec) {
+            totalContext += s.context_tokens || 0;
+            if (s.ttft_ms > maxTtft) maxTtft = s.ttft_ms;
+            if (s.ttft_ms < minTtft) minTtft = s.ttft_ms;
+            totalOutput += s.output_tokens || 0;
+            cells[1].textContent = fmtInt(totalContext);
+            cells[2].textContent = fmtInt(Math.round(maxTtft)) + ' ms';
+            cells[3].textContent =
+              maxTtft > 0 ? Math.round(totalContext / (maxTtft / 1000)) + ' t/s' : '--';
+            if (totalOutput > 0 && maxTtft > minTtft) {
+              cells[4].textContent =
+                Math.round(totalOutput / ((maxTtft - minTtft) / 1000)) + ' t/s';
+            } else if (s.decode_tokens_per_sec) {
               cells[4].textContent = Math.round(s.decode_tokens_per_sec) + ' t/s (live)';
             } else if (s.output_tokens) {
               cells[4].textContent = fmtInt(s.output_tokens) + ' tok…';
@@ -3176,6 +3245,12 @@ function init() {
     cw.value = benchWindow + 1;
     $('bench-window-val').textContent = benchWindowLabel();
     cw.oninput = function () { benchWindow = parseInt(cw.value, 10) - 1 || 0; $('bench-window-val').textContent = benchWindowLabel(); persistUI(); };
+  }
+  if (ui.benchDomain === 'mixed' || ui.benchDomain === 'code' || ui.benchDomain === 'prose') benchDomain = ui.benchDomain;
+  var bd = $('bench-domain-input');
+  if (bd) {
+    bd.value = benchDomain;
+    bd.onchange = function () { benchDomain = bd.value; persistUI(); };
   }
   renderModels();
   refreshModels();

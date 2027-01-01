@@ -15,6 +15,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -1571,6 +1574,73 @@ func TestChatPageBenchmarkUI(t *testing.T) {
 	}
 	if strings.Contains(chatHTML, "function runBenchmark") && !strings.Contains(chatHTML, "totalOutput += (ss.output_tokens || 0);") {
 		t.Errorf("benchmark decode aggregate must sum output tokens before dividing by the decode wall time")
+	}
+}
+
+// TestChatPageBenchmarkDomain pins the benchmark's
+// text-domain dropdown: the in-chat benchmark can be
+// fed mixed filler (the pre-existing default),
+// structured code, or creative prose, and the choice
+// is persisted with the other benchmark UI state and
+// recorded in the downloaded report. The prompt must
+// carry the per-request nonce in every domain: identical
+// prompts would share one content-derived session and
+// could be served from an upstream cache artifact.
+func TestChatPageBenchmarkDomain(t *testing.T) {
+	for _, want := range []string{
+		`id="bench-domain-input"`,
+		`value="mixed"`,
+		`value="code"`,
+		`value="prose"`,
+		"Mixed",
+		"Structured Code",
+		"Creative Prose",
+		"var benchDomain = 'mixed';",
+		"var BENCH_CODE_PARAGRAPHS = [",
+		"var BENCH_PROSE_PARAGRAPHS = [",
+		"function benchPrompt",
+		// The nonce is prepended before any domain-specific filler,
+		// so no domain sends an identical prompt for two runs.
+		"var s = 'bench-' + (nonce || '');",
+		"benchDomain === 'code'",
+		"benchDomain === 'prose'",
+		"ui.benchDomain = benchDomain;",
+		"ui.benchDomain === 'mixed'",
+		"domain: benchDomain,",
+		"**Domain:**",
+	} {
+		if !strings.Contains(chatHTML, want) {
+			t.Errorf("chatHTML missing %q", want)
+		}
+	}
+}
+
+// TestChatPageScriptParses proves the embedded <script>
+// block is syntactically valid JavaScript: a comment
+// swallowing a declaration left the whole page dead with
+// no suite failure, because nothing executed the JS.
+// Uses node when available; skips otherwise.
+func TestChatPageScriptParses(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available; skipping JS syntax check")
+	}
+	const open = "<script>\n"
+	start := strings.Index(chatHTML, open)
+	if start < 0 {
+		t.Fatal("chatHTML has no <script> block")
+	}
+	start += len(open)
+	end := strings.Index(chatHTML[start:], "\n</script>")
+	if end < 0 {
+		t.Fatal("chatHTML <script> block is not terminated")
+	}
+	f := filepath.Join(t.TempDir(), "chat.js")
+	if err := os.WriteFile(f, []byte(chatHTML[start:start+end]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(node, "--check", f).CombinedOutput(); err != nil {
+		t.Fatalf("embedded script does not parse: %v\n%s", err, out)
 	}
 }
 
