@@ -51,6 +51,10 @@ func (m *Metrics) DashboardQuery(w dashboardWindow) []dashboardEndpointAgg {
 	// tick is still receiving observations, so it must be deep-copied under
 	// the lock; sharing it would race the request path's map writes.
 	m.mu.Lock()
+	if m.usageAnalyticsDisabled || m.attemptRing == nil {
+		m.mu.Unlock()
+		return nil
+	}
 	now := m.attemptRingNow
 	snap := make([]*attemptTick, ticks)
 	for i := 0; i < ticks; i++ {

@@ -134,6 +134,9 @@ func (t *attemptTick) ensureRowExists(key labelKey, endpoint string) int {
 // maps are keyed on the raw endpoint string (the same value the dashboard
 // renders). They are identical here by construction — see boundedAttemptKeyLocked.
 func (m *Metrics) recordRingAttemptLocked(key labelKey, endpoint string, ns int64, ok bool, histIdx int) {
+	if m.usageAnalyticsDisabled {
+		return
+	}
 	t := m.attemptTickForLocked()
 	idx := t.ensureRowExists(key, endpoint)
 	row := &t.rows[idx]
@@ -483,6 +486,13 @@ func (m *Metrics) StartDashboardTelemetry(journalPath string) func() {
 		m.mu.Unlock()
 		return func() {}
 	}
+	if m.usageAnalyticsDisabled {
+		// Release the ring allocation; analytics stays disabled for process life.
+		m.attemptRing = nil
+		m.usageRollup = nil
+		m.mu.Unlock()
+		return func() {}
+	}
 	m.attemptRingStarted = true
 	if journalPath != "" {
 		if restored, err := m.restoreDashboardJournalLocked(journalPath); err != nil {
@@ -561,6 +571,10 @@ func (m *Metrics) RecordDashboardTokens(endpoint string, tokens int64) {
 		return
 	}
 	m.mu.Lock()
+	if m.usageAnalyticsDisabled {
+		m.mu.Unlock()
+		return
+	}
 	defer m.mu.Unlock()
 	t := m.attemptTickForLocked()
 	if strings.ContainsAny(endpoint, "\\\"\n") || len("endpoint")+len(endpoint)+3 > 160 {

@@ -706,3 +706,49 @@ func TestUsageAnalyticsWeekRangeMatchesCalendar(t *testing.T) {
 		t.Errorf("trend boundaries wrong: %v .. %v", res.Trend[0].Start, res.Trend[len(res.Trend)-1].Start)
 	}
 }
+
+func TestDisableUsageAnalyticsStopsRecordingAndReporting(t *testing.T) {
+	m := NewMetrics()
+	m.DisableUsageAnalytics()
+
+	// Recording should be a no-op and must not panic on nil ring.
+	m.Attempt("prov:model-a", 100*time.Millisecond, true)
+	m.RecordDashboardTokens("prov:model-a", 42)
+
+	if m.UsageAnalyticsEnabled() {
+		t.Fatal("expected usage analytics disabled")
+	}
+
+	// Query/report return empty/disabled state.
+	if got := m.DashboardQuery(dashboardWindow1d); len(got) != 0 {
+		t.Fatalf("DashboardQuery = %d rows, want 0 when disabled", len(got))
+	}
+	res, err := m.UsageAnalytics("daily", "", noonOf)
+	if err != nil {
+		t.Fatalf("UsageAnalytics: %v", err)
+	}
+	if res.RollupEnabled {
+		t.Error("RollupEnabled should be false when analytics disabled")
+	}
+	if len(res.Validation) == 0 {
+		t.Error("expected validation note explaining analytics are disabled")
+	}
+	if res.Summary.Requests != 0 || res.Summary.Tokens != 0 || len(res.Endpoints) != 0 {
+		t.Errorf("expected empty report, got %+v", res.Summary)
+	}
+
+	// Enabling rollup after disable is a no-op.
+	if err := m.EnableUsageRollup(filepath.Join(t.TempDir(), "usage.json")); err != nil {
+		t.Fatalf("EnableUsageRollup: %v", err)
+	}
+	if m.usageRollup != nil {
+		t.Error("usage rollup should remain nil when analytics disabled")
+	}
+
+	// StartDashboardTelemetry should not start ticker or allocate ring.
+	stop := m.StartDashboardTelemetry(filepath.Join(t.TempDir(), "journal.jsonl"))
+	stop()
+	if m.attemptRing != nil {
+		t.Error("attempt ring should remain nil/released when analytics disabled")
+	}
+}

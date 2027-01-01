@@ -158,6 +158,9 @@ func usageWindowTicks(p UsagePeriod) int {
 func (m *Metrics) snapshotUsageTicks(n int) []*attemptTick {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.usageAnalyticsDisabled || m.attemptRing == nil {
+		return nil
+	}
 	now := m.attemptRingNow
 	if n > dashboardRingLen {
 		n = dashboardRingLen
@@ -271,6 +274,10 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 	}
 	now = now.UTC()
 
+	m.mu.RLock()
+	disabled := m.usageAnalyticsDisabled
+	m.mu.RUnlock()
+
 	res := &UsageAnalytics{
 		Period:        period,
 		Provider:      filter,
@@ -279,7 +286,11 @@ func (m *Metrics) UsageAnalytics(periodRaw, providerRaw string, now time.Time) (
 		Trend:         []UsageTrendPoint{},
 		Endpoints:     []UsageEndpointRow{},
 		Validation:    []string{},
-		RollupEnabled: m.usageRollup != nil,
+		RollupEnabled: m.usageRollup != nil && !disabled,
+	}
+	if disabled {
+		res.Validation = append(res.Validation, "Usage analytics are disabled (-disable-usage-analytics); no ring/rollup data is recorded.")
+		return res, nil
 	}
 	providerSet := make(map[string]struct{})
 	noteProvider := func(ep string) {

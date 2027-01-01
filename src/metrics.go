@@ -149,6 +149,10 @@ type Metrics struct {
 	// started, so the dashboard can distinguish "no data yet" from "the ring
 	// is empty because nothing has been recorded".
 	attemptRingStarted bool
+	// usageAnalyticsDisabled turns off the dashboard attempt ring, journal,
+	// and daily rollup. When set, no per-minute telemetry is recorded and the
+	// ring/rollup are released so their memory can be reclaimed.
+	usageAnalyticsDisabled bool
 	// usageRollup is the optional durable daily rollup store that backs the
 	// dashboard's weekly/monthly usage analytics beyond the 7d minute-ring
 	// retention. It is nil unless EnableUsageRollup is called; every hook into

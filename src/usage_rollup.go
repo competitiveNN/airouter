@@ -71,14 +71,50 @@ func (m *Metrics) EnableUsageRollup(path string) error {
 	if m == nil || path == "" {
 		return nil
 	}
+	m.mu.RLock()
+	disabled := m.usageAnalyticsDisabled
+	m.mu.RUnlock()
+	if disabled {
+		return nil
+	}
 	s := newUsageRollupStore(path)
 	if err := s.load(); err != nil {
 		log.Printf("[dashboard] usage rollup load failed (starting empty): %v", err)
 	}
 	m.mu.Lock()
-	m.usageRollup = s
+	if !m.usageAnalyticsDisabled {
+		m.usageRollup = s
+	}
 	m.mu.Unlock()
 	return nil
+}
+
+// DisableUsageAnalytics disables the dashboard ring/rollup and releases their
+// allocations. It is idempotent and safe to call before telemetry starts.
+func (m *Metrics) DisableUsageAnalytics() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.usageAnalyticsDisabled = true
+	m.usageRollup = nil
+	// Release ring storage only if telemetry never started; a started ticker
+	// would race. StartDashboardTelemetry also releases when disabled.
+	if !m.attemptRingStarted {
+		m.attemptRing = nil
+	}
+	m.mu.Unlock()
+}
+
+// UsageAnalyticsEnabled reports whether usage analytics/telemetry is active.
+func (m *Metrics) UsageAnalyticsEnabled() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	disabled := m.usageAnalyticsDisabled
+	m.mu.RUnlock()
+	return !disabled
 }
 
 // load reads the rollup file. A missing file is not an error. Each day/endpoint
