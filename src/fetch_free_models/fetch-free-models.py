@@ -4491,9 +4491,10 @@ def main() -> None:
         "--no-cross-index",
         action="store_true",
         help="Disable the cross-index consensus stage (BenchLM, LLM-Stats, "
-             "OpenEvals one-factor imputation + six-index min/max averaging). "
-             "The stage is on by default and never aborts a sync: fetch or fit "
-             "failures fall back to the AA/Arena/Telperion scores already set.",
+             "OpenEvals; iterative pair-proportion fill + six-index min/max "
+             "averaging). The stage is on by default and never aborts a sync: "
+             "fetch or estimation failures fall back to the AA/Arena/Telperion "
+             "scores already set.",
     )
     parser.add_argument(
         "--cross-index-report",
@@ -4724,9 +4725,9 @@ def main() -> None:
         enrich_with_telperion(all_models, telperion_data)
 
     # Cross-index consensus: add BenchLM / LLM-Stats / OpenEvals and average
-    # every available index onto the AA scale (one-factor imputation fills
-    # gaps).  Advisory stage: any failure leaves the AA/Arena/Telperion scores
-    # intact and never aborts the sync.
+    # every available index onto the AA scale (iterative pair-proportion fill
+    # estimates gaps).  Advisory stage: any failure leaves the AA/Arena/Telperion
+    # scores intact and never aborts the sync.
     # Capture baseline intelligence (from AA/Arena/Telperion enrichment) so the
     # cross-index divergence gate can preserve trusted scores unless a strong
     # downward signal exists.
@@ -4754,14 +4755,14 @@ def main() -> None:
                     f"{cross_stats['updated']} models "
                     f"(matches {cross_stats['match_counts']}; "
                     f"connectivity={'ok' if _ci_conn.get('ok') else 'limited'}; "
-                    f"lambda={cross_stats.get('lambda')})",
+                    f"method={cross_stats.get('method')})",
                     file=sys.stderr,
                 )
             if getattr(args, "cross_index_report", None):
                 from pathlib import Path as _CIPath
                 report_dir = _CIPath(args.cross_index_report)
                 run_cross_index_analysis(
-                    report_dir, force=bool(args.refresh_scores), run_loo=True
+                    report_dir, force=bool(args.refresh_scores)
                 )
                 print(f"Cross-index: analysis artifacts in {report_dir}", file=sys.stderr)
         except Exception as _ci_err:

@@ -351,7 +351,7 @@ td.imputed{color:#94a3b8;font-style:italic}
 <main>
   <div class="card">
     <h2>Intelligence Matrix</h2>
-    <p class="note">Cross-index scores for every model across AA, Arena, Telperion, BenchLM, LLM-Stats and OpenEvals. Each column is shown in its <b>source index's native scale</b> (they are not directly comparable across columns); the gateway's single <code>intelligence</code> score is the AA-scale calibrated result after the divergence gate, not this raw matrix. Cells prefixed <code>~</code> were imputed by the one-factor ALS model (&lambda;=0.03); <b>Obs</b> counts the indices actually observed. Use <b>Free tier only</b> to restrict to models returned by <code>fetch-free-models.py</code> (matched by canonical model id against the gateway's configured chains and any <code>free-models.json</code> artifact).</p>
+    <p class="note">Cross-index scores for every model across AA, Arena, Telperion, BenchLM, LLM-Stats and OpenEvals. Each column is shown in its <b>source index's native scale</b> (they are not directly comparable across columns); the gateway's single <code>intelligence</code> score is the AA-scale calibrated result after the divergence gate, not this raw matrix. Cells prefixed <code>~</code> were imputed by cross-model proportions (each observer anchor contributes <code>target = anchorTarget &times; rowSource / anchorSource</code>; the cell is the <b>average</b> of all such estimates across every valid model pair); <b>Obs</b> counts the indices actually observed. Use <b>Free tier only</b> to restrict to models returned by <code>fetch-free-models.py</code> (matched by canonical model id against the gateway's configured chains and any <code>free-models.json</code> artifact).</p>
     <div class="search-bar">
       <input type="search" id="intelSearch" placeholder="Filter by model ID" autocomplete="off" spellcheck="false">
       <button id="intelSearchClear" title="Clear search">&times;</button>
@@ -401,7 +401,7 @@ function cell(r, key, v){
   td.className='num';
   if(v===null||v===undefined){ td.textContent='—'; return td; }
   const imp=!!(r.imputed && r.imputed[key]);
-  if(imp){ td.classList.add('imputed'); td.title='Factor-model imputed (not directly observed)'; }
+  if(imp){ td.classList.add('imputed'); td.title='Imputed by cross-model proportions (not directly observed)'; }
   td.textContent=(imp?'~':'')+((typeof v==='number')?v.toFixed(1):v);
   return td;
 }

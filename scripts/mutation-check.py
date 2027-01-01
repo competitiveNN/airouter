@@ -618,7 +618,9 @@ SUITE_TEST_FLOORS = {
     # meta-test deleted one and still counted 125 >= 111, so the floor no
     # longer meant that losing even one test fails. Raise it to the count;
     # floor EQUALS count.
-    "scripts/test_fetch_free_models.py": 126,
+    # 154 -- iterative pair-proportion coverage brought the suite to 154;
+    # floor EQUALS count.
+    "scripts/test_fetch_free_models.py": 154,
     "scripts/test_mutation_check.py": 19,
     # 4 -- the four ways scripts/ask-opencode.py's `service` target can behave
     # wrongly: the descriptor is found and used, a dead pid is refused, a

@@ -2860,3 +2860,282 @@ def test_forced_telperion_refresh_falls_back_to_stale_cache(tmp_path, monkeypatc
     monkeypatch.setattr(ff, "fetch_json", lambda url, **kw: None)
     data = ff.fetch_telperion_data(force=True)
     assert data["glm-5"]["intelligence"] == 48.9
+
+
+# ── Cross-index pair-proportion filling + consensus ────────────────────────
+
+
+def test_cross_index_matrix_connectivity_and_clustering():
+    import cross_index_impute as ci
+    maps = {
+        "aa": {"Gemini Helium": 55.0, "Qwen4 35B A3B": 24.0, "LFM3 1.7B": 20.0},
+        "benchlm": {"gemini-helium": 57.4, "qwen4-35b-a3b": 36.9, "lfm3-1-7b": 17.5},
+        "llmstats": {"gemini-helium": 57.1, "qwen4-35b-a3b": 47.1, "lfm3-1-7b": 35.5},
+    }
+    matrix = ci.build_matrix(maps)
+    assert len(matrix.indices) == 3
+    # Fold variants of the same model cluster into one row.
+    assert len(matrix.keys) == 3
+    report = ci.connectivity_report(matrix)
+    assert report["connected"] is True
+    assert report["each_index_has_min_shared"] is True
+    assert report["ok"] is True
+    assert report["pair_shared"]["aa|benchlm"] == 3
+
+    # A disconnected index (no shared models) fails connectivity.
+    disconnected = ci.build_matrix({
+        "aa": {"a1": 10.0, "a2": 20.0, "a3": 30.0, "a4": 40.0},
+        "benchlm": {"a1": 11.0, "a2": 21.0, "a3": 31.0, "a4": 41.0},
+        "openevals": {"other-1": 5.0, "other-2": 6.0, "other-3": 7.0, "other-4": 8.0},
+    })
+    bad = ci.connectivity_report(disconnected)
+    assert bad["connected"] is False
+    assert bad["ok"] is False
+
+
+def test_pair_proportion_impute_fills_from_anchor_models():
+    import cross_index_impute as ci
+
+    matrix = ci.ScoreMatrix(["telperion", "aa"])
+    matrix.add_cell("kimik31pro", "telperion", 62.6)
+    matrix.add_cell("kimik31pro", "aa", 43.0)
+    matrix.add_cell("step5preview", "telperion", 58.0)
+
+    out = ci.pair_proportion_impute(matrix)
+    cell = out["step5preview"]["aa"]
+    assert cell["observed"] is False
+    assert abs(cell["value"] - 43.0 * 58.0 / 62.6) < 1e-3
+
+    # A second anchor yields a second estimate; the average is used.
+    matrix.add_cell("anchor2", "telperion", 80.0)
+    matrix.add_cell("anchor2", "aa", 50.0)
+    out = ci.pair_proportion_impute(matrix)
+    values = [43.0 * 58.0 / 62.6, 50.0 * 58.0 / 80.0]
+    assert abs(out["step5preview"]["aa"]["value"] - ci._mean(values)) < 1e-3
+    # Observed cells stay untouched.
+    assert out["kimik31pro"]["aa"]["value"] == 43.0
+    assert out["kimik31pro"]["aa"]["observed"] is True
+
+
+def test_pair_proportion_impute_rejects_impossible_negative_scale_values():
+    import cross_index_impute as ci
+
+    matrix = ci.ScoreMatrix(["telperion", "aa"])
+    matrix.add_cell("anchor", "telperion", -10.0)
+    matrix.add_cell("anchor", "aa", 40.0)
+    matrix.add_cell("target", "telperion", 5.0)
+
+    out = ci.pair_proportion_impute(matrix)
+    # AA's observed scale is non-negative, so this extrapolated negative is
+    # rejected and the cell is left empty rather than demoted.
+    assert "aa" not in out["target"]
+
+
+def test_pair_proportion_impute_iterates_to_reach_deeper_cells():
+    import cross_index_impute as ci
+
+    matrix = ci.ScoreMatrix(["aa", "benchlm", "llmstats"])
+    # m1: aa=10, benchlm=100 -> anchor linking aa and benchlm.
+    matrix.add_cell("m1", "aa", 10.0)
+    matrix.add_cell("m1", "benchlm", 100.0)
+    # m2: benchlm=200, llmstats=1000 (NO aa) -> its llmstats can anchor nothing yet.
+    matrix.add_cell("m2", "benchlm", 200.0)
+    matrix.add_cell("m2", "llmstats", 1000.0)
+    # m3: llmstats=1500 only (NO aa, NO benchlm).
+    matrix.add_cell("m3", "llmstats", 1500.0)
+
+    out = ci.pair_proportion_impute(matrix)
+    # Pass 1: m2["aa"] and m3["benchlm"] are estimable from observed cells.
+    assert abs(out["m2"]["aa"]["value"] - 10.0 * 200.0 / 100.0) < 1e-3
+    assert abs(out["m3"]["benchlm"]["value"] - 200.0 * 1500.0 / 1000.0) < 1e-3
+    # Pass 2 only: m3["aa"] is estimable solely through m2's now-filled aa cell.
+    assert abs(out["m3"]["aa"]["value"] - 20.0 * 1500.0 / 1000.0) < 1e-3
+    assert out["m3"]["aa"]["observed"] is False
+    # Final re-aggregation sees every valid pair (filled cells are sources
+    # and anchors too): via llmstats -> m2, via filled benchlm -> m1 and m2.
+    assert out["m3"]["aa"]["estimates"] == 4
+
+
+def test_pair_proportion_impute_final_scores_average_all_estimates():
+    import cross_index_impute as ci
+
+    matrix = ci.ScoreMatrix(["aa", "benchlm", "llmstats"])
+    matrix.add_cell("p", "aa", 10.0)
+    matrix.add_cell("p", "benchlm", 100.0)
+    matrix.add_cell("p", "llmstats", 500.0)
+    matrix.add_cell("mZ", "aa", 20.0)
+    matrix.add_cell("mZ", "llmstats", 1000.0)
+    # r: llmstats only; its aa and benchlm cells are filled by the iterative
+    # passes, which makes it a valid anchor (and source) for target's cells.
+    matrix.add_cell("r", "llmstats", 1200.0)
+    matrix.add_cell("target", "benchlm", 300.0)
+    matrix.add_cell("target", "llmstats", 900.0)
+
+    out = ci.pair_proportion_impute(matrix)
+    cell = out["target"]["aa"]
+    # Fill-time (pass 1) value was mean([30, 18, 18]) = 22; the published
+    # value re-aggregates over the COMPLETED matrix so every valid pair
+    # contributes (filled cells included):
+    #   via bench source: p=30, mZ=20*300/244.44=24.545, r=24*300/320=22.5
+    #   via llm source:   p=10*900/500=18, mZ=20*900/1000=18, r=24*900/1200=18
+    #   mean([30, 24.545, 22.5, 18, 18, 18]) = 21.8409
+    assert abs(cell["value"] - 21.84090909090909) < 1e-3
+    assert cell["estimates"] == 6
+    assert cell["observed"] is False
+
+
+def test_pair_proportion_impute_exact_ratio_matrix():
+    import cross_index_impute as ci
+
+    matrix = ci.ScoreMatrix(["aa", "benchlm", "llmstats"])
+    theta = [8.0 + i * 3.0 for i in range(15)]
+    for i, t in enumerate(theta):
+        matrix.add_cell(f"m{i}", "aa", t)
+        matrix.add_cell(f"m{i}", "benchlm", 2.5 * t)
+        matrix.add_cell(f"m{i}", "llmstats", 1.5 * t)
+    # Knock out one cell; the proportion method must recover it exactly.
+    matrix.cells["m3"].pop("llmstats")
+    out = ci.pair_proportion_impute(matrix)
+    assert abs(out["m3"]["llmstats"]["value"] - 1.5 * theta[3]) < 1e-6
+    assert out["m3"]["llmstats"]["observed"] is False
+
+
+def test_pair_proportion_impute_empty_matrix_has_no_estimates():
+    import cross_index_impute as ci
+
+    matrix = ci.ScoreMatrix(["aa", "llmstats"])
+    matrix.add_cell("solo", "llmstats", 40.0)
+    out = ci.pair_proportion_impute(matrix)
+    # No anchor exists anywhere, so the missing cell stays absent.
+    assert "aa" not in out["solo"]
+
+
+def test_llmstats_rsc_payload_parser():
+    import cross_index_impute as ci
+    rows = [
+        {"model_id": "claude-opus-5-6", "overall_score": 60.06},
+        {"model_id": "gpt-6-astra", "overall_score": 58.2},
+        {"model_id": "no-score", "overall_score": None},
+    ]
+    escaped = json.dumps({"initialHomepageLLMModels": rows}).replace('"', '\\"')
+    html = f'<html><script>self.__next_f.push([1,"{escaped}"])</script></html>'
+    scores = ci._parse_llmstats_html(html)
+    assert scores == {"claude-opus-5-6": 60.06, "gpt-6-astra": 58.2}
+    assert ci._parse_llmstats_html("<html>nothing</html>") == {}
+
+
+def test_benchlm_and_openevals_parsers(monkeypatch):
+    import cross_index_impute as ci
+    monkeypatch.setattr(ci, "_http_json", lambda url, timeout=30: {
+        "items": [
+            {"slug": "claude-opus-5", "displayScore": 75.1},
+            {"slug": "unscored", "displayScore": None},
+        ]
+    })
+    assert ci.fetch_benchlm_scores() == {"claude-opus-5": 75.1}
+
+    def _oe_json(url, timeout=30):
+        return {"rows": [
+            {"base_model": "Flint v1.1", "pass_rate": 34.3},
+            {"base_model": "Flint v1.1", "pass_rate": 40.0},
+            {"base_model": "LFM3-1.7B", "pass_rate": 4.05},
+        ]}
+    monkeypatch.setattr(ci, "_http_json", _oe_json)
+    oe = ci.fetch_openevals_scores()
+    # Duplicate base model keeps the BEST run.
+    assert oe == {"Flint v1.1": 40.0, "LFM3-1.7B": 4.05}
+
+
+def test_external_sources_cache_roundtrip(tmp_path, monkeypatch):
+    import cross_index_impute as ci
+    cache = tmp_path / "cross-index-cache.json"
+    monkeypatch.setattr(ci, "CROSS_INDEX_CACHE_FILE", cache)
+    monkeypatch.setattr(ci, "fetch_benchlm_scores", lambda: {"b1": 50.0})
+    monkeypatch.setattr(ci, "fetch_llmstats_scores", lambda: {"l1": 40.0})
+    monkeypatch.setattr(ci, "fetch_openevals_scores", lambda: {"o1": 20.0})
+    sources = ci.fetch_external_sources(force=True)
+    assert sources["benchlm"] == {"b1": 50.0}
+    assert cache.exists()
+
+    def _boom():
+        raise AssertionError("must use cache, not refetch")
+    monkeypatch.setattr(ci, "fetch_benchlm_scores", _boom)
+    monkeypatch.setattr(ci, "fetch_llmstats_scores", _boom)
+    monkeypatch.setattr(ci, "fetch_openevals_scores", _boom)
+    cached = ci.fetch_external_sources(force=False)
+    assert cached["llmstats"] == {"l1": 40.0}
+
+
+def _synthetic_consensus_inputs():
+    # Through-origin scales (aa, benchlm = 2x, llmstats = 1.5x) make every
+    # pair-proportion estimate exact, so the consensus lands on AA 30.
+    aa = {f"anchor-{i}": {"intelligence": 5.0 * (i + 1)} for i in range(12)}
+    bench = {k: 2.0 * e["intelligence"] for k, e in aa.items()}
+    llm = {k: 1.5 * e["intelligence"] for k, e in aa.items()}
+    # Single-index and two-index targets at the AA-30 latent point.
+    bench["solo-bench"] = 60.0
+    bench["gap-aa"] = 60.0
+    llm["gap-aa"] = 45.0
+    # Family-cap target.
+    aa["gemma-4-31b"] = {"intelligence": 50.0}
+    bench["gemma-4-31b"] = 100.0
+    return aa, {"benchlm": bench, "llmstats": llm}
+
+
+def test_enrich_cross_index_consensus_imputation_and_caps():
+    import cross_index_impute as ci
+    aa, sources = _synthetic_consensus_inputs()
+    models = [
+        {"id": "anchor-5", "match_id": "anchor-5"},
+        {"id": "solo/bench", "match_id": "solo-bench"},
+        {"id": "gap/aa", "match_id": "gap-aa"},
+        {"id": "google/gemma-4-31b-it", "match_id": "gemma-4-31b"},
+        {"id": "skipped", "match_id": ""},
+        {"id": "totally-unknown-xyz", "match_id": "totally-unknown-xyz"},
+    ]
+    stats = ci.enrich_with_cross_index(
+        models, aa_data=aa, arena_data=None, telperion_data=None, sources=sources
+    )
+    assert stats["updated"] == 4
+    assert stats["connectivity"]["ok"] is True
+    assert stats["method"] == "pair-proportion"
+
+    by_id = {m["id"]: m for m in models}
+    # Fully observed through-origin row: every normalized index equals AA 30.
+    assert abs(by_id["anchor-5"]["intelligence"] - 30.0) < 0.6
+    # Single-index model: min/max normalization maps its affine point to AA 30.
+    assert abs(by_id["solo/bench"]["intelligence"] - 30.0) < 0.6
+    # Two-index row gets the missing AA cell (avg of 30s) imputed at half weight.
+    gap = by_id["gap/aa"]
+    assert abs(gap["intelligence"] - 30.0) < 1.5
+    assert "aa" in gap["cross_index_scores"]["imputed"]
+    assert abs(gap["cross_index_scores"]["imputed"]["aa"] - 30.0) < 1e-6
+    assert gap["cross_index_scores"]["method"] == "pair-proportion"
+    assert "lambda" not in gap["cross_index_scores"]
+    # Family cap wins after averaging.
+    assert by_id["google/gemma-4-31b-it"]["intelligence"] == 10.0
+    assert "cross-index consensus" in by_id["google/gemma-4-31b-it"]["intelligence_source"]
+    # Unresolved alias and unknown models are untouched.
+    assert "intelligence" not in by_id["skipped"]
+    assert "intelligence" not in by_id["totally-unknown-xyz"]
+
+
+def test_enrich_cross_index_no_sources_is_noop():
+    import cross_index_impute as ci
+    models = [{"id": "a", "match_id": "a", "intelligence": 42.0}]
+    stats = ci.enrich_with_cross_index(models, sources={})
+    assert stats["updated"] == 0
+    assert models[0]["intelligence"] == 42.0
+
+
+def test_write_scores_csv_artifact(tmp_path):
+    import cross_index_impute as ci
+    matrix = ci.ScoreMatrix(["aa", "benchlm"])
+    matrix.add_cell("k1", "aa", 30.0, "K One")
+    matrix.add_cell("k1", "benchlm", 160.0, "k-one")
+    path = tmp_path / "scores.csv"
+    n = ci.write_scores_csv(matrix, path)
+    assert n == 2
+    text = path.read_text()
+    assert "model_key,index,source_name,score" in text
+    assert "k1,aa,K One,30.0" in text

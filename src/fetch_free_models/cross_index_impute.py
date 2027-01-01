@@ -1,4 +1,4 @@
-"""Cross-index intelligence-score collection, one-factor imputation, consensus.
+"""Cross-index intelligence-score collection, consensus, and matrix filling.
 
 Procedure (see task spec):
 
@@ -8,21 +8,26 @@ Procedure (see task spec):
 2. Build a long-format score matrix and verify connectivity: every index must
    overlap the others through at least ``MIN_SHARED`` models and the index
    overlap graph must be connected.
-3. Assess pairwise linearity (raw Pearson r; logit r for bounded percentage
-   scales) and choose a per-index transform.
-4. Fit the one-factor model  ``y*_ij = a_j + b_j * theta_i``  by alternating
-   least squares with ridge regularization lambda.
-5. Select lambda with exact leave-one-out CV over multi-index cells and report
-   per-index LOO RMSE next to each index's own std.dev (RMSE ~= std means the
-   model adds nothing over the index mean).
-6. Impute missing cells, write ``scores.csv`` / wide matrix / JSON report, and
-   expose :func:`enrich_with_cross_index` for the fetch pipeline.
+3. Fill missing matrix cells by ITERATIVE cross-model proportions.  Starting
+   from the observed cells, repeated passes compute, for each missing
+   model x index cell, one estimate ``x = anchorTarget * rowSource /
+   anchorSource`` for every (source index, anchor model) pair in which the
+   anchor carries both scores; a cell is filled with the mean of its valid
+   estimates, filled cells become anchors for the next pass, and the process
+   stops at a fixpoint (or ``MAX_FILL_PASSES``).  One final re-aggregation
+   over the completed matrix then gives every model pair that can form a
+   valid proportion a chance to contribute to the published cell value.
+4. Write ``scores.csv`` / wide matrix / JSON report, and expose
+   :func:`enrich_with_cross_index` for the fetch pipeline.
 
 The pipeline scoring rule is the operator's: every index is min/max-normalized
-onto the AA scale and the available index scores are averaged.  ALS-imputed
-cells may join that average only for rows anchored by >=2 observed indices and
-carry half weight, so imputation fills gaps without inventing evidence for a
-model seen by a single index.
+onto the AA scale and the available index scores are averaged.  Pair-proportion
+imputed cells may join that average only for rows anchored by >=2 observed
+indices and carry half weight, so imputation fills gaps without inventing
+evidence for a model seen by a single index.  Cell values are AVERAGES of
+their estimates (per the operator's spec); an outlier pair can therefore move
+a cell more than a median would — the divergence gate and family caps downstream
+are the guard rails for the published intelligence score.
 
 Pure standard library on purpose: the sync scripts run on hosts where numpy is
 not guaranteed.  The matrices here are small (<= a few thousand cells).
@@ -38,7 +43,7 @@ import sys
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from model_utils import fuzzy_match_slug, normalize_slug
 
@@ -72,9 +77,10 @@ INDEX_LABELS = {
     OPENEVALS: "OpenEvals",
 }
 
-# Lambda grid for LOO-CV (ridge fraction in standardized space).
-LAMBDA_GRID = [0.0, 0.01, 0.03, 0.1, 0.3, 1.0]
-DEFAULT_LAMBDA = 0.1
+# Cap on fill passes.  Each pass fills cells that only became reachable through
+# earlier fills, so the worst case equals the depth of the missingness cascade;
+# the bound also stops pathological estimate loops.
+MAX_FILL_PASSES = 8
 
 
 # ── HTTP + cache ────────────────────────────────────────────────────────────
@@ -432,464 +438,158 @@ def connectivity_report(matrix: ScoreMatrix) -> dict[str, Any]:
     }
 
 
-# ── Linearity assessment ────────────────────────────────────────────────────
+# ── Pair-proportion imputation ──────────────────────────────────────────────
 
-def _pearson(xs: list[float], ys: list[float]) -> float | None:
-    n = len(xs)
-    if n < 3:
-        return None
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    sxx = sum((x - mx) ** 2 for x in xs)
-    syy = sum((y - my) ** 2 for y in ys)
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    if sxx <= 0 or syy <= 0:
-        return None
-    return sxy / math.sqrt(sxx * syy)
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values)
 
 
-def _logit(v: float, lo: float, hi: float) -> float:
-    span = hi - lo
-    p = (v - lo) / span if span > 0 else 0.5
-    p = min(1 - 1e-4, max(1e-4, p))
-    return math.log(p / (1 - p))
+def _target_allows_negative(matrix: ScoreMatrix, target_index: str) -> bool:
+    values = [
+        matrix.cells[key][target_index]
+        for key in matrix.keys
+        if target_index in matrix.cells[key]
+    ]
+    return bool(values) and min(values) < 0.0
 
 
-def _sigmoid(z: float) -> float:
-    if z >= 0:
-        e = math.exp(-z)
-        return 1.0 / (1.0 + e)
-    e = math.exp(z)
-    return e / (1.0 + e)
+def _finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and math.isfinite(float(value))
 
 
-def assess_linearity(matrix: ScoreMatrix) -> dict[str, Any]:
-    """Pairwise Pearson r on raw and logit-transformed shared cells."""
-    idx = matrix.indices
-    # Per-index empirical bounds for a possible logit transform.
-    bounds: dict[str, tuple[float, float]] = {}
-    for j in idx:
-        vals = [matrix.cells[k][j] for k in matrix.keys if j in matrix.cells[k]]
-        if vals:
-            lo, hi = min(vals), max(vals)
-            pad = (hi - lo) * 0.05 or 1.0
-            bounds[j] = (lo - pad, hi + pad)
+def _estimates_from_cells(
+    cells: dict[str, dict[str, float]],
+    indices: list[str],
+    keys: list[str],
+    row_key: str,
+    target_index: str,
+    allow_negative: bool,
+) -> list[float]:
+    """Every valid (source index, anchor model) pair yields one x.
 
-    pairs: list[dict[str, Any]] = []
-    raw_strength: dict[str, list[float]] = {j: [] for j in idx}
-    logit_strength: dict[str, list[float]] = {j: [] for j in idx}
-    for ai in range(len(idx)):
-        for bi in range(ai + 1, len(idx)):
-            a, b = idx[ai], idx[bi]
-            xs: list[float] = []
-            ys: list[float] = []
-            for key in matrix.keys:
-                row = matrix.cells[key]
-                if a in row and b in row:
-                    xs.append(row[a])
-                    ys.append(row[b])
-            if len(xs) < 5:
-                continue
-            r_raw = _pearson(xs, ys)
-            # Logit only meaningful for bounded-ish scales inside (0,100).
-            r_logit = None
-            ba, bb = bounds.get(a), bounds.get(b)
-            if ba and bb and 0 <= min(xs) and max(xs) <= 100 and 0 <= min(ys) and max(ys) <= 100:
-                lx = [_logit(x, *ba) for x in xs]
-                ly = [_logit(y, *bb) for y in ys]
-                r_logit = _pearson(lx, ly)
-            pairs.append({
-                "a": a, "b": b, "n": len(xs),
-                "r_raw": round(r_raw, 4) if r_raw is not None else None,
-                "r_logit": round(r_logit, 4) if r_logit is not None else None,
-            })
-            if r_raw is not None:
-                raw_strength[a].append(abs(r_raw))
-                raw_strength[b].append(abs(r_raw))
-            if r_logit is not None:
-                logit_strength[a].append(abs(r_logit))
-                logit_strength[b].append(abs(r_logit))
+        s_a : s_b == t_a : x      =>      x = t_a * s_b / s_a
 
-    # Choose logit for an index when it improves that index's mean |r|.
-    transforms: dict[str, str] = {}
-    for j in idx:
-        raw_mean = sum(raw_strength[j]) / len(raw_strength[j]) if raw_strength[j] else 0.0
-        log_mean = sum(logit_strength[j]) / len(logit_strength[j]) if logit_strength[j] else 0.0
-        transforms[j] = "logit" if log_mean > raw_mean + 0.03 else "identity"
-
-    saturation: dict[str, float] = {}
-    for j in idx:
-        vals = sorted(matrix.cells[k][j] for k in matrix.keys if j in matrix.cells[k])
-        if len(vals) >= 8:
-            hi = vals[-1]
-            lo = vals[0]
-            near_top = sum(1 for v in vals if hi - v <= 0.05 * (hi - lo or 1.0))
-            saturation[j] = round(near_top / len(vals), 3)
-
-    return {
-        "pairs": pairs,
-        "transforms": transforms,
-        "saturation_fraction_top5pct": saturation,
-    }
-
-
-# ── One-factor ALS model ────────────────────────────────────────────────────
-
-class _Transform:
-    __slots__ = ("kind", "lo", "hi", "mean", "std")
-
-    def __init__(self, kind: str, lo: float, hi: float, mean: float, std: float):
-        self.kind = kind
-        self.lo = lo
-        self.hi = hi
-        self.mean = mean
-        self.std = std if std > 1e-9 else 1.0
-
-    def forward(self, v: float) -> float:
-        if self.kind == "logit":
-            return _logit(v, self.lo, self.hi)
-        return v
-
-    def inverse(self, z: float) -> float:
-        if self.kind == "logit":
-            return self.lo + (self.hi - self.lo) * _sigmoid(z)
-        return z
-
-    def standardize(self, v_raw: float) -> float:
-        return (self.forward(v_raw) - self.mean) / self.std
-
-    def unstandardize(self, z_std: float) -> float:
-        return self.inverse(self.mean + self.std * z_std)
-
-
-def _build_transforms(matrix: ScoreMatrix, kinds: dict[str, str] | None) -> dict[str, _Transform]:
-    kinds = kinds or {}
-    out: dict[str, _Transform] = {}
-    for j in matrix.indices:
-        vals = [matrix.cells[k][j] for k in matrix.keys if j in matrix.cells[k]]
-        if not vals:
-            continue
-        lo, hi = min(vals), max(vals)
-        pad = (hi - lo) * 0.05 or 1.0
-        kind = kinds.get(j, "identity")
-        t = _Transform(kind, lo - pad, hi + pad, 0.0, 1.0)
-        fvals = [t.forward(v) for v in vals]
-        mean = sum(fvals) / len(fvals)
-        std = math.sqrt(sum((v - mean) ** 2 for v in fvals) / len(fvals))
-        t.mean, t.std = mean, std
-        out[j] = t
-    return out
-
-
-def _als_fit(
-    obs: list[tuple[int, int, float]],
-    n_rows: int,
-    n_idx: int,
-    lam: float,
-    max_iter: int = 40,
-    skip: int | None = None,
-) -> tuple[list[float], list[float], list[float]]:
-    """Fit standardized one-factor model.
-
-    obs entries are (row_index, index_position, standardized_value).
-    Returns (alpha, beta, theta).
+    where the anchor carries both ``s_a`` (source) and ``t_a`` (target), and
+    the row being estimated carries ``s_b`` on the source index.  Zero or
+    non-finite scores cannot define a ratio; negative x values are rejected
+    when the target index's observed scale is wholly non-negative.
     """
-    by_j: list[list[tuple[int, float]]] = [[] for _ in range(n_idx)]
-    by_i: list[list[tuple[int, float]]] = [[] for _ in range(n_rows)]
-    for pos, (ri, j, z) in enumerate(obs):
-        if pos == skip:
+    row = cells.get(row_key, {})
+    estimates: list[float] = []
+
+    for source_index in indices:
+        if source_index == target_index:
             continue
-        by_j[j].append((ri, z))
-        by_i[ri].append((j, z))
+        s_b = row.get(source_index)
+        if not _finite(s_b) or float(s_b) == 0.0:
+            continue
+        s_b = float(s_b)
 
-    theta = [0.0] * n_rows
-    for ri in range(n_rows):
-        pts = by_i[ri]
-        if pts:
-            theta[ri] = sum(z for _, z in pts) / len(pts)
-
-    alpha = [0.0] * n_idx
-    beta = [1.0] * n_idx
-
-    for _ in range(max_iter):
-        for j in range(n_idx):
-            pts = by_j[j]
-            if len(pts) >= 2:
-                mt = sum(theta[ri] for ri, _ in pts) / len(pts)
-                mz = sum(z for _, z in pts) / len(pts)
-                sxx = sum((theta[ri] - mt) ** 2 for ri, _ in pts)
-                sxy = sum((theta[ri] - mt) * (z - mz) for ri, z in pts)
-                # lambda is a ridge FRACTION of the index's observation count,
-                # so its strength is comparable across indices/fold sizes.
-                ridge = lam * len(pts)
-                beta[j] = sxy / (sxx + ridge) if (sxx + ridge) > 0 else 1.0
-                alpha[j] = mz - beta[j] * mt
-            elif len(pts) == 1:
-                ri, z = pts[0]
-                alpha[j] = z - beta[j] * theta[ri]
-
-        max_delta = 0.0
-        for ri in range(n_rows):
-            pts = by_i[ri]
-            if not pts:
+        for anchor_key in keys:
+            if anchor_key == row_key:
                 continue
-            num = 0.0
-            den = lam * len(pts)  # ridge fraction toward standardized mean 0
-            for j, z in pts:
-                num += beta[j] * (z - alpha[j])
-                den += beta[j] * beta[j]
-            new_t = num / den if den > 0 else 0.0
-            max_delta = max(max_delta, abs(new_t - theta[ri]))
-            theta[ri] = new_t
-
-        # Gauge fix: theta ~ N(0,1); absorb into alpha/beta.
-        active = [ri for ri in range(n_rows) if by_i[ri]]
-        if active:
-            mt = sum(theta[ri] for ri in active) / len(active)
-            var = sum((theta[ri] - mt) ** 2 for ri in active) / len(active)
-            sd = math.sqrt(var) if var > 1e-12 else 1.0
-            for ri in active:
-                theta[ri] = (theta[ri] - mt) / sd
-            for j in range(n_idx):
-                alpha[j] += beta[j] * mt
-                beta[j] *= sd
-
-        if max_delta < 1e-7:
-            break
-
-    return alpha, beta, theta
-
-
-class FactorFit:
-    def __init__(
-        self,
-        matrix: ScoreMatrix,
-        transforms: dict[str, _Transform],
-        lam: float,
-        alpha: list[float],
-        beta: list[float],
-        theta: list[float],
-    ):
-        self.matrix = matrix
-        self.transforms = transforms
-        self.lam = lam
-        self.alpha = alpha
-        self.beta = beta
-        self.theta = theta
-
-    def predict_std(self, row_pos: int, j_pos: int) -> float:
-        return self.alpha[j_pos] + self.beta[j_pos] * self.theta[row_pos]
-
-    def predict_raw(self, key: str, index: str) -> float | None:
-        if index not in self.matrix.indices:
-            return None
-        ri = self.matrix._key_index.get(key)
-        jp = self.matrix.indices.index(index)
-        if ri is None:
-            return None
-        t = self.transforms.get(index)
-        z = self.predict_std(ri, jp)
-        return t.unstandardize(z) if t else z
-
-    def infer_row(
-        self, observed: dict[str, float], ridge_frac: float = DEFAULT_LAMBDA
-    ) -> tuple[float, dict[str, float]]:
-        """Apply the fitted index calibrations to a NEW row.
-
-        Given raw observed scores for an arbitrary model, infer its latent
-        theta by ridge least squares in standardized space, then return
-        ``(theta, {index: clipped_raw_prediction})`` for every fitted index.
-        Predictions are clipped to each index's empirical (padded) bounds so
-        extrapolation cannot emit negative or out-of-range scores.
-        """
-        pts: list[tuple[int, float]] = []
-        for index, raw in observed.items():
-            if index not in self.matrix.indices or index not in self.transforms:
+            anchor = cells.get(anchor_key, {})
+            s_a = anchor.get(source_index)
+            t_a = anchor.get(target_index)
+            if not (_finite(s_a) and _finite(t_a)):
                 continue
-            jp = self.matrix.indices.index(index)
-            pts.append((jp, self.transforms[index].standardize(float(raw))))
-        if not pts:
-            return 0.0, {}
-        num = 0.0
-        den = ridge_frac * len(pts)
-        for jp, z in pts:
-            num += self.beta[jp] * (z - self.alpha[jp])
-            den += self.beta[jp] * self.beta[jp]
-        theta = num / den if den > 0 else 0.0
-        preds: dict[str, float] = {}
-        for jp, index in enumerate(self.matrix.indices):
-            zhat = self.alpha[jp] + self.beta[jp] * theta
-            t = self.transforms[index]
-            raw = t.unstandardize(zhat)
-            raw = min(t.hi, max(t.lo, raw))
-            preds[index] = raw
-        return theta, preds
+            s_a, t_a = float(s_a), float(t_a)
+            if s_a == 0.0:
+                continue
+            estimate = t_a * s_b / s_a
+            if not math.isfinite(estimate):
+                continue
+            if not allow_negative and estimate < 0.0:
+                continue
+            estimates.append(estimate)
 
-    def theta_support(self, index: str) -> tuple[float, float] | None:
-        """Latent-theta range covered by rows observed in ``index``.
-
-        Imputing an index for a theta outside this interval extrapolates the
-        affine calibration onto a population the index never measured (e.g.
-        the elite-only Arena board); callers should skip such cells.
-        """
-        if index not in self.matrix.indices:
-            return None
-        vals = [
-            self.theta[ri]
-            for ri, key in enumerate(self.matrix.keys)
-            if index in self.matrix.cells[key]
-        ]
-        if not vals:
-            return None
-        lo, hi = min(vals), max(vals)
-        pad = (hi - lo) * 0.05
-        return lo - pad, hi + pad
-
-    def latent_scale(self, ref_index: str | None = None) -> tuple[str, dict[str, float]]:
-        """Calibrate theta onto a reference index's raw scale (AA preferred)."""
-        matrix = self.matrix
-        if ref_index is None:
-            ref_index = AA if AA in matrix.indices else max(
-                matrix.indices, key=lambda j: sum(1 for k in matrix.keys if j in matrix.cells[k])
-            )
-        jp = matrix.indices.index(ref_index)
-        xs: list[float] = []
-        ys: list[float] = []
-        for ri, key in enumerate(matrix.keys):
-            if ref_index in matrix.cells[key]:
-                xs.append(self.theta[ri])
-                ys.append(matrix.cells[key][ref_index])
-        if len(xs) >= 2:
-            mx = sum(xs) / len(xs)
-            my = sum(ys) / len(ys)
-            sxx = sum((x - mx) ** 2 for x in xs)
-            sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-            d = sxy / sxx if sxx > 1e-12 else 1.0
-            c = my - d * mx
-        else:
-            c, d = 0.0, 1.0
-        # Clip to a sane intelligence range: theta extrapolation for rows far
-        # outside the reference overlap can otherwise go negative.
-        return ref_index, {
-            key: min(100.0, max(0.0, c + d * self.theta[ri]))
-            for ri, key in enumerate(matrix.keys)
-        }
+    return estimates
 
 
-def fit_factor_model(
+def _pair_proportion_impute_with_stats(
     matrix: ScoreMatrix,
-    lam: float = DEFAULT_LAMBDA,
-    transform_kinds: dict[str, str] | None = None,
-) -> FactorFit:
-    transforms = _build_transforms(matrix, transform_kinds)
-    obs: list[tuple[int, int, float]] = []
-    for ri, key in enumerate(matrix.keys):
-        for jp, index in enumerate(matrix.indices):
-            if index in matrix.cells[key]:
-                obs.append((ri, jp, transforms[index].standardize(matrix.cells[key][index])))
-    alpha, beta, theta = _als_fit(obs, len(matrix.keys), len(matrix.indices), lam)
-    return FactorFit(matrix, transforms, lam, alpha, beta, theta)
-
-
-# ── LOO cross-validation for lambda ─────────────────────────────────────────
-
-def loo_cross_validate(
-    matrix: ScoreMatrix,
-    transform_kinds: dict[str, str] | None = None,
-    lambdas: list[float] | None = None,
-    verbose: bool = False,
-) -> dict[str, Any]:
-    """Exact leave-one-cell-out CV over cells in multi-index rows."""
-    lambdas = lambdas or LAMBDA_GRID
-    transforms = _build_transforms(matrix, transform_kinds)
-    idx = matrix.indices
-
-    # Full standardized obs with stable positions.
-    obs: list[tuple[int, int, float]] = []
-    cell_meta: list[tuple[str, str, float]] = []  # key, index, raw
-    for ri, key in enumerate(matrix.keys):
-        if len(matrix.cells[key]) < 2:
-            continue  # LOO target must leave the row anchored
-        for jp, index in enumerate(idx):
-            if index in matrix.cells[key]:
-                raw = matrix.cells[key][index]
-                obs.append((ri, jp, transforms[index].standardize(raw)))
-                cell_meta.append((key, index, raw))
-
-    # Per-index raw std for the "mean predictor" baseline.
-    std_by_index: dict[str, float] = {}
-    for j in idx:
-        vals = [matrix.cells[k][j] for k in matrix.keys if j in matrix.cells[k]]
-        if len(vals) >= 2:
-            m = sum(vals) / len(vals)
-            std_by_index[j] = math.sqrt(sum((v - m) ** 2 for v in vals) / len(vals))
-        else:
-            std_by_index[j] = 0.0
-
-    results: list[dict[str, Any]] = []
-    for lam in lambdas:
-        err_sq: dict[str, list[float]] = {j: [] for j in idx}
-        total_sq = 0.0
-        for pos, (ri, jp, _z) in enumerate(obs):
-            alpha, beta, theta = _als_fit(
-                obs, len(matrix.keys), len(idx), lam, max_iter=30, skip=pos
-            )
-            key, index, raw = cell_meta[pos]
-            zhat = alpha[jp] + beta[jp] * theta[ri]
-            pred = transforms[index].unstandardize(zhat)
-            e = pred - raw
-            err_sq[index].append(e * e)
-            total_sq += e * e
-        n = len(obs)
-        overall_rmse = math.sqrt(total_sq / n) if n else 0.0
-        per_index: dict[str, dict[str, float]] = {}
-        for j in idx:
-            if err_sq[j]:
-                rmse = math.sqrt(sum(err_sq[j]) / len(err_sq[j]))
-                std = std_by_index.get(j, 0.0)
-                per_index[j] = {
-                    "rmse": round(rmse, 3),
-                    "std": round(std, 3),
-                    "rmse_over_std": round(rmse / std, 3) if std > 1e-9 else float("inf"),
-                    "n": len(err_sq[j]),
-                }
-        results.append({
-            "lambda": lam,
-            "rmse": round(overall_rmse, 4),
-            "per_index": per_index,
-        })
-        if verbose:
-            print(f"  LOO lambda={lam:<6} rmse={overall_rmse:.3f}", file=sys.stderr)
-
-    best = min(results, key=lambda r: r["rmse"]) if results else None
-    return {
-        "n_loo_cells": len(obs),
-        "results": results,
-        "best_lambda": best["lambda"] if best else DEFAULT_LAMBDA,
-        "best_rmse": best["rmse"] if best else None,
-        "std_by_index": {j: round(v, 3) for j, v in std_by_index.items()},
+) -> tuple[
+    dict[str, dict[str, dict[str, float | bool]]],
+    dict[str, int | bool],
+]:
+    """Fill missing cells and report how many synchronous passes ran."""
+    work: dict[str, dict[str, float]] = {
+        key: dict(cells) for key, cells in matrix.cells.items()
     }
+    allow_negative = {j: _target_allows_negative(matrix, j) for j in matrix.indices}
+    fill_passes = 0
 
-
-# ── Imputation ──────────────────────────────────────────────────────────────
-
-def impute_matrix(fit: FactorFit) -> dict[str, dict[str, dict[str, float | bool]]]:
-    """Return key -> index -> {value, observed} for every row/index."""
-    matrix = fit.matrix
-    out: dict[str, dict[str, dict[str, float | bool]]] = {}
-    for ri, key in enumerate(matrix.keys):
-        row_out: dict[str, dict[str, float | bool]] = {}
-        for jp, index in enumerate(matrix.indices):
-            observed = index in matrix.cells[key]
-            if observed:
-                value = matrix.cells[key][index]
-            else:
-                value = fit.predict_raw(key, index)
-                if value is None or not math.isfinite(value):
+    for _pass in range(MAX_FILL_PASSES):
+        ready: dict[tuple[str, str], float] = {}
+        for key in matrix.keys:
+            row = work[key]
+            for index in matrix.indices:
+                if index in row:
                     continue
-            row_out[index] = {"value": round(float(value), 3), "observed": observed}
+                estimates = _estimates_from_cells(
+                    work, matrix.indices, matrix.keys, key, index,
+                    allow_negative[index],
+                )
+                if estimates:
+                    ready[(key, index)] = _mean(estimates)
+        if not ready:
+            break
+        fill_passes += 1
+        for (key, index), value in ready.items():
+            work[key][index] = value
+
+    out: dict[str, dict[str, dict[str, float | bool]]] = {}
+    for key in matrix.keys:
+        row_out: dict[str, dict[str, float | bool]] = {}
+        for index in matrix.indices:
+            if index in matrix.cells[key]:
+                value = matrix.cells[key][index]
+                row_out[index] = {"value": round(float(value), 3), "observed": True}
+                continue
+            if index not in work[key]:
+                continue
+            estimates = _estimates_from_cells(
+                work, matrix.indices, matrix.keys, key, index,
+                allow_negative[index],
+            )
+            if estimates:
+                value, n_est = _mean(estimates), len(estimates)
+            else:  # unreachable fixpoint edge: keep the pass value
+                value, n_est = work[key][index], 1
+            row_out[index] = {
+                "value": round(value, 3),
+                "observed": False,
+                "estimates": n_est,
+            }
         out[key] = row_out
+    stats = {
+        "fill_passes": fill_passes,
+        "max_fill_passes": MAX_FILL_PASSES,
+        "fill_pass_cap_reached": fill_passes == MAX_FILL_PASSES,
+    }
+    return out, stats
+
+
+def pair_proportion_impute(
+    matrix: ScoreMatrix,
+) -> dict[str, dict[str, dict[str, float | bool]]]:
+    """Fill missing cells by iterative cross-model score proportions."""
+    out, _stats = _pair_proportion_impute_with_stats(matrix)
     return out
+
+
+# Descriptive aliases for callers/tests that name the operation directly.
+fill_missing_scores = pair_proportion_impute
+fill_missing_cells = pair_proportion_impute
+impute_missing_cells = pair_proportion_impute
+pair_impute_matrix = pair_proportion_impute
+
+
+def impute_matrix(
+    matrix: ScoreMatrix,
+) -> dict[str, dict[str, dict[str, float | bool]]]:
+    """Fill missing cells via pair proportions; observed cells verbatim."""
+    return pair_proportion_impute(matrix)
 
 
 # ── Artifacts ──────────────────────────────────────────────────────────────
@@ -986,12 +686,14 @@ def enrich_with_cross_index(
     For each catalog model we collect raw scores from AA, Arena (its ELO
     conversion is already AA-calibrated), Telperion and the three external
     indices, min/max-normalize Telperion/BenchLM/LLM-Stats/OpenEvals onto the
-    AA range, and average the available normalized values.  The global
-    one-factor fit (learned on the rich source-union matrix) imputes missing
-    cells for rows anchored by >=2 observed indices; imputations carry half
-    weight, are clipped to empirical bounds, and are only used where the row's
-    latent theta lies inside that index's observed support.  Family caps run
-    after the average so cap ordering is consistent.
+    AA range, and average the available normalized values.  Missing indices
+    are estimated by iterative pair proportions on the RICH source-union
+    matrix (hundreds of overlapping models): every model pair that can form
+    a valid proportion contributes an x, and each missing cell is their mean.
+    Imputed cells carry half weight, only join for rows anchored by >=2
+    observed indices, and only for well-connected indices — imputation fills
+    gaps without inventing evidence for a model seen by a single index.
+    Family caps run after the average so cap ordering is consistent.
 
     Models with no index match are left untouched (the floor/guess stages own
     them).  Hardcoded overrides run after this stage and still win.
@@ -1060,11 +762,15 @@ def enrich_with_cross_index(
                 match_counts[index] += 1
         model_raw.append(found)
 
-    # Fit the one-factor model on the RICH source-union matrix (hundreds of
-    # overlapping models), not on the sparse catalog rows.  Catalog rows then
-    # apply those learned calibrations via FactorFit.infer_row; refitting on
-    # the catalog subset let a 2-row Arena column emit constant extrapolations.
-    fit: FactorFit | None = None
+    # Fill missing cells by ITERATIVE pair proportions on the RICH
+    # source-union matrix (hundreds of overlapping models), not on the sparse
+    # catalog rows.  Observed cells anchor every ratio; filled cells then
+    # anchor later passes and the final re-aggregation, so a catalog model
+    # whose missing index is estimable only through an intermediary cell is
+    # still scored.
+    union_matrix: ScoreMatrix | None = None
+    filled: dict[str, dict[str, dict[str, float | bool]]] | None = None
+    allow_negative: dict[str, bool] = {}
     connectivity: dict[str, Any] | None = None
     trusted_impute: set[str] = set()
     if use_imputation and len(index_maps) >= 2:
@@ -1072,18 +778,17 @@ def enrich_with_cross_index(
             union_matrix = build_matrix(index_maps)
             if union_matrix.n_cells() >= 6 and union_matrix.rows_with_multiple_indices():
                 connectivity = connectivity_report(union_matrix)
-                kinds = assess_linearity(union_matrix)["transforms"]
-                fit = fit_factor_model(
-                    union_matrix, lam=DEFAULT_LAMBDA, transform_kinds=kinds
-                )
+                allow_negative = {j: _target_allows_negative(union_matrix, j) for j in index_maps}
+                filled = pair_proportion_impute(union_matrix)
                 if connectivity.get("ok"):
                     trusted_impute = {
                         j for j, n in connectivity["shared_with_others"].items()
                         if n >= MIN_SHARED
                     }
-        except Exception as e:  # imputation is advisory; averaging still works
-            print(f"cross-index: factor fit skipped ({e})", file=sys.stderr)
-            fit = None
+        except Exception as e:  # estimation is advisory; averaging still works
+            print(f"cross-index: pair-proportion fill skipped ({e})", file=sys.stderr)
+            union_matrix = None
+            filled = None
 
     updated = 0
     for mi, model in enumerate(models):
@@ -1108,24 +813,47 @@ def enrich_with_cross_index(
             weight_sum += 1.0
             contributions[index] = round(val, 1)
 
-        # ALS-imputed missing cells join at half weight, only for rows anchored
-        # by >=2 observed indices and only for well-connected indices whose
-        # calibrated theta support actually covers this row (interpolation,
-        # never extrapolation onto a population an index does not measure).
+        # Pair-proportion-imputed missing cells join at half weight, only for
+        # rows anchored by >=2 observed indices and only for well-connected
+        # indices.  Estimates average every valid model pair (anchors may
+        # themselves be filled cells); a single noisy anchor cannot veto the
+        # join, but a large outlier can move the mean — the divergence gate
+        # and family caps bound the damage downstream.
         imputed_contrib: dict[str, float] = {}
-        if fit is not None and len(found) >= 2 and trusted_impute:
-            try:
-                theta, predictions = fit.infer_row(found)
-            except Exception:
-                theta, predictions = 0.0, {}
-            for index, raw_pred in predictions.items():
+        if filled is not None and len(found) >= 2 and trusted_impute:
+            self_key = canonical_key(model_id) if model_id else ""
+            for index in index_maps:
                 if index in found or index not in trusted_impute:
                     continue
-                support = fit.theta_support(index)
-                if support is not None and not (support[0] <= theta <= support[1]):
+                estimates: list[float] = []
+                allow_neg = allow_negative.get(index, False)
+                for source_index, s_b in found.items():
+                    if source_index == index:
+                        continue
+                    if not _finite(s_b) or float(s_b) == 0.0:
+                        continue
+                    s_b = float(s_b)
+                    for anchor_key, anchor in filled.items():
+                        if anchor_key == self_key:
+                            continue
+                        a_s = anchor.get(source_index)
+                        a_t = anchor.get(index)
+                        if a_s is None or a_t is None:
+                            continue
+                        s_a, t_a = float(a_s["value"]), float(a_t["value"])
+                        if s_a == 0.0:
+                            continue
+                        estimate = t_a * s_b / s_a
+                        if not math.isfinite(estimate):
+                            continue
+                        if not allow_neg and estimate < 0.0:
+                            continue
+                        estimates.append(estimate)
+                if not estimates:
                     continue
+                raw_pred = _mean(estimates)
                 norm_pred = (
-                    float(raw_pred)
+                    raw_pred
                     if index in (AA, ARENA)
                     else _minmax_to_aa(raw_pred, ranges.get(index), aa_dst_range)
                 )
@@ -1165,7 +893,7 @@ def enrich_with_cross_index(
         model["cross_index_scores"] = {
             "observed": contributions,
             "imputed": imputed_contrib,
-            "lambda": fit.lam if fit else None,
+            "method": "pair-proportion" if filled is not None else None,
         }
         updated += 1
 
@@ -1173,7 +901,7 @@ def enrich_with_cross_index(
         "updated": updated,
         "match_counts": match_counts,
         "connectivity": connectivity,
-        "lambda": fit.lam if fit else None,
+        "method": "pair-proportion" if filled is not None else None,
     }
 
 
@@ -1218,26 +946,25 @@ def _load_local_index_scores() -> dict[str, dict[str, float]]:
     return out
 
 
-def run_analysis(out_dir: Path, force: bool = False, run_loo: bool = True) -> dict[str, Any]:
+def run_analysis(out_dir: Path, force: bool = False) -> dict[str, Any]:
     external = fetch_external_sources(force=force)
     local = _load_local_index_scores()
     index_scores = {**local, **external}
     matrix = build_matrix(index_scores)
 
     connectivity = connectivity_report(matrix)
-    linearity = assess_linearity(matrix)
-
-    cv = None
-    best_lam = DEFAULT_LAMBDA
-    if run_loo and matrix.rows_with_multiple_indices():
-        cv = loo_cross_validate(
-            matrix, transform_kinds=linearity["transforms"], verbose=True
-        )
-        best_lam = cv["best_lambda"]
-
-    fit = fit_factor_model(matrix, lam=best_lam, transform_kinds=linearity["transforms"])
-    imputed = impute_matrix(fit)
-    ref, latent = fit.latent_scale()
+    imputed, impute_stats = _pair_proportion_impute_with_stats(matrix)
+    imputed_cells = [
+        cell
+        for row in imputed.values()
+        for cell in row.values()
+        if not cell["observed"]
+    ]
+    pair_imputed = len(imputed_cells)
+    avg_estimates = (
+        round(sum(cell.get("estimates", 0) for cell in imputed_cells) / pair_imputed, 1)
+        if pair_imputed else 0.0
+    )
 
     n_long = write_scores_csv(matrix, out_dir / "scores.csv")
     write_matrix_csv(matrix, imputed, out_dir / "scores-matrix.csv")
@@ -1248,11 +975,10 @@ def run_analysis(out_dir: Path, force: bool = False, run_loo: bool = True) -> di
         "n_cells": matrix.n_cells(),
         "n_long_rows": n_long,
         "connectivity": connectivity,
-        "linearity": linearity,
-        "loo_cv": cv,
-        "lambda_used": best_lam,
-        "latent_scale_index": ref,
-        "latent_scores": latent,
+        "matrix_imputation": "pair-proportion",
+        "fill_passes": impute_stats["fill_passes"],
+        "pair_imputed_cells": pair_imputed,
+        "avg_impute_estimates": avg_estimates,
     }
     write_report_json(report, out_dir / "cross-index-report.json")
     return report
@@ -1261,28 +987,21 @@ def run_analysis(out_dir: Path, force: bool = False, run_loo: bool = True) -> di
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(description="Cross-index score imputation analysis")
+    parser = argparse.ArgumentParser(description="Cross-index score pair-proportion analysis")
     parser.add_argument("--force", action="store_true", help="Bypass 24h source cache")
     parser.add_argument("--out-dir", default=str(_REPO_ROOT / "cross-index-data"))
-    parser.add_argument("--no-loo", action="store_true", help="Skip exact LOO-CV")
     args = parser.parse_args(argv)
 
-    report = run_analysis(Path(args.out_dir), force=args.force, run_loo=not args.no_loo)
+    report = run_analysis(Path(args.out_dir), force=args.force)
     c = report["connectivity"]
     print(f"models={report['n_models']} cells={report['n_cells']} long_rows={report['n_long_rows']}")
     print("connectivity:", "OK" if c["ok"] else "INSUFFICIENT",
           f"connected={c['connected']} each>=3={c['each_index_has_min_shared']}")
     for j, n in c["shared_with_others"].items():
         print(f"  {INDEX_LABELS.get(j, j):20s} n={c['counts'][j]:4d} shared={n:4d}")
-    if report.get("loo_cv"):
-        cv = report["loo_cv"]
-        print(f"LOO cells={cv['n_loo_cells']} best_lambda={cv['best_lambda']} rmse={cv['best_rmse']}")
-        best = next(r for r in cv["results"] if r["lambda"] == cv["best_lambda"])
-        for j, stats in best["per_index"].items():
-            print(
-                f"  {INDEX_LABELS.get(j, j):20s} RMSE={stats['rmse']:6.2f} "
-                f"std={stats['std']:6.2f} ratio={stats['rmse_over_std']:5.2f} n={stats['n']}"
-            )
+    print(f"pair-proportion fill_passes={report['fill_passes']} "
+          f"imputed_cells={report['pair_imputed_cells']} "
+          f"avg_estimates={report['avg_impute_estimates']}")
     print(f"artifacts written to {args.out_dir}")
     return 0
 
