@@ -247,7 +247,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "probe record dedupe removed",
-        "src/fetch-free-models.py",
+        "src/fetch_free_models/fetch-free-models.py",
         '    by_id = {(m.get("provider"), m.get("id")): m for m in models}',
         "    by_id = {}",
         "Each --probe-auto run would append another record per router, and the "
@@ -255,7 +255,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "SKIP_AUTO_PROBE ignored",
-        "src/fetch-free-models.py",
+        "src/fetch_free_models/fetch-free-models.py",
         '    if env.get("SKIP_AUTO_PROBE") == "1":',
         "    if False:",
         "The offline path would touch the network, so CI and fixture runs "
@@ -263,7 +263,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "probe falls back to the listing timeout",
-        "src/fetch-free-models.py",
+        "src/fetch_free_models/fetch-free-models.py",
         "        with open_url(req, timeout=PROBE_TIMEOUT) as resp:",
         "        with open_url(req, timeout=TIMEOUT) as resp:",
         "A probe would wait on the listing fetcher's timeout instead of the "
@@ -271,7 +271,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "unknown verdict stamps verified=false",
-        "src/fetch-free-models.py",
+        "src/fetch_free_models/fetch-free-models.py",
         '        else:\n            record.pop("verified", None)',
         '        else:\n            record["verified"] = False',
         "A 429 or timeout would be recorded as a confirmed refusal, and the "
@@ -279,7 +279,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "probe transport errors escape",
-        "src/fetch-free-models.py",
+        "src/fetch_free_models/fetch-free-models.py",
         "    except Exception as e:  # noqa: BLE001 - a probe must not lose the model list",
         "    except ZeroDivisionError as e:  # noqa: BLE001",
         "An ssl.SSLError or RemoteDisconnected would abort the nightly sync "
@@ -287,7 +287,7 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "once-ever verdict expires",
-        "src/fetch-free-models.py",
+        "src/fetch_free_models/fetch-free-models.py",
         "        live[model_id] = entry\n    return live",
         "        checked = datetime.fromisoformat(str(entry.get(\"checked_at\", \"\")).replace(\"Z\", \"+00:00\"))\n"
         "        if (datetime.now(UTC) - checked).total_seconds() > 24 * 3600:\n"
@@ -618,8 +618,24 @@ SUITE_TEST_FLOORS = {
     # meta-test deleted one and still counted 125 >= 111, so the floor no
     # longer meant that losing even one test fails. Raise it to the count;
     # floor EQUALS count.
-    # 154 -- iterative pair-proportion coverage brought the suite to 154;
-    # floor EQUALS count.
+    # 130 -- the 126 above plus 4 for the JSON cache list/envelope regression
+    # tests (genai-prices top-level list, the historical {"data": [...]}
+    # envelope, legacy flat mapping, and a non-object cache file). At 126 the
+    # remove-one meta-test deleted one and counted 129 >= 126. Floor EQUALS count.
+    # 2026-12-29: 130 + 3 = 133 for openai-compatible free-filter gate (accepts
+    # explicit free suffix/flag/zero-price; rejects paid/unknown; factory
+    # filters non-free entries so aggregator catalogs like AIHubMix stay free-only).
+    # +1 = 134 for aihubmix_block_reason (explicit model/family blocklist + 6mo age cap, provider-scoped).
+    # 139 -- floor sat at 134 while the suite had grown to 139 functions (the
+    # gemma4/flint policy-cap + AIHubMix modality-index tests landed without
+    # moving it, plus the 4 family log-scale interpolation tests: family key,
+    # log ratio/guards, floor integration, fallback/stealth). Raise to the
+    # exact count so the remove-one meta-test keeps catching a single lost
+    # test. Floor EQUALS count (2026-12-29).
+    # 154 -- raised from 139->141->154: the suite grew during the package
+    # split (152) and the pair-proportion rewrite (+2 net) without the floor
+    # moving past 141, which made the remove-one-test meta-check pass vacuously.
+    # Floor EQUALS count (2026-12-29 for 141, re-equaled 2027-01-01).
     "scripts/test_fetch_free_models.py": 154,
     "scripts/test_mutation_check.py": 19,
     # 4 -- the four ways scripts/ask-opencode.py's `service` target can behave

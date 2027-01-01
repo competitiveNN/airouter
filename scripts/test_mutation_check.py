@@ -518,13 +518,15 @@ def _large_head_ctx_below_floor(text):
         + _key + r"vision: (?:true|false)\n" + _key + r"intelligence: [0-9.]+\n"
         + _key + r"context_length: )(\d+)"
     )
-    m2 = entry.search(m.group(2))
-    assert m2, "no scored entry in the large chain to drop below the floor"
+    # Target the LAST scored entry in the large chain so lowering its
+    # context cannot break the (context desc, intelligence desc) sort order.
+    matches = list(entry.finditer(m.group(2)))
+    assert matches, "no scored entry in the large chain to drop below the floor"
+    m2 = matches[-1]
     above = int(m2.group(2)) > floor
     if above:
         # This entry is above the floor, so lowering it leaves the rest of the
-        # profile alone; picking it keeps the "below floor" property without
-        # touching sort order in an unrelated way.
+        # profile alone; targeting the last entry keeps sort order intact.
         new_block = m.group(2)[:m2.start(2)] + repr(floor - 1) + m.group(2)[m2.end(2):]
     else:
         # Every entry sits at or below the floor already (a generation that has

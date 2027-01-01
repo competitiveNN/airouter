@@ -93,7 +93,7 @@ echo "[sync] fetching free model list..."
 # that was re-adjusted upstream (benchmarks get harder, leaderboards recalibrated)
 # is picked up on this run instead of lingering until the cache expires. A failed
 # refresh falls back to the last valid snapshot; it never empties the enrichment.
-ENABLE_OPENCODE_PROBE=1 "$PYTHON" "$PROJECT_DIR/src/fetch-free-models.py" --json --probe-auto \
+ENABLE_OPENCODE_PROBE=1 "$PYTHON" "$PROJECT_DIR/src/fetch_free_models/fetch-free-models.py" --json --probe-auto \
     --refresh-nim-specs --refresh-scores --guess-intelligence --save "$MODELS_JSON"
 
 # Multi-backup rotation: maintain config.yaml.bak and config.yaml.bak2

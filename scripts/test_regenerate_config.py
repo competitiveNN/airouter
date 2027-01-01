@@ -758,7 +758,27 @@ def test_cli_keeps_the_opencode_terminator_when_the_chain_has_no_opencode_endpoi
         [r for r in _fixture_models(True) if r["provider"] != "kilocode"]
         + ollama_only))
     cfg = tmp_path / "config.yaml"
-    cfg.write_text(CONFIG.read_text())
+    config_text = CONFIG.read_text()
+    # The synthetic ollama-cloud records map to the `ollama` provider, which the
+    # gitignored, machine-local config.yaml may not declare. Without it the
+    # generator's provider gate skips both records and every profile comes up
+    # empty, refusing the write for a reason unrelated to the terminator under
+    # test. Inject a valid provider into the TMP copy only (never the real
+    # config.yaml); configs that already declare ollama are left untouched.
+    if "ollama" not in gen.parse_providers_present(config_text):
+        ollama_block = (
+            "\n  ollama:\n"
+            "    url: http://127.0.0.1:11434\n"
+            "    api_key_env: OLLAMA_API_KEY"
+        )
+        config_text, injected = re.subn(
+            r"(?m)^providers:[ \t]*$",
+            lambda m: m.group(0) + ollama_block,
+            config_text,
+            count=1,
+        )
+        assert injected == 1, "no top-level providers: anchor in config.yaml"
+    cfg.write_text(config_text)
     gen.main(["--models", str(models), "--config", str(cfg), "--write"])
     text = cfg.read_text()
     assert _terminator(text).startswith("big-pickle")

@@ -695,6 +695,7 @@ def enrich_with_telperion(models: list[dict[str, Any]], telperion: dict[str, dic
                         # Large downward divergence: average to mitigate likely
                         # inflation/saturation while keeping some AA/Arena signal.
                         combined = round((existing_f + float(telp_norm)) / 2.0, 1)
+                        # Apply family cap after averaging (consistent ordering).
                         combined = _cap_telperion_intelligence(str(model_id), combined)
                         model["intelligence"] = combined
                         model["intelligence_source"] = (
@@ -705,7 +706,14 @@ def enrich_with_telperion(models: list[dict[str, Any]], telperion: dict[str, dic
                             f"scale mismatch); averaged AA/Arena ({existing_f}) with "
                             f"Telperion normalized ({telp_norm})."
                         )
-                    # else: keep trusted AA/Arena score unchanged.
+                    else:
+                        # Keep trusted AA/Arena score, but still enforce family caps.
+                        capped_keep = _cap_telperion_intelligence(str(model_id), existing_f)
+                        if capped_keep is not None and float(capped_keep) < existing_f - 0.05:
+                            model["intelligence"] = capped_keep
+                            model["intelligence_source"] = existing_source + " (family cap)"
+                        else:
+                            model["intelligence"] = existing_f
                 # else: do not average index scores into floor/guess defaults
             else:
                 final = telp_norm

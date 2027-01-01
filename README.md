@@ -368,7 +368,7 @@ being exported as a histogram whose finite buckets were all `0` while its own
 `config.yaml` is the output of a nightly pipeline, not a hand-edited
 file. `scripts/sync-models.sh` (the timer's unit) runs:
 
-1. **Fetch** — `src/fetch-free-models.py --json --probe-auto --refresh-nim-specs`
+1. **Fetch** — `src/fetch_free_models/fetch-free-models.py --json --probe-auto --refresh-nim-specs`
    pulls the free
    model listings from every provider (NVIDIA NIM, Kilocode, OpenCode,
    Google AI Studio, CommandCode), enriches each candidate
@@ -521,9 +521,9 @@ JSON entry per endpoint with its error count, status code and last error.
 | `proxy.go` | Upstream request/stream handling, SSE framing, mid-stream failover, OpenCode attribution |
 | `metrics.go` | Metric registry, cardinality bounding, exposition |
 | `config.go` | Config schema, defaults, validation |
-| `src/fetch-free-models.py` | Fetches, enriches and probes the free-model list |
+| `src/fetch_free_models/fetch-free-models.py` | Fetches, enriches and probes the free-model list |
 | `src/regenerate_config.py` | Deterministic `config.yaml` generation from the fetched list |
-| `src/model_utils.py`, `src/model-tester.py` | Shared model utilities, ad-hoc model testing |
+| `src/fetch_free_models/model_utils.py`, `src/model-tester.py` | Shared model utilities, ad-hoc model testing |
 | `systemd/` | User units: the daemon and the model-sync service + timer |
 | `scripts/` | Config validation, rules checker, mutation harness, sync, gates |
 | `docs/RUNBOOK.md` | Operational runbook: metrics, endpoint error state, failure modes |

@@ -270,7 +270,7 @@ jobs:
         run: python3 scripts/mutation-check.py
 
       - name: compile python scripts
-        run:           python3 -m py_compile src/fetch-free-models.py src/regenerate_config.py src/model_utils.py src/model_blacklist.py scripts/validate-config.py scripts/check-rules.py scripts/sse-check.py scripts/fake-sse-upstream.py
+        run:           python3 -m py_compile src/fetch_free_models/fetch-free-models.py src/regenerate_config.py src/fetch_free_models/model_utils.py src/fetch_free_models/model_blacklist.py scripts/validate-config.py scripts/check-rules.py scripts/sse-check.py scripts/fake-sse-upstream.py
 
       # Nomenclature guard: prevent "airrouter" misspelling (must be "airouter").
       # Runs in both go and config jobs so any new occurrence is caught at PR time.

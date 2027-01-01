@@ -117,3 +117,7 @@ opencode-serve
 
 # Regenerable Telperion capabilities index cache.
 telperion-cache.json
+
+# Cross-index consensus cache and analysis artifacts (scores.csv etc.).
+cross-index-cache.json
+/cross-index-data/
