@@ -356,7 +356,7 @@ td.imputed{color:#94a3b8;font-style:italic}
       <button id="intelSearchClear" title="Clear search">&times;</button>
     </div>
     <label style="display:flex;align-items:center;gap:.4rem;font-size:.85rem;white-space:nowrap;margin-bottom:.75rem">
-      <input type="checkbox" id="freeOnly"> Free tier only
+      <input type="checkbox" id="freeOnly" checked> Free tier only
     </label>
     <table>
       <thead><tr>
@@ -393,7 +393,7 @@ let intelRows=[];
 let filteredRows=[];
 let intelPage=0;
 const intelPageSize=25;
-let freeOnly=false;
+let freeOnly=true;
 function num(v){ return (v===undefined||v===null)?null:Number(v); }
 function cell(r, key, v){
   const td=document.createElement('td');
@@ -406,7 +406,11 @@ function cell(r, key, v){
 }
 function filterRows(){
   const q=document.getElementById('intelSearch').value.trim().toLowerCase();
-  filteredRows=intelRows.filter(r=>!q || String(r.model_id||'').toLowerCase().includes(q));
+  filteredRows=intelRows.filter(r=>{
+    if(q && !String(r.model_id||'').toLowerCase().includes(q)) return false;
+    if(freeOnly && !r.free) return false;
+    return true;
+  });
   intelPage=0;
   render();
 }
