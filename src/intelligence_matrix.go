@@ -323,7 +323,8 @@ h2{margin-top:0}
 table{border-collapse:collapse;width:100%;font-size:.9rem;table-layout:fixed}
 th,td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid #e2e8f0;overflow:hidden}
 th{color:#64748b;font-weight:600;text-transform:uppercase;font-size:.7rem;letter-spacing:.05em}
-td.num{text-align:right;font-variant-numeric:tabular-nums}
+th.num,td.num{text-align:center;font-variant-numeric:tabular-nums}
+td.num{text-align:center;font-variant-numeric:tabular-nums}
 td.clamp,th.clamp{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 td.clamp:hover{overflow:visible;white-space:normal;word-break:break-all}
 .pag{display:flex;gap:.5rem;align-items:center;margin-top:.5rem;font-size:.8rem}
@@ -361,13 +362,13 @@ td.imputed{color:#94a3b8;font-style:italic}
     <table>
       <thead><tr>
         <th class="clamp">Model</th>
-        <th title="Artificial Analysis intelligence index, AA scale (~3-65)">AA</th>
-        <th title="Arena ELO-style score (native Arena scale)">Arena</th>
-        <th title="Telperion intelligence score (native 0-80 scale)">Telperion</th>
-        <th title="BenchLM display score (native 0-100 scale)">BenchLM</th>
-        <th title="LLM-Stats overall score (native centered scale, can be negative)">LLM-Stats</th>
-        <th title="OpenEvals DeepSWE pass rate (0-100)">OpenEvals</th>
-        <th title="Number of indices directly observed for this model">Obs</th>
+        <th class="num" title="Artificial Analysis intelligence index, AA scale (~3-65)">AA</th>
+        <th class="num" title="Arena ELO-style score (native Arena scale)">Arena</th>
+        <th class="num" title="Telperion intelligence score (native 0-80 scale)">Telperion</th>
+        <th class="num" title="BenchLM display score (native 0-100 scale)">BenchLM</th>
+        <th class="num" title="LLM-Stats overall score (native centered scale, can be negative)">LLM-Stats</th>
+        <th class="num" title="OpenEvals DeepSWE pass rate (0-100)">OpenEvals</th>
+        <th class="num" title="Number of indices directly observed for this model">Obs</th>
       </tr></thead>
       <tbody id="intelTable"></tbody>
     </table>

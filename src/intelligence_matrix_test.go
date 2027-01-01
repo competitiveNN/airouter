@@ -70,6 +70,15 @@ func TestIntelligenceMatrixPageServesHTML(t *testing.T) {
 		t.Errorf("matrix page script tags unbalanced: %d open vs %d close",
 			strings.Count(body, "<script>"), strings.Count(body, "</script>"))
 	}
+	if !strings.Contains(body, "th.num,td.num{text-align:center") && !strings.Contains(body, "td.num{text-align:center") {
+		t.Error("numeric matrix headers and cells must be centered")
+	}
+	if !strings.Contains(body, "td.num{text-align:center") {
+		t.Error("numeric matrix values must be centered")
+	}
+	if got := strings.Count(body, `<th class="num"`); got != 7 {
+		t.Errorf("numeric matrix header count = %d, want 7", got)
+	}
 }
 
 // TestIntelDataFromMatrixCSV exercises the full six-index artifact: the ~
