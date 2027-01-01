@@ -4512,16 +4512,7 @@ def main() -> None:
              "guess an intelligence score for newer models without an official score "
              "(non-stealth only). Results are cached.",
     )
-    parser.add_argument(
-        "--llm-guess",
-        action="store_true",
-        help="Alias for --guess-intelligence.",
-    )
-    parser.add_argument(
-        "--benchmark-guess",
-        action="store_true",
-        help="Alias for --guess-intelligence.",
-    )
+    pass  # --llm-guess and --benchmark-guess aliases removed
     parser.add_argument(
         "--probe-auto",
         action="store_true",
@@ -4789,7 +4780,7 @@ def main() -> None:
     # nightly sync enables it.
     import os as _os
     _do_guess = (
-        args.guess_intelligence or args.llm_guess or args.benchmark_guess
+        args.guess_intelligence
         or _os.environ.get("GUESS_INTELLIGENCE", "").lower() in ("1", "true", "yes")
         or _os.environ.get("LLM_GUESS_INTELLIGENCE", "").lower() in ("1", "true", "yes")
     )
