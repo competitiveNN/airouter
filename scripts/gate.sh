@@ -85,12 +85,22 @@ _gate_scratch() {
   for d in /dev/shm "${TMPDIR:-}" "$HOME/.cache"; do
     [ -n "$d" ] || continue
     if mkdir -p "$d/airouter-gate" 2>/dev/null && [ -w "$d/airouter-gate" ]; then
-      printf '%s\n' "$d/airouter-gate"
-      return 0
+      # The scratch dir must be able to execute helper programs: the fuzz
+      # self-test builds an executable `go` stub there, and a noexec mount
+      # (such as /dev/shm on this host) would make every one of those stubs
+      # fail with EACCES even though the rest of the stage looks green.
+      _probe="$d/airouter-gate/.execprobe.$$"
+      if printf '#!/bin/sh\nexit 0\n' > "$_probe" 2>/dev/null && chmod +x "$_probe" 2>/dev/null && "$_probe" 2>/dev/null; then
+        rm -f "$_probe"
+        printf '%s\n' "$d/airouter-gate"
+        return 0
+      fi
+      rm -f "$_probe"
     fi
   done
   return 1
 }
+
 if ! SCRATCH="$(_gate_scratch)"; then
   echo "$P cannot find a writable temp directory; set TMPDIR" >&2
   exit 2
@@ -283,9 +293,12 @@ gate_defer() {
   GATE_BATCH_NAMES+=("$name")
   GATE_BATCH_MODES+=("$mode")
   (
+    _batch_dir="$GATE_BATCH_DIR"
+    unset GATE_BATCH_DIR GATE_BATCH_NAMES GATE_BATCH_MODES GATE_BATCH_PIDS GATE_BATCH_RUNNING
+
     out=$("$@" 2>&1); got=$?
-    printf '%s\n' "$got" > "$GATE_BATCH_DIR/$idx.rc" 2>/dev/null
-    printf '%s' "$out" > "$GATE_BATCH_DIR/$idx.out" 2>/dev/null
+    printf '%s\n' "$got" > "$_batch_dir/$idx.rc" 2>/dev/null
+    printf '%s' "$out" > "$_batch_dir/$idx.out" 2>/dev/null
   ) &
   GATE_BATCH_PIDS+=("$!")
   GATE_BATCH_RUNNING=$((GATE_BATCH_RUNNING + 1))
