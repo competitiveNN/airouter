@@ -1,5 +1,5 @@
 {
-  "fetched_at": "2027-01-01T05:15:23.333449Z",
+  "fetched_at": "2027-01-02T05:11:30.177513Z",
   "first_seen": {
     "Doubao-1.5-lite-32k": "2026-12-29",
     "Doubao-1.5-pro-256k": "2026-12-29",
@@ -320,6 +320,7 @@
     "deepinfra-llama-3.3-70b-instant-turbo": "2026-12-29",
     "deepseek-ai/DeepSeek-Prover-V2-671B": "2026-12-29",
     "deepseek-ai/Janus-Pro-7B": "2026-12-29",
+    "deepseek-v4.1-flash-free": "2027-01-02",
     "doubao-1-5-pro-256k-250115": "2026-12-29",
     "doubao-1-5-pro-32k-250115": "2026-12-29",
     "doubao-1-5-thinking-vision-pro-250428": "2026-12-29",
@@ -377,6 +378,9 @@
     "grok-imagine-image-2.0": "2026-12-11",
     "grok-vision-beta": "2026-12-29",
     "hy4": "2026-12-29",
+    "hy4-flash-free": "2027-01-02",
+    "iceman-free": "2027-01-02",
+    "jev-1.13-free": "2027-01-02",
     "jina-deepsearch-v1": "2026-12-29",
     "kimi-thinking-preview": "2026-12-29",
     "learnlm-1.5-pro-experimental": "2026-12-29",
@@ -394,6 +398,7 @@
     "mai-thinking-1": "2026-12-29",
     "meta-llama/Llama-3.2-90B-Vision-Instruct": "2026-12-29",
     "meta/llama3-8B-chat": "2026-12-29",
+    "mimo-v2.6-flash-free": "2027-01-02",
     "mistralai/mistral-large-4-1t-a52b": "2026-12-16",
     "moonshot-v1-128k": "2026-12-29",
     "moonshot-v1-128k-vision-preview": "2026-12-29",
