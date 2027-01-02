@@ -92,6 +92,9 @@ func intelParseCell(rec []string, idx map[string]int, col string) (*float64, boo
 	if err != nil {
 		return nil, false
 	}
+	if f < 0 {
+		f = 0.0 // source indices ship non-negative scales; floor at 0
+	}
 	return &f, imputed
 }
 
@@ -184,6 +187,9 @@ func loadIntelMatrixCache(path string) ([]intelMatrixRow, string, bool) {
 		if m, ok := cache.Sources[src]; ok {
 			if v, ok := m[model]; ok {
 				f := v
+				if f < 0 {
+					f = 0.0
+				}
 				return &f
 			}
 		}
@@ -351,7 +357,7 @@ td.imputed{color:#94a3b8;font-style:italic}
 <main>
   <div class="card">
     <h2>Intelligence Matrix</h2>
-    <p class="note">Cross-index scores for every model across AA, Arena, Telperion, BenchLM, LLM-Stats and OpenEvals. Each column is shown in its <b>source index's native scale</b> (they are not directly comparable across columns); the gateway's single <code>intelligence</code> score is the AA-scale calibrated result after the divergence gate, not this raw matrix. Cells prefixed <code>~</code> were imputed by cross-model proportions (each observer anchor contributes <code>target = anchorTarget &times; rowSource / anchorSource</code>; the cell is the <b>average</b> of all such estimates across every valid model pair); <b>Obs</b> counts the indices actually observed. Use <b>Free tier only</b> to restrict to models returned by <code>fetch-free-models.py</code> (matched by canonical model id against the gateway's configured chains and any <code>free-models.json</code> artifact).</p>
+    <p class="note">Cross-index scores for every model across AA, Arena, Telperion, BenchLM, LLM-Stats and OpenEvals. Each column is shown in its <b>source index's native scale</b> (they are not directly comparable across columns; LLM-Stats scores are clamped at 0 — the source ships signed scores — so no column goes below 0); the gateway's single <code>intelligence</code> score is the AA-scale calibrated result after the divergence gate, not this raw matrix. Cells prefixed <code>~</code> were imputed by cross-model proportions (each observer anchor contributes <code>target = anchorTarget &times; rowSource / anchorSource</code>; the cell is the <b>average</b> of all such estimates across every valid model pair); <b>Obs</b> counts the indices actually observed. Use <b>Free tier only</b> to restrict to models returned by <code>fetch-free-models.py</code> (matched by canonical model id against the gateway's configured chains and any <code>free-models.json</code> artifact).</p>
     <div class="search-bar">
       <input type="search" id="intelSearch" placeholder="Filter by model ID" autocomplete="off" spellcheck="false">
       <button id="intelSearchClear" title="Clear search">&times;</button>
@@ -366,7 +372,7 @@ td.imputed{color:#94a3b8;font-style:italic}
         <th class="num" title="Arena ELO-style score (native Arena scale)">Arena</th>
         <th class="num" title="Telperion intelligence score (native 0-80 scale)">Telperion</th>
         <th class="num" title="BenchLM display score (native 0-100 scale)">BenchLM</th>
-        <th class="num" title="LLM-Stats overall score (native centered scale, can be negative)">LLM-Stats</th>
+        <th class="num" title="LLM-Stats overall score (signed upstream; floored at 0 in the pipeline and the page)">LLM-Stats</th>
         <th class="num" title="OpenEvals DeepSWE pass rate (0-100)">OpenEvals</th>
         <th class="num" title="Number of indices directly observed for this model">Obs</th>
       </tr></thead>

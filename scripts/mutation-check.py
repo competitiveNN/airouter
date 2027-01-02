@@ -636,7 +636,9 @@ SUITE_TEST_FLOORS = {
     # split (152) and the pair-proportion rewrite (+2 net) without the floor
     # moving past 141, which made the remove-one-test meta-check pass vacuously.
     # Floor EQUALS count (2026-12-29 for 141, re-equaled 2027-01-01).
-    "scripts/test_fetch_free_models.py": 154,
+    # 156 = 154 + 2 zero-floor tests for signed llm-stats.com overall scores
+    # (fresh fetch path and 24h cache reload path). Floor EQUALS count.
+    "scripts/test_fetch_free_models.py": 156,
     "scripts/test_mutation_check.py": 19,
     # 4 -- the four ways scripts/ask-opencode.py's `service` target can behave
     # wrongly: the descriptor is found and used, a dead pid is refused, a

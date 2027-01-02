@@ -106,6 +106,26 @@ def _http_json(url: str, timeout: int = 30) -> Any:
         return None
 
 
+def _floor_llmstats(sources: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
+    """Floor LLM-Stats scores at 0.0 for every consumer.
+
+    llm-stats.com ships a signed `overall_score` (negatives for weak models).
+    The pipeline, the consensus average and the dashboard matrix are all
+    non-negative scales, so the signed tail is floored once, here, at the
+    ingestion choke point that feeds both fresh fetches and the persistent
+    cache. The cache file keeps the raw upstream values for debugging.
+    """
+    llm = sources.get(LLMSTATS)
+    if not isinstance(llm, dict):
+        return sources
+    floored = {k: (0.0 if isinstance(v, (int, float)) and v < 0.0 else v) for k, v in llm.items()}
+    if floored == llm:
+        return sources
+    out = dict(sources)
+    out[LLMSTATS] = floored
+    return out
+
+
 def _load_cache(force: bool) -> dict[str, dict[str, float]] | None:
     if force or not CROSS_INDEX_CACHE_FILE.exists():
         return None
@@ -117,7 +137,7 @@ def _load_cache(force: bool) -> dict[str, dict[str, float]] | None:
         if (datetime.now(UTC) - fetched_at).total_seconds() > CROSS_INDEX_CACHE_TTL_HOURS * 3600:
             return None
         sources = payload.get("sources")
-        return sources if isinstance(sources, dict) else None
+        return _floor_llmstats(sources) if isinstance(sources, dict) else None
     except (json.JSONDecodeError, ValueError, OSError):
         return None
 
@@ -281,7 +301,7 @@ def fetch_external_sources(force: bool = False) -> dict[str, dict[str, float]]:
                 sources = payload.get("sources")
                 if isinstance(sources, dict) and sources:
                     print("cross-index: using stale cached external scores", file=sys.stderr)
-                    return sources
+                    return _floor_llmstats(sources)
             except (json.JSONDecodeError, OSError):
                 pass
         return {}
@@ -298,7 +318,7 @@ def fetch_external_sources(force: bool = False) -> dict[str, dict[str, float]]:
     _save_cache(merged)
     for k in (BENCHLM, LLMSTATS, OPENEVALS):
         print(f"cross-index: {INDEX_LABELS[k]}: {len(merged.get(k, {}))} scored models", file=sys.stderr)
-    return merged
+    return _floor_llmstats(merged)
 
 
 # ── Name canonicalization / matching ────────────────────────────────────────

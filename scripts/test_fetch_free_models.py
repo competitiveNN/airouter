@@ -3046,6 +3046,36 @@ def test_benchlm_and_openevals_parsers(monkeypatch):
     assert oe == {"Flint v1.1": 40.0, "LFM3-1.7B": 4.05}
 
 
+def test_llmstats_scores_floored_at_zero_on_fresh_fetch(tmp_path, monkeypatch):
+    import cross_index_impute as ci
+    cache = tmp_path / "cross-index-cache.json"
+    monkeypatch.setattr(ci, "CROSS_INDEX_CACHE_FILE", cache)
+    monkeypatch.setattr(ci, "fetch_benchlm_scores", lambda: {})
+    monkeypatch.setattr(ci, "fetch_llmstats_scores", lambda: {"good": 40.0, "weak": -12.5})
+    monkeypatch.setattr(ci, "fetch_openevals_scores", lambda: {})
+    sources = ci.fetch_external_sources(force=True)
+    assert sources["llmstats"] == {"good": 40.0, "weak": 0.0}
+    # The cache keeps the raw upstream value for debugging.
+    import json
+    raw = json.loads(cache.read_text())["sources"]["llmstats"]
+    assert raw["weak"] == -12.5
+
+
+def test_llmstats_scores_floored_at_zero_on_cache_reload(tmp_path, monkeypatch):
+    import cross_index_impute as ci
+    import json
+    cache = tmp_path / "cross-index-cache.json"
+    import datetime as _dt
+    fresh = (_dt.datetime.now(_dt.UTC) - _dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cache.write_text(json.dumps({
+        "fetched_at": fresh,
+        "sources": {"llmstats": {"good": 40.0, "weak": -7.29}},
+    }))
+    monkeypatch.setattr(ci, "CROSS_INDEX_CACHE_FILE", cache)
+    sources = ci.fetch_external_sources(force=False)
+    assert sources["llmstats"] == {"good": 40.0, "weak": 0.0}
+
+
 def test_external_sources_cache_roundtrip(tmp_path, monkeypatch):
     import cross_index_impute as ci
     cache = tmp_path / "cross-index-cache.json"

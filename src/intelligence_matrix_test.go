@@ -177,8 +177,8 @@ func TestIntelDataFallsBackToCache(t *testing.T) {
 	if m1.BenchLMScore == nil || *m1.BenchLMScore != 70.5 {
 		t.Errorf("m1 benchlm = %v, want 70.5", m1.BenchLMScore)
 	}
-	if m1.LLMStatsScore == nil || *m1.LLMStatsScore != -7.29 {
-		t.Errorf("m1 llmstats = %v, want -7.29", m1.LLMStatsScore)
+	if m1.LLMStatsScore == nil || *m1.LLMStatsScore != 0.0 {
+		t.Errorf("m1 llmstats = %v, want 0.0 (signed upstream, floored at 0)", m1.LLMStatsScore)
 	}
 	if m1.OpenEvalsScore != nil {
 		t.Errorf("m1 openevals = %v, want nil", m1.OpenEvalsScore)
@@ -306,5 +306,36 @@ func TestDashboardLinksToStandaloneMatrix(t *testing.T) {
 	if strings.Count(body, "<script>") != strings.Count(body, "</script>") {
 		t.Errorf("dashboard script tags unbalanced: %d open vs %d close",
 			strings.Count(body, "<script>"), strings.Count(body, "</script>"))
+	}
+}
+
+// TestIntelDataFloorsNegativeCells proves a negative cell can never reach
+// the payload: the LLM-Stats source ships signed scores, and both artifact
+// paths floor them at 0.
+func TestIntelDataFloorsNegativeCells(t *testing.T) {
+	g, dir := intelTestGateway(t)
+	csvDir := filepath.Join(dir, "cross-index-data")
+	if err := os.MkdirAll(csvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	csv := "model_key,aa,arena,telperion,benchlm,llmstats,openevals,observed_indices\n" +
+		"neg,35.5,,,,-14.8,,2\n"
+	if err := os.WriteFile(filepath.Join(csvDir, "scores-matrix.csv"), []byte(csv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	w := intelGet(t, g, "/admin/dashboard/intel", true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	var payload intelMatrixPayload
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode: %v\nbody: %s", err, w.Body.String())
+	}
+	if len(payload.Models) != 1 || payload.Models[0].LLMStatsScore == nil {
+		t.Fatalf("rows = %+v, want one row with llmstats set", payload.Models)
+	}
+	if *payload.Models[0].LLMStatsScore != 0.0 {
+		t.Errorf("llmstats = %v, want 0.0 (floored)", *payload.Models[0].LLMStatsScore)
 	}
 }
